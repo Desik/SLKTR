@@ -1,0 +1,1078 @@
+//! Offline render harness for DSP and parameter-boundary tests.
+//!
+//! This is the Phase 0 regression harness: it constructs the same graph the output callback
+//! uses, but drives it synchronously without opening an audio device.
+
+use super::demo;
+use super::engine::{Dsp, Shared};
+use super::input::{InputBus, InputStats};
+use super::meter::MeterFrame;
+use super::track::{ENGINE_RATE, Track};
+use crate::params::ParamStore;
+use std::sync::Arc;
+
+pub(crate) struct OfflineGraph {
+    pub params: Arc<ParamStore>,
+    shared: Shared,
+    dsp: Dsp,
+    input_producer: rtrb::Producer<f32>,
+    input_stats: Arc<InputStats>,
+}
+
+impl OfflineGraph {
+    pub(crate) fn new() -> Self {
+        let params = Arc::new(ParamStore::new());
+        let shared = Shared::new(params.clone());
+        let (input_producer, consumer) = super::input::input_ring();
+        let input_stats = Arc::new(InputStats::default());
+        let dsp = Dsp::new(InputBus::new(consumer, input_stats.clone()));
+        Self {
+            params,
+            shared,
+            dsp,
+            input_producer,
+            input_stats,
+        }
+    }
+
+    /// Pushes interleaved stereo samples into the simulated capture ring.
+    pub(crate) fn push_input(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            let _ = self.input_producer.push(sample);
+        }
+    }
+
+    pub(crate) fn input_underruns(&self) -> u64 {
+        self.input_stats.underruns()
+    }
+
+    pub(crate) fn load_demo(&mut self) -> Result<(), String> {
+        self.shared.set_track(demo::make()?);
+        Ok(())
+    }
+
+    pub(crate) fn set_track(&mut self, track: Track) {
+        self.shared.set_track(track);
+    }
+
+    pub(crate) fn set_sample(&mut self, slot: usize, track: Track) {
+        self.shared.set_sample(slot, track);
+    }
+
+    pub(crate) fn trigger_sample(&mut self, slot: usize) {
+        self.shared.trigger_sample_now(slot);
+    }
+
+    pub(crate) fn play(&mut self) {
+        self.shared.set_playing(true);
+    }
+
+    pub(crate) fn pause(&mut self) {
+        self.shared.set_playing(false);
+    }
+
+    pub(crate) fn render_into(&mut self, output: &mut [f32]) {
+        self.dsp.render(&self.shared, output, 2);
+    }
+
+    pub(crate) fn render_frames(&mut self, frames: usize) -> Vec<f32> {
+        let mut output = vec![0.0f32; frames * 2];
+        self.render_into(&mut output);
+        output
+    }
+
+    pub(crate) fn render_seconds(&mut self, seconds: f32) -> Vec<f32> {
+        let frames = (seconds * ENGINE_RATE as f32).round().max(0.0) as usize;
+        self.render_frames(frames)
+    }
+
+    pub(crate) fn position_seconds(&self) -> f64 {
+        self.shared.position_frames() as f64 / f64::from(ENGINE_RATE)
+    }
+
+    pub(crate) fn meters(&self) -> MeterFrame {
+        self.shared.meter_values()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::ParamId;
+    use crate::preset::{ModuleKind, factory_presets};
+    use std::f32::consts::TAU;
+
+    fn set_unity(graph: &OfflineGraph) {
+        graph.params.set(ParamId::MASTER_GAIN, 0.0);
+        graph.params.set_bool(ParamId::FILTER_ENABLED, false);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, false);
+        graph.params.set(ParamId::ECHO_RETURN, 0.0);
+        graph.params.set(ParamId::REVERB_RETURN, 0.0);
+        for index in 0..4 {
+            graph.params.set(ParamId::BAND_GAIN[index], 0.0);
+            graph.params.set_bool(ParamId::BAND_KILL[index], false);
+            graph
+                .params
+                .set_bool(ParamId::BAND_KILL_MOMENTARY[index], false);
+            graph.params.set(ParamId::BAND_ECHO_SEND[index], 0.0);
+            graph.params.set(ParamId::BAND_REVERB_SEND[index], 0.0);
+        }
+    }
+
+    fn sine_track(frequency: f32, seconds: f32) -> Track {
+        sine_track_amp(frequency, seconds, 0.05)
+    }
+
+    fn sine_track_amp(frequency: f32, seconds: f32, amplitude: f32) -> Track {
+        let frames = (seconds * ENGINE_RATE as f32) as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = (TAU * frequency * frame as f32 / ENGINE_RATE as f32).sin() * amplitude;
+            samples.push(sample);
+            samples.push(sample);
+        }
+        Track::from_pcm("sine", ENGINE_RATE, 2, &samples).unwrap()
+    }
+
+    fn panned_track(frequency: f32, seconds: f32, left_amp: f32, right_amp: f32) -> Track {
+        let frames = (seconds * ENGINE_RATE as f32) as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = (TAU * frequency * frame as f32 / ENGINE_RATE as f32).sin();
+            samples.push(sample * left_amp);
+            samples.push(sample * right_amp);
+        }
+        Track::from_pcm("panned", ENGINE_RATE, 2, &samples).unwrap()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    fn set_all_band_sends(graph: &OfflineGraph, echo: f32, reverb: f32) {
+        for index in 0..4 {
+            graph.params.set(ParamId::BAND_ECHO_SEND[index], echo);
+            graph.params.set(ParamId::BAND_REVERB_SEND[index], reverb);
+        }
+    }
+
+    fn close_music_filter(graph: &OfflineGraph) {
+        graph.params.set_bool(ParamId::FILTER_ENABLED, true);
+        graph.params.set(ParamId::FILTER_CUTOFF_HZ, 40.0);
+        graph.params.set(ParamId::FILTER_MODE, 0.0);
+        graph.params.set(ParamId::DUB_FILTER_ROUTING, 0.0);
+    }
+
+    fn render_sample_case(
+        kill_all_bands: bool,
+        through_kills: bool,
+        gain: f32,
+        echo_send: f32,
+        reverb_send: f32,
+        echo_return: f32,
+        reverb_return: f32,
+    ) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        if kill_all_bands {
+            for index in 0..4 {
+                graph.params.set_bool(ParamId::BAND_KILL[index], true);
+            }
+        }
+        graph
+            .params
+            .set_bool(ParamId::SAMPLER_THROUGH_KILLS, through_kills);
+        graph.params.set(ParamId::SAMPLE_GAIN[0], gain);
+        graph.params.set(ParamId::SAMPLE_ECHO_SEND[0], echo_send);
+        graph
+            .params
+            .set(ParamId::SAMPLE_REVERB_SEND[0], reverb_send);
+        graph.params.set(ParamId::ECHO_RETURN, echo_return);
+        graph.params.set(ParamId::REVERB_RETURN, reverb_return);
+        graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        graph.set_sample(0, sine_track_amp(220.0, 2.0, 0.5));
+        let _ = graph.render_seconds(0.4);
+        graph.trigger_sample(0);
+        graph.render_seconds(0.2)
+    }
+
+    fn render_pad_tail(
+        gain: f32,
+        echo_send: f32,
+        reverb_send: f32,
+        echo_return: f32,
+        reverb_return: f32,
+    ) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::SAMPLER_THROUGH_KILLS, false);
+        graph.params.set(ParamId::SAMPLE_GAIN[0], gain);
+        graph.params.set(ParamId::SAMPLE_ECHO_SEND[0], echo_send);
+        graph
+            .params
+            .set(ParamId::SAMPLE_REVERB_SEND[0], reverb_send);
+        graph.params.set(ParamId::ECHO_RETURN, echo_return);
+        graph.params.set(ParamId::REVERB_RETURN, reverb_return);
+        graph.params.set(ParamId::ECHO_TIME_MS, 30.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.6);
+        graph.params.set(ParamId::REVERB_DECAY, 0.7);
+        graph.set_sample(0, sine_track_amp(220.0, 0.05, 0.5));
+        let _ = graph.render_seconds(0.3);
+        graph.trigger_sample(0);
+        graph.render_seconds(0.5)
+    }
+
+    fn render_siren_case(
+        waveform: usize,
+        echo_return: f32,
+        reverb_return: f32,
+        trigger: bool,
+    ) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::SIREN_WAVEFORM, waveform as f32);
+        graph.params.set(ParamId::SIREN_PITCH_HZ, 220.0);
+        graph.params.set(ParamId::SIREN_RATE_HZ, 0.0);
+        graph.params.set(ParamId::SIREN_DEPTH, 0.0);
+        graph.params.set(ParamId::SIREN_DRY, 1.0);
+        graph.params.set(ParamId::SIREN_ECHO_SEND, 1.0);
+        graph.params.set(ParamId::SIREN_REVERB_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, echo_return);
+        graph.params.set(ParamId::REVERB_RETURN, reverb_return);
+        graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, trigger);
+        graph.render_seconds(0.2)
+    }
+
+    fn render_siren_module_preset(
+        preset: &crate::preset::ModulePreset,
+        echo_return: f32,
+        reverb_return: f32,
+    ) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::ECHO_RETURN, echo_return);
+        graph.params.set(ParamId::REVERB_RETURN, reverb_return);
+        graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        preset.apply(&graph.params);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+        graph.render_seconds(0.4)
+    }
+
+    #[test]
+    fn offline_graph_renders_demo_finite_and_publishes_meters() {
+        let mut graph = OfflineGraph::new();
+        graph.load_demo().unwrap();
+        graph.play();
+        let output = graph.render_frames(4096);
+        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(graph.position_seconds() > 0.0);
+        assert!(graph.meters().bands.iter().any(|value| *value > 0.0));
+    }
+
+    #[test]
+    fn master_smoothing_decays_instead_of_stepping() {
+        let mut graph = OfflineGraph::new();
+        let dc = Track::from_pcm("dc", ENGINE_RATE, 2, &[0.25; 48_000 * 2]).unwrap();
+        graph.set_track(dc);
+        graph.play();
+        let _ = graph.render_frames(512);
+        graph.params.set(ParamId::MASTER_GAIN, -60.0);
+        let after = graph.render_frames(1_024);
+        let first = after[0].abs();
+        let last = after[after.len() - 2].abs();
+        assert!(after.iter().all(|sample| sample.is_finite()));
+        assert!(first > 0.0, "the first frame should not jump to silence");
+        assert!(
+            last < first,
+            "the master smoother should decay: {first} -> {last}"
+        );
+    }
+
+    #[test]
+    fn paused_transport_keeps_fx_alive_without_advancing() {
+        let mut graph = OfflineGraph::new();
+        graph.load_demo().unwrap();
+        graph.play();
+        let _ = graph.render_seconds(0.05);
+        let position = graph.position_seconds();
+        graph.pause();
+        let _ = graph.render_seconds(0.05);
+        assert!((graph.position_seconds() - position).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn phase_four_parameters_are_addressable() {
+        let graph = OfflineGraph::new();
+        assert_eq!(graph.params.get(ParamId::CROSSOVER_SUB_HZ), 90.0);
+        assert_eq!(graph.params.get(ParamId::CROSSOVER_BASS_HZ), 300.0);
+        assert_eq!(graph.params.get(ParamId::CROSSOVER_MID_HZ), 3_000.0);
+        assert_eq!(graph.params.get_choice(ParamId::DUB_FILTER_ROUTING), 0);
+        assert!(!graph.params.get_bool(ParamId::ECHO_PUNCH));
+        assert!(!graph.params.get_bool(ParamId::REVERB_PUNCH));
+        assert!(!graph.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS));
+    }
+
+    #[test]
+    fn four_way_crossover_sum_is_flat_at_unity() {
+        let frequencies = [
+            20.0f32, 50.0, 100.0, 300.0, 1_000.0, 3_000.0, 10_000.0, 20_000.0,
+        ];
+        for frequency in frequencies {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.set_track(sine_track(frequency, 3.0));
+            graph.play();
+            let output = graph.render_seconds(3.0);
+
+            // Measure the last two seconds, after the crossover filters have settled.
+            let start_frame = ENGINE_RATE as usize;
+            let mut energy = 0.0f64;
+            let mut frames = 0usize;
+            for frame in start_frame..(3 * ENGINE_RATE as usize) {
+                let sample = f64::from(output[frame * 2]);
+                energy += sample * sample;
+                frames += 1;
+            }
+            let output_rms = (energy / frames as f64).sqrt();
+            let input_rms = 0.05 / f64::sqrt(2.0);
+            let db = 20.0 * (output_rms / input_rms).log10();
+            eprintln!("crossover {frequency:>6.0} Hz: {db:+.3} dB");
+            assert!(
+                db.abs() < 0.1,
+                "crossover sum at {frequency} Hz deviated by {db:+.3} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn crossover_modulation_stays_finite_and_stable() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track(1_000.0, 2.0));
+        graph.play();
+
+        let settings = [
+            (90.0, 300.0, 3_000.0),
+            (120.0, 400.0, 4_000.0),
+            (70.0, 260.0, 2_600.0),
+            (100.0, 350.0, 3_500.0),
+        ];
+        for index in 0..16 {
+            let (sub, bass, mid) = settings[index % settings.len()];
+            graph.params.set(ParamId::CROSSOVER_SUB_HZ, sub);
+            graph.params.set(ParamId::CROSSOVER_BASS_HZ, bass);
+            graph.params.set(ParamId::CROSSOVER_MID_HZ, mid);
+            let output = graph.render_frames(512);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            assert!(output.iter().all(|sample| sample.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn band_gain_bottom_is_hard_mute() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        for index in 0..4 {
+            graph.params.set(ParamId::BAND_GAIN[index], -60.0);
+        }
+        graph.set_track(sine_track(1_000.0, 0.5));
+        graph.play();
+        let output = graph.render_seconds(0.5);
+        let settled = &output[output.len() / 2..];
+        let peak = settled
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            peak < 1.0e-7,
+            "the bottom of every band fader should settle to a hard mute, peak {peak}"
+        );
+    }
+
+    #[test]
+    fn limiter_contains_hot_master_bus() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track_amp(80.0, 0.5, 8.0));
+        graph.play();
+        let output = graph.render_seconds(0.5);
+        let ceiling_db = graph.params.get(ParamId::LIMITER_CEILING);
+        let ceiling = 10.0f32.powf(ceiling_db / 20.0);
+        let peak = output
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(
+            peak <= ceiling + 1.0e-5,
+            "limiter peak {peak} exceeded ceiling {ceiling}"
+        );
+        let frame = graph.meters();
+        assert!(
+            frame.gain_reduction_db > 0.5,
+            "expected positive gain reduction, got {}",
+            frame.gain_reduction_db
+        );
+        assert!(frame.clipped);
+    }
+
+    #[test]
+    fn limiter_contains_hot_impulse() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        let mut samples = vec![0.0f32; 4_800 * 2];
+        samples[0] = 8.0;
+        samples[1] = 8.0;
+        graph.set_track(Track::from_pcm("impulse", ENGINE_RATE, 2, &samples).unwrap());
+        graph.play();
+        let output = graph.render_seconds(0.2);
+        let ceiling = 10.0f32.powf(graph.params.get(ParamId::LIMITER_CEILING) / 20.0);
+        let peak = output
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(peak <= ceiling + 1.0e-5, "impulse peak {peak} > {ceiling}");
+        assert!(graph.meters().gain_reduction_db > 0.0);
+    }
+
+    #[test]
+    fn stereo_meters_are_independent() {
+        let mut left_graph = OfflineGraph::new();
+        set_unity(&left_graph);
+        left_graph.set_track(panned_track(1_000.0, 0.1, 0.2, 0.0));
+        left_graph.play();
+        let _ = left_graph.render_seconds(0.1);
+        let left = left_graph.meters();
+        assert!(left.peak_l > 0.01, "left peak {}", left.peak_l);
+        assert!(left.rms_l > 0.001, "left RMS {}", left.rms_l);
+        assert!(left.peak_r < 1.0e-6, "right peak {}", left.peak_r);
+        assert!(left.rms_r < 1.0e-6, "right RMS {}", left.rms_r);
+
+        let mut right_graph = OfflineGraph::new();
+        set_unity(&right_graph);
+        right_graph.set_track(panned_track(1_000.0, 0.1, 0.0, 0.2));
+        right_graph.play();
+        let _ = right_graph.render_seconds(0.1);
+        let right = right_graph.meters();
+        assert!(right.peak_l < 1.0e-6, "left peak {}", right.peak_l);
+        assert!(right.rms_l < 1.0e-6, "left RMS {}", right.rms_l);
+        assert!(right.peak_r > 0.01, "right peak {}", right.peak_r);
+        assert!(right.rms_r > 0.001, "right RMS {}", right.rms_r);
+    }
+
+    #[test]
+    fn deck_and_live_input_sum_into_the_input_bus() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
+        graph.set_track(Track::from_pcm("dc", ENGINE_RATE, 2, &vec![0.1f32; 48_000 * 2]).unwrap());
+        graph.push_input(&vec![0.2f32; 48_000 * 2]);
+        graph.play();
+        let output = graph.render_frames(2_048);
+        let last = output[output.len() - 2];
+        let right = output[output.len() - 1];
+        assert!(
+            (last - 0.3).abs() < 1.0e-3,
+            "expected deck + input sum on L, got {last}"
+        );
+        assert!(
+            (right - 0.3).abs() < 1.0e-3,
+            "expected deck + input sum on R, got {right}"
+        );
+    }
+
+    #[test]
+    fn input_underrun_is_silent_and_counted() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
+        let before = graph.input_underruns();
+        let output = graph.render_frames(512);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(graph.input_underruns() > before);
+    }
+
+    #[test]
+    fn ab_loop_keeps_the_playhead_in_range() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track(1_000.0, 3.0));
+        graph.params.set(ParamId::DECK_LOOP_START_SECONDS, 0.2);
+        graph.params.set(ParamId::DECK_LOOP_END_SECONDS, 0.3);
+        graph.params.set_bool(ParamId::DECK_LOOP_AB, true);
+        graph.play();
+        let _ = graph.render_seconds(1.0);
+        let position = graph.position_seconds();
+        assert!(
+            (0.19..=0.31).contains(&position),
+            "A/B loop escaped its range: {position:.3}"
+        );
+    }
+
+    #[test]
+    fn deck_pitch_advances_at_the_expected_ratio() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track(1_000.0, 3.0));
+        graph.params.set(ParamId::DECK_PITCH, 12.0);
+        graph.play();
+        let _ = graph.render_seconds(1.0);
+        let position = graph.position_seconds();
+        assert!(
+            (1.09..1.13).contains(&position),
+            "expected about 1.12 s of playhead, got {position:.3}"
+        );
+    }
+
+    #[test]
+    fn deck_pitch_modulation_stays_finite() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track(1_000.0, 3.0));
+        graph.play();
+        for index in 0..24 {
+            graph.params.set(
+                ParamId::DECK_PITCH,
+                if index % 2 == 0 { 12.0 } else { -12.0 },
+            );
+            let output = graph.render_frames(512);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            assert!(output.iter().all(|sample| sample.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn echo_tail_survives_kills_and_a_closed_music_filter() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::ECHO_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.75);
+        graph.params.set(ParamId::ECHO_TIME_MS, 90.0);
+        graph.params.set(ParamId::REVERB_RETURN, 0.0);
+        set_all_band_sends(&graph, 1.0, 0.0);
+        close_music_filter(&graph);
+        graph.set_track(sine_track_amp(440.0, 2.0, 0.3));
+        graph.play();
+        let _ = graph.render_seconds(0.3);
+
+        for index in 0..4 {
+            graph.params.set_bool(ParamId::BAND_KILL[index], true);
+        }
+        let tail = graph.render_seconds(0.8);
+        let settled = &tail[(0.2 * ENGINE_RATE as f32) as usize * 2..];
+        assert!(
+            rms(settled) > 0.001,
+            "echo tail disappeared behind the music-only filter: {}",
+            rms(settled)
+        );
+        assert!(settled.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn reverb_tail_survives_kills_and_a_closed_music_filter() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::REVERB_SEND, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.9);
+        graph.params.set(ParamId::REVERB_TONE, 0.6);
+        graph.params.set(ParamId::ECHO_RETURN, 0.0);
+        set_all_band_sends(&graph, 0.0, 1.0);
+        close_music_filter(&graph);
+        graph.set_track(sine_track_amp(440.0, 2.0, 0.3));
+        graph.play();
+        let _ = graph.render_seconds(0.3);
+
+        for index in 0..4 {
+            graph.params.set_bool(ParamId::BAND_KILL[index], true);
+        }
+        let tail = graph.render_seconds(0.8);
+        let settled = &tail[(0.15 * ENGINE_RATE as f32) as usize * 2..];
+        assert!(
+            rms(settled) > 0.0002,
+            "reverb tail disappeared behind the music-only filter: {}",
+            rms(settled)
+        );
+        assert!(settled.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn master_routing_filters_the_fx_returns() {
+        let render = |routing: f32| {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.params.set(ParamId::DUB_FILTER_ROUTING, routing);
+            graph.params.set_bool(ParamId::FILTER_ENABLED, true);
+            graph.params.set(ParamId::FILTER_CUTOFF_HZ, 100.0);
+            graph.params.set(ParamId::FILTER_MODE, 0.0);
+            graph.params.set(ParamId::ECHO_SEND, 1.0);
+            graph.params.set(ParamId::ECHO_RETURN, 1.0);
+            graph.params.set(ParamId::ECHO_FEEDBACK, 0.8);
+            graph.params.set(ParamId::ECHO_TIME_MS, 40.0);
+            graph.params.set(ParamId::REVERB_RETURN, 0.0);
+            set_all_band_sends(&graph, 1.0, 0.0);
+            graph.set_track(sine_track_amp(1_000.0, 1.5, 0.2));
+            graph.play();
+            let output = graph.render_seconds(1.5);
+            let window = &output[(1.0 * ENGINE_RATE as f32) as usize * 2..];
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            rms(window)
+        };
+
+        let music_only = render(0.0);
+        let master = render(1.0);
+        assert!(
+            master < music_only * 0.1,
+            "master routing should filter the echo return: music {music_only} vs master {master}"
+        );
+    }
+
+    #[test]
+    fn echo_punch_injects_filtered_music_without_clicks() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        for index in 0..4 {
+            graph.params.set(ParamId::BAND_GAIN[index], -60.0);
+        }
+        graph.params.set(ParamId::ECHO_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.4);
+        graph.params.set(ParamId::ECHO_TIME_MS, 30.0);
+        graph.params.set(ParamId::ECHO_SEND_BANDPASS_HZ, 220.0);
+        graph.params.set(ParamId::ECHO_SEND_BANDPASS_Q, 2.0);
+        graph.set_track(sine_track_amp(220.0, 2.0, 0.2));
+        graph.play();
+
+        let _ = graph.render_seconds(0.5);
+        let before = graph.render_seconds(0.2);
+        assert!(rms(&before) < 1.0e-7, "the dry bus should be muted");
+
+        graph.params.set_bool(ParamId::ECHO_PUNCH, true);
+        let during = graph.render_seconds(0.4);
+        graph.params.set_bool(ParamId::ECHO_PUNCH, false);
+        let after = graph.render_seconds(0.2);
+
+        let mut peak_step = 0.0f32;
+        let mut previous = 0.0f32;
+        for sample in before
+            .iter()
+            .chain(during.iter())
+            .chain(after.iter())
+            .step_by(2)
+        {
+            peak_step = peak_step.max((sample - previous).abs());
+            previous = *sample;
+        }
+        assert!(
+            rms(&during) > 0.001,
+            "echo punch did not reach the bus: {}",
+            rms(&during)
+        );
+        assert!(
+            peak_step < 0.02,
+            "echo punch stepped by {peak_step}, expected a de-clicked ramp"
+        );
+        assert!(
+            before
+                .iter()
+                .chain(during.iter())
+                .chain(after.iter())
+                .all(|sample| sample.is_finite())
+        );
+    }
+
+    #[test]
+    fn reverb_punch_injects_filtered_music() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        for index in 0..4 {
+            graph.params.set(ParamId::BAND_GAIN[index], -60.0);
+        }
+        graph.params.set(ParamId::REVERB_SEND, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.85);
+        graph.params.set(ParamId::REVERB_TONE, 0.6);
+        graph.params.set(ParamId::REVERB_TYPE, 0.0);
+        graph.params.set(ParamId::REVERB_SEND_BANDPASS_HZ, 220.0);
+        graph.params.set(ParamId::REVERB_SEND_BANDPASS_Q, 2.0);
+        graph.set_track(sine_track_amp(220.0, 3.0, 0.2));
+        graph.play();
+        let _ = graph.render_seconds(0.5);
+        let before = graph.render_seconds(0.2);
+        assert!(rms(&before) < 1.0e-7);
+
+        graph.params.set_bool(ParamId::REVERB_PUNCH, true);
+        let during = graph.render_seconds(0.5);
+        graph.params.set_bool(ParamId::REVERB_PUNCH, false);
+        let after = graph.render_seconds(0.2);
+        assert!(
+            rms(&during) > 0.0005,
+            "reverb punch did not reach the bus: {}",
+            rms(&during)
+        );
+        let mut peak_step = 0.0f32;
+        let mut previous = 0.0f32;
+        for sample in before
+            .iter()
+            .chain(during.iter())
+            .chain(after.iter())
+            .step_by(2)
+        {
+            peak_step = peak_step.max((sample - previous).abs());
+            previous = *sample;
+        }
+        assert!(
+            peak_step < 0.05,
+            "reverb punch stepped by {peak_step}, expected a de-clicked ramp"
+        );
+        assert!(
+            before
+                .iter()
+                .chain(during.iter())
+                .chain(after.iter())
+                .all(|sample| sample.is_finite())
+        );
+    }
+
+    #[test]
+    fn reverb_type_switching_stays_finite() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::REVERB_SEND, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.85);
+        set_all_band_sends(&graph, 0.0, 1.0);
+        graph.set_track(sine_track_amp(440.0, 2.0, 0.2));
+        graph.play();
+        let _ = graph.render_seconds(0.2);
+        for index in 0..12 {
+            graph.params.set(ParamId::REVERB_TYPE, (index % 2) as f32);
+            let output = graph.render_frames(512);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+    }
+
+    #[test]
+    fn maximum_echo_feedback_stays_bounded_in_the_graph() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::ECHO_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 1.05);
+        graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        graph.params.set(ParamId::ECHO_MODULATION, 1.0);
+        set_all_band_sends(&graph, 1.0, 0.0);
+        graph.set_track(sine_track_amp(110.0, 5.0, 0.3));
+        graph.play();
+        let output = graph.render_seconds(4.0);
+        let peak = output
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(peak < 1.0, "maximum feedback exceeded the limiter: {peak}");
+    }
+
+    #[test]
+    fn sampler_direct_mode_survives_all_band_kills() {
+        let output = render_sample_case(true, false, 1.0, 0.0, 0.0, 0.0, 0.0);
+        let settled = &output[output.len() / 2..];
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(
+            rms(settled) > 0.1,
+            "direct sample should bypass all kills: {}",
+            rms(settled)
+        );
+    }
+
+    #[test]
+    fn sampler_through_kills_is_silenced_by_all_band_kills() {
+        let output = render_sample_case(true, true, 1.0, 0.0, 0.0, 0.0, 0.0);
+        let peak = output
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(
+            peak < 1.0e-4,
+            "through-kills sample escaped the isolator: peak {peak}"
+        );
+    }
+
+    #[test]
+    fn pad_gain_and_sends_are_independent_in_the_graph() {
+        let window = |output: &[f32]| {
+            let start = (0.1 * ENGINE_RATE as f32) as usize * 2;
+            rms(&output[start..])
+        };
+
+        let echo_tail = render_pad_tail(1.0, 1.0, 0.0, 1.0, 0.0);
+        let no_echo_tail = render_pad_tail(1.0, 0.0, 0.0, 1.0, 0.0);
+        let reverb_tail = render_pad_tail(1.0, 0.0, 1.0, 0.0, 1.0);
+        let no_reverb_tail = render_pad_tail(1.0, 0.0, 0.0, 0.0, 1.0);
+        let gain_muted_tail = render_pad_tail(0.0, 1.0, 1.0, 1.0, 1.0);
+
+        let echo_rms = window(&echo_tail);
+        let no_echo_rms = window(&no_echo_tail);
+        let reverb_rms = window(&reverb_tail);
+        let no_reverb_rms = window(&no_reverb_tail);
+        let muted_rms = window(&gain_muted_tail);
+
+        assert!(
+            echo_rms > 0.0005 && echo_rms > no_echo_rms * 10.0,
+            "echo send did not feed the echo bus: {echo_rms} vs {no_echo_rms}"
+        );
+        assert!(
+            reverb_rms > 0.0005 && reverb_rms > no_reverb_rms * 10.0,
+            "reverb send did not feed the reverb bus: {reverb_rms} vs {no_reverb_rms}"
+        );
+        assert!(
+            muted_rms < 0.0001,
+            "pad gain should gate the send buses: {muted_rms}"
+        );
+    }
+
+    #[test]
+    fn siren_waveforms_are_finite_bounded_and_feed_the_aux_buses() {
+        for waveform in 0..3 {
+            let dry_only = render_siren_case(waveform, 0.0, 0.0, true);
+            let with_fx = render_siren_case(waveform, 1.0, 1.0, true);
+            let dry_rms = rms(&dry_only[dry_only.len() / 2..]);
+            let fx_rms = rms(&with_fx[with_fx.len() / 2..]);
+            let peak = with_fx
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            assert!(
+                with_fx.iter().all(|sample| sample.is_finite()),
+                "waveform {waveform} produced a non-finite sample"
+            );
+            assert!(peak < 0.9, "waveform {waveform} ran away to {peak}");
+            assert!(dry_rms > 0.001, "waveform {waveform} was silent");
+            assert!(
+                fx_rms > dry_rms * 1.05,
+                "waveform {waveform} did not feed the aux buses: {fx_rms} vs {dry_rms}"
+            );
+        }
+    }
+
+    #[test]
+    fn siren_module_presets_fire_into_echo_and_reverb_buses() {
+        for preset in ModuleKind::Siren.presets() {
+            let dry = render_siren_module_preset(preset, 0.0, 0.0);
+            let with_fx = render_siren_module_preset(preset, 1.0, 1.0);
+            let dry_rms = rms(&dry[dry.len() / 2..]);
+            let fx_rms = rms(&with_fx[with_fx.len() / 2..]);
+            let peak = with_fx
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            assert!(
+                with_fx.iter().all(|sample| sample.is_finite()),
+                "siren preset {:?} produced a non-finite sample",
+                preset.name
+            );
+            assert!(
+                peak <= 1.0,
+                "siren preset {:?} escaped the limiter at {peak}",
+                preset.name
+            );
+            assert!(dry_rms > 0.001, "siren preset {:?} was silent", preset.name);
+            assert!(
+                fx_rms > dry_rms * 1.02,
+                "siren preset {:?} did not feed the aux buses: {fx_rms} vs {dry_rms}",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn module_presets_render_finite_and_bounded_audio() {
+        const MODULES: [ModuleKind; 4] = [
+            ModuleKind::Siren,
+            ModuleKind::Echo,
+            ModuleKind::Reverb,
+            ModuleKind::Filter,
+        ];
+        for module in MODULES {
+            for preset in module.presets() {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.load_demo().unwrap();
+                graph.play();
+                preset.apply(&graph.params);
+                if module == ModuleKind::Siren {
+                    graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+                }
+                let output = graph.render_seconds(0.3);
+                let peak = output
+                    .iter()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                assert!(
+                    output.iter().all(|sample| sample.is_finite()),
+                    "{} preset {:?} produced a non-finite sample",
+                    module.key(),
+                    preset.name
+                );
+                assert!(
+                    peak <= 1.0,
+                    "{} preset {:?} escaped the limiter at {peak}",
+                    module.key(),
+                    preset.name
+                );
+                assert!(
+                    output.iter().any(|sample| sample.abs() > 1.0e-5),
+                    "{} preset {:?} produced silence",
+                    module.key(),
+                    preset.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn siren_momentary_release_is_click_free_and_silent() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::SIREN_WAVEFORM, 0.0);
+        graph.params.set(ParamId::SIREN_PITCH_HZ, 110.0);
+        graph.params.set(ParamId::SIREN_RATE_HZ, 0.0);
+        graph.params.set(ParamId::SIREN_DEPTH, 0.0);
+        graph.params.set(ParamId::SIREN_DRY, 1.0);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+        let mut output = graph.render_seconds(0.1);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, false);
+        output.extend(graph.render_seconds(0.2));
+
+        let mut previous = 0.0f32;
+        let mut peak_step = 0.0f32;
+        for sample in output.iter().step_by(2) {
+            peak_step = peak_step.max((sample - previous).abs());
+            previous = *sample;
+        }
+        let settled = &output[output.len() - (0.05 * ENGINE_RATE as f32) as usize * 2..];
+        assert!(peak_step < 0.02, "siren release stepped by {peak_step}");
+        assert!(
+            rms(settled) < 1.0e-4,
+            "siren did not release to silence: {}",
+            rms(settled)
+        );
+    }
+
+    #[test]
+    fn long_session_stays_finite_and_bounded() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.load_demo().unwrap();
+        graph.params.set(ParamId::ECHO_FEEDBACK, 1.05);
+        graph.params.set(ParamId::ECHO_MODULATION, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.95);
+        graph.params.set_bool(ParamId::FILTER_ENABLED, true);
+        graph.params.set(ParamId::FILTER_CUTOFF_HZ, 4_000.0);
+        graph.params.set(ParamId::FILTER_RESONANCE, 1.5);
+        for index in 0..4 {
+            graph.params.set(ParamId::BAND_ECHO_SEND[index], 0.6);
+            graph.params.set(ParamId::BAND_REVERB_SEND[index], 0.4);
+        }
+        graph.set_sample(0, sine_track_amp(220.0, 8.0, 0.30));
+        graph.set_sample(1, sine_track_amp(440.0, 8.0, 0.25));
+        graph.play();
+
+        let presets = factory_presets();
+        let block_frames = 512;
+        let blocks = (20.0 * ENGINE_RATE as f32 / block_frames as f32) as usize;
+        let mut output = vec![0.0f32; block_frames * 2];
+
+        for block in 0..blocks {
+            if block % 3 == 0 {
+                let index = (block / 3) % 4;
+                let next = !graph.params.get_bool(ParamId::BAND_KILL[index]);
+                graph.params.set_bool(ParamId::BAND_KILL[index], next);
+            }
+            if block % 5 == 0 {
+                for index in 0..4 {
+                    graph
+                        .params
+                        .set_bool(ParamId::BAND_KILL_MOMENTARY[index], false);
+                }
+                let index = (block / 5) % 4;
+                graph
+                    .params
+                    .set_bool(ParamId::BAND_KILL_MOMENTARY[index], true);
+            }
+            if block % 4 == 0 {
+                graph.trigger_sample((block / 4) % 2);
+            }
+            if block % 11 == 0 {
+                let next = !graph.params.get_bool(ParamId::SIREN_TRIGGER);
+                graph.params.set_bool(ParamId::SIREN_TRIGGER, next);
+            }
+            if block % 7 == 0 {
+                let cutoff = 80.0 * 200.0f32.powf((block % 37) as f32 / 36.0);
+                graph.params.set(ParamId::FILTER_CUTOFF_HZ, cutoff);
+            }
+            if block % 13 == 0 {
+                graph.params.set(ParamId::ECHO_FEEDBACK, 0.95);
+            }
+            if block % 17 == 0 {
+                presets[block % presets.len()].apply(&graph.params).unwrap();
+            }
+
+            graph.render_into(&mut output);
+            assert!(
+                output
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+                "stress block {block} escaped the limiter or produced a non-finite sample"
+            );
+
+            if block % 32 == 0 {
+                let frame = graph.meters();
+                assert!(
+                    frame
+                        .bands
+                        .iter()
+                        .all(|peak| peak.is_finite() && *peak >= 0.0)
+                );
+                assert!(
+                    frame
+                        .pads
+                        .iter()
+                        .all(|peak| peak.is_finite() && *peak >= 0.0)
+                );
+                assert!(frame.siren.is_finite() && frame.siren >= 0.0);
+                assert!(frame.gain_reduction_db.is_finite());
+            }
+        }
+
+        let frame = graph.meters();
+        assert!(frame.peak_l.is_finite() && frame.peak_r.is_finite());
+        assert!(frame.rms_l.is_finite() && frame.rms_r.is_finite());
+        assert!(graph.position_seconds() > 1.0);
+        assert_eq!(output.len(), block_frames * 2);
+    }
+
+    #[test]
+    fn kill_ramp_reaches_silence_and_meters_follow_post_gain() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track(1_000.0, 2.0));
+        graph.play();
+        let _ = graph.render_frames(2048);
+        let before = graph.meters().bands[0];
+        graph.params.set_bool(ParamId::BAND_KILL[0], true);
+        let _ = graph.render_frames(2048);
+        let after = graph.meters().bands[0];
+        assert!(before > 0.0);
+        assert!(after < before * 0.1, "kill should attenuate the band meter");
+        graph.params.set_bool(ParamId::BAND_KILL[0], false);
+        graph.params.set_bool(ParamId::BAND_KILL_MOMENTARY[0], true);
+        let _ = graph.render_frames(2048);
+        let momentary = graph.meters().bands[0];
+        assert!(momentary < before * 0.1);
+    }
+}
