@@ -119,6 +119,8 @@ impl ParamSpec {
                     format!("{value:+.1}%")
                 } else if self.unit == "s" {
                     format!("{value:.2} s")
+                } else if self.unit.is_empty() {
+                    format!("{value:+.2}")
                 } else {
                     format!("{value:.2} {}", self.unit)
                 }
@@ -231,6 +233,11 @@ const FILTER_MODES: &[&str] = &["LP", "HP", "BP"];
 const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth"];
 const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
 const REVERB_TYPES: &[&str] = &["Spring", "Room"];
+const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut"];
+const INPUT_ROUTINGS: &[&str] = &["Thru", "Deck A", "Deck B"];
+
+/// The maximum momentary pitch bend in percentage points.
+pub const NUDGE_PERCENT: f32 = 3.5;
 
 // Keep this table in the same order as the associated `ParamId` constants below.
 const SPECS: [ParamSpec; ParamId::COUNT] = [
@@ -350,10 +357,50 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 92..93 - Phase 5 siren level and hold.
     linear("Siren dry level", "gain", 0.0, 1.0, 1.0),
     boolean("Siren latch", false),
+    // 94..100 - SLKTR 0.2.0 Deck B. Existing DECK_* parameters remain Deck A.
+    linear("Deck B gain", "dB", -60.0, 12.0, 0.0),
+    linear("Deck B pitch", "%", -12.0, 12.0, 0.0),
+    boolean("Deck B loop", true),
+    linear("Deck B cue point", "s", 0.0, 3_600.0, 0.0),
+    linear("Deck B loop A", "s", 0.0, 3_600.0, 0.0),
+    linear("Deck B loop B", "s", 0.0, 3_600.0, 0.0),
+    boolean("Deck B A/B loop", false),
+    // 101..102 - momentary pitch nudge, applied on top of the varispeed pitch.
+    linear("Deck A nudge", "%", -NUDGE_PERCENT, NUDGE_PERCENT, 0.0),
+    linear("Deck B nudge", "%", -NUDGE_PERCENT, NUDGE_PERCENT, 0.0),
+    // 103..104 - crossfader position and curve.
+    linear("Crossfader", "", -1.0, 1.0, 0.0),
+    choice("Crossfader curve", CROSSFADER_CURVES, 0.0),
+    // 105..108 - headphone cue bus and split-mono monitoring.
+    boolean("Deck A cue", false),
+    boolean("Deck B cue", false),
+    linear("Cue mix", "gain", 0.0, 1.0, 0.0),
+    boolean("Cue split mono", false),
+    // 109..120 — Deck B isolator bands, latching kills and momentary kills.
+    linear("Deck B sub gain", "dB", -60.0, 12.0, 0.0),
+    linear("Deck B bass gain", "dB", -60.0, 12.0, 0.0),
+    linear("Deck B mids gain", "dB", -60.0, 12.0, 0.0),
+    linear("Deck B tops gain", "dB", -60.0, 12.0, 0.0),
+    boolean("Deck B sub kill", false),
+    boolean("Deck B bass kill", false),
+    boolean("Deck B mids kill", false),
+    boolean("Deck B tops kill", false),
+    boolean("Deck B sub kill momentary", false),
+    boolean("Deck B bass kill momentary", false),
+    boolean("Deck B mids kill momentary", false),
+    boolean("Deck B tops kill momentary", false),
+    // 121..124 — post-isolator per-deck FX sends.
+    linear("Deck A echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Deck A reverb send", "gain", 0.0, 1.0, 0.10),
+    linear("Deck B echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Deck B reverb send", "gain", 0.0, 1.0, 0.10),
+    // 125..126 — layout-aware crossfader override and live input routing.
+    boolean("Single deck mode", false),
+    choice("Input routing", INPUT_ROUTINGS, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 94;
+    pub const COUNT: usize = 127;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -448,6 +495,62 @@ impl ParamId {
     ];
     pub const SIREN_DRY: Self = Self(92);
     pub const SIREN_LATCH: Self = Self(93);
+
+    /// Deck A aliases. The 0.1.0 `DECK_*` slots keep their original names, keys and indices.
+    pub const DECK_A_GAIN: Self = Self::DECK_GAIN;
+    pub const DECK_A_PITCH: Self = Self::DECK_PITCH;
+    pub const DECK_A_LOOP: Self = Self::DECK_LOOP;
+    pub const DECK_A_CUE_SECONDS: Self = Self::DECK_CUE_SECONDS;
+    pub const DECK_A_LOOP_START_SECONDS: Self = Self::DECK_LOOP_START_SECONDS;
+    pub const DECK_A_LOOP_END_SECONDS: Self = Self::DECK_LOOP_END_SECONDS;
+    pub const DECK_A_LOOP_AB: Self = Self::DECK_LOOP_AB;
+
+    pub const DECK_B_GAIN: Self = Self(94);
+    pub const DECK_B_PITCH: Self = Self(95);
+    pub const DECK_B_LOOP: Self = Self(96);
+    pub const DECK_B_CUE_SECONDS: Self = Self(97);
+    pub const DECK_B_LOOP_START_SECONDS: Self = Self(98);
+    pub const DECK_B_LOOP_END_SECONDS: Self = Self(99);
+    pub const DECK_B_LOOP_AB: Self = Self(100);
+    pub const DECK_A_NUDGE: Self = Self(101);
+    pub const DECK_B_NUDGE: Self = Self(102);
+    pub const CROSSFADER: Self = Self(103);
+    pub const CROSSFADER_CURVE: Self = Self(104);
+    pub const DECK_A_CUE: Self = Self(105);
+    pub const DECK_B_CUE: Self = Self(106);
+    pub const CUE_MIX: Self = Self(107);
+    pub const CUE_SPLIT_MONO: Self = Self(108);
+
+    pub const BAND_GAIN_B: [Self; 4] = [Self(109), Self(110), Self(111), Self(112)];
+    pub const BAND_KILL_B: [Self; 4] = [Self(113), Self(114), Self(115), Self(116)];
+    pub const BAND_KILL_MOMENTARY_B: [Self; 4] = [Self(117), Self(118), Self(119), Self(120)];
+    pub const BAND_GAINS: [[Self; 4]; 2] = [Self::BAND_GAIN, Self::BAND_GAIN_B];
+    pub const BAND_KILLS: [[Self; 4]; 2] = [Self::BAND_KILL, Self::BAND_KILL_B];
+    pub const BAND_KILL_MOMENTARIES: [[Self; 4]; 2] =
+        [Self::BAND_KILL_MOMENTARY, Self::BAND_KILL_MOMENTARY_B];
+    pub const DECK_A_ECHO_SEND: Self = Self(121);
+    pub const DECK_A_REVERB_SEND: Self = Self(122);
+    pub const DECK_B_ECHO_SEND: Self = Self(123);
+    pub const DECK_B_REVERB_SEND: Self = Self(124);
+    pub const DECK_ECHO_SENDS: [Self; 2] = [Self::DECK_A_ECHO_SEND, Self::DECK_B_ECHO_SEND];
+    pub const DECK_REVERB_SENDS: [Self; 2] = [Self::DECK_A_REVERB_SEND, Self::DECK_B_REVERB_SEND];
+    pub const SINGLE_DECK_MODE: Self = Self(125);
+    pub const INPUT_ROUTING: Self = Self(126);
+
+    /// Deck-indexed parameter groups used by the dual-deck engine and UI.
+    pub const DECK_GAINS: [Self; 2] = [Self::DECK_A_GAIN, Self::DECK_B_GAIN];
+    pub const DECK_PITCHES: [Self; 2] = [Self::DECK_A_PITCH, Self::DECK_B_PITCH];
+    pub const DECK_LOOPS: [Self; 2] = [Self::DECK_A_LOOP, Self::DECK_B_LOOP];
+    pub const DECK_CUE_POINTS: [Self; 2] = [Self::DECK_A_CUE_SECONDS, Self::DECK_B_CUE_SECONDS];
+    pub const DECK_LOOP_STARTS: [Self; 2] = [
+        Self::DECK_A_LOOP_START_SECONDS,
+        Self::DECK_B_LOOP_START_SECONDS,
+    ];
+    pub const DECK_LOOP_ENDS: [Self; 2] =
+        [Self::DECK_A_LOOP_END_SECONDS, Self::DECK_B_LOOP_END_SECONDS];
+    pub const DECK_LOOP_ABS: [Self; 2] = [Self::DECK_A_LOOP_AB, Self::DECK_B_LOOP_AB];
+    pub const DECK_NUDGES: [Self; 2] = [Self::DECK_A_NUDGE, Self::DECK_B_NUDGE];
+    pub const DECK_MONITOR_CUES: [Self; 2] = [Self::DECK_A_CUE, Self::DECK_B_CUE];
 
     pub fn index(self) -> usize {
         usize::from(self.0)
@@ -615,6 +718,73 @@ mod tests {
         assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[0]), 0.0);
         assert_eq!(store.get(ParamId::SIREN_DRY), 1.0);
         assert!(!store.get_bool(ParamId::SIREN_LATCH));
+        assert_eq!(store.get(ParamId::DECK_B_GAIN), 0.0);
+        assert_eq!(store.get(ParamId::DECK_B_PITCH), 0.0);
+        assert!(store.get_bool(ParamId::DECK_B_LOOP));
+        assert_eq!(store.get(ParamId::DECK_A_NUDGE), 0.0);
+        assert_eq!(store.get(ParamId::DECK_B_NUDGE), 0.0);
+        assert_eq!(store.get(ParamId::CROSSFADER), 0.0);
+        assert_eq!(store.get_choice(ParamId::CROSSFADER_CURVE), 0);
+        assert!(!store.get_bool(ParamId::DECK_A_CUE));
+        assert!(!store.get_bool(ParamId::DECK_B_CUE));
+        assert_eq!(store.get(ParamId::CUE_MIX), 0.0);
+        assert!(!store.get_bool(ParamId::CUE_SPLIT_MONO));
+        for gain in ParamId::BAND_GAIN_B {
+            assert_eq!(store.get(gain), 0.0);
+        }
+        for kill in ParamId::BAND_KILL_B {
+            assert!(!store.get_bool(kill));
+        }
+        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.25);
+        assert_eq!(store.get(ParamId::DECK_B_REVERB_SEND), 0.10);
+        assert!(!store.get_bool(ParamId::SINGLE_DECK_MODE));
+        assert_eq!(store.get_choice(ParamId::INPUT_ROUTING), 0);
+    }
+
+    #[test]
+    fn zero_one_parameter_indices_and_keys_are_frozen() {
+        // These are the 0.1.0 deck/transport slots. Never renumber them.
+        assert_eq!(ParamId::DECK_GAIN.index(), 56);
+        assert_eq!(ParamId::DECK_PITCH.index(), 57);
+        assert_eq!(ParamId::DECK_LOOP.index(), 58);
+        assert_eq!(ParamId::DECK_CUE_SECONDS.index(), 60);
+        assert_eq!(ParamId::DECK_LOOP_START_SECONDS.index(), 61);
+        assert_eq!(ParamId::DECK_LOOP_END_SECONDS.index(), 62);
+        assert_eq!(ParamId::DECK_LOOP_AB.index(), 63);
+        assert_eq!(ParamId::DECK_GAIN.key(), "deck_gain");
+        assert_eq!(ParamId::DECK_PITCH.key(), "deck_pitch");
+        assert_eq!(ParamId::DECK_LOOP.key(), "deck_loop");
+        assert_eq!(ParamId::DECK_CUE_SECONDS.key(), "cue_point");
+        assert_eq!(ParamId::DECK_LOOP_START_SECONDS.key(), "loop_a");
+        assert_eq!(ParamId::DECK_LOOP_END_SECONDS.key(), "loop_b");
+        assert_eq!(ParamId::DECK_LOOP_AB.key(), "a_b_loop");
+        assert_eq!(ParamId::DECK_A_GAIN, ParamId::DECK_GAIN);
+        assert_eq!(ParamId::DECK_B_GAIN.index(), 94);
+        assert_eq!(ParamId::CROSSFADER.index(), 103);
+        assert_eq!(ParamId::CROSSFADER.key(), "crossfader");
+        assert_eq!(ParamId::CROSSFADER_CURVE.key(), "crossfader_curve");
+        assert_eq!(ParamId::DECK_A_CUE.key(), "deck_a_cue");
+        assert_eq!(ParamId::DECK_B_CUE.key(), "deck_b_cue");
+        assert_eq!(ParamId::CUE_MIX.key(), "cue_mix");
+        assert_eq!(ParamId::CUE_SPLIT_MONO.key(), "cue_split_mono");
+        assert_eq!(ParamId::BAND_GAIN_B[0].index(), 109);
+        assert_eq!(ParamId::BAND_GAIN_B[3].index(), 112);
+        assert_eq!(ParamId::BAND_KILL_B[0].index(), 113);
+        assert_eq!(ParamId::BAND_KILL_MOMENTARY_B[3].index(), 120);
+        assert_eq!(ParamId::DECK_A_ECHO_SEND.index(), 121);
+        assert_eq!(ParamId::DECK_B_REVERB_SEND.index(), 124);
+        assert_eq!(ParamId::SINGLE_DECK_MODE.index(), 125);
+        assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
+        assert_eq!(ParamId::BAND_GAIN_B[0].key(), "deck_b_sub_gain");
+        assert_eq!(ParamId::BAND_KILL_B[1].key(), "deck_b_bass_kill");
+        assert_eq!(
+            ParamId::BAND_KILL_MOMENTARY_B[2].key(),
+            "deck_b_mids_kill_momentary"
+        );
+        assert_eq!(ParamId::DECK_A_ECHO_SEND.key(), "deck_a_echo_send");
+        assert_eq!(ParamId::DECK_B_REVERB_SEND.key(), "deck_b_reverb_send");
+        assert_eq!(ParamId::SINGLE_DECK_MODE.key(), "single_deck_mode");
+        assert_eq!(ParamId::INPUT_ROUTING.key(), "input_routing");
     }
 
     #[test]
