@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0 — Console, Phase 1
+
+- Dual independent decks A and B with separate tracks, background loading, play/pause, seek,
+  full-track loop, A/B loop markers, cue markers, dB gain and ±12% varispeed.
+- Deck A starts with the generated demo riddim; Deck B starts empty.
+- Momentary pitch nudge at ±3.5% on top of varispeed, smoothed in and out per sample.
+- Blend/Cut crossfader with per-sample gain smoothing and a double-click centre reset.
+- Independent per-deck four-way LR4 isolators, band gains, latching/momentary kills and 8 band
+  meters, with Deck A and Deck B isolators cutting and boosting independently.
+- Post-isolator per-deck echo/reverb sends, crossfader applied to each deck’s isolator output, and
+  a `SINGLE_DECK_MODE` override that smoothly forces full Deck A when the 1-deck layout hides the
+  crossfader.
+- Live input routing: THRU straight to the music sum, or through Deck A / Deck B’s isolator.
+- Headphone cue bus with post-isolator/pre-crossfader per-deck cue taps, CUE MIX, split-mono
+  monitoring and a protective monitor ceiling.
+- Toggleable 1-deck preamp and 2-deck DJ console layouts at 1600×960 (1360×860 minimum), with a
+  horizontal five-module FX rack in 2-deck mode and a flexible vertical rack in 1-deck mode.
+- Matte hardware theme engine with Matte, Pitch Black / Rasta, Vintage Preamp and aged Vintage
+  Rasta (ROOTS) palettes, sharp 1–2 px geometry, recessed wells and backlit LED states.
+- `settings.json` persists the active `Theme` and `LayoutMode` beside presets and mappings.
+- New `ParamId` slots for Deck B isolator bands/kills, per-deck sends, `SINGLE_DECK_MODE`,
+  `INPUT_ROUTING`, crossfader, nudge and cue, appended after every 0.1.0 index and key.
+- Built-in 8-fader + master map: faders 1–4 Deck A bands, 5–8 Deck B bands, 9 master; plus
+  crossfader, Deck B pitch, deck sends, nudge and cue toggles.
+- Keyboard maps for Deck B transport/kills/cue/nudge, layout toggle and skin cycle.
+- Offline harness coverage for both deck crossovers, independent isolators, crossfader laws,
+  single-deck override, input routing, nudge return and split-mono cue isolation.
+
 ## 0.1.0
 
 - First SLKTR source release, built on Rune with a custom Rust DSP engine.
