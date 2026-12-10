@@ -1,0 +1,775 @@
+//! Versioned MIDI mapping profiles, the built-in Akai profile and the single dispatch path.
+
+use crate::midi::MidiEvent;
+use crate::params::{ParamId, ParamKind, ParamStore, gain_db_from_fader, gain_db_to_fader};
+use serde::{Deserialize, Serialize};
+
+pub const MAPPING_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingKind {
+    Cc,
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingMode {
+    Absolute,
+    Relative,
+    Switch,
+    Momentary,
+    Toggle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamLaw {
+    #[default]
+    Curve,
+    Fader,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidiAction {
+    PlayPause,
+    ToggleRecord,
+    TapTempo,
+    TriggerPad(usize),
+    CycleFilterMode,
+    CratePrev,
+    CrateNext,
+    CrateLoadSelected,
+    CrateToggle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    Handled,
+    Action(MidiAction),
+    Unhandled,
+}
+
+#[derive(Clone, Debug)]
+enum Target {
+    Param { id: ParamId, law: ParamLaw },
+    Action(MidiAction),
+}
+
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub kind: BindingKind,
+    pub number: u8,
+    pub mode: BindingMode,
+    target: Target,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BindingSpec {
+    pub kind: BindingKind,
+    pub number: u8,
+    pub mode: BindingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law: Option<ParamLaw>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<MidiAction>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MappingProfile {
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub bindings: Vec<BindingSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MappingTable {
+    bindings: Vec<Binding>,
+}
+
+impl Default for MappingTable {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+/// UI-side learn state. The mapping itself remains in `MappingTable`.
+#[derive(Clone, Debug, Default)]
+pub struct LearnSession {
+    active: bool,
+    armed: Option<ParamId>,
+}
+
+impl LearnSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn armed(&self) -> Option<ParamId> {
+        self.armed
+    }
+
+    pub fn toggle(&mut self) -> bool {
+        self.active = !self.active;
+        if !self.active {
+            self.armed = None;
+        }
+        self.active
+    }
+
+    pub fn exit(&mut self) {
+        self.active = false;
+        self.armed = None;
+    }
+
+    /// Arms a control while learn is active. Repeated presses keep the same target armed.
+    pub fn arm(&mut self, id: ParamId) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.armed = Some(id);
+        true
+    }
+
+    pub fn clear_armed(&mut self) {
+        self.armed = None;
+    }
+}
+
+impl MappingTable {
+    pub fn builtin() -> Self {
+        Self::from_profile(&akai_profile()).unwrap_or_else(|_| Self {
+            bindings: Vec::new(),
+        })
+    }
+
+    pub fn from_profile(profile: &MappingProfile) -> Result<Self, String> {
+        if profile.schema_version == 0 || profile.schema_version > MAPPING_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported mapping schema version {}",
+                profile.schema_version
+            ));
+        }
+
+        let mut bindings = Vec::new();
+        for spec in &profile.bindings {
+            if !mode_is_valid(spec.kind, spec.mode) {
+                continue;
+            }
+            let target = if let Some(key) = &spec.param {
+                let Some(id) = ParamId::from_key(key) else {
+                    continue;
+                };
+                Target::Param {
+                    id,
+                    law: spec.law.unwrap_or_default(),
+                }
+            } else if let Some(action) = spec.action {
+                Target::Action(action)
+            } else {
+                continue;
+            };
+            // One message maps to one target. A later profile entry replaces an earlier one.
+            bindings.retain(|binding: &Binding| {
+                binding.kind != spec.kind || binding.number != spec.number
+            });
+            bindings.push(Binding {
+                kind: spec.kind,
+                number: spec.number,
+                mode: spec.mode,
+                target,
+            });
+        }
+        Ok(Self { bindings })
+    }
+
+    pub fn to_profile(&self, name: &str) -> MappingProfile {
+        MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: name.to_owned(),
+            bindings: self
+                .bindings
+                .iter()
+                .map(|binding| {
+                    let (param, law, action) = match binding.target {
+                        Target::Param { id, law } => (Some(id.key()), Some(law), None),
+                        Target::Action(action) => (None, None, Some(action)),
+                    };
+                    BindingSpec {
+                        kind: binding.kind,
+                        number: binding.number,
+                        mode: binding.mode,
+                        param,
+                        law,
+                        action,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub fn bindings(&self) -> &[Binding] {
+        &self.bindings
+    }
+
+    /// Arms one controller message for a parameter and replaces its previous binding.
+    pub fn learn_binding(&mut self, id: ParamId, event: MidiEvent) {
+        self.clear_param(id);
+        let (kind, number, mode, law) = match event {
+            MidiEvent::Control { controller, .. } => (
+                BindingKind::Cc,
+                controller,
+                BindingMode::Absolute,
+                default_law(id),
+            ),
+            MidiEvent::Note { note, .. } => (
+                BindingKind::Note,
+                note,
+                if momentary_param(id) {
+                    BindingMode::Momentary
+                } else {
+                    BindingMode::Toggle
+                },
+                ParamLaw::Curve,
+            ),
+        };
+        self.bindings
+            .retain(|binding| binding.kind != kind || binding.number != number);
+        self.bindings.push(Binding {
+            kind,
+            number,
+            mode,
+            target: Target::Param { id, law },
+        });
+    }
+
+    pub fn clear_param(&mut self, id: ParamId) {
+        self.bindings.retain(
+            |binding| !matches!(binding.target, Target::Param { id: target, .. } if target == id),
+        );
+    }
+
+    pub fn dispatch(&self, event: MidiEvent, params: &ParamStore) -> Dispatch {
+        let (kind, number) = match event {
+            MidiEvent::Control { controller, .. } => (BindingKind::Cc, controller),
+            MidiEvent::Note { note, .. } => (BindingKind::Note, note),
+        };
+        let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|binding| binding.kind == kind && binding.number == number)
+        else {
+            return Dispatch::Unhandled;
+        };
+
+        match binding.target {
+            Target::Param { id, law } => {
+                apply_param(id, law, binding.mode, event, params);
+                Dispatch::Handled
+            }
+            Target::Action(action) => match event {
+                MidiEvent::Note { velocity, .. } if velocity > 0 => Dispatch::Action(action),
+                MidiEvent::Control { value, .. } if binding.mode == BindingMode::Relative => {
+                    let delta = relative_delta(value);
+                    if delta > 0.0 {
+                        Dispatch::Action(directional_action(action, 1))
+                    } else if delta < 0.0 {
+                        Dispatch::Action(directional_action(action, -1))
+                    } else {
+                        Dispatch::Handled
+                    }
+                }
+                MidiEvent::Control { value, .. } if value >= 64 => Dispatch::Action(action),
+                _ => Dispatch::Handled,
+            },
+        }
+    }
+}
+
+fn mode_is_valid(kind: BindingKind, mode: BindingMode) -> bool {
+    match kind {
+        BindingKind::Cc => matches!(
+            mode,
+            BindingMode::Absolute | BindingMode::Relative | BindingMode::Switch
+        ),
+        BindingKind::Note => matches!(mode, BindingMode::Momentary | BindingMode::Toggle),
+    }
+}
+
+fn default_law(id: ParamId) -> ParamLaw {
+    if ParamId::BAND_GAIN.contains(&id) || id == ParamId::MASTER_GAIN {
+        ParamLaw::Fader
+    } else {
+        ParamLaw::Curve
+    }
+}
+
+fn momentary_param(id: ParamId) -> bool {
+    ParamId::BAND_KILL_MOMENTARY.contains(&id)
+        || id == ParamId::SIREN_TRIGGER
+        || id == ParamId::ECHO_PUNCH
+        || id == ParamId::REVERB_PUNCH
+}
+
+fn apply_param(
+    id: ParamId,
+    law: ParamLaw,
+    mode: BindingMode,
+    event: MidiEvent,
+    params: &ParamStore,
+) {
+    let spec = id.spec();
+    match event {
+        MidiEvent::Control { value, .. } => match mode {
+            BindingMode::Switch => set_switch(id, value, params),
+            BindingMode::Relative => {
+                let delta = relative_delta(value) / 64.0;
+                if spec.kind == ParamKind::Boolean {
+                    if delta != 0.0 {
+                        params.set_bool(id, delta > 0.0);
+                    }
+                } else {
+                    let current = match law {
+                        ParamLaw::Fader => gain_db_to_fader(params.get(id)),
+                        ParamLaw::Curve => spec.normalize(params.get(id)),
+                    };
+                    let next = (current + delta).clamp(0.0, 1.0);
+                    set_normalized(id, law, next, params);
+                }
+            }
+            BindingMode::Absolute => {
+                let amount = f32::from(value) / 127.0;
+                match spec.kind {
+                    ParamKind::Boolean => params.set_bool(id, value >= 64),
+                    ParamKind::Choice | ParamKind::Continuous => {
+                        set_normalized(id, law, amount, params);
+                    }
+                }
+            }
+            BindingMode::Momentary | BindingMode::Toggle => {}
+        },
+        MidiEvent::Note { velocity, .. } => match mode {
+            BindingMode::Momentary => set_momentary(id, velocity > 0, params),
+            BindingMode::Toggle => {
+                if velocity > 0 {
+                    toggle_param(id, spec.kind, spec.variants.len(), params);
+                }
+            }
+            BindingMode::Absolute | BindingMode::Relative | BindingMode::Switch => {}
+        },
+    }
+}
+
+fn set_normalized(id: ParamId, law: ParamLaw, amount: f32, params: &ParamStore) {
+    let value = match law {
+        ParamLaw::Fader => gain_db_from_fader(amount),
+        ParamLaw::Curve => id.spec().denormalize(amount),
+    };
+    params.set(id, value);
+}
+
+fn set_switch(id: ParamId, value: u8, params: &ParamStore) {
+    let spec = id.spec();
+    match spec.kind {
+        ParamKind::Boolean => params.set_bool(id, value >= 64),
+        ParamKind::Choice => params.set(id, if value >= 64 { 1.0 } else { 0.0 }),
+        ParamKind::Continuous => params.set(id, if value >= 64 { spec.max } else { spec.min }),
+    }
+}
+
+fn set_momentary(id: ParamId, on: bool, params: &ParamStore) {
+    let spec = id.spec();
+    match spec.kind {
+        ParamKind::Boolean => params.set_bool(id, on),
+        ParamKind::Choice | ParamKind::Continuous => {
+            if on {
+                params.set(id, spec.max);
+            } else {
+                params.set(id, spec.default);
+            }
+        }
+    }
+}
+
+fn toggle_param(id: ParamId, kind: ParamKind, variants: usize, params: &ParamStore) {
+    match kind {
+        ParamKind::Boolean => params.set_bool(id, !params.get_bool(id)),
+        ParamKind::Choice if variants > 0 => {
+            params.set(id, ((params.get_choice(id) + 1) % variants) as f32);
+        }
+        ParamKind::Choice => {}
+        ParamKind::Continuous => {
+            let spec = id.spec();
+            let midpoint = (spec.min + spec.max) * 0.5;
+            params.set(
+                id,
+                if params.get(id) > midpoint {
+                    spec.min
+                } else {
+                    spec.max
+                },
+            );
+        }
+    }
+}
+
+fn directional_action(action: MidiAction, direction: i8) -> MidiAction {
+    match action {
+        MidiAction::CrateNext | MidiAction::CratePrev => {
+            if direction > 0 {
+                MidiAction::CrateNext
+            } else {
+                MidiAction::CratePrev
+            }
+        }
+        other => other,
+    }
+}
+
+fn relative_delta(value: u8) -> f32 {
+    if value == 0 || value == 64 {
+        0.0
+    } else if value < 64 {
+        f32::from(value)
+    } else {
+        f32::from(value) - 128.0
+    }
+}
+
+fn cc_spec(number: u8, mode: BindingMode, param: ParamId, law: ParamLaw) -> BindingSpec {
+    BindingSpec {
+        kind: BindingKind::Cc,
+        number,
+        mode,
+        param: Some(param.key()),
+        law: Some(law),
+        action: None,
+    }
+}
+
+fn note_spec(number: u8, mode: BindingMode, param: ParamId) -> BindingSpec {
+    BindingSpec {
+        kind: BindingKind::Note,
+        number,
+        mode,
+        param: Some(param.key()),
+        law: None,
+        action: None,
+    }
+}
+
+fn action_spec(number: u8, action: MidiAction) -> BindingSpec {
+    BindingSpec {
+        kind: BindingKind::Note,
+        number,
+        mode: BindingMode::Toggle,
+        param: None,
+        law: None,
+        action: Some(action),
+    }
+}
+
+fn akai_profile() -> MappingProfile {
+    use BindingMode::{Absolute, Momentary, Switch, Toggle};
+    use ParamLaw::{Curve, Fader};
+
+    let mut bindings = vec![
+        cc_spec(19, Absolute, ParamId::BAND_GAIN[0], Fader),
+        cc_spec(23, Absolute, ParamId::BAND_GAIN[1], Fader),
+        cc_spec(27, Absolute, ParamId::BAND_GAIN[2], Fader),
+        cc_spec(31, Absolute, ParamId::BAND_GAIN[3], Fader),
+        cc_spec(62, Absolute, ParamId::MASTER_GAIN, Fader),
+        cc_spec(52, Absolute, ParamId::MASTER_GAIN, Fader),
+        cc_spec(57, Absolute, ParamId::ECHO_SEND, Curve),
+        cc_spec(61, Absolute, ParamId::REVERB_SEND, Curve),
+        cc_spec(16, Absolute, ParamId::BAND_ECHO_SEND[0], Curve),
+        cc_spec(20, Absolute, ParamId::BAND_ECHO_SEND[1], Curve),
+        cc_spec(24, Absolute, ParamId::BAND_ECHO_SEND[2], Curve),
+        cc_spec(28, Absolute, ParamId::BAND_ECHO_SEND[3], Curve),
+        cc_spec(46, Absolute, ParamId::BAND_REVERB_SEND[0], Curve),
+        cc_spec(50, Absolute, ParamId::BAND_REVERB_SEND[1], Curve),
+        cc_spec(54, Absolute, ParamId::BAND_REVERB_SEND[2], Curve),
+        cc_spec(58, Absolute, ParamId::BAND_REVERB_SEND[3], Curve),
+        cc_spec(17, Absolute, ParamId::ECHO_TIME_MS, Curve),
+        cc_spec(21, Absolute, ParamId::ECHO_FEEDBACK, Curve),
+        cc_spec(25, Absolute, ParamId::ECHO_TONE, Curve),
+        cc_spec(29, Absolute, ParamId::ECHO_RETURN, Curve),
+        cc_spec(48, Absolute, ParamId::ECHO_MODULATION, Curve),
+        cc_spec(47, Absolute, ParamId::REVERB_DECAY, Curve),
+        cc_spec(51, Absolute, ParamId::REVERB_DAMPING, Curve),
+        cc_spec(55, Absolute, ParamId::REVERB_RETURN, Curve),
+        cc_spec(59, Absolute, ParamId::FILTER_CUTOFF_HZ, Curve),
+        cc_spec(18, Absolute, ParamId::FILTER_RESONANCE, Curve),
+        cc_spec(56, Switch, ParamId::FILTER_ENABLED, Curve),
+        cc_spec(22, Absolute, ParamId::SIREN_PITCH_HZ, Curve),
+        cc_spec(26, Absolute, ParamId::SIREN_RATE_HZ, Curve),
+        cc_spec(30, Absolute, ParamId::SIREN_DEPTH, Curve),
+        cc_spec(60, Switch, ParamId::SIREN_TRIGGER, Curve),
+        note_spec(1, Toggle, ParamId::BAND_KILL[0]),
+        note_spec(4, Toggle, ParamId::BAND_KILL[1]),
+        note_spec(7, Toggle, ParamId::BAND_KILL[2]),
+        note_spec(10, Toggle, ParamId::BAND_KILL[3]),
+        note_spec(13, Momentary, ParamId::BAND_KILL_MOMENTARY[0]),
+        note_spec(16, Momentary, ParamId::BAND_KILL_MOMENTARY[1]),
+        note_spec(19, Momentary, ParamId::BAND_KILL_MOMENTARY[2]),
+        note_spec(22, Momentary, ParamId::BAND_KILL_MOMENTARY[3]),
+        note_spec(2, Toggle, ParamId::FILTER_ENABLED),
+        note_spec(8, Toggle, ParamId::DECK_LOOP),
+        note_spec(11, Momentary, ParamId::SIREN_TRIGGER),
+        note_spec(27, Momentary, ParamId::SIREN_TRIGGER),
+        note_spec(29, Momentary, ParamId::ECHO_PUNCH),
+        note_spec(30, Momentary, ParamId::REVERB_PUNCH),
+        action_spec(3, MidiAction::TriggerPad(0)),
+        action_spec(6, MidiAction::TriggerPad(1)),
+        action_spec(9, MidiAction::TriggerPad(2)),
+        action_spec(12, MidiAction::TriggerPad(3)),
+        action_spec(15, MidiAction::TriggerPad(4)),
+        action_spec(18, MidiAction::TriggerPad(5)),
+        action_spec(21, MidiAction::TriggerPad(6)),
+        action_spec(24, MidiAction::TriggerPad(7)),
+        action_spec(25, MidiAction::PlayPause),
+        action_spec(26, MidiAction::ToggleRecord),
+        action_spec(28, MidiAction::TapTempo),
+        action_spec(5, MidiAction::CycleFilterMode),
+        action_spec(31, MidiAction::CratePrev),
+        action_spec(32, MidiAction::CrateNext),
+        action_spec(33, MidiAction::CrateLoadSelected),
+        action_spec(34, MidiAction::CrateToggle),
+    ];
+
+    // Keep the table deterministic for JSON round-trips and tests.
+    bindings.sort_by_key(|binding| (binding.kind as u8, binding.number, binding.mode as u8));
+
+    MappingProfile {
+        schema_version: MAPPING_SCHEMA_VERSION,
+        name: "Akai MIDI Mix".to_owned(),
+        bindings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cc(number: u8, value: u8) -> MidiEvent {
+        MidiEvent::Control {
+            controller: number,
+            value,
+        }
+    }
+
+    fn note(number: u8, velocity: u8) -> MidiEvent {
+        MidiEvent::Note {
+            note: number,
+            velocity,
+        }
+    }
+
+    #[test]
+    fn default_cc_uses_the_fader_law_and_note_momentaries_release() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        assert_eq!(table.dispatch(cc(19, 127), &params), Dispatch::Handled);
+        assert!((params.get(ParamId::BAND_GAIN[0]) - 12.0).abs() < 1.0e-5);
+        table.dispatch(cc(19, 0), &params);
+        assert_eq!(params.get(ParamId::BAND_GAIN[0]), -60.0);
+
+        table.dispatch(note(13, 127), &params);
+        assert!(params.get_bool(ParamId::BAND_KILL_MOMENTARY[0]));
+        table.dispatch(note(13, 0), &params);
+        assert!(!params.get_bool(ParamId::BAND_KILL_MOMENTARY[0]));
+
+        table.dispatch(note(11, 127), &params);
+        assert!(params.get_bool(ParamId::SIREN_TRIGGER));
+        table.dispatch(note(11, 0), &params);
+        assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
+
+        table.dispatch(note(29, 127), &params);
+        assert!(params.get_bool(ParamId::ECHO_PUNCH));
+        table.dispatch(note(29, 0), &params);
+        assert!(!params.get_bool(ParamId::ECHO_PUNCH));
+
+        table.dispatch(note(30, 127), &params);
+        assert!(params.get_bool(ParamId::REVERB_PUNCH));
+        table.dispatch(note(30, 0), &params);
+        assert!(!params.get_bool(ParamId::REVERB_PUNCH));
+    }
+
+    #[test]
+    fn note_toggles_latch_and_actions_are_returned() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        table.dispatch(note(1, 127), &params);
+        assert!(params.get_bool(ParamId::BAND_KILL[0]));
+        table.dispatch(note(1, 127), &params);
+        assert!(!params.get_bool(ParamId::BAND_KILL[0]));
+        assert_eq!(
+            table.dispatch(note(3, 127), &params),
+            Dispatch::Action(MidiAction::TriggerPad(0))
+        );
+        assert_eq!(
+            table.dispatch(note(25, 127), &params),
+            Dispatch::Action(MidiAction::PlayPause)
+        );
+    }
+
+    #[test]
+    fn relative_cc_moves_from_the_current_value() {
+        let profile = MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: "test".to_owned(),
+            bindings: vec![cc_spec(
+                99,
+                BindingMode::Relative,
+                ParamId::MASTER_GAIN,
+                ParamLaw::Fader,
+            )],
+        };
+        let table = MappingTable::from_profile(&profile).unwrap();
+        let params = ParamStore::new();
+        params.set(ParamId::MASTER_GAIN, 0.0);
+        table.dispatch(cc(99, 1), &params);
+        assert!(params.get(ParamId::MASTER_GAIN) > 0.0);
+        let up = params.get(ParamId::MASTER_GAIN);
+        table.dispatch(cc(99, 127), &params);
+        assert!(params.get(ParamId::MASTER_GAIN) < up);
+    }
+
+    #[test]
+    fn learn_binding_and_clearing_use_the_same_dispatch() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
+        table.dispatch(cc(99, 127), &params);
+        assert!((params.get(ParamId::MASTER_GAIN) - 12.0).abs() < 1.0e-5);
+        table.clear_param(ParamId::MASTER_GAIN);
+        assert_eq!(table.dispatch(cc(99, 127), &params), Dispatch::Unhandled);
+    }
+
+    #[test]
+    fn note_learn_uses_momentary_for_the_siren() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        table.learn_binding(ParamId::SIREN_TRIGGER, note(40, 127));
+        table.dispatch(note(40, 127), &params);
+        assert!(params.get_bool(ParamId::SIREN_TRIGGER));
+        table.dispatch(note(40, 0), &params);
+        assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
+    }
+
+    #[test]
+    fn learning_the_same_message_replaces_the_previous_target() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
+        table.learn_binding(ParamId::ECHO_FEEDBACK, cc(99, 0));
+        table.dispatch(cc(99, 127), &params);
+        assert!((params.get(ParamId::ECHO_FEEDBACK) - 1.05).abs() < 1.0e-5);
+        assert_eq!(params.get(ParamId::MASTER_GAIN), 0.0);
+    }
+
+    #[test]
+    fn learn_session_arms_and_clears() {
+        let mut learn = LearnSession::new();
+        assert!(!learn.arm(ParamId::MASTER_GAIN));
+        learn.toggle();
+        assert!(learn.arm(ParamId::MASTER_GAIN));
+        assert_eq!(learn.armed(), Some(ParamId::MASTER_GAIN));
+        learn.clear_armed();
+        assert_eq!(learn.armed(), None);
+        learn.exit();
+        assert!(!learn.active());
+    }
+
+    #[test]
+    fn profile_json_round_trip_and_unknown_keys() {
+        let table = MappingTable::builtin();
+        let profile = table.to_profile("test");
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        let params = ParamStore::new();
+        assert_eq!(
+            restored.dispatch(note(3, 127), &params),
+            Dispatch::Action(MidiAction::TriggerPad(0))
+        );
+
+        let mut with_unknown = profile.clone();
+        with_unknown.bindings.push(BindingSpec {
+            kind: BindingKind::Cc,
+            number: 100,
+            mode: BindingMode::Absolute,
+            param: Some("future_parameter".into()),
+            law: None,
+            action: None,
+        });
+        let restored = MappingTable::from_profile(&with_unknown).unwrap();
+        assert_eq!(
+            restored.dispatch(cc(100, 127), &params),
+            Dispatch::Unhandled
+        );
+    }
+
+    #[test]
+    fn crate_actions_dispatch_from_buttons_and_relative_encoders() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        assert_eq!(
+            table.dispatch(note(31, 127), &params),
+            Dispatch::Action(MidiAction::CratePrev)
+        );
+        assert_eq!(
+            table.dispatch(note(32, 127), &params),
+            Dispatch::Action(MidiAction::CrateNext)
+        );
+        assert_eq!(
+            table.dispatch(note(33, 127), &params),
+            Dispatch::Action(MidiAction::CrateLoadSelected)
+        );
+        assert_eq!(
+            table.dispatch(note(34, 127), &params),
+            Dispatch::Action(MidiAction::CrateToggle)
+        );
+
+        let profile = MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: "encoder".to_owned(),
+            bindings: vec![BindingSpec {
+                kind: BindingKind::Cc,
+                number: 99,
+                mode: BindingMode::Relative,
+                param: None,
+                law: None,
+                action: Some(MidiAction::CrateNext),
+            }],
+        };
+        let encoder = MappingTable::from_profile(&profile).unwrap();
+        assert_eq!(
+            encoder.dispatch(cc(99, 1), &params),
+            Dispatch::Action(MidiAction::CrateNext)
+        );
+        assert_eq!(
+            encoder.dispatch(cc(99, 127), &params),
+            Dispatch::Action(MidiAction::CratePrev)
+        );
+        assert_eq!(encoder.dispatch(cc(99, 64), &params), Dispatch::Handled);
+    }
+
+    #[test]
+    fn schema_version_is_validated() {
+        let mut profile = akai_profile();
+        profile.schema_version = 2;
+        assert!(MappingTable::from_profile(&profile).is_err());
+        profile.schema_version = 0;
+        assert!(MappingTable::from_profile(&profile).is_err());
+    }
+}

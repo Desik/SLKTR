@@ -1,0 +1,232 @@
+//! MIDI input: a background port connection feeding a small event queue.
+//!
+//! The mapping table lives on the UI/state side, so the MIDI thread never touches audio or UI
+//! state directly. The built-in profile follows the Akai MIDI Mix.
+
+pub mod mapping;
+
+use midir::{Ignore, MidiInput, MidiInputConnection};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiEvent {
+    Control { controller: u8, value: u8 },
+    Note { note: u8, velocity: u8 },
+}
+
+fn parse_message(message: &[u8]) -> Option<MidiEvent> {
+    let status = *message.first()?;
+    if message.len() < 3 {
+        return None;
+    }
+    match status & 0xF0 {
+        0xB0 => Some(MidiEvent::Control {
+            controller: message[1],
+            value: message[2],
+        }),
+        0x90 => Some(MidiEvent::Note {
+            note: message[1],
+            velocity: message[2],
+        }),
+        0x80 => Some(MidiEvent::Note {
+            note: message[1],
+            velocity: 0,
+        }),
+        _ => None,
+    }
+}
+
+pub struct MidiHub {
+    events: Arc<Mutex<Vec<MidiEvent>>>,
+    connection: Option<MidiInputConnection<()>>,
+    port: Option<String>,
+    status: String,
+    last_health: Instant,
+}
+
+impl MidiHub {
+    pub fn new() -> Self {
+        let mut hub = Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+            connection: None,
+            port: None,
+            status: "No MIDI input".into(),
+            last_health: Instant::now(),
+        };
+        hub.connect();
+        hub
+    }
+
+    fn connect(&mut self) {
+        self.last_health = Instant::now();
+        self.connection = None;
+        self.port = None;
+        let mut input = match MidiInput::new("SLKTR") {
+            Ok(input) => input,
+            Err(error) => {
+                self.status = format!("MIDI unavailable: {error}");
+                return;
+            }
+        };
+        input.ignore(Ignore::None);
+        let ports = input.ports();
+        if ports.is_empty() {
+            self.status = "No MIDI input found".into();
+            return;
+        }
+
+        let mut chosen = ports[0].clone();
+        let mut chosen_name = input
+            .port_name(&chosen)
+            .unwrap_or_else(|_| "MIDI input".to_owned());
+        for port in &ports {
+            let name = input
+                .port_name(port)
+                .unwrap_or_else(|_| "MIDI input".to_owned());
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("midimix") || lower.contains("midi mix") {
+                chosen = port.clone();
+                chosen_name = name;
+                break;
+            }
+        }
+
+        let events = self.events.clone();
+        match input.connect(
+            &chosen,
+            "slktr-in",
+            move |_timestamp, message, _| {
+                if let Some(event) = parse_message(message) {
+                    let mut queue = events
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push(event);
+                }
+            },
+            (),
+        ) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.status = format!("MIDI: {chosen_name}");
+                self.port = Some(chosen_name);
+            }
+            Err(error) => {
+                self.status = format!("MIDI connect failed: {error}");
+            }
+        }
+    }
+
+    pub fn rescan(&mut self) {
+        self.connect();
+    }
+
+    /// Best-effort hot-plug check. Reconnects when the current port disappears or a port appears.
+    pub fn poll_health(&mut self) -> bool {
+        if self.last_health.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.last_health = Instant::now();
+        let port_names = match MidiInput::new("SLKTR health") {
+            Ok(input) => {
+                let ports = input.ports();
+                ports
+                    .iter()
+                    .map(|port| input.port_name(port).unwrap_or_default())
+                    .collect::<Vec<_>>()
+            }
+            Err(error) => {
+                let status = format!("MIDI unavailable: {error}");
+                if status != self.status {
+                    self.status = status;
+                    return true;
+                }
+                return false;
+            }
+        };
+
+        if let Some(current) = self.port.clone() {
+            if port_names.iter().any(|name| name == &current) {
+                return false;
+            }
+            self.connection = None;
+            self.port = None;
+            self.status = format!("MIDI disconnected: {current}. Reconnecting…");
+            self.connect();
+            return true;
+        }
+
+        if !port_names.is_empty() {
+            self.connect();
+            return true;
+        }
+        if self.status != "No MIDI input found" {
+            self.status = "No MIDI input found".into();
+            return true;
+        }
+        false
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn port(&self) -> Option<&str> {
+        self.port.as_deref()
+    }
+
+    pub fn drain(&self) -> Vec<MidiEvent> {
+        let mut queue = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *queue)
+    }
+}
+
+impl Drop for MidiHub {
+    fn drop(&mut self) {
+        self.connection = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cc_and_note_on() {
+        assert_eq!(
+            parse_message(&[0xB0, 19, 127]),
+            Some(MidiEvent::Control {
+                controller: 19,
+                value: 127
+            })
+        );
+        assert_eq!(
+            parse_message(&[0x90, 13, 100]),
+            Some(MidiEvent::Note {
+                note: 13,
+                velocity: 100
+            })
+        );
+    }
+
+    #[test]
+    fn treats_note_off_and_velocity_zero_as_release() {
+        assert_eq!(
+            parse_message(&[0x80, 13, 0]),
+            Some(MidiEvent::Note {
+                note: 13,
+                velocity: 0
+            })
+        );
+        assert_eq!(
+            parse_message(&[0x90, 13, 0]),
+            Some(MidiEvent::Note {
+                note: 13,
+                velocity: 0
+            })
+        );
+    }
+}
