@@ -1,0 +1,111 @@
+//! File-dialog actions shared by the header, footer and sampler.
+
+use crate::State;
+use rune::{FileDialogOptions, Tx};
+
+pub(crate) fn choose_track(tx: &mut Tx) {
+    let options = FileDialogOptions::new()
+        .filter(
+            "Audio",
+            &[
+                "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
+            ],
+        )
+        .filter_label("Audio");
+    tx.open_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.load_external_track(path),
+        Ok(None) => state.status = "Load cancelled.".into(),
+        Err(error) => state.status = format!("File dialog error: {error}"),
+    });
+}
+
+fn json_options(title: &str, file_name: &str) -> FileDialogOptions {
+    FileDialogOptions {
+        title: title.into(),
+        file_name: Some(file_name.into()),
+        filters: vec![("SLKTR JSON".into(), vec!["json".into()])],
+        ..Default::default()
+    }
+}
+
+pub(crate) fn export_preset(tx: &mut Tx) {
+    let options = json_options("Export SLKTR preset", "slktr-preset.json");
+    tx.save_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.export_preset_to(&path),
+        Ok(None) => state.status = "Preset export cancelled.".into(),
+        Err(error) => state.status = format!("Preset export error: {error}"),
+    });
+}
+
+pub(crate) fn import_preset(tx: &mut Tx) {
+    let options = json_options("Import SLKTR preset", "slktr-preset.json");
+    tx.open_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.import_preset_from(&path),
+        Ok(None) => state.status = "Preset import cancelled.".into(),
+        Err(error) => state.status = format!("Preset import error: {error}"),
+    });
+}
+
+pub(crate) fn export_mapping(tx: &mut Tx) {
+    let options = json_options("Export SLKTR MIDI map", "slktr-mapping.json");
+    tx.save_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.export_mapping_to(&path),
+        Ok(None) => state.status = "Mapping export cancelled.".into(),
+        Err(error) => state.status = format!("Mapping export error: {error}"),
+    });
+}
+
+pub(crate) fn import_mapping(tx: &mut Tx) {
+    let options = json_options("Import SLKTR MIDI map", "slktr-mapping.json");
+    tx.open_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.import_mapping_from(&path),
+        Ok(None) => state.status = "Mapping import cancelled.".into(),
+        Err(error) => state.status = format!("Mapping import error: {error}"),
+    });
+}
+
+pub(crate) fn choose_crate_folder(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Add a folder to the crate".into(),
+        ..Default::default()
+    };
+    tx.open_folder(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.add_crate_folder(path),
+        Ok(None) => state.status = "Crate folder selection cancelled.".into(),
+        Err(error) => state.status = format!("Folder dialog error: {error}"),
+    });
+}
+
+pub(crate) fn choose_crate_files(tx: &mut Tx) {
+    let options = FileDialogOptions::new()
+        .filter(
+            "Audio",
+            &[
+                "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
+            ],
+        )
+        .filter_label("Audio");
+    let options = FileDialogOptions {
+        title: "Add files to the crate".into(),
+        ..options
+    };
+    tx.open_files(options, |state: &mut State, result, _| match result {
+        Ok(Some(paths)) => state.add_crate_files(paths),
+        Ok(None) => state.status = "Crate file selection cancelled.".into(),
+        Err(error) => state.status = format!("File dialog error: {error}"),
+    });
+}
+
+pub(crate) fn choose_sample(tx: &mut Tx, slot: usize) {
+    let options = FileDialogOptions::new()
+        .filter(
+            "Audio",
+            &["wav", "mp3", "flac", "m4a", "ogg", "opus", "aiff", "aif"],
+        )
+        .filter_label("Audio");
+    tx.open_file(options, move |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.load_sample_async(slot, path),
+        Ok(None) => state.status = format!("Sample {:02} load cancelled.", slot + 1),
+        Err(error) => state.status = format!("File dialog error: {error}"),
+    });
+}
