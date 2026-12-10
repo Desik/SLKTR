@@ -43,7 +43,9 @@ impl InputStats {
     }
 }
 
-/// A stereo input ring drained by the render callback at block boundaries.
+/// A stereo live-input ring drained by the render callback at block boundaries.
+///
+/// Deck summing, crossfading and routing happen in the engine after each deck's isolator.
 pub struct InputBus {
     consumer: Consumer<f32>,
     stats: Arc<InputStats>,
@@ -88,6 +90,7 @@ impl InputBus {
         }
     }
 
+    /// Returns one raw stereo live-input frame. Gain and routing are applied in the engine.
     #[inline]
     pub fn frame(&self, index: usize) -> [f32; 2] {
         if index >= self.frames {

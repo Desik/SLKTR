@@ -55,6 +55,10 @@ impl OfflineGraph {
         self.shared.set_track(track);
     }
 
+    pub(crate) fn set_deck_track(&mut self, deck: usize, track: Track) {
+        self.shared.set_deck_track(deck, track);
+    }
+
     pub(crate) fn set_sample(&mut self, slot: usize, track: Track) {
         self.shared.set_sample(slot, track);
     }
@@ -69,6 +73,14 @@ impl OfflineGraph {
 
     pub(crate) fn pause(&mut self) {
         self.shared.set_playing(false);
+    }
+
+    pub(crate) fn play_deck(&mut self, deck: usize) {
+        self.shared.set_deck_playing(deck, true);
+    }
+
+    pub(crate) fn pause_deck(&mut self, deck: usize) {
+        self.shared.set_deck_playing(deck, false);
     }
 
     pub(crate) fn render_into(&mut self, output: &mut [f32]) {
@@ -90,6 +102,10 @@ impl OfflineGraph {
         self.shared.position_frames() as f64 / f64::from(ENGINE_RATE)
     }
 
+    pub(crate) fn position_deck_seconds(&self, deck: usize) -> f64 {
+        self.shared.deck_position_frames(deck) as f64 / f64::from(ENGINE_RATE)
+    }
+
     pub(crate) fn meters(&self) -> MeterFrame {
         self.shared.meter_values()
     }
@@ -104,18 +120,26 @@ mod tests {
 
     fn set_unity(graph: &OfflineGraph) {
         graph.params.set(ParamId::MASTER_GAIN, 0.0);
+        // Legacy signal-path tests address Deck A, so park the crossfader fully left.
+        graph.params.set(ParamId::CROSSFADER, -1.0);
+        graph.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        graph.params.set(ParamId::INPUT_ROUTING, 0.0);
         graph.params.set_bool(ParamId::FILTER_ENABLED, false);
         graph.params.set_bool(ParamId::SIREN_TRIGGER, false);
         graph.params.set(ParamId::ECHO_RETURN, 0.0);
         graph.params.set(ParamId::REVERB_RETURN, 0.0);
-        for index in 0..4 {
-            graph.params.set(ParamId::BAND_GAIN[index], 0.0);
-            graph.params.set_bool(ParamId::BAND_KILL[index], false);
-            graph
-                .params
-                .set_bool(ParamId::BAND_KILL_MOMENTARY[index], false);
-            graph.params.set(ParamId::BAND_ECHO_SEND[index], 0.0);
-            graph.params.set(ParamId::BAND_REVERB_SEND[index], 0.0);
+        for deck in 0..2 {
+            for band in 0..4 {
+                graph.params.set(ParamId::BAND_GAINS[deck][band], 0.0);
+                graph
+                    .params
+                    .set_bool(ParamId::BAND_KILLS[deck][band], false);
+                graph
+                    .params
+                    .set_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band], false);
+            }
+            graph.params.set(ParamId::DECK_ECHO_SENDS[deck], 0.0);
+            graph.params.set(ParamId::DECK_REVERB_SENDS[deck], 0.0);
         }
     }
 
@@ -152,10 +176,11 @@ mod tests {
         (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
     }
 
-    fn set_all_band_sends(graph: &OfflineGraph, echo: f32, reverb: f32) {
-        for index in 0..4 {
-            graph.params.set(ParamId::BAND_ECHO_SEND[index], echo);
-            graph.params.set(ParamId::BAND_REVERB_SEND[index], reverb);
+    /// Routes both decks through the same post-isolator send level.
+    fn set_deck_sends(graph: &OfflineGraph, echo: f32, reverb: f32) {
+        for deck in 0..2 {
+            graph.params.set(ParamId::DECK_ECHO_SENDS[deck], echo);
+            graph.params.set(ParamId::DECK_REVERB_SENDS[deck], reverb);
         }
     }
 
@@ -353,6 +378,43 @@ mod tests {
     }
 
     #[test]
+    fn deck_a_and_deck_b_crossovers_sum_flat() {
+        let frequencies = [
+            20.0f32, 50.0, 100.0, 300.0, 1_000.0, 3_000.0, 10_000.0, 20_000.0,
+        ];
+        for deck in 0..2 {
+            for frequency in frequencies {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.set_deck_track(deck, sine_track(frequency, 3.0));
+                graph
+                    .params
+                    .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
+                graph.play_deck(deck);
+                let output = graph.render_seconds(3.0);
+
+                // Measure the last two seconds, after the crossover filters and crossfader settle.
+                let start_frame = ENGINE_RATE as usize;
+                let mut energy = 0.0f64;
+                let mut frames = 0usize;
+                for frame in start_frame..(3 * ENGINE_RATE as usize) {
+                    let sample = f64::from(output[frame * 2]);
+                    energy += sample * sample;
+                    frames += 1;
+                }
+                let output_rms = (energy / frames as f64).sqrt();
+                let input_rms = 0.05 / f64::sqrt(2.0);
+                let db = 20.0 * (output_rms / input_rms).log10();
+                eprintln!("deck {deck} crossover {frequency:>6.0} Hz: {db:+.3} dB");
+                assert!(
+                    db.abs() < 0.1,
+                    "deck {deck} crossover sum at {frequency} Hz deviated by {db:+.3} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn crossover_modulation_stays_finite_and_stable() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
@@ -466,6 +528,60 @@ mod tests {
         assert!(right.rms_r > 0.001, "right RMS {}", right.rms_r);
     }
 
+    fn dc_track(value: f32, seconds: f32) -> Track {
+        let frames = (seconds * ENGINE_RATE as f32) as usize;
+        Track::from_pcm("dc", ENGINE_RATE, 2, &vec![value; frames * 2]).unwrap()
+    }
+
+    fn settled_levels(output: &[f32], seconds: f32) -> (f32, f32) {
+        let frames = (seconds * ENGINE_RATE as f32) as usize;
+        let start = output.len() / 2 - frames * 2;
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for frame in start..output.len() / 2 {
+            left += output[frame * 2];
+            right += output[frame * 2 + 1];
+        }
+        let count = (output.len() / 2 - start) as f32;
+        (left / count, right / count)
+    }
+
+    fn crossfade_level(position: f32, curve: f32) -> (f32, f32) {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.1, 2.0));
+        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.params.set(ParamId::CROSSFADER, position);
+        graph.params.set(ParamId::CROSSFADER_CURVE, curve);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let output = graph.render_seconds(0.5);
+        settled_levels(&output, 0.15)
+    }
+
+    fn cue_split_levels(
+        split: bool,
+        cue_a: bool,
+        cue_b: bool,
+        cue_mix: f32,
+        deck_b_level: f32,
+        crossfader: f32,
+    ) -> (f32, f32) {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.1, 2.0));
+        graph.set_deck_track(1, dc_track(deck_b_level, 2.0));
+        graph.params.set(ParamId::CROSSFADER, crossfader);
+        graph.params.set_bool(ParamId::CUE_SPLIT_MONO, split);
+        graph.params.set_bool(ParamId::DECK_A_CUE, cue_a);
+        graph.params.set_bool(ParamId::DECK_B_CUE, cue_b);
+        graph.params.set(ParamId::CUE_MIX, cue_mix);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let output = graph.render_seconds(0.5);
+        settled_levels(&output, 0.15)
+    }
+
     #[test]
     fn deck_and_live_input_sum_into_the_input_bus() {
         let mut graph = OfflineGraph::new();
@@ -478,13 +594,477 @@ mod tests {
         let last = output[output.len() - 2];
         let right = output[output.len() - 1];
         assert!(
-            (last - 0.3).abs() < 1.0e-3,
+            (last - 0.3).abs() < 0.005,
             "expected deck + input sum on L, got {last}"
         );
         assert!(
-            (right - 0.3).abs() < 1.0e-3,
+            (right - 0.3).abs() < 0.005,
             "expected deck + input sum on R, got {right}"
         );
+    }
+
+    #[test]
+    fn deck_a_deck_b_and_live_input_sum_cleanly_into_the_input_bus() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.1, 2.0));
+        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
+        graph.params.set(ParamId::CROSSFADER, 0.0);
+        graph.push_input(&vec![0.3f32; 48_000 * 2]);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let output = graph.render_frames(2_048);
+        let left = output[output.len() - 2];
+        let right = output[output.len() - 1];
+        let expected = (0.1 + 0.2) * std::f32::consts::FRAC_1_SQRT_2 + 0.3;
+        assert!(
+            (left - expected).abs() < 0.005,
+            "source sum should be {expected:.4} on L, got {left:.4}"
+        );
+        assert!(
+            (right - expected).abs() < 0.005,
+            "source sum should be {expected:.4} on R, got {right:.4}"
+        );
+        assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn crossfader_blend_and_cut_match_the_expected_gains() {
+        // Both decks pass through their own flat isolator in `crossfade_level`, so these cases
+        // cover the post-isolator crossfade.
+        // Blend is equal-power: both decks sit at -3 dB in the centre.
+        for (position, expected) in [(-1.0, 0.1), (0.0, 0.212_132), (1.0, 0.2)] {
+            let (left, right) = crossfade_level(position, 0.0);
+            assert!(
+                (left - expected).abs() < 0.005 && (right - expected).abs() < 0.005,
+                "blend at {position:+}: expected {expected}, got L {left} R {right}"
+            );
+        }
+        // Cut keeps both channels open at the centre and drops the opposite edge sharply.
+        for (position, expected) in [(-1.0, 0.1), (0.0, 0.3), (1.0, 0.2)] {
+            let (left, right) = crossfade_level(position, 1.0);
+            assert!(
+                (left - expected).abs() < 0.005 && (right - expected).abs() < 0.005,
+                "cut at {position:+}: expected {expected}, got L {left} R {right}"
+            );
+        }
+        let (blend_centre, _) = crossfade_level(0.0, 0.0);
+        let (cut_centre, _) = crossfade_level(0.0, 1.0);
+        assert!(
+            (cut_centre - blend_centre).abs() > 0.08,
+            "cut centre {cut_centre} should be clearly louder than blend {blend_centre}"
+        );
+    }
+
+    /// Renders both decks through their own isolators, settles the smoothers, then reports the
+    /// per-deck band peaks, Deck B's peaks and Deck A's settled master level.
+    fn deck_isolation_case(
+        deck_a_sub_db: f32,
+        deck_b_sub_db: f32,
+        latch_a: bool,
+        momentary_a: bool,
+        latch_b: bool,
+        momentary_b: bool,
+        crossfader: f32,
+    ) -> ([f32; 4], [f32; 4], f32) {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.1, 2.0));
+        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.params.set(ParamId::BAND_GAINS[0][0], deck_a_sub_db);
+        graph.params.set(ParamId::BAND_GAINS[1][0], deck_b_sub_db);
+        graph.params.set_bool(ParamId::BAND_KILLS[0][0], latch_a);
+        graph
+            .params
+            .set_bool(ParamId::BAND_KILL_MOMENTARIES[0][0], momentary_a);
+        graph.params.set_bool(ParamId::BAND_KILLS[1][0], latch_b);
+        graph
+            .params
+            .set_bool(ParamId::BAND_KILL_MOMENTARIES[1][0], momentary_b);
+        graph.params.set(ParamId::CROSSFADER, crossfader);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let _ = graph.render_seconds(0.25); // settle gains, kills and the DC crossover
+        let _ = graph.meters(); // drop the filter and de-click ramps from the peak hold
+        let output = graph.render_seconds(0.3);
+        let frame = graph.meters();
+        let (left, _) = settled_levels(&output, 0.15);
+        (frame.bands, frame.bands_b, left)
+    }
+
+    #[test]
+    fn deck_isolators_are_independent() {
+        let (a_flat, b_flat, left) = deck_isolation_case(0.0, 0.0, false, false, false, false, 0.0);
+        assert!(
+            (a_flat[0] - 0.1).abs() < 0.005,
+            "Deck A flat sub: {a_flat:?}"
+        );
+        assert!(
+            (b_flat[0] - 0.2).abs() < 0.005,
+            "Deck B flat sub: {b_flat:?}"
+        );
+        let centre = 0.3 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (left - centre).abs() < 0.005,
+            "centre sum should be {centre:.4}, got {left:.4}"
+        );
+
+        // Boosting Deck A's sub only lifts Deck A's meter and master contribution.
+        let boost = 0.1 * 10.0f32.powf(12.0 / 20.0);
+        let (a_boost, b_boost, left) =
+            deck_isolation_case(12.0, 0.0, false, false, false, false, -1.0);
+        assert!(
+            (a_boost[0] - boost).abs() < 0.005,
+            "Deck A boosted sub should be {boost:.4}, got {a_boost:?}"
+        );
+        assert!(
+            (b_boost[0] - 0.2).abs() < 0.005,
+            "Deck B sub should survive a Deck A boost, got {b_boost:?}"
+        );
+        assert!(
+            (left - boost).abs() < 0.005,
+            "Deck A master should be {boost:.4}, got {left:.4}"
+        );
+
+        // Cutting Deck B only shrinks Deck B's meter; Deck A's master is untouched.
+        let cut = 0.2 * 10.0f32.powf(-12.0 / 20.0);
+        let (a_cut, b_cut, left) =
+            deck_isolation_case(0.0, -12.0, false, false, false, false, -1.0);
+        assert!(
+            (a_cut[0] - 0.1).abs() < 0.005,
+            "Deck A sub should survive a Deck B cut, got {a_cut:?}"
+        );
+        assert!(
+            (b_cut[0] - cut).abs() < 0.005,
+            "Deck B cut sub should be {cut:.4}, got {b_cut:?}"
+        );
+        assert!(
+            (left - 0.1).abs() < 0.005,
+            "Deck A master should stay at 0.1, got {left:.4}"
+        );
+
+        // Latching kills are per deck and do not bleed into the other isolator.
+        let (a_killed, b_alive, left) =
+            deck_isolation_case(0.0, 0.0, true, false, false, false, -1.0);
+        assert!(a_killed[0] < 1.0e-5, "Deck A latch kill: {a_killed:?}");
+        assert!(
+            (b_alive[0] - 0.2).abs() < 0.005,
+            "Deck B meter: {b_alive:?}"
+        );
+        assert!(left < 1.0e-5, "Deck A latch kill should mute the master");
+
+        // Momentary kills follow the same per-deck rule.
+        let (a_killed, b_alive, left) =
+            deck_isolation_case(0.0, 0.0, false, true, false, false, -1.0);
+        assert!(a_killed[0] < 1.0e-5, "Deck A momentary kill: {a_killed:?}");
+        assert!(
+            (b_alive[0] - 0.2).abs() < 0.005,
+            "Deck B meter should survive a Deck A momentary kill: {b_alive:?}"
+        );
+        assert!(
+            left < 1.0e-5,
+            "Deck A momentary kill should mute the master"
+        );
+        let (a_alive, b_killed, _) = deck_isolation_case(0.0, 0.0, false, false, false, true, 1.0);
+        assert!(
+            (a_alive[0] - 0.1).abs() < 0.005,
+            "Deck A should stay alive: {a_alive:?}"
+        );
+        assert!(b_killed[0] < 1.0e-5, "Deck B momentary kill: {b_killed:?}");
+
+        let (a_killed, b_killed, _) = deck_isolation_case(0.0, 0.0, true, false, true, false, 0.0);
+        assert!(a_killed[0] < 1.0e-5 && b_killed[0] < 1.0e-5);
+    }
+
+    fn single_deck_level(single: bool, curve: f32) -> f32 {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.1, 2.0));
+        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.params.set(ParamId::CROSSFADER, 1.0);
+        graph.params.set(ParamId::CROSSFADER_CURVE, curve);
+        graph.params.set_bool(ParamId::SINGLE_DECK_MODE, single);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let output = graph.render_seconds(0.5);
+        settled_levels(&output, 0.2).0
+    }
+
+    #[test]
+    fn single_deck_mode_forces_deck_a_full() {
+        for curve in [0.0, 1.0] {
+            let single = single_deck_level(true, curve);
+            assert!(
+                (single - 0.1).abs() < 0.005,
+                "single-deck mode curve {curve} should force Deck A, got {single:.4}"
+            );
+            let dual = single_deck_level(false, curve);
+            assert!(
+                (dual - 0.2).abs() < 0.005,
+                "dual-deck mode curve {curve} should follow the crossfader to Deck B, got {dual:.4}"
+            );
+        }
+    }
+
+    /// Pushes a DC live input and reports the settled master after routing it through the graph.
+    fn input_routing_level(
+        routing: f32,
+        mute_a: bool,
+        mute_b: bool,
+        crossfader: f32,
+    ) -> (f32, f32) {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
+        graph.params.set(ParamId::INPUT_ROUTING, routing);
+        graph.params.set(ParamId::CROSSFADER, crossfader);
+        for band in 0..4 {
+            if mute_a {
+                graph.params.set(ParamId::BAND_GAINS[0][band], -60.0);
+            }
+            if mute_b {
+                graph.params.set(ParamId::BAND_GAINS[1][band], -60.0);
+            }
+        }
+        graph.push_input(&vec![0.2f32; 48_000 * 2]);
+        // The input bus caps each render block at 4096 frames, so pull several blocks while the
+        // routing and gain smoothers settle.
+        let mut output = vec![0.0f32; 2_048 * 2];
+        for _ in 0..8 {
+            graph.render_into(&mut output);
+        }
+        (output[output.len() - 2], output[output.len() - 1])
+    }
+
+    #[test]
+    fn input_routing_thru_bypasses_isolators() {
+        // Thru reaches the master even when both deck isolators are hard-muted.
+        let (left, right) = input_routing_level(0.0, true, true, -1.0);
+        assert!(
+            (left - 0.2).abs() < 0.005 && (right - 0.2).abs() < 0.005,
+            "Thru should bypass both isolators, got L {left:.4} R {right:.4}"
+        );
+
+        // Routed into Deck A, the live input follows Deck A's band gains.
+        let (left, _) = input_routing_level(1.0, true, false, -1.0);
+        assert!(left < 1.0e-5, "muted Deck A isolator leaked {left}");
+        let (left, _) = input_routing_level(1.0, false, false, -1.0);
+        assert!(
+            (left - 0.2).abs() < 0.005,
+            "flat Deck A isolator should pass the input, got {left:.4}"
+        );
+
+        // Mirror for Deck B.
+        let (left, _) = input_routing_level(2.0, false, true, 1.0);
+        assert!(left < 1.0e-5, "muted Deck B isolator leaked {left}");
+        let (left, _) = input_routing_level(2.0, false, false, 1.0);
+        assert!(
+            (left - 0.2).abs() < 0.005,
+            "flat Deck B isolator should pass the input, got {left:.4}"
+        );
+
+        // Input routed into Deck A still obeys the crossfader.
+        let (left, _) = input_routing_level(1.0, false, false, 1.0);
+        assert!(
+            left < 1.0e-5,
+            "Deck A input should leave the master when the crossfader is full B, got {left:.4}"
+        );
+    }
+
+    #[test]
+    fn meters_report_deck_a_and_deck_b_band_peaks_independently() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, sine_track_amp(100.0, 1.0, 0.1));
+        graph.set_deck_track(1, sine_track_amp(6_000.0, 1.0, 0.2));
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let _ = graph.render_seconds(0.1);
+        let _ = graph.meters(); // discard the isolation-filter onset transient
+        let _ = graph.render_seconds(0.05);
+        let frame = graph.meters();
+        assert!(
+            frame.bands[1] > 0.05,
+            "Deck A bass peak should be live, got {}",
+            frame.bands[1]
+        );
+        assert!(
+            frame.bands_b[3] > 0.1,
+            "Deck B tops peak should be live, got {}",
+            frame.bands_b[3]
+        );
+        assert!(
+            frame.bands[3] < 0.01,
+            "Deck A should not light the tops meter, got {}",
+            frame.bands[3]
+        );
+        assert!(
+            frame.bands_b[1] < 0.01,
+            "Deck B should not light the bass meter, got {}",
+            frame.bands_b[1]
+        );
+        assert!(
+            (frame.bands_b[3] - 0.2).abs() < 0.02,
+            "Deck B tops should track its own amplitude, got {}",
+            frame.bands_b[3]
+        );
+    }
+
+    #[test]
+    fn decks_transport_independently() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, sine_track(440.0, 5.0));
+        graph.set_deck_track(1, sine_track(660.0, 5.0));
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let _ = graph.render_seconds(0.2);
+        let a = graph.position_deck_seconds(0);
+        let b = graph.position_deck_seconds(1);
+        assert!(a > 0.1 && b > 0.1, "both decks should advance: {a}, {b}");
+
+        graph.pause_deck(1);
+        let _ = graph.render_seconds(0.2);
+        let a2 = graph.position_deck_seconds(0);
+        let b2 = graph.position_deck_seconds(1);
+        assert!(a2 > a + 0.1, "Deck A should keep playing: {a} -> {a2}");
+        assert!(
+            (b2 - b).abs() < 1.0e-9,
+            "Deck B should stay paused: {b} -> {b2}"
+        );
+    }
+
+    #[test]
+    fn deck_b_nudge_is_independent_of_deck_a() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, sine_track(440.0, 5.0));
+        graph.set_deck_track(1, sine_track(660.0, 5.0));
+        graph.params.set(ParamId::DECK_B_NUDGE, 3.5);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let _ = graph.render_seconds(1.0);
+        let a = graph.position_deck_seconds(0);
+        let b = graph.position_deck_seconds(1);
+        assert!(
+            (a - 1.0).abs() < 0.01,
+            "Deck A should stay at base speed, got {a:.4}"
+        );
+        assert!(
+            (b - 1.035).abs() < 0.01,
+            "Deck B should nudge to 1.035x, got {b:.4}"
+        );
+    }
+
+    #[test]
+    fn momentary_pitch_nudge_bends_and_restores_the_playhead() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track(1_000.0, 5.0));
+        graph.params.set(ParamId::DECK_PITCH, 12.0);
+        graph.play();
+
+        let start = graph.position_seconds();
+        let _ = graph.render_seconds(1.0);
+        let base = graph.position_seconds() - start;
+
+        let held_start = graph.position_seconds();
+        graph.params.set(ParamId::DECK_A_NUDGE, 3.5);
+        let _ = graph.render_seconds(1.0);
+        let held = graph.position_seconds() - held_start;
+
+        let released_start = graph.position_seconds();
+        graph.params.set(ParamId::DECK_A_NUDGE, 0.0);
+        let _ = graph.render_seconds(1.0);
+        let released = graph.position_seconds() - released_start;
+
+        assert!(
+            (base - 1.12).abs() < 0.01,
+            "base varispeed should advance 1.12 s, got {base:.3}"
+        );
+        assert!(
+            (held - 1.155).abs() < 0.01,
+            "held nudge should advance 1.155 s, got {held:.3}"
+        );
+        assert!(
+            (released - 1.12).abs() < 0.01,
+            "released nudge should restore 1.12 s, got {released:.3}"
+        );
+        assert!(
+            (released - base).abs() < 0.006,
+            "release did not restore the base pitch: {base:.4} vs {released:.4}"
+        );
+    }
+
+    #[test]
+    fn split_mono_monitoring_puts_master_left_and_cue_right() {
+        let (left, right) = cue_split_levels(true, false, true, 0.0, 0.2, -1.0);
+        assert!(
+            (left - 0.1).abs() < 0.005,
+            "master mono should be isolated on the left, got {left:.4}"
+        );
+        assert!(
+            (right - 0.2).abs() < 0.005,
+            "cue mono should be isolated on the right, got {right:.4}"
+        );
+
+        // The cue taps post-isolator but pre-crossfader: Deck A is fully out of the master here,
+        // yet its cue is still audible while Deck B owns the master.
+        let (left, right) = cue_split_levels(true, true, false, 0.0, 0.2, 1.0);
+        assert!(
+            (left - 0.2).abs() < 0.005,
+            "full-B master should be 0.2 on the left, got {left:.4}"
+        );
+        assert!(
+            (right - 0.1).abs() < 0.005,
+            "Deck A cue is pre-crossfader and should stay at 0.1, got {right:.4}"
+        );
+
+        // The cue also follows the deck isolator: a killed Deck B band silences its cue.
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.1, 2.0));
+        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.params.set(ParamId::CROSSFADER, -1.0);
+        graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        graph.params.set_bool(ParamId::DECK_B_CUE, true);
+        graph.params.set(ParamId::BAND_GAINS[1][0], -60.0);
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let output = graph.render_seconds(0.5);
+        let (_, right) = settled_levels(&output, 0.15);
+        assert!(
+            right < 1.0e-5,
+            "a muted Deck B isolator should silence its cue, got {right:.4}"
+        );
+
+        // With split off, the output stays a normal stereo master even when a cue is armed.
+        let (left, right) = cue_split_levels(false, false, true, 0.0, 0.2, -1.0);
+        assert!(
+            (left - 0.1).abs() < 0.005 && (right - 0.1).abs() < 0.005,
+            "split off should output the stereo master, got L {left:.4} R {right:.4}"
+        );
+
+        // CUE_MIX blends towards the master bus on the cue side.
+        let (_, right) = cue_split_levels(true, false, true, 0.5, 0.2, -1.0);
+        assert!(
+            (right - 0.15).abs() < 0.005,
+            "50/50 cue/master right channel should be 0.15, got {right:.4}"
+        );
+        let (_, right) = cue_split_levels(true, false, true, 1.0, 0.2, -1.0);
+        assert!(
+            (right - 0.1).abs() < 0.005,
+            "pure master cue mix should isolate 0.1 on the right, got {right:.4}"
+        );
+
+        // A hot cue never exceeds the protective monitor ceiling.
+        let (_, right) = cue_split_levels(true, false, true, 0.0, 8.0, -1.0);
+        assert!(
+            right <= crate::audio::engine::CUE_PROTECT_CEILING + 1.0e-4,
+            "hot cue escaped the protective ceiling: {right}"
+        );
+        assert!(right.is_finite());
     }
 
     #[test]
@@ -557,7 +1137,7 @@ mod tests {
         graph.params.set(ParamId::ECHO_FEEDBACK, 0.75);
         graph.params.set(ParamId::ECHO_TIME_MS, 90.0);
         graph.params.set(ParamId::REVERB_RETURN, 0.0);
-        set_all_band_sends(&graph, 1.0, 0.0);
+        set_deck_sends(&graph, 1.0, 0.0);
         close_music_filter(&graph);
         graph.set_track(sine_track_amp(440.0, 2.0, 0.3));
         graph.play();
@@ -585,7 +1165,7 @@ mod tests {
         graph.params.set(ParamId::REVERB_DECAY, 0.9);
         graph.params.set(ParamId::REVERB_TONE, 0.6);
         graph.params.set(ParamId::ECHO_RETURN, 0.0);
-        set_all_band_sends(&graph, 0.0, 1.0);
+        set_deck_sends(&graph, 0.0, 1.0);
         close_music_filter(&graph);
         graph.set_track(sine_track_amp(440.0, 2.0, 0.3));
         graph.play();
@@ -618,7 +1198,7 @@ mod tests {
             graph.params.set(ParamId::ECHO_FEEDBACK, 0.8);
             graph.params.set(ParamId::ECHO_TIME_MS, 40.0);
             graph.params.set(ParamId::REVERB_RETURN, 0.0);
-            set_all_band_sends(&graph, 1.0, 0.0);
+            set_deck_sends(&graph, 1.0, 0.0);
             graph.set_track(sine_track_amp(1_000.0, 1.5, 0.2));
             graph.play();
             let output = graph.render_seconds(1.5);
@@ -703,6 +1283,9 @@ mod tests {
         graph.params.set(ParamId::REVERB_TYPE, 0.0);
         graph.params.set(ParamId::REVERB_SEND_BANDPASS_HZ, 220.0);
         graph.params.set(ParamId::REVERB_SEND_BANDPASS_Q, 2.0);
+        // Let the post-isolator send smoother start from zero without a startup burst before the
+        // track is loaded; otherwise the reverb tail from graph construction masks the punch test.
+        let _ = graph.render_seconds(0.5);
         graph.set_track(sine_track_amp(220.0, 3.0, 0.2));
         graph.play();
         let _ = graph.render_seconds(0.5);
@@ -749,7 +1332,7 @@ mod tests {
         graph.params.set(ParamId::REVERB_SEND, 1.0);
         graph.params.set(ParamId::REVERB_RETURN, 1.0);
         graph.params.set(ParamId::REVERB_DECAY, 0.85);
-        set_all_band_sends(&graph, 0.0, 1.0);
+        set_deck_sends(&graph, 0.0, 1.0);
         graph.set_track(sine_track_amp(440.0, 2.0, 0.2));
         graph.play();
         let _ = graph.render_seconds(0.2);
@@ -769,7 +1352,7 @@ mod tests {
         graph.params.set(ParamId::ECHO_FEEDBACK, 1.05);
         graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
         graph.params.set(ParamId::ECHO_MODULATION, 1.0);
-        set_all_band_sends(&graph, 1.0, 0.0);
+        set_deck_sends(&graph, 1.0, 0.0);
         graph.set_track(sine_track_amp(110.0, 5.0, 0.3));
         graph.play();
         let output = graph.render_seconds(4.0);
@@ -974,13 +1557,15 @@ mod tests {
         graph.params.set_bool(ParamId::FILTER_ENABLED, true);
         graph.params.set(ParamId::FILTER_CUTOFF_HZ, 4_000.0);
         graph.params.set(ParamId::FILTER_RESONANCE, 1.5);
-        for index in 0..4 {
-            graph.params.set(ParamId::BAND_ECHO_SEND[index], 0.6);
-            graph.params.set(ParamId::BAND_REVERB_SEND[index], 0.4);
+        for deck in 0..2 {
+            graph.params.set(ParamId::DECK_ECHO_SENDS[deck], 0.6);
+            graph.params.set(ParamId::DECK_REVERB_SENDS[deck], 0.4);
         }
         graph.set_sample(0, sine_track_amp(220.0, 8.0, 0.30));
         graph.set_sample(1, sine_track_amp(440.0, 8.0, 0.25));
+        graph.set_deck_track(1, sine_track_amp(660.0, 30.0, 0.20));
         graph.play();
+        graph.play_deck(1);
 
         let presets = factory_presets();
         let block_frames = 512;
@@ -1003,6 +1588,31 @@ mod tests {
                 graph
                     .params
                     .set_bool(ParamId::BAND_KILL_MOMENTARY[index], true);
+            }
+            if block % 4 == 0 {
+                let index = (block / 4) % 4;
+                let next = !graph.params.get_bool(ParamId::BAND_KILL_B[index]);
+                graph.params.set_bool(ParamId::BAND_KILL_B[index], next);
+            }
+            if block % 6 == 0 {
+                for index in 0..4 {
+                    graph
+                        .params
+                        .set_bool(ParamId::BAND_KILL_MOMENTARY_B[index], false);
+                }
+                let index = (block / 6) % 4;
+                graph
+                    .params
+                    .set_bool(ParamId::BAND_KILL_MOMENTARY_B[index], true);
+            }
+            if block % 9 == 0 {
+                graph
+                    .params
+                    .set(ParamId::DECK_ECHO_SENDS[1], ((block / 9) % 2) as f32 * 0.5);
+                graph.params.set(
+                    ParamId::DECK_REVERB_SENDS[1],
+                    ((block / 9 + 1) % 2) as f32 * 0.4,
+                );
             }
             if block % 4 == 0 {
                 graph.trigger_sample((block / 4) % 2);
@@ -1036,6 +1646,7 @@ mod tests {
                     frame
                         .bands
                         .iter()
+                        .chain(frame.bands_b.iter())
                         .all(|peak| peak.is_finite() && *peak >= 0.0)
                 );
                 assert!(
@@ -1060,19 +1671,38 @@ mod tests {
     fn kill_ramp_reaches_silence_and_meters_follow_post_gain() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_track(sine_track(1_000.0, 2.0));
+        graph.set_track(sine_track(1_000.0, 3.0));
         graph.play();
-        let _ = graph.render_frames(2048);
-        let before = graph.meters().bands[0];
-        graph.params.set_bool(ParamId::BAND_KILL[0], true);
-        let _ = graph.render_frames(2048);
-        let after = graph.meters().bands[0];
-        assert!(before > 0.0);
-        assert!(after < before * 0.1, "kill should attenuate the band meter");
-        graph.params.set_bool(ParamId::BAND_KILL[0], false);
-        graph.params.set_bool(ParamId::BAND_KILL_MOMENTARY[0], true);
-        let _ = graph.render_frames(2048);
-        let momentary = graph.meters().bands[0];
-        assert!(momentary < before * 0.1);
+        let _ = graph.render_seconds(0.2);
+        let before = graph.meters().bands[2];
+        assert!(
+            before > 0.01,
+            "expected mids energy before the kill, got {before}"
+        );
+
+        graph.params.set_bool(ParamId::BAND_KILLS[0][2], true);
+        let _ = graph.render_seconds(0.1);
+        let _ = graph.meters(); // drop the de-click ramp from the peak hold
+        let _ = graph.render_seconds(0.1);
+        let after = graph.meters().bands[2];
+        assert!(
+            after < before * 0.1,
+            "latch kill should attenuate the band meter: {before} -> {after}"
+        );
+
+        graph.params.set_bool(ParamId::BAND_KILLS[0][2], false);
+        let _ = graph.render_seconds(0.1);
+        let _ = graph.meters();
+        graph
+            .params
+            .set_bool(ParamId::BAND_KILL_MOMENTARIES[0][2], true);
+        let _ = graph.render_seconds(0.1);
+        let _ = graph.meters();
+        let _ = graph.render_seconds(0.1);
+        let momentary = graph.meters().bands[2];
+        assert!(
+            momentary < before * 0.1,
+            "momentary kill should attenuate the band meter: {before} -> {momentary}"
+        );
     }
 }

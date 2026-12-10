@@ -26,9 +26,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NO_SEEK: u64 = u64::MAX;
 const BAND_COUNT: usize = 4;
+pub const DECK_COUNT: usize = 2;
 const RECORD_MAX_SECONDS: usize = 180;
 const KILL_SMOOTH_COEFF: f32 = 0.035; // ~4 ms to 99.9% at 48 kHz
 const PUNCH_SMOOTH_COEFF: f32 = 0.02; // ~4 ms de-click ramp at 48 kHz
+/// Headphone monitor ceiling, 0.5 dB below full scale.
+pub(crate) const CUE_PROTECT_CEILING: f32 = 0.944;
 const ORDER: Ordering = Ordering::Relaxed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,59 @@ impl Band {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossfaderCurve {
+    Blend,
+    Cut,
+}
+
+impl CrossfaderCurve {
+    pub fn from_choice(choice: usize) -> Self {
+        if choice == 0 { Self::Blend } else { Self::Cut }
+    }
+}
+
+/// Equal-power blend at center; a sharp edge drop for cut.
+#[inline]
+pub(crate) fn crossfader_gains(position: f32, curve: CrossfaderCurve) -> [f32; 2] {
+    let position = position.clamp(-1.0, 1.0);
+    match curve {
+        CrossfaderCurve::Blend => {
+            let angle = (position + 1.0) * std::f32::consts::FRAC_PI_4;
+            [angle.cos(), angle.sin()]
+        }
+        CrossfaderCurve::Cut => {
+            let sharp = |value: f32| value.clamp(0.0, 1.0).powi(4);
+            let a = if position <= 0.0 {
+                1.0
+            } else {
+                sharp(1.0 - position)
+            };
+            let b = if position >= 0.0 {
+                1.0
+            } else {
+                sharp(1.0 + position)
+            };
+            [a, b]
+        }
+    }
+}
+
+/// A smooth, monotonic headphone safety ceiling. Quiet signals pass untouched; the top of the
+/// monitor range compresses into `CUE_PROTECT_CEILING` instead of hard clipping.
+#[inline]
+pub(crate) fn protect_cue(sample: f32) -> f32 {
+    let ceiling = CUE_PROTECT_CEILING;
+    let knee = ceiling * 0.7;
+    let magnitude = sample.abs();
+    if magnitude <= knee {
+        return sample;
+    }
+    let over = (magnitude - knee) / (ceiling - knee);
+    let soft = 1.0 - (-over).exp();
+    sample.signum() * (knee + (ceiling - knee) * soft)
+}
+
 struct Recording {
     active: bool,
     overflow: bool,
@@ -72,9 +128,8 @@ impl Recording {
     }
 }
 
-pub struct Shared {
-    pub params: Arc<ParamStore>,
-    pub playing: AtomicBool,
+struct DeckShared {
+    playing: AtomicBool,
     track_ended: AtomicBool,
     position: AtomicU64,
     seek: AtomicU64,
@@ -82,6 +137,26 @@ pub struct Shared {
     loading: AtomicBool,
     load_generation: AtomicU64,
     load_error: Mutex<Option<String>>,
+}
+
+impl DeckShared {
+    fn new() -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            track_ended: AtomicBool::new(false),
+            position: AtomicU64::new(0),
+            seek: AtomicU64::new(NO_SEEK),
+            track: ArcSwapOption::empty(),
+            loading: AtomicBool::new(false),
+            load_generation: AtomicU64::new(0),
+            load_error: Mutex::new(None),
+        }
+    }
+}
+
+pub struct Shared {
+    pub params: Arc<ParamStore>,
+    decks: [DeckShared; DECK_COUNT],
     meters: MeterBus,
     samples: ArcSwap<SampleBank>,
     sample_generation: AtomicU64,
@@ -95,14 +170,7 @@ impl Shared {
     pub(crate) fn new(params: Arc<ParamStore>) -> Self {
         Self {
             params,
-            playing: AtomicBool::new(false),
-            track_ended: AtomicBool::new(false),
-            position: AtomicU64::new(0),
-            seek: AtomicU64::new(NO_SEEK),
-            track: ArcSwapOption::empty(),
-            loading: AtomicBool::new(false),
-            load_generation: AtomicU64::new(0),
-            load_error: Mutex::new(None),
+            decks: std::array::from_fn(|_| DeckShared::new()),
             meters: MeterBus::new(),
             samples: ArcSwap::from_pointee(SampleBank::empty()),
             sample_generation: AtomicU64::new(0),
@@ -114,20 +182,35 @@ impl Shared {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_deck_track(&self, deck: usize, track: Track) {
+        self.decks[deck].track.store(Some(Arc::new(track)));
+        self.decks[deck].position.store(0, ORDER);
+        self.decks[deck].seek.store(NO_SEEK, ORDER);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_track(&self, track: Track) {
-        self.track.store(Some(Arc::new(track)));
-        self.position.store(0, ORDER);
-        self.seek.store(NO_SEEK, ORDER);
+        self.set_deck_track(0, track);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deck_playing(&self, deck: usize, playing: bool) {
+        self.decks[deck].playing.store(playing, ORDER);
     }
 
     #[cfg(test)]
     pub(crate) fn set_playing(&self, playing: bool) {
-        self.playing.store(playing, ORDER);
+        self.set_deck_playing(0, playing);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deck_position_frames(&self, deck: usize) -> u64 {
+        self.decks[deck].position.load(ORDER)
     }
 
     #[cfg(test)]
     pub(crate) fn position_frames(&self) -> u64 {
-        self.position.load(ORDER)
+        self.deck_position_frames(0)
     }
 
     #[cfg(test)]
@@ -246,42 +329,58 @@ impl Engine {
         engine
     }
 
-    pub fn load_demo(&self) -> Result<TrackSummary, String> {
-        let track = demo::make()?;
+    fn publish_track(shared: &Shared, deck: usize, track: Track, autoplay: bool) -> TrackSummary {
         let summary = TrackSummary {
             name: track.name().to_owned(),
             duration: track.duration(),
         };
-        self.shared.position.store(0, ORDER);
-        self.shared.seek.store(0, ORDER);
-        self.shared.track_ended.store(false, ORDER);
-        self.shared.track.store(Some(Arc::new(track)));
-        self.shared.load_generation.fetch_add(1, ORDER);
-        Ok(summary)
+        let state = &shared.decks[deck];
+        state.position.store(0, ORDER);
+        state.seek.store(0, ORDER);
+        state.playing.store(autoplay, ORDER);
+        state.track_ended.store(false, ORDER);
+        state.track.store(Some(Arc::new(track)));
+        state.load_generation.fetch_add(1, ORDER);
+        summary
+    }
+
+    pub fn load_demo(&self) -> Result<TrackSummary, String> {
+        self.load_demo_deck(0)
+    }
+
+    pub fn load_demo_deck(&self, deck: usize) -> Result<TrackSummary, String> {
+        if deck >= DECK_COUNT {
+            return Err(format!("deck {deck} is out of range"));
+        }
+        let track = demo::make()?;
+        Ok(Self::publish_track(&self.shared, deck, track, false))
     }
 
     pub fn load_track(&self, path: impl AsRef<std::path::Path>) -> Result<TrackSummary, String> {
-        let track = Track::from_file(path)?;
-        let summary = TrackSummary {
-            name: track.name().to_owned(),
-            duration: track.duration(),
-        };
-        self.shared.position.store(0, ORDER);
-        self.shared.seek.store(0, ORDER);
-        self.shared.playing.store(true, ORDER);
-        self.shared.track_ended.store(false, ORDER);
-        self.shared.track.store(Some(Arc::new(track)));
-        self.shared.load_generation.fetch_add(1, ORDER);
-        Ok(summary)
+        self.load_track_deck(0, path)
     }
 
-    /// Decodes a file on a worker thread and publishes it through the existing `ArcSwap`.
-    pub fn load_track_async(&self, path: std::path::PathBuf) -> Result<(), String> {
-        if self.shared.loading.swap(true, ORDER) {
-            return Err("a track is already loading".to_owned());
+    pub fn load_track_deck(
+        &self,
+        deck: usize,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<TrackSummary, String> {
+        if deck >= DECK_COUNT {
+            return Err(format!("deck {deck} is out of range"));
         }
-        *self
-            .shared
+        let track = Track::from_file(path)?;
+        Ok(Self::publish_track(&self.shared, deck, track, true))
+    }
+
+    /// Decodes a file on a worker thread and publishes it into the selected deck.
+    pub fn load_deck_async(&self, deck: usize, path: std::path::PathBuf) -> Result<(), String> {
+        if deck >= DECK_COUNT {
+            return Err(format!("deck {deck} is out of range"));
+        }
+        if self.shared.decks[deck].loading.swap(true, ORDER) {
+            return Err("this deck is already loading".to_owned());
+        }
+        *self.shared.decks[deck]
             .load_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
@@ -289,50 +388,89 @@ impl Engine {
         std::thread::spawn(move || {
             match Track::from_file(&path) {
                 Ok(track) => {
-                    shared.position.store(0, ORDER);
-                    shared.seek.store(0, ORDER);
-                    shared.playing.store(true, ORDER);
-                    shared.track_ended.store(false, ORDER);
-                    shared.track.store(Some(Arc::new(track)));
-                    shared.load_generation.fetch_add(1, ORDER);
+                    Self::publish_track(&shared, deck, track, true);
                 }
                 Err(error) => {
-                    *shared
+                    *shared.decks[deck]
                         .load_error
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
                 }
             }
-            shared.loading.store(false, ORDER);
+            shared.decks[deck].loading.store(false, ORDER);
         });
         Ok(())
     }
 
+    pub fn load_track_async(&self, path: std::path::PathBuf) -> Result<(), String> {
+        self.load_deck_async(0, path)
+    }
+
+    pub fn deck_loading(&self, deck: usize) -> bool {
+        self.shared
+            .decks
+            .get(deck)
+            .is_some_and(|state| state.loading.load(ORDER))
+    }
+
     pub fn is_loading(&self) -> bool {
-        self.shared.loading.load(ORDER)
+        self.deck_loading(0)
+    }
+
+    pub fn deck_load_generation(&self, deck: usize) -> u64 {
+        self.shared
+            .decks
+            .get(deck)
+            .map_or(0, |state| state.load_generation.load(ORDER))
     }
 
     pub fn load_generation(&self) -> u64 {
-        self.shared.load_generation.load(ORDER)
+        self.deck_load_generation(0)
+    }
+
+    pub fn take_deck_load_error(&self, deck: usize) -> Option<String> {
+        self.shared.decks.get(deck).and_then(|state| {
+            state
+                .load_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        })
     }
 
     pub fn take_load_error(&self) -> Option<String> {
-        self.shared
-            .load_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        self.take_deck_load_error(0)
     }
 
-    pub fn seek_seconds(&self, seconds: f64) {
-        let duration = self.duration_seconds();
-        if duration <= 0.0 {
+    pub fn seek_deck_seconds(&self, deck: usize, seconds: f64) {
+        let duration = self.duration_deck_seconds(deck);
+        if duration <= 0.0 || deck >= DECK_COUNT {
             return;
         }
         let seconds = seconds.clamp(0.0, duration);
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
-        self.shared.track_ended.store(false, ORDER);
-        self.shared.seek.store(frame, ORDER);
+        self.shared.decks[deck].track_ended.store(false, ORDER);
+        self.shared.decks[deck].seek.store(frame, ORDER);
+    }
+
+    pub fn seek_seconds(&self, seconds: f64) {
+        self.seek_deck_seconds(0, seconds);
+    }
+
+    pub fn set_deck_cue(&self, deck: usize) {
+        if deck < DECK_COUNT {
+            let seconds = self.position_deck_seconds(deck) as f32;
+            self.shared
+                .params
+                .set(ParamId::DECK_CUE_POINTS[deck], seconds);
+        }
+    }
+
+    pub fn jump_deck_cue(&self, deck: usize) {
+        if deck < DECK_COUNT {
+            let cue = f64::from(self.shared.params.get(ParamId::DECK_CUE_POINTS[deck]));
+            self.seek_deck_seconds(deck, cue);
+        }
     }
 
     pub fn input_devices(&self) -> Vec<rune::AudioInputDevice> {
@@ -388,64 +526,121 @@ impl Engine {
         (stats.underruns(), stats.overruns())
     }
 
-    pub fn play(&self) {
-        self.shared.track_ended.store(false, ORDER);
-        if self.position_seconds() + 0.01 >= self.duration_seconds()
-            && self.duration_seconds() > 0.0
-        {
-            self.shared.seek.store(0, ORDER);
+    pub fn play_deck(&self, deck: usize) {
+        if deck >= DECK_COUNT {
+            return;
         }
-        self.shared.playing.store(true, ORDER);
+        let state = &self.shared.decks[deck];
+        state.track_ended.store(false, ORDER);
+        let position = self.position_deck_seconds(deck);
+        let duration = self.duration_deck_seconds(deck);
+        if duration > 0.0 && position + 0.01 >= duration {
+            state.seek.store(0, ORDER);
+        }
+        state.playing.store(true, ORDER);
+    }
+
+    pub fn play(&self) {
+        self.play_deck(0);
+    }
+
+    pub fn pause_deck(&self, deck: usize) {
+        if let Some(state) = self.shared.decks.get(deck) {
+            state.playing.store(false, ORDER);
+        }
     }
 
     pub fn pause(&self) {
-        self.shared.playing.store(false, ORDER);
+        self.pause_deck(0);
     }
 
-    pub fn toggle_play(&self) {
-        if self.is_playing() {
-            self.pause();
+    pub fn toggle_play_deck(&self, deck: usize) {
+        if self.is_playing_deck(deck) {
+            self.pause_deck(deck);
         } else {
-            self.play();
+            self.play_deck(deck);
         }
     }
 
+    pub fn toggle_play(&self) {
+        self.toggle_play_deck(0);
+    }
+
+    pub fn is_playing_deck(&self, deck: usize) -> bool {
+        self.shared
+            .decks
+            .get(deck)
+            .is_some_and(|state| state.playing.load(ORDER))
+    }
+
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(ORDER)
+        self.is_playing_deck(0)
+    }
+
+    pub fn take_deck_ended(&self, deck: usize) -> bool {
+        self.shared
+            .decks
+            .get(deck)
+            .is_some_and(|state| state.track_ended.swap(false, ORDER))
     }
 
     pub fn take_track_ended(&self) -> bool {
-        self.shared.track_ended.swap(false, ORDER)
+        self.take_deck_ended(0)
     }
 
-    pub fn seek_fraction(&self, fraction: f32) {
-        let duration = self.duration_seconds();
-        if duration <= 0.0 {
+    pub fn seek_deck_fraction(&self, deck: usize, fraction: f32) {
+        let duration = self.duration_deck_seconds(deck);
+        if duration <= 0.0 || deck >= DECK_COUNT {
             return;
         }
         let seconds = (fraction.clamp(0.0, 1.0) as f64) * duration;
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
-        self.shared.track_ended.store(false, ORDER);
-        self.shared.seek.store(frame, ORDER);
+        self.shared.decks[deck].track_ended.store(false, ORDER);
+        self.shared.decks[deck].seek.store(frame, ORDER);
+    }
+
+    pub fn seek_fraction(&self, fraction: f32) {
+        self.seek_deck_fraction(0, fraction);
+    }
+
+    pub fn position_deck_seconds(&self, deck: usize) -> f64 {
+        self.shared.decks.get(deck).map_or(0.0, |state| {
+            state.position.load(ORDER) as f64 / f64::from(ENGINE_RATE)
+        })
     }
 
     pub fn position_seconds(&self) -> f64 {
-        self.shared.position.load(ORDER) as f64 / f64::from(ENGINE_RATE)
+        self.position_deck_seconds(0)
+    }
+
+    pub fn duration_deck_seconds(&self, deck: usize) -> f64 {
+        self.shared.decks.get(deck).map_or(0.0, |state| {
+            state
+                .track
+                .load()
+                .as_ref()
+                .map_or(0.0, |track| track.duration())
+        })
     }
 
     pub fn duration_seconds(&self) -> f64 {
-        self.shared
-            .track
-            .load()
-            .as_ref()
-            .map_or(0.0, |track| track.duration())
+        self.duration_deck_seconds(0)
+    }
+
+    pub fn track_deck_name(&self, deck: usize) -> String {
+        self.shared.decks.get(deck).map_or_else(
+            || "No track loaded".to_owned(),
+            |state| {
+                state.track.load().as_ref().map_or_else(
+                    || "No track loaded".to_owned(),
+                    |track| track.name().to_owned(),
+                )
+            },
+        )
     }
 
     pub fn track_name(&self) -> String {
-        self.shared.track.load().as_ref().map_or_else(
-            || "No track loaded".to_owned(),
-            |track| track.name().to_owned(),
-        )
+        self.track_deck_name(0)
     }
 
     /// Decodes a sample on a worker thread and publishes it into the target pad.
@@ -594,11 +789,15 @@ impl Engine {
     pub fn output_status(&self) -> String {
         match self.output.state() {
             AudioOutputState::DeviceLost(reason) => {
-                self.shared.playing.store(false, ORDER);
+                for state in &self.shared.decks {
+                    state.playing.store(false, ORDER);
+                }
                 format!("Audio device lost: {reason}")
             }
             AudioOutputState::Ended => {
-                self.shared.playing.store(false, ORDER);
+                for state in &self.shared.decks {
+                    state.playing.store(false, ORDER);
+                }
                 "Audio ended".to_owned()
             }
             _ => self.device_note.clone(),
@@ -619,7 +818,9 @@ impl Engine {
     }
 
     fn close(&self) {
-        self.shared.playing.store(false, ORDER);
+        for state in &self.shared.decks {
+            state.playing.store(false, ORDER);
+        }
         self.input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -759,15 +960,20 @@ impl Crossover {
 }
 
 pub(crate) struct Dsp {
-    crossovers: [Crossover; 2],
-    deck: Deck,
+    crossovers: [[Crossover; 2]; DECK_COUNT],
+    decks: [Deck; DECK_COUNT],
     input_bus: InputBus,
-    deck_gain: Smoothed,
+    deck_gains: [Smoothed; DECK_COUNT],
     input_gain: Smoothed,
-    gains: [Smoothed; BAND_COUNT],
-    kill_gains: [Smoothed; BAND_COUNT],
-    echo_sends: [Smoothed; BAND_COUNT],
-    reverb_sends: [Smoothed; BAND_COUNT],
+    route_input: [Smoothed; 3],
+    crossfade: [Smoothed; DECK_COUNT],
+    cue_gains: [Smoothed; DECK_COUNT],
+    cue_mix: Smoothed,
+    cue_split: Smoothed,
+    band_gains: [[Smoothed; BAND_COUNT]; DECK_COUNT],
+    band_kill_gains: [[Smoothed; BAND_COUNT]; DECK_COUNT],
+    deck_echo_sends: [Smoothed; DECK_COUNT],
+    deck_reverb_sends: [Smoothed; DECK_COUNT],
     echo: TapeEcho,
     reverb: Reverb,
     spring: SpringReverb,
@@ -792,18 +998,48 @@ pub(crate) struct Dsp {
     sampler_routing: Smoothed,
 }
 
+struct DeckTransport<'a> {
+    track: Option<&'a Track>,
+    playing: bool,
+    looping: bool,
+    loop_ab: bool,
+    loop_start: f64,
+    loop_end: f64,
+}
+
 impl Dsp {
     pub(crate) fn new(input_bus: InputBus) -> Self {
         let mut dsp = Self {
-            crossovers: [Crossover::new(), Crossover::new()],
-            deck: Deck::new(),
+            crossovers: std::array::from_fn(|_| [Crossover::new(), Crossover::new()]),
+            decks: std::array::from_fn(|_| Deck::new()),
             input_bus,
-            deck_gain: Smoothed::with_coeff(1.0, 0.002),
+            deck_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
             input_gain: Smoothed::with_coeff(1.0, 0.002),
-            gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
-            kill_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, KILL_SMOOTH_COEFF)),
-            echo_sends: std::array::from_fn(|_| Smoothed::with_coeff(0.0, 0.002)),
-            reverb_sends: std::array::from_fn(|_| Smoothed::with_coeff(0.0, 0.002)),
+            route_input: [
+                Smoothed::with_coeff(1.0, 0.004),
+                Smoothed::with_coeff(0.0, 0.004),
+                Smoothed::with_coeff(0.0, 0.004),
+            ],
+            crossfade: std::array::from_fn(|_| {
+                Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002)
+            }),
+            cue_gains: std::array::from_fn(|_| Smoothed::with_coeff(0.0, 0.002)),
+            cue_mix: Smoothed::with_coeff(0.0, 0.002),
+            cue_split: Smoothed::with_coeff(0.0, 0.004),
+            band_gains: std::array::from_fn(|_| {
+                std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002))
+            }),
+            band_kill_gains: std::array::from_fn(|_| {
+                std::array::from_fn(|_| Smoothed::with_coeff(1.0, KILL_SMOOTH_COEFF))
+            }),
+            deck_echo_sends: [
+                Smoothed::with_coeff(0.25, 0.002),
+                Smoothed::with_coeff(0.25, 0.002),
+            ],
+            deck_reverb_sends: [
+                Smoothed::with_coeff(0.10, 0.002),
+                Smoothed::with_coeff(0.10, 0.002),
+            ],
             echo: TapeEcho::new(ENGINE_RATE as f32),
             reverb: Reverb::new(ENGINE_RATE as f32),
             spring: SpringReverb::new(ENGINE_RATE as f32),
@@ -839,37 +1075,95 @@ impl Dsp {
     pub(crate) fn render(&mut self, shared: &Shared, output: &mut [f32], channels: usize) {
         let frames = output.len() / channels.max(1);
         let params = shared.params.as_ref();
-        let playing = shared.playing.load(ORDER);
-        let looping = params.get_bool(ParamId::DECK_LOOP);
-        let looping_ab = params.get_bool(ParamId::DECK_LOOP_AB);
-        let track_guard = shared.track.load();
-        let track = track_guard.as_ref();
-        let seek = shared.seek.swap(NO_SEEK, ORDER);
-        if seek != NO_SEEK {
-            self.deck
-                .set_position(seek.min(track.map_or(0, |track| track.frames().saturating_sub(1))));
+        let track_guard_a = shared.decks[0].track.load();
+        let track_guard_b = shared.decks[1].track.load();
+        let loaded_a = &*track_guard_a;
+        let loaded_b = &*track_guard_b;
+        let tracks = [
+            loaded_a.as_ref().map(|track| track.as_ref()),
+            loaded_b.as_ref().map(|track| track.as_ref()),
+        ];
+        let transports: [DeckTransport; DECK_COUNT] = std::array::from_fn(|deck| {
+            let loop_start =
+                (params.get(ParamId::DECK_LOOP_STARTS[deck]) * ENGINE_RATE as f32) as f64;
+            let loop_end = (params.get(ParamId::DECK_LOOP_ENDS[deck]) * ENGINE_RATE as f32) as f64;
+            let loop_ab = params.get_bool(ParamId::DECK_LOOP_ABS[deck])
+                && loop_end > loop_start
+                && loop_start >= 0.0
+                && tracks[deck].is_some_and(|track| loop_end <= track.frames() as f64);
+            DeckTransport {
+                track: tracks[deck],
+                playing: shared.decks[deck].playing.load(ORDER),
+                looping: params.get_bool(ParamId::DECK_LOOPS[deck]),
+                loop_ab,
+                loop_start,
+                loop_end,
+            }
+        });
+        for (deck, transport) in transports.iter().enumerate() {
+            let seek = shared.decks[deck].seek.swap(NO_SEEK, ORDER);
+            if seek != NO_SEEK {
+                let last_frame = transport
+                    .track
+                    .map_or(0, |track| track.frames().saturating_sub(1));
+                self.decks[deck].set_position(seek.min(last_frame));
+            }
+            self.decks[deck].set_pitch_percent(params.get(ParamId::DECK_PITCHES[deck]));
+            self.decks[deck].set_nudge_percent(params.get(ParamId::DECK_NUDGES[deck]));
         }
-        let loop_start = (params.get(ParamId::DECK_LOOP_START_SECONDS) * ENGINE_RATE as f32) as f64;
-        let loop_end = (params.get(ParamId::DECK_LOOP_END_SECONDS) * ENGINE_RATE as f32) as f64;
-        let loop_range = (looping_ab
-            && loop_end > loop_start
-            && loop_start >= 0.0
-            && track.is_some_and(|track| loop_end <= track.frames() as f64))
-        .then_some(loop_start..loop_end);
 
         let input_enabled = params.get_bool(ParamId::INPUT_ENABLED);
         self.input_bus.read_block(frames, input_enabled);
-        self.deck.set_pitch_percent(params.get(ParamId::DECK_PITCH));
-        self.deck_gain
-            .set(db_to_gain(params.get(ParamId::DECK_GAIN)));
+        for deck in 0..DECK_COUNT {
+            self.deck_gains[deck].set(db_to_gain(params.get(ParamId::DECK_GAINS[deck])));
+            self.cue_gains[deck].set(if params.get_bool(ParamId::DECK_MONITOR_CUES[deck]) {
+                1.0
+            } else {
+                0.0
+            });
+            self.deck_echo_sends[deck].set(params.get(ParamId::DECK_ECHO_SENDS[deck]));
+            self.deck_reverb_sends[deck].set(params.get(ParamId::DECK_REVERB_SENDS[deck]));
+            for band in 0..BAND_COUNT {
+                let gain = db_to_gain(params.get(ParamId::BAND_GAINS[deck][band]));
+                let killed = params.get_bool(ParamId::BAND_KILLS[deck][band])
+                    || params.get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band]);
+                self.band_gains[deck][band].set(gain);
+                self.band_kill_gains[deck][band].set(if killed { 0.0 } else { 1.0 });
+            }
+        }
         self.input_gain
             .set(db_to_gain(params.get(ParamId::INPUT_GAIN)));
+        let routing = params.get_choice(ParamId::INPUT_ROUTING);
+        self.route_input[0].set(if routing == 0 { 1.0 } else { 0.0 });
+        self.route_input[1].set(if routing == 1 { 1.0 } else { 0.0 });
+        self.route_input[2].set(if routing == 2 { 1.0 } else { 0.0 });
+
+        // A single-deck layout hides the crossfader and must never attenuate Deck A.
+        let mut crossfade = crossfader_gains(
+            params.get(ParamId::CROSSFADER),
+            CrossfaderCurve::from_choice(params.get_choice(ParamId::CROSSFADER_CURVE)),
+        );
+        if params.get_bool(ParamId::SINGLE_DECK_MODE) {
+            crossfade = [1.0, 0.0];
+        }
+        self.crossfade[0].set(crossfade[0]);
+        self.crossfade[1].set(crossfade[1]);
+
+        self.cue_mix.set(params.get(ParamId::CUE_MIX));
+        self.cue_split
+            .set(if params.get_bool(ParamId::CUE_SPLIT_MONO) {
+                1.0
+            } else {
+                0.0
+            });
 
         let crossover_sub = params.get(ParamId::CROSSOVER_SUB_HZ);
         let crossover_bass = params.get(ParamId::CROSSOVER_BASS_HZ);
         let crossover_mid = params.get(ParamId::CROSSOVER_MID_HZ);
-        for crossover in &mut self.crossovers {
-            crossover.set_frequencies(crossover_sub, crossover_bass, crossover_mid);
+        for deck_crossovers in &mut self.crossovers {
+            for crossover in deck_crossovers {
+                crossover.set_frequencies(crossover_sub, crossover_bass, crossover_mid);
+            }
         }
         for crossover in &mut self.sampler_crossovers {
             crossover.set_frequencies(crossover_sub, crossover_bass, crossover_mid);
@@ -975,18 +1269,9 @@ impl Dsp {
         self.sampler
             .set_pad_targets(pad_gains, pad_echo_sends, pad_reverb_sends);
         self.master.set(master);
-        for (band, id) in Band::ALL.into_iter().enumerate() {
-            let gain_db = params.get(ParamId::BAND_GAIN[id.index()]);
-            let gain = db_to_gain(gain_db);
-            let killed = params.get_bool(ParamId::BAND_KILL[id.index()])
-                || params.get_bool(ParamId::BAND_KILL_MOMENTARY[id.index()]);
-            self.gains[band].set(gain);
-            self.kill_gains[band].set(if killed { 0.0 } else { 1.0 });
-            self.echo_sends[band].set(params.get(ParamId::BAND_ECHO_SEND[id.index()]));
-            self.reverb_sends[band].set(params.get(ParamId::BAND_REVERB_SEND[id.index()]));
-        }
 
-        let mut peaks = [0.0f32; BAND_COUNT];
+        let mut peaks_a = [0.0f32; BAND_COUNT];
+        let mut peaks_b = [0.0f32; BAND_COUNT];
         let mut siren_peak = 0.0f32;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
@@ -994,7 +1279,7 @@ impl Dsp {
         let mut sum_sq_r = 0.0f64;
         let mut gain_reduction_db = 0.0f32;
         let mut clipped = false;
-        let mut ended = false;
+        let mut ended = [false; DECK_COUNT];
 
         for frame in 0..frames {
             let sample_output = self.sampler.next_frame();
@@ -1002,66 +1287,118 @@ impl Dsp {
             let sample_split_left = self.sampler_crossovers[0].split(sample_direct[0]);
             let sample_split_right = self.sampler_crossovers[1].split(sample_direct[1]);
 
-            let deck_gain = self.deck_gain.next();
-            let input_gain = self.input_gain.next();
-            let live = self.input_bus.frame(frame);
-            let mut input = [live[0] * input_gain, live[1] * input_gain];
-
-            if playing && let Some(track) = track {
-                let past_loop_end = loop_range
-                    .as_ref()
-                    .is_some_and(|range| self.deck.position() >= range.end);
-                if self.deck.at_or_past_end(track) || past_loop_end {
-                    if let Some(range) = &loop_range {
-                        self.deck.set_position(range.start as u64);
-                    } else if looping {
-                        self.deck.set_position(0);
+            let mut deck_output = [[0.0f32; 2]; DECK_COUNT];
+            for (deck, transport) in transports.iter().enumerate() {
+                if !transport.playing || ended[deck] {
+                    continue;
+                }
+                let Some(track) = transport.track else {
+                    continue;
+                };
+                let past_loop_end =
+                    transport.loop_ab && self.decks[deck].position() >= transport.loop_end;
+                if self.decks[deck].at_or_past_end(track) || past_loop_end {
+                    if transport.loop_ab {
+                        self.decks[deck].set_position(transport.loop_start as u64);
+                    } else if transport.looping {
+                        self.decks[deck].set_position(0);
                     } else {
-                        ended = true;
+                        ended[deck] = true;
+                        continue;
                     }
                 }
-                if !ended {
-                    let deck_sample = self.deck.next_sample(track);
-                    input[0] += deck_sample[0] * deck_gain;
-                    input[1] += deck_sample[1] * deck_gain;
-                }
+                deck_output[deck] = self.decks[deck].next_sample(track);
             }
+            let live = self.input_bus.frame(frame);
+            let input_gain = self.input_gain.next();
+            let live = [live[0] * input_gain, live[1] * input_gain];
+            let route = [
+                self.route_input[0].next(),
+                self.route_input[1].next(),
+                self.route_input[2].next(),
+            ];
+            let deck_gain = [self.deck_gains[0].next(), self.deck_gains[1].next()];
+            let deck_input = [
+                [
+                    deck_output[0][0] * deck_gain[0] + live[0] * route[1],
+                    deck_output[0][1] * deck_gain[0] + live[1] * route[1],
+                ],
+                [
+                    deck_output[1][0] * deck_gain[1] + live[0] * route[2],
+                    deck_output[1][1] * deck_gain[1] + live[1] * route[2],
+                ],
+            ];
+            let split_a_left = self.crossovers[0][0].split(deck_input[0][0]);
+            let split_a_right = self.crossovers[0][1].split(deck_input[0][1]);
+            let split_b_left = self.crossovers[1][0].split(deck_input[1][0]);
+            let split_b_right = self.crossovers[1][1].split(deck_input[1][1]);
 
-            let split_left = self.crossovers[0].split(input[0]);
-            let split_right = self.crossovers[1].split(input[1]);
-
-            // Punch sends tap the post-crossover music sum before band gain and kills, so a
+            // Punch sends tap the pre-kill sum of both deck isolators plus Thru input, so a
             // punched slice can still reach the FX while the dry bands are muted.
-            let music_left = split_left.iter().sum::<f32>();
-            let music_right = split_right.iter().sum::<f32>();
+            let music_punch = [
+                split_a_left.iter().sum::<f32>()
+                    + split_b_left.iter().sum::<f32>()
+                    + live[0] * route[0],
+                split_a_right.iter().sum::<f32>()
+                    + split_b_right.iter().sum::<f32>()
+                    + live[1] * route[0],
+            ];
 
-            let mut dry = [0.0f32; 2];
-            let mut echo_input = [0.0f32; 2];
-            let mut reverb_input = [0.0f32; 2];
+            let mut post_a = [0.0f32; 2];
+            let mut post_b = [0.0f32; 2];
             let mut sample_filtered = [0.0f32; 2];
             let mut sample_send_gate = 0.0f32;
 
             for band in 0..BAND_COUNT {
-                let gain = self.gains[band].next();
-                let kill_gain = self.kill_gains[band].next();
-                let band_echo_send = self.echo_sends[band].next();
-                let band_reverb_send = self.reverb_sends[band].next();
-                let left = split_left[band] * gain * kill_gain;
-                let right = split_right[band] * gain * kill_gain;
+                let gain_a = self.band_gains[0][band].next();
+                let kill_a = self.band_kill_gains[0][band].next();
+                let gain_b = self.band_gains[1][band].next();
+                let kill_b = self.band_kill_gains[1][band].next();
+                let left_a = split_a_left[band] * gain_a * kill_a;
+                let right_a = split_a_right[band] * gain_a * kill_a;
+                let left_b = split_b_left[band] * gain_b * kill_b;
+                let right_b = split_b_right[band] * gain_b * kill_b;
 
-                dry[0] += left;
-                dry[1] += right;
-                echo_input[0] += left * band_echo_send;
-                echo_input[1] += right * band_echo_send;
-                reverb_input[0] += left * band_reverb_send;
-                reverb_input[1] += right * band_reverb_send;
+                post_a[0] += left_a;
+                post_a[1] += right_a;
+                post_b[0] += left_b;
+                post_b[1] += right_b;
 
-                sample_filtered[0] += sample_split_left[band] * gain * kill_gain;
-                sample_filtered[1] += sample_split_right[band] * gain * kill_gain;
-                sample_send_gate = sample_send_gate.max((gain * kill_gain).clamp(0.0, 1.0));
+                // The sampler's through-kills mode follows Deck A's isolator strip.
+                sample_filtered[0] += sample_split_left[band] * gain_a * kill_a;
+                sample_filtered[1] += sample_split_right[band] * gain_a * kill_a;
+                sample_send_gate = sample_send_gate.max((gain_a * kill_a).clamp(0.0, 1.0));
 
-                peaks[band] = peaks[band].max(left.abs().max(right.abs()));
+                peaks_a[band] = peaks_a[band].max(left_a.abs().max(right_a.abs()));
+                peaks_b[band] = peaks_b[band].max(left_b.abs().max(right_b.abs()));
             }
+
+            let xfade = [self.crossfade[0].next(), self.crossfade[1].next()];
+            let cue_gain = [self.cue_gains[0].next(), self.cue_gains[1].next()];
+            let deck_echo = [
+                self.deck_echo_sends[0].next(),
+                self.deck_echo_sends[1].next(),
+            ];
+            let deck_reverb = [
+                self.deck_reverb_sends[0].next(),
+                self.deck_reverb_sends[1].next(),
+            ];
+            let cue = [
+                post_a[0] * cue_gain[0] + post_b[0] * cue_gain[1],
+                post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1],
+            ];
+            let mut dry = [
+                post_a[0] * xfade[0] + post_b[0] * xfade[1] + live[0] * route[0],
+                post_a[1] * xfade[0] + post_b[1] * xfade[1] + live[1] * route[0],
+            ];
+            let mut echo_input = [
+                post_a[0] * deck_echo[0] + post_b[0] * deck_echo[1],
+                post_a[1] * deck_echo[0] + post_b[1] * deck_echo[1],
+            ];
+            let mut reverb_input = [
+                post_a[0] * deck_reverb[0] + post_b[0] * deck_reverb[1],
+                post_a[1] * deck_reverb[0] + post_b[1] * deck_reverb[1],
+            ];
 
             // Direct mode bypasses the isolator; through-kills routes the sample's dry signal
             // through the same band gains and kills. Its per-pad aux sends follow the isolator
@@ -1096,8 +1433,8 @@ impl Dsp {
 
             let echo_punch_gain = self.echo_punch.next();
             let reverb_punch_gain = self.reverb_punch.next();
-            let echo_punch_slice = self.echo_punch_bp.process([music_left, music_right]);
-            let reverb_punch_slice = self.reverb_punch_bp.process([music_left, music_right]);
+            let echo_punch_slice = self.echo_punch_bp.process(music_punch);
+            let reverb_punch_slice = self.reverb_punch_bp.process(music_punch);
             let echo_send = self.echo_send.next();
             let reverb_send = self.reverb_send.next();
             echo_input[0] = (echo_input[0] + echo_punch_slice[0] * echo_punch_gain) * echo_send;
@@ -1134,10 +1471,24 @@ impl Dsp {
                 + wet[1]
                 + (filtered_master[1] - filtered_music[1] - wet[1]) * routing;
 
-            let master = self.master.next();
-            let (left, right, reduction_db, limited) =
+            let master_gain = self.master.next();
+            let (master_left, master_right, reduction_db, limited) =
                 self.limiter
-                    .process(left * master, right * master, limiter_ceiling);
+                    .process(left * master_gain, right * master_gain, limiter_ceiling);
+
+            // Split-mono monitoring keeps the master on the left ear and a cue/master blend on
+            // the right. Both transitions are smoothed, and the monitor passes through a soft
+            // ceiling so headphones never receive a clipped signal. The recorder stays on the
+            // stereo master, before the headphone split.
+            let cue_mix = self.cue_mix.next();
+            let cue_split = self.cue_split.next();
+            let master_mono = (master_left + master_right) * 0.5;
+            let cue_mono = (cue[0] + cue[1]) * 0.5;
+            let cue_blend = cue_mono + (master_mono - cue_mono) * cue_mix;
+            let cue_monitor = protect_cue(cue_blend);
+            let left = master_left + (master_mono - master_left) * cue_split;
+            let right = master_right + (cue_monitor - master_right) * cue_split;
+
             peak_l = peak_l.max(left.abs());
             peak_r = peak_r.max(right.abs());
             sum_sq_l += f64::from(left) * f64::from(left);
@@ -1149,8 +1500,8 @@ impl Dsp {
                 && recording.active
             {
                 if recording.samples.len() + 2 <= RECORD_MAX_SECONDS * ENGINE_RATE as usize * 2 {
-                    recording.samples.push(left);
-                    recording.samples.push(right);
+                    recording.samples.push(master_left);
+                    recording.samples.push(master_right);
                 } else {
                     recording.active = false;
                     recording.overflow = true;
@@ -1174,15 +1525,20 @@ impl Dsp {
             }
         }
 
-        if ended {
-            shared.playing.store(false, ORDER);
-            shared.track_ended.store(true, ORDER);
+        for (deck, ended) in ended.iter().enumerate() {
+            if *ended {
+                shared.decks[deck].playing.store(false, ORDER);
+                shared.decks[deck].track_ended.store(true, ORDER);
+            }
+            shared.decks[deck]
+                .position
+                .store(self.decks[deck].position_frames(), ORDER);
         }
-        shared.position.store(self.deck.position_frames(), ORDER);
 
         let frames = frames.max(1) as f64;
         shared.meters.publish(MeterFrame {
-            bands: peaks,
+            bands: peaks_a,
+            bands_b: peaks_b,
             pads: self.sampler.take_peaks(),
             siren: siren_peak,
             peak_l,
@@ -1224,14 +1580,14 @@ mod tests {
     fn renders_demo_audio_without_nan() {
         let shared = test_shared();
         let track = demo::make().unwrap();
-        shared.track.store(Some(Arc::new(track)));
-        shared.playing.store(true, ORDER);
+        shared.set_track(track);
+        shared.set_playing(true);
         let mut dsp = test_dsp();
         let mut output = vec![0.0f32; 512 * 2];
         dsp.render(&shared, &mut output, 2);
         assert!(output.iter().any(|sample| sample.abs() > 0.0001));
         assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(shared.position.load(ORDER) > 0);
+        assert!(shared.position_frames() > 0);
         let meters = shared.meters.take();
         assert!(meters.bands.iter().any(|value| *value > 0.0));
     }
@@ -1240,31 +1596,30 @@ mod tests {
     fn transport_pause_keeps_fx_alive_but_stops_position() {
         let shared = test_shared();
         let track = demo::make().unwrap();
-        shared.track.store(Some(Arc::new(track)));
-        shared.playing.store(true, ORDER);
+        shared.set_track(track);
+        shared.set_playing(true);
         let mut dsp = test_dsp();
         let mut output = vec![0.0f32; 256 * 2];
         dsp.render(&shared, &mut output, 2);
-        let position = shared.position.load(ORDER);
-        shared.playing.store(false, ORDER);
+        let position = shared.position_frames();
+        shared.set_playing(false);
         dsp.render(&shared, &mut output, 2);
-        assert_eq!(shared.position.load(ORDER), position);
+        assert_eq!(shared.position_frames(), position);
     }
 
     #[test]
     fn kill_and_sends_are_safe_at_extremes() {
         let shared = test_shared();
         let track = demo::make().unwrap();
-        shared.track.store(Some(Arc::new(track)));
-        shared.playing.store(true, ORDER);
+        shared.set_track(track);
+        shared.set_playing(true);
         for band in Band::ALL {
             shared.params.set(ParamId::BAND_GAIN[band.index()], 1.5);
-            shared
-                .params
-                .set(ParamId::BAND_ECHO_SEND[band.index()], 1.0);
-            shared
-                .params
-                .set(ParamId::BAND_REVERB_SEND[band.index()], 1.0);
+            shared.params.set(ParamId::BAND_GAIN_B[band.index()], 1.5);
+        }
+        for deck in 0..DECK_COUNT {
+            shared.params.set(ParamId::DECK_ECHO_SENDS[deck], 1.0);
+            shared.params.set(ParamId::DECK_REVERB_SENDS[deck], 1.0);
         }
         shared.params.set(ParamId::ECHO_FEEDBACK, 1.05);
         shared.params.set(ParamId::FILTER_CUTOFF_HZ, 30.0);
@@ -1294,8 +1649,8 @@ mod tests {
     fn recording_writes_a_valid_wav() {
         let shared = test_shared();
         let track = demo::make().unwrap();
-        shared.track.store(Some(Arc::new(track)));
-        shared.playing.store(true, ORDER);
+        shared.set_track(track);
+        shared.set_playing(true);
         {
             let mut recording = shared.recording.lock().unwrap();
             recording.active = true;
