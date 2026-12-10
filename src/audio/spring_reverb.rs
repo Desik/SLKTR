@@ -1,0 +1,205 @@
+//! Dispersive spring reverb.
+//!
+//! Three short delay lines per channel run through cascaded allpasses. The allpasses supply the
+//! metallic dispersion of a spring tank; damping and decay live in the feedback path.
+
+#![allow(dead_code)]
+
+use super::biquad::{OnePole, Smoothed};
+use super::tape_echo::DelayLine;
+
+const SPRING_COUNT: usize = 3;
+const DISPERSION_COUNT: usize = 6;
+const BASE_DELAYS_MS: [f32; SPRING_COUNT] = [29.0, 37.0, 47.0];
+const BASE_DISPERSION_MS: [f32; DISPERSION_COUNT] = [3.1, 5.3, 7.7, 11.3, 13.9, 17.1];
+
+struct Allpass {
+    buffer: Box<[f32]>,
+    index: usize,
+    gain: f32,
+}
+
+impl Allpass {
+    fn new(seconds: f32, sample_rate: f32, gain: f32) -> Self {
+        let length = ((seconds * sample_rate).round() as usize).max(1);
+        Self {
+            buffer: vec![0.0; length].into_boxed_slice(),
+            index: 0,
+            gain,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let delayed = self.buffer[self.index];
+        let output = delayed - self.gain * input;
+        self.buffer[self.index] = input + self.gain * output;
+        self.index += 1;
+        if self.index >= self.buffer.len() {
+            self.index = 0;
+        }
+        output
+    }
+
+    fn clear(&mut self) {
+        self.buffer.fill(0.0);
+        self.index = 0;
+    }
+}
+
+struct SpringLine {
+    delay: DelayLine,
+    delay_samples: f32,
+    allpasses: [Allpass; DISPERSION_COUNT],
+    damp: OnePole,
+    highpass: OnePole,
+}
+
+impl SpringLine {
+    fn new(sample_rate: f32, delay_ms: f32, spread: f32) -> Self {
+        Self {
+            delay: DelayLine::new(0.25, sample_rate),
+            delay_samples: delay_ms * sample_rate / 1_000.0,
+            allpasses: std::array::from_fn(|index| {
+                let seconds = BASE_DISPERSION_MS[index] * (1.0 + spread) / 1_000.0;
+                Allpass::new(seconds, sample_rate, 0.58)
+            }),
+            damp: OnePole::new(sample_rate, 6_000.0),
+            highpass: OnePole::new(sample_rate, 90.0),
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, cutoff: f32, sample_rate: f32) -> f32 {
+        let delayed = self.delay.read(self.delay_samples);
+        let mut dispersed = delayed;
+        for allpass in &mut self.allpasses {
+            dispersed = allpass.process(dispersed);
+        }
+        self.damp.set_cutoff(sample_rate, cutoff);
+        let damped = self.damp.process(dispersed);
+        let feedback_signal = self.highpass.highpass(damped);
+        self.delay.write(input + feedback_signal * feedback);
+        dispersed
+    }
+
+    fn clear(&mut self) {
+        self.delay.clear();
+        for allpass in &mut self.allpasses {
+            allpass.clear();
+        }
+        self.damp.reset();
+        self.highpass.reset();
+    }
+}
+
+pub struct SpringReverb {
+    left: [SpringLine; SPRING_COUNT],
+    right: [SpringLine; SPRING_COUNT],
+    decay: Smoothed,
+    tone: Smoothed,
+    dc_left: OnePole,
+    dc_right: OnePole,
+    sample_rate: f32,
+}
+
+impl SpringReverb {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            left: std::array::from_fn(|index| {
+                SpringLine::new(sample_rate, BASE_DELAYS_MS[index], index as f32 * 0.04)
+            }),
+            right: std::array::from_fn(|index| {
+                SpringLine::new(
+                    sample_rate,
+                    BASE_DELAYS_MS[index] * 1.11,
+                    0.035 + index as f32 * 0.05,
+                )
+            }),
+            decay: Smoothed::with_coeff(0.7, 0.001),
+            tone: Smoothed::with_coeff(0.5, 0.001),
+            dc_left: OnePole::new(sample_rate, 55.0),
+            dc_right: OnePole::new(sample_rate, 55.0),
+            sample_rate,
+        }
+    }
+
+    pub fn set_decay(&mut self, amount: f32) {
+        self.decay.set(amount.clamp(0.0, 1.0));
+    }
+
+    pub fn set_tone(&mut self, amount: f32) {
+        self.tone.set(amount.clamp(0.0, 1.0));
+    }
+
+    #[inline]
+    pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let decay = self.decay.next();
+        let tone = self.tone.next();
+        let feedback = 0.46 + decay * 0.49;
+        let cutoff = 700.0 * 18.0f32.powf(tone);
+        let input_gain = 0.20;
+
+        let mut left = 0.0;
+        let mut right = 0.0;
+        for spring in &mut self.left {
+            left += spring.process(input[0] * input_gain, feedback, cutoff, self.sample_rate);
+        }
+        for spring in &mut self.right {
+            right += spring.process(input[1] * input_gain, feedback, cutoff, self.sample_rate);
+        }
+
+        left = self.dc_left.highpass(left) * 0.55;
+        right = self.dc_right.highpass(right) * 0.55;
+        [left, right]
+    }
+
+    pub fn clear(&mut self) {
+        for spring in &mut self.left {
+            spring.clear();
+        }
+        for spring in &mut self.right {
+            spring.clear();
+        }
+        self.dc_left.reset();
+        self.dc_right.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn impulse_rings_and_stays_finite() {
+        let mut reverb = SpringReverb::new(48_000.0);
+        reverb.set_decay(0.8);
+        reverb.set_tone(0.6);
+        let mut energy = 0.0;
+        for index in 0..48_000 * 2 {
+            let input = if index == 0 { 1.0 } else { 0.0 };
+            let output = reverb.process([input, input]);
+            assert!(output[0].is_finite() && output[1].is_finite());
+            if index > 4_800 {
+                energy += output[0].abs() + output[1].abs();
+            }
+        }
+        assert!(energy > 0.001, "spring reverb should ring out");
+    }
+
+    #[test]
+    fn maximum_decay_with_continuous_input_remains_bounded() {
+        let mut reverb = SpringReverb::new(48_000.0);
+        reverb.set_decay(1.0);
+        reverb.set_tone(0.0);
+        let mut peak = 0.0f32;
+        for index in 0..48_000 * 4 {
+            let input = (TAU * 110.0 * index as f32 / 48_000.0).sin() * 0.5;
+            let output = reverb.process([input, input]);
+            peak = peak.max(output[0].abs().max(output[1].abs()));
+            assert!(output[0].is_finite() && output[1].is_finite());
+        }
+        assert!(peak < 4.0, "spring reverb ran away to {peak}");
+    }
+}

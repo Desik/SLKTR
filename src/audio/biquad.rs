@@ -1,0 +1,341 @@
+//! Minimal cookbook biquads and Linkwitz-Riley crossover sections.
+//!
+//! The engine keeps its DSP free of allocations so the render callback can run on the audio
+//! thread without touching the heap.
+
+#![allow(dead_code)]
+
+use std::f32::consts::{FRAC_1_SQRT_2, TAU};
+
+/// A direct-form II transposed biquad.
+#[derive(Clone, Copy, Debug)]
+pub struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Default for Biquad {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl Biquad {
+    pub const fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn from_coeffs(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Second-order low-pass with cutoff `freq` and quality `q`.
+    pub fn lowpass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let q = q.max(0.05);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_coeffs(
+            (1.0 - cos) * 0.5,
+            1.0 - cos,
+            (1.0 - cos) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos,
+            1.0 - alpha,
+        )
+    }
+
+    /// Second-order high-pass with cutoff `freq` and quality `q`.
+    pub fn highpass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let q = q.max(0.05);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_coeffs(
+            (1.0 + cos) * 0.5,
+            -(1.0 + cos),
+            (1.0 + cos) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos,
+            1.0 - alpha,
+        )
+    }
+
+    /// Second-order peaking EQ, used by the graphic/parametric EQ later.
+    pub fn peak(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let q = q.max(0.05);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let alpha = sin / (2.0 * q);
+        let a = 10f32.powf(gain_db / 40.0);
+        Self::from_coeffs(
+            1.0 + alpha * a,
+            -2.0 * cos,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos,
+            1.0 - alpha / a,
+        )
+    }
+
+    /// Second-order band-pass with cutoff `freq` and quality `q`.
+    pub fn bandpass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let q = q.max(0.05);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_coeffs(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+    }
+
+    /// Second-order allpass with cutoff `freq` and quality `q`.
+    pub fn allpass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let q = q.max(0.05);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_coeffs(
+            1.0 - alpha,
+            -2.0 * cos,
+            1.0 + alpha,
+            1.0 + alpha,
+            -2.0 * cos,
+            1.0 - alpha,
+        )
+    }
+
+    /// Replaces this filter's coefficients while preserving its state.
+    fn replace_preserving_state(&mut self, next: Self) {
+        let z1 = self.z1;
+        let z2 = self.z2;
+        *self = next;
+        self.z1 = z1;
+        self.z2 = z2;
+    }
+
+    pub fn set_lowpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
+        self.replace_preserving_state(Self::lowpass(sample_rate, freq, q));
+    }
+
+    pub fn set_highpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
+        self.replace_preserving_state(Self::highpass(sample_rate, freq, q));
+    }
+
+    pub fn set_allpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
+        self.replace_preserving_state(Self::allpass(sample_rate, freq, q));
+    }
+
+    pub fn set_bandpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
+        self.replace_preserving_state(Self::bandpass(sample_rate, freq, q));
+    }
+
+    #[inline]
+    pub fn process(&mut self, input: f32) -> f32 {
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// Fourth-order Linkwitz-Riley section: two cascaded Butterworth biquads.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkwitzRiley {
+    first: Biquad,
+    second: Biquad,
+}
+
+impl LinkwitzRiley {
+    pub fn lowpass(sample_rate: f32, freq: f32) -> Self {
+        Self {
+            first: Biquad::lowpass(sample_rate, freq, FRAC_1_SQRT_2),
+            second: Biquad::lowpass(sample_rate, freq, FRAC_1_SQRT_2),
+        }
+    }
+
+    pub fn highpass(sample_rate: f32, freq: f32) -> Self {
+        Self {
+            first: Biquad::highpass(sample_rate, freq, FRAC_1_SQRT_2),
+            second: Biquad::highpass(sample_rate, freq, FRAC_1_SQRT_2),
+        }
+    }
+
+    pub fn set_lowpass(&mut self, sample_rate: f32, freq: f32) {
+        self.first.set_lowpass(sample_rate, freq, FRAC_1_SQRT_2);
+        self.second.set_lowpass(sample_rate, freq, FRAC_1_SQRT_2);
+    }
+
+    pub fn set_highpass(&mut self, sample_rate: f32, freq: f32) {
+        self.first.set_highpass(sample_rate, freq, FRAC_1_SQRT_2);
+        self.second.set_highpass(sample_rate, freq, FRAC_1_SQRT_2);
+    }
+
+    #[inline]
+    pub fn process(&mut self, input: f32) -> f32 {
+        self.second.process(self.first.process(input))
+    }
+
+    pub fn reset(&mut self) {
+        self.first.reset();
+        self.second.reset();
+    }
+}
+
+/// One-pole low-pass used for damping and tone controls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OnePole {
+    z: f32,
+    coeff: f32,
+}
+
+impl OnePole {
+    pub fn new(sample_rate: f32, freq: f32) -> Self {
+        let mut pole = Self::default();
+        pole.set_cutoff(sample_rate, freq);
+        pole
+    }
+
+    pub fn set_cutoff(&mut self, sample_rate: f32, freq: f32) {
+        let freq = freq.clamp(1.0, sample_rate * 0.49);
+        self.coeff = 1.0 - (-TAU * freq / sample_rate).exp();
+    }
+
+    #[inline]
+    pub fn process(&mut self, input: f32) -> f32 {
+        self.z += self.coeff * (input - self.z);
+        self.z
+    }
+
+    #[inline]
+    pub fn highpass(&mut self, input: f32) -> f32 {
+        input - self.process(input)
+    }
+
+    pub fn reset(&mut self) {
+        self.z = 0.0;
+    }
+}
+
+/// A one-pole smoother with a fixed per-sample coefficient.
+#[derive(Clone, Copy, Debug)]
+pub struct Smoothed {
+    current: f32,
+    target: f32,
+    coeff: f32,
+}
+
+impl Smoothed {
+    pub fn new(value: f32) -> Self {
+        Self {
+            current: value,
+            target: value,
+            coeff: 0.002,
+        }
+    }
+
+    pub fn with_coeff(value: f32, coeff: f32) -> Self {
+        Self {
+            current: value,
+            target: value,
+            coeff,
+        }
+    }
+
+    pub fn set(&mut self, value: f32) {
+        self.target = value;
+    }
+
+    pub fn snap(&mut self, value: f32) {
+        self.current = value;
+        self.target = value;
+    }
+
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        self.current += self.coeff * (self.target - self.current);
+        self.current
+    }
+
+    pub fn current(&self) -> f32 {
+        self.current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowpass_passes_dc_and_stops_highs() {
+        let sr = 48_000.0;
+        let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
+        let mut dc = 0.0;
+        for _ in 0..10_000 {
+            dc = lp.process(1.0);
+        }
+        assert!((dc - 1.0).abs() < 0.01, "DC should pass, got {dc}");
+
+        let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
+        let mut peak = 0.0f32;
+        for i in 0..10_000 {
+            let x = (TAU * 8_000.0 * i as f32 / sr).sin();
+            peak = peak.max(lp.process(x).abs());
+        }
+        assert!(
+            peak < 0.02,
+            "8 kHz should be strongly attenuated, got {peak}"
+        );
+    }
+
+    #[test]
+    fn highpass_passes_highs_and_stops_dc() {
+        let sr = 48_000.0;
+        let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
+        let mut dc = 0.0;
+        for _ in 0..10_000 {
+            dc = hp.process(1.0);
+        }
+        assert!(dc.abs() < 0.001, "DC should be blocked, got {dc}");
+    }
+
+    #[test]
+    fn linkwitz_riley_is_stable() {
+        let mut lp = LinkwitzRiley::lowpass(48_000.0, 120.0);
+        let mut hp = LinkwitzRiley::highpass(48_000.0, 120.0);
+        for i in 0..48_000 {
+            let x = (TAU * 55.0 * i as f32 / 48_000.0).sin();
+            assert!(lp.process(x).is_finite());
+            assert!(hp.process(x).is_finite());
+        }
+    }
+}
