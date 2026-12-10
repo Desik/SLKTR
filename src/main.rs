@@ -1,0 +1,1387 @@
+#![forbid(unsafe_code)]
+
+mod audio;
+mod crate_list;
+mod midi;
+mod params;
+mod preset;
+mod ui;
+mod view;
+
+use crate::crate_list::{CrateList, CrateScanResult, scan_folder};
+use audio::Engine;
+use audio::tape_echo::division_seconds;
+use midi::mapping::{Dispatch, LearnSession, MappingTable, MidiAction};
+use midi::{MidiEvent, MidiHub};
+use params::{ParamId, ParamStore};
+use preset::{ModuleKind, SoundPreset, factory_presets};
+use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
+
+struct TapTempo {
+    last: Option<Instant>,
+    intervals: [f32; 4],
+    count: usize,
+}
+
+impl TapTempo {
+    fn new() -> Self {
+        Self {
+            last: None,
+            intervals: [0.0; 4],
+            count: 0,
+        }
+    }
+
+    fn tap(&mut self) -> Option<f32> {
+        let now = Instant::now();
+        let mut bpm = None;
+        if let Some(last) = self.last {
+            let interval = now.duration_since(last).as_secs_f32();
+            if (0.2..=2.0).contains(&interval) {
+                self.intervals[self.count % self.intervals.len()] = interval;
+                self.count = self.count.saturating_add(1);
+                let count = self.count.min(self.intervals.len());
+                let average = self.intervals[..count].iter().sum::<f32>() / count as f32;
+                bpm = Some((60.0 / average).clamp(40.0, 240.0));
+            } else {
+                self.count = 0;
+            }
+        }
+        self.last = Some(now);
+        bpm
+    }
+}
+
+pub struct State {
+    pub params: Arc<ParamStore>,
+    pub engine: Engine,
+    pub playing: bool,
+    pub loading: bool,
+    pub track_name: String,
+    pub track_duration: f64,
+    pub track_generation: u64,
+    pub position: f64,
+    pub is_demo: bool,
+
+    pub output_status: String,
+    pub crate_list: CrateList,
+    pub crate_open: bool,
+    pub crate_scanning: bool,
+    crate_scan: Option<Receiver<Result<CrateScanResult, String>>>,
+    pending_crate_load: Option<(usize, std::path::PathBuf)>,
+    pub input_devices: Vec<rune::AudioInputDevice>,
+    pub input_index: usize,
+    pub input_status: String,
+    pub input_underruns: u64,
+    pub input_overruns: u64,
+    pub live_input_stats: LiveText,
+
+    pub status: String,
+    pub recording: bool,
+    pub sample_names: [String; 8],
+    pub sample_generation: u64,
+    pub sample_loading: [bool; 8],
+    pub selected_pad: usize,
+    pub midi: MidiHub,
+    pub mapping: MappingTable,
+    pub learn: LearnSession,
+    pub module_presets: [Option<usize>; 4],
+
+    pub live_meters: [Live<f32>; 4],
+    pub live_pad_meters: [Live<f32>; 8],
+    pub live_siren: Live<f32>,
+    pub live_peak_l: Live<f32>,
+    pub live_peak_r: Live<f32>,
+    pub live_rms_l: Live<f32>,
+    pub live_rms_r: Live<f32>,
+    pub live_gr: LiveText,
+    pub clip_hold: bool,
+    pub live_progress: Live<f32>,
+    pub live_time: LiveText,
+    tap_tempo: TapTempo,
+    meter_hold: [f32; 4],
+    pad_meter_hold: [f32; 8],
+    siren_meter_hold: f32,
+    peak_hold_l: f32,
+    peak_hold_r: f32,
+    rms_hold_l: f32,
+    rms_hold_r: f32,
+    clip_until: f64,
+    last_poll: f64,
+}
+
+impl State {
+    fn new() -> Self {
+        let params = Arc::new(ParamStore::new());
+        let engine = Engine::new(params.clone());
+        let track_name = engine.track_name();
+        let track_duration = engine.duration_seconds();
+        let track_generation = engine.load_generation();
+        let input_devices = engine.input_devices();
+        let selected_input = engine.input_selected_id();
+        let input_index = input_devices
+            .iter()
+            .position(|device| Some(&device.id) == selected_input.as_ref())
+            .unwrap_or(0);
+        let input_status = engine.input_status();
+        let output_status = engine.output_status();
+        let sample_names = engine.sample_names();
+        let sample_generation = engine.sample_generation();
+        let sample_loading = engine.sample_loading_slots();
+        let mapping = match preset::load_default_mapping() {
+            Ok(Some(table)) => table,
+            Ok(None) => MappingTable::builtin(),
+            Err(error) => {
+                eprintln!("slktr midi map: {error}");
+                MappingTable::builtin()
+            }
+        };
+        let (crate_list, crate_error) = match CrateList::load_default() {
+            Ok(Some(crate_list)) => (crate_list, None),
+            Ok(None) => (CrateList::new(), None),
+            Err(error) => (CrateList::new(), Some(error)),
+        };
+        let status = crate_error.map_or_else(
+            || "Demo riddim loaded. Press play, then start cutting bands.".to_owned(),
+            |error| format!("Demo riddim loaded. Crate unavailable: {error}"),
+        );
+        let mut state = Self {
+            params,
+            engine,
+            playing: false,
+            loading: false,
+            track_name,
+            track_duration,
+            track_generation,
+            position: 0.0,
+            is_demo: true,
+            output_status,
+            crate_list,
+            crate_open: false,
+            crate_scanning: false,
+            crate_scan: None,
+            pending_crate_load: None,
+            input_devices,
+            input_index,
+            input_status,
+            input_underruns: 0,
+            input_overruns: 0,
+            live_input_stats: LiveText::new("UR 0 · OR 0"),
+            status,
+            recording: false,
+            sample_names,
+            sample_generation,
+            sample_loading,
+            selected_pad: 0,
+            midi: MidiHub::new(),
+            mapping,
+            learn: LearnSession::new(),
+            module_presets: [None; 4],
+            live_meters: std::array::from_fn(|_| Live::new(0.0)),
+            live_pad_meters: std::array::from_fn(|_| Live::new(0.0)),
+            live_siren: Live::new(0.0),
+            live_peak_l: Live::new(0.0),
+            live_peak_r: Live::new(0.0),
+            live_rms_l: Live::new(0.0),
+            live_rms_r: Live::new(0.0),
+            live_gr: LiveText::new("GR 0.0 dB"),
+            clip_hold: false,
+            live_progress: Live::new(0.0),
+            live_time: LiveText::new("0:00 / 0:00"),
+            tap_tempo: TapTempo::new(),
+            meter_hold: [0.0; 4],
+            pad_meter_hold: [0.0; 8],
+            siren_meter_hold: 0.0,
+            peak_hold_l: 0.0,
+            peak_hold_r: 0.0,
+            rms_hold_l: 0.0,
+            rms_hold_r: 0.0,
+            clip_until: 0.0,
+            last_poll: -1.0,
+        };
+        if std::env::args().any(|argument| argument == "--autoplay") {
+            state.engine.play();
+            state.playing = true;
+        }
+        state
+    }
+
+    pub fn param(&self, id: ParamId) -> f32 {
+        self.params.get(id)
+    }
+
+    fn arm_learn(&mut self, id: ParamId) -> bool {
+        if !self.learn.arm(id) {
+            return false;
+        }
+        self.status = format!(
+            "MIDI learn: {} armed. Move a control or send CC/Note. Backspace clears.",
+            id.name()
+        );
+        true
+    }
+
+    pub fn set_param(&mut self, id: ParamId, value: f32) {
+        if self.arm_learn(id) {
+            return;
+        }
+        self.params.set(id, value);
+    }
+
+    pub fn toggle_param(&mut self, id: ParamId) {
+        if self.arm_learn(id) {
+            return;
+        }
+        self.params.set_bool(id, !self.params.get_bool(id));
+    }
+
+    pub fn toggle_midi_learn(&mut self) {
+        if self.learn.toggle() {
+            self.status =
+                "MIDI learn on. Click a control, then move a controller or send a note.".into();
+        } else {
+            self.status = "MIDI learn off.".into();
+        }
+    }
+
+    pub fn clear_armed_mapping(&mut self) {
+        let Some(param) = self.learn.armed() else {
+            self.status = "MIDI learn: no control is armed.".into();
+            return;
+        };
+        self.mapping.clear_param(param);
+        self.learn.clear_armed();
+        match preset::save_default_mapping(&self.mapping) {
+            Ok(()) => self.status = format!("Cleared MIDI bindings for {}.", param.name()),
+            Err(error) => {
+                self.status = format!("Cleared in memory; could not save mapping: {error}")
+            }
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        self.engine.toggle_play();
+        self.playing = self.engine.is_playing();
+        self.status = if self.playing {
+            "Playing. Cut the bands, then throw a hit into echo.".into()
+        } else {
+            "Paused. The echo and reverb tails keep running.".into()
+        };
+    }
+
+    pub fn toggle_kill(&mut self, index: usize) {
+        let id = ParamId::BAND_KILL[index];
+        if self.arm_learn(id) {
+            return;
+        }
+        self.params.set_bool(id, !self.params.get_bool(id));
+    }
+
+    pub fn set_momentary_kill(&mut self, index: usize, active: bool) {
+        let id = ParamId::BAND_KILL_MOMENTARY[index];
+        if self.arm_learn(id) {
+            return;
+        }
+        self.params.set_bool(id, active);
+    }
+
+    pub fn toggle_filter(&mut self) {
+        self.toggle_param(ParamId::FILTER_ENABLED);
+    }
+
+    pub fn set_filter_mode(&mut self, mode: usize) {
+        self.params.set(ParamId::FILTER_MODE, mode.min(2) as f32);
+    }
+
+    pub fn toggle_filter_mode(&mut self) {
+        let mode = self.params.get_choice(ParamId::FILTER_MODE);
+        self.set_filter_mode((mode + 1) % 3);
+    }
+
+    pub fn toggle_filter_routing(&mut self) {
+        if self.arm_learn(ParamId::DUB_FILTER_ROUTING) {
+            return;
+        }
+        let master = self.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
+        self.params
+            .set(ParamId::DUB_FILTER_ROUTING, if master { 0.0 } else { 1.0 });
+        self.status = if master {
+            "Dub filter: music only. FX returns bypass the filter.".into()
+        } else {
+            "Dub filter: master. FX returns are filtered too.".into()
+        };
+    }
+
+    pub fn toggle_echo_sync(&mut self) {
+        if self.arm_learn(ParamId::ECHO_SYNC) {
+            return;
+        }
+        let was_sync = self.params.get_bool(ParamId::ECHO_SYNC);
+        if was_sync {
+            let milliseconds = division_seconds(
+                self.params.get(ParamId::TEMPO_BPM),
+                self.params.get_choice(ParamId::ECHO_DIVISION),
+            ) * 1_000.0;
+            self.params
+                .set(ParamId::ECHO_TIME_MS, milliseconds.clamp(20.0, 2_000.0));
+        }
+        self.params.set_bool(ParamId::ECHO_SYNC, !was_sync);
+        self.status = if was_sync {
+            "Echo time in milliseconds.".into()
+        } else {
+            "Echo locked to tempo.".into()
+        };
+    }
+
+    pub fn cycle_echo_division(&mut self) {
+        if self.arm_learn(ParamId::ECHO_DIVISION) {
+            return;
+        }
+        let division = (self.params.get_choice(ParamId::ECHO_DIVISION) + 1) % 3;
+        self.params.set(ParamId::ECHO_DIVISION, division as f32);
+        self.status = format!(
+            "Echo division: {}",
+            ParamId::ECHO_DIVISION.spec().variants[division]
+        );
+    }
+
+    pub fn toggle_reverb_type(&mut self) {
+        if self.arm_learn(ParamId::REVERB_TYPE) {
+            return;
+        }
+        let spring = self.params.get_choice(ParamId::REVERB_TYPE) == 0;
+        self.params
+            .set(ParamId::REVERB_TYPE, if spring { 1.0 } else { 0.0 });
+        self.status = if spring {
+            "Reverb: room (Freeverb).".into()
+        } else {
+            "Reverb: spring tank.".into()
+        };
+    }
+
+    pub fn tap_tempo(&mut self) {
+        let Some(bpm) = self.tap_tempo.tap() else {
+            self.status = "Tap again to set the tempo.".into();
+            return;
+        };
+        self.params.set(ParamId::TEMPO_BPM, bpm);
+        let milliseconds = if self.params.get_bool(ParamId::ECHO_SYNC) {
+            division_seconds(bpm, self.params.get_choice(ParamId::ECHO_DIVISION)) * 1_000.0
+        } else {
+            60_000.0 / bpm
+        };
+        self.params
+            .set(ParamId::ECHO_TIME_MS, milliseconds.clamp(20.0, 2_000.0));
+        self.status = format!("Tempo {bpm:.1} BPM.");
+    }
+
+    pub fn set_punch(&mut self, id: ParamId, active: bool) {
+        if self.arm_learn(id) {
+            return;
+        }
+        self.params.set_bool(id, active);
+    }
+
+    pub fn siren_press(&mut self) {
+        if self.arm_learn(ParamId::SIREN_TRIGGER) {
+            return;
+        }
+        self.params.set_bool(ParamId::SIREN_TRIGGER, true);
+    }
+
+    pub fn siren_release(&mut self) {
+        if self.learn.active() {
+            return;
+        }
+        if !self.params.get_bool(ParamId::SIREN_LATCH) {
+            self.params.set_bool(ParamId::SIREN_TRIGGER, false);
+        }
+    }
+
+    pub fn siren_fire(&mut self, active: bool) {
+        if self.arm_learn(ParamId::SIREN_TRIGGER) {
+            return;
+        }
+        if self.params.get_bool(ParamId::SIREN_LATCH) {
+            if active {
+                let next = !self.params.get_bool(ParamId::SIREN_TRIGGER);
+                self.params.set_bool(ParamId::SIREN_TRIGGER, next);
+            }
+        } else {
+            self.params.set_bool(ParamId::SIREN_TRIGGER, active);
+        }
+    }
+
+    pub fn toggle_siren_latch(&mut self) {
+        if self.arm_learn(ParamId::SIREN_LATCH) {
+            return;
+        }
+        let next = !self.params.get_bool(ParamId::SIREN_LATCH);
+        self.params.set_bool(ParamId::SIREN_LATCH, next);
+        if !next {
+            self.params.set_bool(ParamId::SIREN_TRIGGER, false);
+        }
+        self.status = if next {
+            "Siren latch enabled. FIRE toggles the gate.".into()
+        } else {
+            "Siren latch disabled. Hold FIRE to play.".into()
+        };
+    }
+
+    pub fn cycle_siren_waveform(&mut self) {
+        if self.arm_learn(ParamId::SIREN_WAVEFORM) {
+            return;
+        }
+        let waveform = (self.params.get_choice(ParamId::SIREN_WAVEFORM) + 1) % 3;
+        self.params.set(ParamId::SIREN_WAVEFORM, waveform as f32);
+        self.status = format!(
+            "Siren waveform: {}",
+            ParamId::SIREN_WAVEFORM.spec().variants[waveform]
+        );
+    }
+
+    pub fn toggle_sampler_through_kills(&mut self) {
+        self.toggle_param(ParamId::SAMPLER_THROUGH_KILLS);
+        self.status = if self.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
+            "Sampler routed through the isolator: bands EQ and kill it.".into()
+        } else {
+            "Sampler direct: it bypasses the isolator kills.".into()
+        };
+    }
+
+    pub fn reset_clip(&mut self) {
+        self.clip_hold = false;
+        self.clip_until = 0.0;
+        self.engine.clear_clip();
+    }
+
+    pub fn set_cue(&mut self) {
+        self.set_param(ParamId::DECK_CUE_SECONDS, self.position as f32);
+        self.status = format!("Cue set at {}", format_time(self.position));
+    }
+
+    pub fn jump_to_cue(&mut self) {
+        let cue = f64::from(self.param(ParamId::DECK_CUE_SECONDS));
+        self.engine.seek_seconds(cue);
+        self.position = cue;
+        self.status = format!("Jumped to cue {}", format_time(cue));
+    }
+
+    pub fn set_loop_a(&mut self) {
+        self.set_param(ParamId::DECK_LOOP_START_SECONDS, self.position as f32);
+        self.status = format!("Loop A at {}", format_time(self.position));
+    }
+
+    pub fn set_loop_b(&mut self) {
+        self.set_param(ParamId::DECK_LOOP_END_SECONDS, self.position as f32);
+        self.status = format!("Loop B at {}", format_time(self.position));
+    }
+
+    pub fn toggle_loop_ab(&mut self) {
+        self.toggle_param(ParamId::DECK_LOOP_AB);
+        self.status = if self.params.get_bool(ParamId::DECK_LOOP_AB) {
+            "A/B loop enabled".into()
+        } else {
+            "A/B loop disabled".into()
+        };
+    }
+
+    pub fn input_device_name(&self) -> String {
+        self.input_devices
+            .get(self.input_index)
+            .map(|device| device.name().to_owned())
+            .unwrap_or_else(|| "No input".to_owned())
+    }
+
+    pub fn cycle_input_device(&mut self) {
+        if self.input_devices.is_empty() {
+            self.input_status = "No audio input devices".into();
+            self.status = self.input_status.clone();
+            return;
+        }
+        self.input_index = (self.input_index + 1) % self.input_devices.len();
+        let id = self.input_devices[self.input_index].id().to_owned();
+        self.engine.select_input_device(Some(id));
+        if self.params.get_bool(ParamId::INPUT_ENABLED)
+            && let Err(error) = self.engine.enable_input()
+        {
+            self.params.set_bool(ParamId::INPUT_ENABLED, false);
+            self.input_status = error.clone();
+            self.status = error;
+            return;
+        }
+        self.input_status = self.engine.input_status();
+        self.status = format!("Input device: {}", self.input_device_name());
+    }
+
+    pub fn toggle_input(&mut self) {
+        if self.arm_learn(ParamId::INPUT_ENABLED) {
+            return;
+        }
+        if self.params.get_bool(ParamId::INPUT_ENABLED) {
+            self.engine.disable_input();
+            self.params.set_bool(ParamId::INPUT_ENABLED, false);
+            self.input_status = self.engine.input_status();
+            self.status = "Live input disabled.".into();
+            return;
+        }
+
+        if let Some(device) = self.input_devices.get(self.input_index) {
+            self.engine
+                .select_input_device(Some(device.id().to_owned()));
+        }
+        match self.engine.enable_input() {
+            Ok(()) => {
+                self.params.set_bool(ParamId::INPUT_ENABLED, true);
+                self.input_status = self.engine.input_status();
+                self.status = format!("Live input enabled: {}", self.input_device_name());
+            }
+            Err(error) => {
+                self.params.set_bool(ParamId::INPUT_ENABLED, false);
+                self.input_status = error.clone();
+                self.status = error;
+            }
+        }
+    }
+
+    pub fn seek_fraction(&mut self, fraction: f32) {
+        self.engine.seek_fraction(fraction);
+        self.position = self.engine.position_seconds();
+    }
+
+    pub fn load_sample_async(&mut self, slot: usize, path: std::path::PathBuf) {
+        match self.engine.load_sample_async(slot, path) {
+            Ok(()) => {
+                self.sample_loading[slot] = true;
+                self.status = format!("Loading sample {:02}…", slot + 1);
+            }
+            Err(error) => self.status = format!("Could not load sample: {error}"),
+        }
+    }
+
+    pub fn clear_sample(&mut self, slot: usize) {
+        match self.engine.clear_sample(slot) {
+            Ok(()) => {
+                self.sample_names[slot].clear();
+                self.sample_loading[slot] = false;
+                self.status = format!("Sample {:02} cleared.", slot + 1);
+            }
+            Err(error) => self.status = format!("Could not clear sample: {error}"),
+        }
+    }
+
+    pub fn selected_pad_name(&self) -> &str {
+        self.sample_names
+            .get(self.selected_pad)
+            .map_or("", String::as_str)
+    }
+
+    pub fn select_pad(&mut self, slot: usize) {
+        self.selected_pad = slot.min(self.sample_names.len().saturating_sub(1));
+    }
+
+    pub fn select_and_trigger_sample(&mut self, slot: usize) {
+        self.select_pad(slot);
+        self.trigger_sample(slot);
+    }
+
+    pub fn trigger_sample(&mut self, slot: usize) {
+        self.engine.trigger_sample(slot);
+        let name = &self.sample_names[slot];
+        self.status = if name.is_empty() {
+            format!("Sample {:02} is empty. Load a sound first.", slot + 1)
+        } else {
+            format!("Fired sample {:02}: {name}", slot + 1)
+        };
+    }
+
+    /// The active module preset's display name, with a tweak marker when its parameters drifted.
+    pub fn module_preset_label(&self, module: ModuleKind) -> String {
+        let Some(index) = self.module_presets[module.index()] else {
+            return "PRESET".to_owned();
+        };
+        let Some(preset) = module.presets().get(index) else {
+            return "PRESET".to_owned();
+        };
+        if self.module_preset_tweaked(module) {
+            format!("{} *", preset.name)
+        } else {
+            preset.name.to_owned()
+        }
+    }
+
+    pub fn module_preset_tweaked(&self, module: ModuleKind) -> bool {
+        let Some(index) = self.module_presets[module.index()] else {
+            return false;
+        };
+        module.presets().get(index).is_some_and(|preset| {
+            preset
+                .values
+                .iter()
+                .any(|&(id, value)| (self.params.get(id) - id.spec().clamp(value)).abs() > 1.0e-6)
+        })
+    }
+
+    pub fn apply_module_preset(&mut self, module: ModuleKind, index: usize) {
+        let Some(preset) = module.presets().get(index) else {
+            return;
+        };
+        preset.apply(&self.params);
+        self.module_presets[module.index()] = Some(index);
+        self.status = format!("{} preset: {}", module.label(), preset.name);
+    }
+
+    pub fn cycle_module_preset(&mut self, module: ModuleKind, forward: bool) {
+        let count = module.presets().len();
+        if count == 0 {
+            return;
+        }
+        let next = match self.module_presets[module.index()] {
+            Some(index) if forward => (index + 1) % count,
+            Some(index) => (index + count - 1) % count,
+            None if forward => 0,
+            None => count - 1,
+        };
+        self.apply_module_preset(module, next);
+    }
+
+    fn apply_preset(&mut self, preset: &SoundPreset) {
+        match preset.apply(&self.params) {
+            Ok(()) => {
+                self.module_presets = [None; 4];
+                if self.params.get_bool(ParamId::INPUT_ENABLED) {
+                    if let Err(error) = self.engine.enable_input() {
+                        self.params.set_bool(ParamId::INPUT_ENABLED, false);
+                        self.input_status = self.engine.input_status();
+                        self.status = format!("Preset loaded, but input failed: {error}");
+                        return;
+                    }
+                } else {
+                    self.engine.disable_input();
+                }
+                self.input_status = self.engine.input_status();
+                self.status = format!("Preset loaded: {}", preset.name);
+            }
+            Err(error) => self.status = format!("Could not apply preset: {error}"),
+        }
+    }
+
+    pub fn apply_factory_preset(&mut self, index: usize) {
+        if let Some(preset) = factory_presets().into_iter().nth(index) {
+            self.apply_preset(&preset);
+        }
+    }
+
+    pub fn save_preset_to_config(&mut self) {
+        let preset = SoundPreset::from_store(&self.params, "User");
+        match preset::save_default_preset(&preset) {
+            Ok(()) => self.status = format!("Preset saved to {}", preset::preset_path().display()),
+            Err(error) => self.status = format!("Could not save preset: {error}"),
+        }
+    }
+
+    pub fn load_preset_from_config(&mut self) {
+        match preset::load_default_preset() {
+            Ok(Some(preset)) => self.apply_preset(&preset),
+            Ok(None) => self.status = "No saved preset yet.".into(),
+            Err(error) => self.status = format!("Could not load preset: {error}"),
+        }
+    }
+
+    pub fn export_preset_to(&mut self, path: &std::path::Path) {
+        let preset = SoundPreset::from_store(&self.params, "User");
+        match preset::export_preset(path, &preset) {
+            Ok(()) => self.status = format!("Preset exported to {}", path.display()),
+            Err(error) => self.status = format!("Could not export preset: {error}"),
+        }
+    }
+
+    pub fn import_preset_from(&mut self, path: &std::path::Path) {
+        match preset::import_preset(path) {
+            Ok(preset) => self.apply_preset(&preset),
+            Err(error) => self.status = format!("Could not import preset: {error}"),
+        }
+    }
+
+    pub fn reset_mapping_to_builtin(&mut self) {
+        self.mapping = MappingTable::builtin();
+        match preset::save_default_mapping(&self.mapping) {
+            Ok(()) => self.status = "Built-in Akai mapping restored.".into(),
+            Err(error) => {
+                self.status = format!("Built-in mapping restored; could not save: {error}")
+            }
+        }
+    }
+
+    pub fn save_mapping_to_config(&mut self) {
+        match preset::save_default_mapping(&self.mapping) {
+            Ok(()) => {
+                self.status = format!("Mapping saved to {}", preset::mapping_path().display())
+            }
+            Err(error) => self.status = format!("Could not save mapping: {error}"),
+        }
+    }
+
+    pub fn load_mapping_from_config(&mut self) {
+        match preset::load_default_mapping() {
+            Ok(Some(mapping)) => {
+                self.mapping = mapping;
+                self.status = "Mapping profile loaded.".into();
+            }
+            Ok(None) => self.status = "No saved mapping profile yet.".into(),
+            Err(error) => self.status = format!("Could not load mapping: {error}"),
+        }
+    }
+
+    pub fn export_mapping_to(&mut self, path: &std::path::Path) {
+        match preset::export_mapping(path, &self.mapping) {
+            Ok(()) => self.status = format!("Mapping exported to {}", path.display()),
+            Err(error) => self.status = format!("Could not export mapping: {error}"),
+        }
+    }
+
+    pub fn import_mapping_from(&mut self, path: &std::path::Path) {
+        match preset::import_mapping(path) {
+            Ok(mapping) => {
+                self.mapping = mapping;
+                let _ = preset::save_default_mapping(&self.mapping);
+                self.status = "Mapping profile imported.".into();
+            }
+            Err(error) => self.status = format!("Could not import mapping: {error}"),
+        }
+    }
+
+    pub fn toggle_crate(&mut self) {
+        self.crate_open = !self.crate_open;
+        self.status = if self.crate_open {
+            "Crate open. Use Up/Down, Enter to load, Tab to close.".into()
+        } else {
+            "Crate closed.".into()
+        };
+    }
+
+    pub fn open_crate(&mut self) {
+        self.crate_open = true;
+    }
+
+    pub fn close_crate(&mut self) {
+        self.crate_open = false;
+    }
+
+    pub fn select_crate(&mut self, index: usize) {
+        self.crate_list.select(index);
+    }
+
+    pub fn crate_step(&mut self, delta: i8, tx: &mut Tx) {
+        self.crate_open = true;
+        let selected = if delta < 0 {
+            self.crate_list.prev()
+        } else {
+            self.crate_list.next()
+        };
+        if let Some(index) = selected {
+            tx.scroll_into_view(format!("crate-row-{index}"));
+            if let Some(entry) = self.crate_list.entries.get(index) {
+                self.status = format!("Crate selected: {}", entry.title);
+            }
+        } else {
+            self.status = "Crate is empty.".into();
+        }
+    }
+
+    pub fn load_crate_selected(&mut self) {
+        self.load_crate_index(self.crate_list.selected);
+    }
+
+    pub fn load_crate_index(&mut self, index: usize) {
+        let Some(entry) = self.crate_list.entries.get(index).cloned() else {
+            self.status = "Crate is empty.".into();
+            return;
+        };
+        self.crate_list.selected = index;
+        self.pending_crate_load = Some((index, entry.path.clone()));
+        match self.engine.load_track_async(entry.path) {
+            Ok(()) => {
+                self.loading = true;
+                self.status = format!("Loading crate track: {}", entry.title);
+            }
+            Err(error) => {
+                self.pending_crate_load = None;
+                self.status = format!("Could not load crate track: {error}");
+            }
+        }
+    }
+
+    pub fn add_crate_folder(&mut self, path: std::path::PathBuf) {
+        if self.crate_scanning {
+            self.status = "A crate scan is already running.".into();
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.crate_scan = Some(receiver);
+        self.crate_scanning = true;
+        self.status = format!("Scanning crate folder: {}", path.display());
+        std::thread::spawn(move || {
+            let result = Ok(scan_folder(&path));
+            let _ = sender.send(result);
+        });
+    }
+
+    pub fn add_crate_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        let added = self.crate_list.add_paths(paths);
+        self.save_crate();
+        self.status = if added == 0 {
+            "No new supported audio files were added.".into()
+        } else {
+            format!("Added {added} track(s) to the crate.")
+        };
+    }
+
+    pub fn clear_crate(&mut self) {
+        self.crate_scan = None;
+        self.crate_scanning = false;
+        self.crate_list.clear();
+        self.save_crate();
+        self.status = "Crate cleared.".into();
+    }
+
+    pub fn toggle_crate_auto_next(&mut self) {
+        self.crate_list.auto_next = !self.crate_list.auto_next;
+        self.save_crate();
+        self.status = if self.crate_list.auto_next {
+            "Auto-next on: the next crate track loads when the deck ends.".into()
+        } else {
+            "Auto-next off.".into()
+        };
+    }
+
+    fn save_crate(&mut self) {
+        if let Err(error) = self.crate_list.save_default() {
+            self.status = format!("Could not save crate: {error}");
+        }
+    }
+
+    pub fn load_external_track(&mut self, path: std::path::PathBuf) {
+        self.pending_crate_load = None;
+        self.crate_list.loaded = None;
+        let label = path.display().to_string();
+        match self.engine.load_track_async(path) {
+            Ok(()) => {
+                self.loading = true;
+                self.status = format!("Loading {label}…");
+            }
+            Err(error) => self.status = format!("Could not load that file: {error}"),
+        }
+    }
+
+    pub fn rescan_midi(&mut self) {
+        self.midi.rescan();
+        self.status = self.midi.status().to_owned();
+    }
+
+    fn perform_midi_action(&mut self, action: MidiAction, tx: &mut Tx) {
+        match action {
+            MidiAction::PlayPause => self.toggle_play(),
+            MidiAction::ToggleRecord => self.toggle_recording(tx),
+            MidiAction::TapTempo => self.tap_tempo(),
+            MidiAction::TriggerPad(slot) => self.trigger_sample(slot.min(7)),
+            MidiAction::CycleFilterMode => self.toggle_filter_mode(),
+            MidiAction::CratePrev => self.crate_step(-1, tx),
+            MidiAction::CrateNext => self.crate_step(1, tx),
+            MidiAction::CrateLoadSelected => self.load_crate_selected(),
+            MidiAction::CrateToggle => self.toggle_crate(),
+        }
+    }
+
+    /// One dispatch path for the built-in profile, learned bindings and imported profiles.
+    fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
+        if self.learn.active() {
+            let Some(param) = self.learn.armed() else {
+                self.status = "MIDI learn: click a control first.".into();
+                return true;
+            };
+            if matches!(event, MidiEvent::Note { velocity: 0, .. }) {
+                self.status = "MIDI learn: send a Note On or a CC.".into();
+                return true;
+            }
+            self.mapping.learn_binding(param, event);
+            self.learn.clear_armed();
+            let saved = preset::save_default_mapping(&self.mapping);
+            self.status = match saved {
+                Ok(()) => format!("MIDI bound to {}.", param.name()),
+                Err(error) => format!(
+                    "MIDI bound to {}; could not save mapping: {error}",
+                    param.name()
+                ),
+            };
+            return true;
+        }
+
+        match self.mapping.dispatch(event, &self.params) {
+            Dispatch::Handled => true,
+            Dispatch::Action(action) => {
+                self.perform_midi_action(action, tx);
+                true
+            }
+            Dispatch::Unhandled => false,
+        }
+    }
+
+    pub fn toggle_recording(&mut self, tx: &mut Tx) {
+        if !self.recording {
+            if let Err(error) = self.engine.start_recording() {
+                self.status = format!("Could not start recording: {error}");
+                return;
+            }
+            self.recording = true;
+            self.status = "Recording the master bus to WAV…".into();
+            return;
+        }
+
+        let (samples, overflow) = self.engine.stop_recording();
+        self.recording = false;
+        if samples.is_empty() {
+            self.status = "Recording stopped: no audio was captured.".into();
+            return;
+        }
+
+        let seconds = samples.len() as f64 / 2.0 / 48_000.0;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        let options = FileDialogOptions {
+            title: "Save dub recording".into(),
+            file_name: Some(format!("slktr-{stamp}.wav")),
+            filters: vec![("WAV audio".into(), vec!["wav".into()])],
+            ..Default::default()
+        };
+        self.status = format!(
+            "Recording stopped ({seconds:.1}s{}) — choose where to save.",
+            if overflow {
+                ", hit the 3 minute limit"
+            } else {
+                ""
+            }
+        );
+        tx.save_file(options, move |state: &mut State, result, _| match result {
+            Ok(Some(path)) => match Engine::save_recording(&path, &samples) {
+                Ok(()) => state.status = format!("Saved {}", path.display()),
+                Err(error) => state.status = format!("Could not save recording: {error}"),
+            },
+            Ok(None) => state.status = "Recording discarded.".into(),
+            Err(error) => state.status = format!("Save dialog error: {error}"),
+        });
+    }
+
+    fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
+        if time - self.last_poll < 1.0 / 30.0 {
+            return false;
+        }
+        self.last_poll = time;
+
+        let midi_health_changed = self.midi.poll_health();
+        let mut midi_changed = false;
+        for event in self.midi.drain() {
+            midi_changed |= self.handle_midi(event, tx);
+        }
+        if midi_changed {
+            return true;
+        }
+
+        let mut changed = midi_health_changed;
+
+        let scan_event = self
+            .crate_scan
+            .as_ref()
+            .and_then(|receiver| match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("crate scan worker stopped unexpectedly".to_owned()))
+                }
+            });
+        if let Some(result) = scan_event {
+            self.crate_scan = None;
+            self.crate_scanning = false;
+            match result {
+                Ok(scan) => {
+                    let added = self.crate_list.add_scan(scan);
+                    self.save_crate();
+                    self.status = format!("Crate scan complete: {added} new track(s).");
+                }
+                Err(error) => self.status = format!("Crate scan failed: {error}"),
+            }
+            changed = true;
+        }
+
+        let ended = self.engine.take_track_ended();
+        if ended
+            && self.crate_list.auto_next
+            && !self.params.get_bool(ParamId::DECK_LOOP)
+            && !self.params.get_bool(ParamId::DECK_LOOP_AB)
+        {
+            if self.crate_list.entries.is_empty() {
+                self.status = "Auto-next: the crate is empty.".into();
+            } else {
+                let base = self.crate_list.loaded.unwrap_or(self.crate_list.selected);
+                let next = (base + 1) % self.crate_list.entries.len();
+                self.crate_list.selected = next;
+                self.load_crate_index(next);
+            }
+            changed = true;
+        }
+
+        let loading = self.engine.is_loading();
+        if loading != self.loading {
+            self.loading = loading;
+            changed = true;
+        }
+        if let Some(error) = self.engine.take_load_error() {
+            self.loading = false;
+            self.pending_crate_load = None;
+            self.status = format!("Could not load that file: {error}");
+            changed = true;
+        }
+        let generation = self.engine.load_generation();
+        if generation != self.track_generation {
+            self.track_generation = generation;
+            self.track_name = self.engine.track_name();
+            self.track_duration = self.engine.duration_seconds();
+            self.position = self.engine.position_seconds();
+            self.is_demo = false;
+            if let Some((index, path)) = self.pending_crate_load.take() {
+                let resolved = if self
+                    .crate_list
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| entry.path == path)
+                {
+                    Some(index)
+                } else {
+                    self.crate_list
+                        .entries
+                        .iter()
+                        .position(|entry| entry.path == path)
+                };
+                if let Some(index) = resolved {
+                    self.crate_list.selected = index;
+                    self.crate_list
+                        .mark_loaded(index, Some(self.track_duration));
+                    self.save_crate();
+                }
+            }
+            changed = true;
+        }
+
+        let sample_generation = self.engine.sample_generation();
+        if sample_generation != self.sample_generation {
+            self.sample_generation = sample_generation;
+            self.sample_names = self.engine.sample_names();
+            self.sample_loading = self.engine.sample_loading_slots();
+            self.selected_pad = self
+                .selected_pad
+                .min(self.sample_names.len().saturating_sub(1));
+            changed = true;
+        }
+        let sample_loading = self.engine.sample_loading_slots();
+        if sample_loading != self.sample_loading {
+            self.sample_loading = sample_loading;
+            changed = true;
+        }
+        if let Some(error) = self.engine.take_sample_error() {
+            self.status = format!("Could not load sample: {error}");
+            changed = true;
+        }
+
+        let output_status = self.engine.output_status();
+        if output_status != self.output_status {
+            if output_status.starts_with("Audio device lost") {
+                self.status = output_status.clone();
+            }
+            self.output_status = output_status;
+            changed = true;
+        }
+
+        let input_status = self.engine.input_status();
+        if input_status != self.input_status {
+            self.input_status = input_status;
+            changed = true;
+        }
+        if self.params.get_bool(ParamId::INPUT_ENABLED)
+            && (self.input_status.starts_with("Input lost")
+                || self.input_status.starts_with("Input stopped"))
+        {
+            self.engine.disable_input();
+            self.params.set_bool(ParamId::INPUT_ENABLED, false);
+            self.status = self.input_status.clone();
+            self.input_devices = self.engine.input_devices();
+            if !self.input_devices.is_empty() {
+                self.input_index = self.input_index.min(self.input_devices.len() - 1);
+            }
+            changed = true;
+        }
+        let (underruns, overruns) = self.engine.input_stats();
+        if underruns != self.input_underruns || overruns != self.input_overruns {
+            self.input_underruns = underruns;
+            self.input_overruns = overruns;
+            self.live_input_stats
+                .set(format!("UR {underruns} · OR {overruns}"));
+        }
+
+        let position = self.engine.position_seconds();
+        let duration = self.engine.duration_seconds();
+        self.position = position;
+        self.track_duration = duration;
+
+        let block = self.engine.meters();
+        for (index, value) in block.bands.into_iter().enumerate() {
+            self.meter_hold[index] = (self.meter_hold[index] * 0.82).max(value);
+            self.live_meters[index].set(self.meter_hold[index] * 300.0);
+        }
+        for (index, value) in block.pads.into_iter().enumerate() {
+            self.pad_meter_hold[index] = (self.pad_meter_hold[index] * 0.85).max(value);
+            self.live_pad_meters[index].set(self.pad_meter_hold[index] * 120.0);
+        }
+        self.siren_meter_hold = (self.siren_meter_hold * 0.85).max(block.siren);
+        self.live_siren.set(self.siren_meter_hold * 180.0);
+
+        self.peak_hold_l = (self.peak_hold_l * 0.82).max(block.peak_l);
+        self.peak_hold_r = (self.peak_hold_r * 0.82).max(block.peak_r);
+        self.rms_hold_l = (self.rms_hold_l * 0.9).max(block.rms_l);
+        self.rms_hold_r = (self.rms_hold_r * 0.9).max(block.rms_r);
+        self.live_peak_l.set(meter_px(self.peak_hold_l));
+        self.live_peak_r.set(meter_px(self.peak_hold_r));
+        self.live_rms_l.set(meter_px(self.rms_hold_l));
+        self.live_rms_r.set(meter_px(self.rms_hold_r));
+        self.live_gr
+            .set(format!("GR {:.1} dB", block.gain_reduction_db));
+
+        let mut clip_changed = false;
+        if block.clipped && !self.clip_hold {
+            self.clip_hold = true;
+            self.clip_until = time + 2.0;
+            clip_changed = true;
+        }
+        if self.clip_hold && time >= self.clip_until {
+            self.clip_hold = false;
+            clip_changed = true;
+        }
+        if clip_changed {
+            changed = true;
+        }
+
+        let progress = if duration > 0.0 {
+            (position / duration).clamp(0.0, 1.0) as f32 * 300.0
+        } else {
+            0.0
+        };
+        self.live_progress.set(progress);
+        self.live_time.set(format!(
+            "{} / {}",
+            format_time(position),
+            format_time(duration)
+        ));
+
+        let playing = self.engine.is_playing();
+        changed |= playing != self.playing;
+        self.playing = playing;
+        if changed {
+            return true;
+        }
+
+        tx.live_only();
+        tx.request_poll();
+        false
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Err(error) = self.crate_list.save_default() {
+            eprintln!("slktr crate: could not save on exit: {error}");
+        }
+    }
+}
+
+pub fn format_time(seconds: f64) -> String {
+    let seconds = seconds.max(0.0);
+    let minutes = (seconds / 60.0).floor();
+    let remainder = seconds - minutes * 60.0;
+    format!("{minutes:.0}:{remainder:02.0}")
+}
+
+fn meter_px(amplitude: f32) -> f32 {
+    let db = 20.0 * amplitude.max(1.0e-6).log10();
+    let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    normalized * 52.0
+}
+
+fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.mods.ctrl || event.mods.cmd || event.mods.alt {
+        return false;
+    }
+    match &event.key {
+        Key::Tab => {
+            state.toggle_crate();
+            if state.crate_open {
+                tx.scroll_into_view(format!("crate-row-{}", state.crate_list.selected));
+            }
+            true
+        }
+        Key::Escape if state.crate_open => {
+            state.close_crate();
+            true
+        }
+        Key::Up if state.crate_open => {
+            state.crate_step(-1, tx);
+            true
+        }
+        Key::Down if state.crate_open => {
+            state.crate_step(1, tx);
+            true
+        }
+        Key::Enter if state.crate_open => {
+            state.load_crate_selected();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.mods.ctrl || event.mods.cmd || event.mods.alt {
+        return false;
+    }
+    match &event.key {
+        Key::Escape => {
+            if state.learn.active() {
+                state.toggle_midi_learn();
+                true
+            } else {
+                false
+            }
+        }
+        Key::Backspace | Key::Delete => {
+            if state.learn.active() {
+                state.clear_armed_mapping();
+                true
+            } else {
+                false
+            }
+        }
+        Key::Text(text) if text == " " => {
+            state.toggle_play();
+            true
+        }
+        Key::Text(text) if text == "1" || text == "2" || text == "3" || text == "4" => {
+            let index = text.parse::<usize>().unwrap_or(1) - 1;
+            state.toggle_kill(index);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("s") => {
+            state.siren_press();
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("m") => {
+            state.toggle_recording(tx);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("b") => {
+            state.tap_tempo();
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("l") => {
+            state.toggle_param(ParamId::DECK_LOOP);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("d") => {
+            state.set_punch(ParamId::ECHO_PUNCH, true);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("f") => {
+            state.set_punch(ParamId::REVERB_PUNCH, true);
+            true
+        }
+        Key::Text(text) if text.len() == 1 => {
+            let character = text.chars().next().unwrap_or(' ').to_ascii_lowercase();
+            if let Some(slot) = "qwertyui".find(character) {
+                state.trigger_sample(slot);
+                true
+            } else if let Some(index) = "zxcv".find(character) {
+                state.set_momentary_kill(index, true);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Left => {
+            state.seek_fraction(((state.position - 5.0) / state.track_duration.max(0.01)) as f32);
+            true
+        }
+        Key::Right => {
+            state.seek_fraction(((state.position + 5.0) / state.track_duration.max(0.01)) as f32);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn on_key_up(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
+    if event.mods.ctrl || event.mods.cmd || event.mods.alt {
+        return false;
+    }
+    if let Key::Text(text) = &event.key
+        && text.len() == 1
+    {
+        let character = text.chars().next().unwrap_or(' ').to_ascii_lowercase();
+        if let Some(index) = "zxcv".find(character) {
+            state.set_momentary_kill(index, false);
+            return true;
+        }
+        if character == 's' {
+            state.siren_release();
+            return true;
+        }
+        if character == 'd' {
+            state.set_punch(ParamId::ECHO_PUNCH, false);
+            return true;
+        }
+        if character == 'f' {
+            state.set_punch(ParamId::REVERB_PUNCH, false);
+            return true;
+        }
+    }
+    false
+}
+
+fn main() {
+    let spec = AppSpec::<State> {
+        scenes: &[("killed", |state| {
+            state.params.set_bool(ParamId::BAND_KILL[1], true);
+            state.status = "Bass cut. This is the space where a dub lives.".into();
+        })],
+        poll: Some(State::poll),
+        on_key: Some(on_key),
+        min_size: Some((1_180.0, 820.0)),
+        ..AppSpec::new("SLKTR", (1280.0, 820.0), State::new, view::view)
+    };
+    rune::App::new(spec)
+        .on_key_capture(on_key_capture)
+        .on_key_up_capture(on_key_up)
+        .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_format_is_stable() {
+        assert_eq!(format_time(0.0), "0:00");
+        assert_eq!(format_time(65.4), "1:05");
+        assert_eq!(format_time(3599.0), "59:59");
+    }
+}
