@@ -1,0 +1,89 @@
+//! Lock-free metering shared between the audio graph and the Rune UI.
+//!
+//! The audio thread publishes peaks, RMS and limiter gain reduction once per block. The UI reads
+//! a snapshot and animates ballistics with `Live` bindings, so metering never rebuilds the view.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+const ORDER: Ordering = Ordering::Relaxed;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeterFrame {
+    pub bands: [f32; 4],
+    pub pads: [f32; 8],
+    pub siren: f32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+    pub gain_reduction_db: f32,
+    pub clipped: bool,
+}
+
+pub struct MeterBus {
+    bands: [AtomicU32; 4],
+    pads: [AtomicU32; 8],
+    siren: AtomicU32,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+    rms_l: AtomicU32,
+    rms_r: AtomicU32,
+    gain_reduction_db: AtomicU32,
+    clipped: AtomicBool,
+}
+
+impl MeterBus {
+    pub fn new() -> Self {
+        Self {
+            bands: std::array::from_fn(|_| AtomicU32::new(0)),
+            pads: std::array::from_fn(|_| AtomicU32::new(0)),
+            siren: AtomicU32::new(0),
+            peak_l: AtomicU32::new(0),
+            peak_r: AtomicU32::new(0),
+            rms_l: AtomicU32::new(0),
+            rms_r: AtomicU32::new(0),
+            gain_reduction_db: AtomicU32::new(0),
+            clipped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn publish(&self, frame: MeterFrame) {
+        for (meter, peak) in self.bands.iter().zip(frame.bands) {
+            meter.fetch_max(peak.max(0.0).to_bits(), ORDER);
+        }
+        for (meter, peak) in self.pads.iter().zip(frame.pads) {
+            meter.fetch_max(peak.max(0.0).to_bits(), ORDER);
+        }
+        self.siren.fetch_max(frame.siren.max(0.0).to_bits(), ORDER);
+        self.peak_l
+            .fetch_max(frame.peak_l.max(0.0).to_bits(), ORDER);
+        self.peak_r
+            .fetch_max(frame.peak_r.max(0.0).to_bits(), ORDER);
+        self.rms_l.store(frame.rms_l.max(0.0).to_bits(), ORDER);
+        self.rms_r.store(frame.rms_r.max(0.0).to_bits(), ORDER);
+        self.gain_reduction_db
+            .fetch_max(frame.gain_reduction_db.max(0.0).to_bits(), ORDER);
+        if frame.clipped {
+            self.clipped.store(true, ORDER);
+        }
+    }
+
+    /// Takes the accumulated peak/hold frame and clears the per-read hold values.
+    pub fn take(&self) -> MeterFrame {
+        MeterFrame {
+            bands: std::array::from_fn(|index| f32::from_bits(self.bands[index].swap(0, ORDER))),
+            pads: std::array::from_fn(|index| f32::from_bits(self.pads[index].swap(0, ORDER))),
+            siren: f32::from_bits(self.siren.swap(0, ORDER)),
+            peak_l: f32::from_bits(self.peak_l.swap(0, ORDER)),
+            peak_r: f32::from_bits(self.peak_r.swap(0, ORDER)),
+            rms_l: f32::from_bits(self.rms_l.load(ORDER)),
+            rms_r: f32::from_bits(self.rms_r.load(ORDER)),
+            gain_reduction_db: f32::from_bits(self.gain_reduction_db.swap(0, ORDER)),
+            clipped: self.clipped.swap(false, ORDER),
+        }
+    }
+
+    pub fn clear_clip(&self) {
+        self.clipped.store(false, ORDER);
+    }
+}
