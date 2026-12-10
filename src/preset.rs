@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const PRESET_SCHEMA_VERSION: u32 = 1;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SoundPreset {
@@ -63,6 +64,116 @@ impl SoundPreset {
             serde_json::from_str(json).map_err(|error| format!("invalid preset JSON: {error}"))?;
         preset.validate()?;
         Ok(preset)
+    }
+}
+
+/// The rack's colour vocabulary. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Matte,
+    Rasta,
+    Preamp,
+    VintageRasta,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] = [
+        Theme::Matte,
+        Theme::Rasta,
+        Theme::Preamp,
+        Theme::VintageRasta,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Matte => "matte",
+            Self::Rasta => "rasta",
+            Self::Preamp => "preamp",
+            Self::VintageRasta => "vintage_rasta",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Matte => "MATTE",
+            Self::Rasta => "RASTA",
+            Self::Preamp => "PREAMP",
+            Self::VintageRasta => "ROOTS",
+        }
+    }
+}
+
+/// How many decks the rack shows at once. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    SingleDeck,
+    #[default]
+    DualDeck,
+}
+
+impl LayoutMode {
+    pub const ALL: [LayoutMode; 2] = [LayoutMode::SingleDeck, LayoutMode::DualDeck];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::SingleDeck => "single_deck",
+            Self::DualDeck => "dual_deck",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleDeck => "1 DECK",
+            Self::DualDeck => "2 DECK",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::SingleDeck => Self::DualDeck,
+            Self::DualDeck => Self::SingleDeck,
+        }
+    }
+}
+
+/// Persisted UI preferences, stored beside the preset and mapping profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub schema_version: u32,
+    pub theme: Theme,
+    pub layout: LayoutMode,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            theme: Theme::default(),
+            layout: LayoutMode::default(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SETTINGS_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported settings schema version {}",
+                self.schema_version
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -415,6 +526,31 @@ pub fn mapping_path() -> PathBuf {
     config_dir().join("mapping.json")
 }
 
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    save_settings_file(&settings_path(), settings)
+}
+
+pub fn load_settings() -> Result<Option<AppSettings>, String> {
+    load_settings_file(&settings_path())
+}
+
+fn save_settings_file(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    save_json(path, settings)
+}
+
+fn load_settings_file(path: &Path) -> Result<Option<AppSettings>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let settings: AppSettings = load_json(path)?;
+    settings.validate()?;
+    Ok(Some(settings))
+}
+
 pub fn save_default_preset(preset: &SoundPreset) -> Result<(), String> {
     save_json(&preset_path(), preset)
 }
@@ -755,6 +891,131 @@ mod tests {
             ),
             crate::midi::mapping::Dispatch::Action(crate::midi::mapping::MidiAction::TriggerPad(0))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn theme_and_layout_modes_round_trip_through_json() {
+        assert_eq!(
+            Theme::ALL.map(Theme::key),
+            ["matte", "rasta", "preamp", "vintage_rasta"]
+        );
+        assert_eq!(
+            Theme::ALL.map(Theme::label),
+            ["MATTE", "RASTA", "PREAMP", "ROOTS"]
+        );
+        for (index, theme) in Theme::ALL.into_iter().enumerate() {
+            assert_eq!(theme.index(), index);
+            let value = serde_json::to_value(theme).unwrap();
+            assert_eq!(value, json!(theme.key()));
+            assert_eq!(
+                serde_json::from_value::<Theme>(value).unwrap(),
+                theme,
+                "{theme:?} did not deserialize from its key"
+            );
+            let settings = AppSettings {
+                theme,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, settings);
+            assert_eq!(parsed.theme, theme);
+        }
+
+        assert_eq!(
+            LayoutMode::ALL.map(LayoutMode::key),
+            ["single_deck", "dual_deck"]
+        );
+        assert_eq!(LayoutMode::ALL.map(LayoutMode::label), ["1 DECK", "2 DECK"]);
+        for (index, layout) in LayoutMode::ALL.into_iter().enumerate() {
+            assert_eq!(layout.index(), index);
+            let value = serde_json::to_value(layout).unwrap();
+            assert_eq!(value, json!(layout.key()));
+            assert_eq!(
+                serde_json::from_value::<LayoutMode>(value).unwrap(),
+                layout,
+                "{layout:?} did not deserialize from its key"
+            );
+            let settings = AppSettings {
+                layout,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, settings);
+            assert_eq!(parsed.layout, layout);
+        }
+    }
+
+    #[test]
+    fn app_settings_default_to_schema_one_matte_dual_deck() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(settings.theme, Theme::Matte);
+        assert_eq!(settings.layout, LayoutMode::DualDeck);
+        settings.validate().unwrap();
+        assert!(settings_path().ends_with("settings.json"));
+
+        let mut wrong = settings;
+        wrong.schema_version = 0;
+        assert!(wrong.validate().is_err());
+        wrong.schema_version = SETTINGS_SCHEMA_VERSION + 1;
+        assert!(wrong.validate().is_err());
+
+        assert_eq!(LayoutMode::SingleDeck.toggled(), LayoutMode::DualDeck);
+        assert_eq!(LayoutMode::DualDeck.toggled(), LayoutMode::SingleDeck);
+    }
+
+    fn temp_settings_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "slktr-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ))
+    }
+
+    #[test]
+    fn missing_settings_file_loads_as_none() {
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert_eq!(load_settings_file(&path).unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_round_trip_in_a_temp_directory() {
+        let dir = temp_settings_dir();
+        let path = dir.join("settings.json");
+        for theme in Theme::ALL {
+            for layout in LayoutMode::ALL {
+                let settings = AppSettings {
+                    schema_version: SETTINGS_SCHEMA_VERSION,
+                    theme,
+                    layout,
+                };
+                save_settings_file(&path, &settings).unwrap();
+                assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
+            }
+        }
+
+        std::fs::write(&path, "{\"schema_version\":1,\"theme\":\"neon\"}").unwrap();
+        assert!(load_settings_file(&path).is_err());
+
+        for version in [0, SETTINGS_SCHEMA_VERSION + 1] {
+            let settings = AppSettings {
+                schema_version: version,
+                ..AppSettings::default()
+            };
+            save_settings_file(&path, &settings).unwrap();
+            assert!(
+                load_settings_file(&path).is_err(),
+                "schema version {version} should be rejected"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
