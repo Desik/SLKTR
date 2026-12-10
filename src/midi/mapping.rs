@@ -35,6 +35,8 @@ pub enum ParamLaw {
 #[serde(rename_all = "snake_case")]
 pub enum MidiAction {
     PlayPause,
+    DeckPlayPause(usize),
+    DeckCue(usize),
     ToggleRecord,
     TapTempo,
     TriggerPad(usize),
@@ -306,7 +308,11 @@ fn mode_is_valid(kind: BindingKind, mode: BindingMode) -> bool {
 }
 
 fn default_law(id: ParamId) -> ParamLaw {
-    if ParamId::BAND_GAIN.contains(&id) || id == ParamId::MASTER_GAIN {
+    if ParamId::BAND_GAIN.contains(&id)
+        || ParamId::BAND_GAIN_B.contains(&id)
+        || ParamId::DECK_GAINS.contains(&id)
+        || id == ParamId::MASTER_GAIN
+    {
         ParamLaw::Fader
     } else {
         ParamLaw::Curve
@@ -315,6 +321,8 @@ fn default_law(id: ParamId) -> ParamLaw {
 
 fn momentary_param(id: ParamId) -> bool {
     ParamId::BAND_KILL_MOMENTARY.contains(&id)
+        || ParamId::BAND_KILL_MOMENTARY_B.contains(&id)
+        || ParamId::DECK_NUDGES.contains(&id)
         || id == ParamId::SIREN_TRIGGER
         || id == ParamId::ECHO_PUNCH
         || id == ParamId::REVERB_PUNCH
@@ -483,29 +491,34 @@ fn akai_profile() -> MappingProfile {
     use ParamLaw::{Curve, Fader};
 
     let mut bindings = vec![
+        cc_spec(1, Absolute, ParamId::CROSSFADER, Curve),
+        cc_spec(2, Absolute, ParamId::DECK_B_GAIN, Fader),
+        cc_spec(3, Absolute, ParamId::DECK_B_PITCH, Curve),
+        // 8-fader layout: 1-4 Deck A bands, 5-8 Deck B bands, 9 Master.
         cc_spec(19, Absolute, ParamId::BAND_GAIN[0], Fader),
         cc_spec(23, Absolute, ParamId::BAND_GAIN[1], Fader),
         cc_spec(27, Absolute, ParamId::BAND_GAIN[2], Fader),
         cc_spec(31, Absolute, ParamId::BAND_GAIN[3], Fader),
+        cc_spec(35, Absolute, ParamId::BAND_GAIN_B[0], Fader),
+        cc_spec(39, Absolute, ParamId::BAND_GAIN_B[1], Fader),
+        cc_spec(43, Absolute, ParamId::BAND_GAIN_B[2], Fader),
+        cc_spec(47, Absolute, ParamId::BAND_GAIN_B[3], Fader),
+        cc_spec(51, Absolute, ParamId::MASTER_GAIN, Fader),
         cc_spec(62, Absolute, ParamId::MASTER_GAIN, Fader),
         cc_spec(52, Absolute, ParamId::MASTER_GAIN, Fader),
-        cc_spec(57, Absolute, ParamId::ECHO_SEND, Curve),
-        cc_spec(61, Absolute, ParamId::REVERB_SEND, Curve),
-        cc_spec(16, Absolute, ParamId::BAND_ECHO_SEND[0], Curve),
-        cc_spec(20, Absolute, ParamId::BAND_ECHO_SEND[1], Curve),
-        cc_spec(24, Absolute, ParamId::BAND_ECHO_SEND[2], Curve),
-        cc_spec(28, Absolute, ParamId::BAND_ECHO_SEND[3], Curve),
-        cc_spec(46, Absolute, ParamId::BAND_REVERB_SEND[0], Curve),
-        cc_spec(50, Absolute, ParamId::BAND_REVERB_SEND[1], Curve),
-        cc_spec(54, Absolute, ParamId::BAND_REVERB_SEND[2], Curve),
-        cc_spec(58, Absolute, ParamId::BAND_REVERB_SEND[3], Curve),
+        cc_spec(44, Absolute, ParamId::ECHO_SEND, Curve),
+        cc_spec(45, Absolute, ParamId::REVERB_SEND, Curve),
+        cc_spec(16, Absolute, ParamId::DECK_A_ECHO_SEND, Curve),
+        cc_spec(20, Absolute, ParamId::DECK_A_REVERB_SEND, Curve),
+        cc_spec(24, Absolute, ParamId::DECK_B_ECHO_SEND, Curve),
+        cc_spec(28, Absolute, ParamId::DECK_B_REVERB_SEND, Curve),
         cc_spec(17, Absolute, ParamId::ECHO_TIME_MS, Curve),
         cc_spec(21, Absolute, ParamId::ECHO_FEEDBACK, Curve),
         cc_spec(25, Absolute, ParamId::ECHO_TONE, Curve),
         cc_spec(29, Absolute, ParamId::ECHO_RETURN, Curve),
         cc_spec(48, Absolute, ParamId::ECHO_MODULATION, Curve),
-        cc_spec(47, Absolute, ParamId::REVERB_DECAY, Curve),
-        cc_spec(51, Absolute, ParamId::REVERB_DAMPING, Curve),
+        cc_spec(34, Absolute, ParamId::REVERB_DECAY, Curve),
+        cc_spec(38, Absolute, ParamId::REVERB_DAMPING, Curve),
         cc_spec(55, Absolute, ParamId::REVERB_RETURN, Curve),
         cc_spec(59, Absolute, ParamId::FILTER_CUTOFF_HZ, Curve),
         cc_spec(18, Absolute, ParamId::FILTER_RESONANCE, Curve),
@@ -544,6 +557,12 @@ fn akai_profile() -> MappingProfile {
         action_spec(32, MidiAction::CrateNext),
         action_spec(33, MidiAction::CrateLoadSelected),
         action_spec(34, MidiAction::CrateToggle),
+        note_spec(35, Momentary, ParamId::DECK_A_NUDGE),
+        note_spec(36, Momentary, ParamId::DECK_B_NUDGE),
+        note_spec(37, Toggle, ParamId::DECK_A_CUE),
+        note_spec(38, Toggle, ParamId::DECK_B_CUE),
+        action_spec(39, MidiAction::DeckPlayPause(1)),
+        action_spec(40, MidiAction::DeckCue(1)),
     ];
 
     // Keep the table deterministic for JSON round-trips and tests.
@@ -551,7 +570,7 @@ fn akai_profile() -> MappingProfile {
 
     MappingProfile {
         schema_version: MAPPING_SCHEMA_VERSION,
-        name: "Akai MIDI Mix".to_owned(),
+        name: "8-Fader Console".to_owned(),
         bindings,
     }
 }
@@ -716,6 +735,75 @@ mod tests {
         assert_eq!(
             restored.dispatch(cc(100, 127), &params),
             Dispatch::Unhandled
+        );
+    }
+
+    #[test]
+    fn builtin_eight_fader_map_covers_both_deck_isolators_and_master() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        let faders = [
+            (19, ParamId::BAND_GAIN[0]),
+            (23, ParamId::BAND_GAIN[1]),
+            (27, ParamId::BAND_GAIN[2]),
+            (31, ParamId::BAND_GAIN[3]),
+            (35, ParamId::BAND_GAIN_B[0]),
+            (39, ParamId::BAND_GAIN_B[1]),
+            (43, ParamId::BAND_GAIN_B[2]),
+            (47, ParamId::BAND_GAIN_B[3]),
+            (51, ParamId::MASTER_GAIN),
+        ];
+        for (controller, id) in faders {
+            table.dispatch(cc(controller, 127), &params);
+            assert!(
+                (params.get(id) - 12.0).abs() < 1.0e-5,
+                "CC {controller} did not reach {}",
+                id.name()
+            );
+            table.dispatch(cc(controller, 0), &params);
+            assert!((params.get(id) + 60.0).abs() < 1.0e-5);
+        }
+        assert_eq!(params.get(ParamId::DECK_A_GAIN), 0.0);
+        assert_eq!(params.get(ParamId::DECK_B_GAIN), 0.0);
+    }
+
+    #[test]
+    fn crossfader_deck_b_nudge_and_cue_are_mappable() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+
+        table.dispatch(cc(1, 0), &params);
+        assert!((params.get(ParamId::CROSSFADER) + 1.0).abs() < 1.0e-6);
+        table.dispatch(cc(1, 127), &params);
+        assert!((params.get(ParamId::CROSSFADER) - 1.0).abs() < 1.0e-6);
+
+        table.dispatch(cc(2, 127), &params);
+        assert!((params.get(ParamId::DECK_B_GAIN) - 12.0).abs() < 1.0e-5);
+        assert_eq!(params.get(ParamId::DECK_A_GAIN), 0.0);
+
+        table.dispatch(note(35, 127), &params);
+        assert!((params.get(ParamId::DECK_A_NUDGE) - 3.5).abs() < 1.0e-6);
+        table.dispatch(note(35, 0), &params);
+        assert_eq!(params.get(ParamId::DECK_A_NUDGE), 0.0);
+        table.dispatch(note(36, 127), &params);
+        assert!((params.get(ParamId::DECK_B_NUDGE) - 3.5).abs() < 1.0e-6);
+        table.dispatch(note(36, 0), &params);
+        assert_eq!(params.get(ParamId::DECK_B_NUDGE), 0.0);
+
+        table.dispatch(note(37, 127), &params);
+        assert!(params.get_bool(ParamId::DECK_A_CUE));
+        table.dispatch(note(37, 127), &params);
+        assert!(!params.get_bool(ParamId::DECK_A_CUE));
+        table.dispatch(note(38, 127), &params);
+        assert!(params.get_bool(ParamId::DECK_B_CUE));
+
+        assert_eq!(
+            table.dispatch(note(39, 127), &params),
+            Dispatch::Action(MidiAction::DeckPlayPause(1))
+        );
+        assert_eq!(
+            table.dispatch(note(40, 127), &params),
+            Dispatch::Action(MidiAction::DeckCue(1))
         );
     }
 

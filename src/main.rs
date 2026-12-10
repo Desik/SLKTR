@@ -13,8 +13,8 @@ use audio::Engine;
 use audio::tape_echo::division_seconds;
 use midi::mapping::{Dispatch, LearnSession, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
-use params::{ParamId, ParamStore};
-use preset::{ModuleKind, SoundPreset, factory_presets};
+use params::{NUDGE_PERCENT, ParamId, ParamStore};
+use preset::{AppSettings, LayoutMode, ModuleKind, SoundPreset, Theme, factory_presets};
 use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -58,13 +58,14 @@ impl TapTempo {
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
-    pub playing: bool,
-    pub loading: bool,
-    pub track_name: String,
-    pub track_duration: f64,
-    pub track_generation: u64,
-    pub position: f64,
-    pub is_demo: bool,
+    pub settings: AppSettings,
+    pub deck_playing: [bool; 2],
+    pub deck_loading: [bool; 2],
+    pub deck_names: [String; 2],
+    pub deck_durations: [f64; 2],
+    pub deck_generations: [u64; 2],
+    pub deck_positions: [f64; 2],
+    pub deck_is_demo: [bool; 2],
 
     pub output_status: String,
     pub crate_list: CrateList,
@@ -91,6 +92,7 @@ pub struct State {
     pub module_presets: [Option<usize>; 4],
 
     pub live_meters: [Live<f32>; 4],
+    pub live_meters_b: [Live<f32>; 4],
     pub live_pad_meters: [Live<f32>; 8],
     pub live_siren: Live<f32>,
     pub live_peak_l: Live<f32>,
@@ -99,10 +101,12 @@ pub struct State {
     pub live_rms_r: Live<f32>,
     pub live_gr: LiveText,
     pub clip_hold: bool,
-    pub live_progress: Live<f32>,
-    pub live_time: LiveText,
+    pub live_progress: [Live<f32>; 2],
+    pub live_elapsed: [LiveText; 2],
+    pub live_remaining: [LiveText; 2],
     tap_tempo: TapTempo,
     meter_hold: [f32; 4],
+    meter_hold_b: [f32; 4],
     pad_meter_hold: [f32; 8],
     siren_meter_hold: f32,
     peak_hold_l: f32,
@@ -116,10 +120,25 @@ pub struct State {
 impl State {
     fn new() -> Self {
         let params = Arc::new(ParamStore::new());
+        let settings = settings_from_env(match preset::load_settings() {
+            Ok(Some(settings)) => settings,
+            Ok(None) => AppSettings::default(),
+            Err(error) => {
+                eprintln!("slktr settings: {error}");
+                AppSettings::default()
+            }
+        });
+        params.set_bool(
+            ParamId::SINGLE_DECK_MODE,
+            settings.layout == LayoutMode::SingleDeck,
+        );
         let engine = Engine::new(params.clone());
-        let track_name = engine.track_name();
-        let track_duration = engine.duration_seconds();
-        let track_generation = engine.load_generation();
+        let deck_names = std::array::from_fn(|deck| engine.track_deck_name(deck));
+        let deck_durations = std::array::from_fn(|deck| engine.duration_deck_seconds(deck));
+        let deck_generations = std::array::from_fn(|deck| engine.deck_load_generation(deck));
+        let deck_positions = std::array::from_fn(|deck| engine.position_deck_seconds(deck));
+        let deck_loading = std::array::from_fn(|deck| engine.deck_loading(deck));
+        let deck_playing = std::array::from_fn(|deck| engine.is_playing_deck(deck));
         let input_devices = engine.input_devices();
         let selected_input = engine.input_selected_id();
         let input_index = input_devices
@@ -145,19 +164,27 @@ impl State {
             Err(error) => (CrateList::new(), Some(error)),
         };
         let status = crate_error.map_or_else(
-            || "Demo riddim loaded. Press play, then start cutting bands.".to_owned(),
-            |error| format!("Demo riddim loaded. Crate unavailable: {error}"),
+            || {
+                if settings.layout == LayoutMode::SingleDeck {
+                    "Demo riddim loaded on Deck A. Start cutting bands.".to_owned()
+                } else {
+                    "Demo riddim loaded on Deck A. Load Deck B, then start cutting bands."
+                        .to_owned()
+                }
+            },
+            |error| format!("Demo riddim loaded on Deck A. Crate unavailable: {error}"),
         );
         let mut state = Self {
             params,
             engine,
-            playing: false,
-            loading: false,
-            track_name,
-            track_duration,
-            track_generation,
-            position: 0.0,
-            is_demo: true,
+            settings,
+            deck_playing,
+            deck_loading,
+            deck_names,
+            deck_durations,
+            deck_generations,
+            deck_positions,
+            deck_is_demo: [true, false],
             output_status,
             crate_list,
             crate_open: false,
@@ -181,6 +208,7 @@ impl State {
             learn: LearnSession::new(),
             module_presets: [None; 4],
             live_meters: std::array::from_fn(|_| Live::new(0.0)),
+            live_meters_b: std::array::from_fn(|_| Live::new(0.0)),
             live_pad_meters: std::array::from_fn(|_| Live::new(0.0)),
             live_siren: Live::new(0.0),
             live_peak_l: Live::new(0.0),
@@ -189,10 +217,12 @@ impl State {
             live_rms_r: Live::new(0.0),
             live_gr: LiveText::new("GR 0.0 dB"),
             clip_hold: false,
-            live_progress: Live::new(0.0),
-            live_time: LiveText::new("0:00 / 0:00"),
+            live_progress: std::array::from_fn(|_| Live::new(0.0)),
+            live_elapsed: std::array::from_fn(|_| LiveText::new("0:00")),
+            live_remaining: std::array::from_fn(|_| LiveText::new("-0:00")),
             tap_tempo: TapTempo::new(),
             meter_hold: [0.0; 4],
+            meter_hold_b: [0.0; 4],
             pad_meter_hold: [0.0; 8],
             siren_meter_hold: 0.0,
             peak_hold_l: 0.0,
@@ -203,8 +233,8 @@ impl State {
             last_poll: -1.0,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
-            state.engine.play();
-            state.playing = true;
+            state.engine.play_deck(0);
+            state.deck_playing[0] = true;
         }
         state
     }
@@ -262,30 +292,75 @@ impl State {
         }
     }
 
-    pub fn toggle_play(&mut self) {
-        self.engine.toggle_play();
-        self.playing = self.engine.is_playing();
-        self.status = if self.playing {
-            "Playing. Cut the bands, then throw a hit into echo.".into()
+    pub fn toggle_play(&mut self, deck: usize) {
+        self.engine.toggle_play_deck(deck);
+        self.deck_playing[deck] = self.engine.is_playing_deck(deck);
+        let label = deck_label(deck);
+        self.status = if self.deck_playing[deck] {
+            format!("{label} playing. Cut the bands, then throw a hit into echo.")
         } else {
-            "Paused. The echo and reverb tails keep running.".into()
+            format!("{label} paused. The echo and reverb tails keep running.")
         };
     }
 
     pub fn toggle_kill(&mut self, index: usize) {
-        let id = ParamId::BAND_KILL[index];
+        self.toggle_band_kill(0, index);
+    }
+
+    pub fn set_momentary_kill(&mut self, index: usize, active: bool) {
+        self.set_band_momentary_kill(0, index, active);
+    }
+
+    pub fn toggle_band_kill(&mut self, deck: usize, index: usize) {
+        let id = ParamId::BAND_KILLS[deck][index];
         if self.arm_learn(id) {
             return;
         }
         self.params.set_bool(id, !self.params.get_bool(id));
     }
 
-    pub fn set_momentary_kill(&mut self, index: usize, active: bool) {
-        let id = ParamId::BAND_KILL_MOMENTARY[index];
+    pub fn set_band_momentary_kill(&mut self, deck: usize, index: usize, active: bool) {
+        let id = ParamId::BAND_KILL_MOMENTARIES[deck][index];
         if self.arm_learn(id) {
             return;
         }
         self.params.set_bool(id, active);
+    }
+
+    pub fn set_layout(&mut self, layout: LayoutMode) {
+        self.settings.layout = layout;
+        self.params
+            .set_bool(ParamId::SINGLE_DECK_MODE, layout == LayoutMode::SingleDeck);
+        self.status = match preset::save_settings(&self.settings) {
+            Ok(()) => format!("Console layout: {}.", layout.label()),
+            Err(error) => format!("Could not save settings: {error}"),
+        };
+    }
+
+    pub fn toggle_layout(&mut self) {
+        self.set_layout(self.settings.layout.toggled());
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.settings.theme = theme;
+        self.status = match preset::save_settings(&self.settings) {
+            Ok(()) => format!("Skin: {}.", theme.label()),
+            Err(error) => format!("Could not save settings: {error}"),
+        };
+    }
+
+    pub fn cycle_theme(&mut self) {
+        let index = self.settings.theme.index();
+        self.set_theme(Theme::ALL[(index + 1) % Theme::ALL.len()]);
+    }
+
+    pub fn cycle_input_routing(&mut self) {
+        let routing = (self.params.get_choice(ParamId::INPUT_ROUTING) + 1) % 3;
+        self.set_param(ParamId::INPUT_ROUTING, routing as f32);
+        self.status = format!(
+            "Live input routing: {}.",
+            ParamId::INPUT_ROUTING.spec().variants[routing]
+        );
     }
 
     pub fn toggle_filter(&mut self) {
@@ -458,34 +533,89 @@ impl State {
         self.engine.clear_clip();
     }
 
-    pub fn set_cue(&mut self) {
-        self.set_param(ParamId::DECK_CUE_SECONDS, self.position as f32);
-        self.status = format!("Cue set at {}", format_time(self.position));
+    pub fn set_cue(&mut self, deck: usize) {
+        let position = self.deck_positions[deck];
+        self.set_param(ParamId::DECK_CUE_POINTS[deck], position as f32);
+        self.status = format!("{} cue set at {}", deck_label(deck), format_time(position));
     }
 
-    pub fn jump_to_cue(&mut self) {
-        let cue = f64::from(self.param(ParamId::DECK_CUE_SECONDS));
-        self.engine.seek_seconds(cue);
-        self.position = cue;
-        self.status = format!("Jumped to cue {}", format_time(cue));
+    pub fn jump_to_cue(&mut self, deck: usize) {
+        let cue = f64::from(self.param(ParamId::DECK_CUE_POINTS[deck]));
+        self.engine.seek_deck_seconds(deck, cue);
+        self.deck_positions[deck] = cue;
+        self.status = format!("{} jumped to cue {}", deck_label(deck), format_time(cue));
     }
 
-    pub fn set_loop_a(&mut self) {
-        self.set_param(ParamId::DECK_LOOP_START_SECONDS, self.position as f32);
-        self.status = format!("Loop A at {}", format_time(self.position));
+    pub fn set_loop_a(&mut self, deck: usize) {
+        let position = self.deck_positions[deck];
+        self.set_param(ParamId::DECK_LOOP_STARTS[deck], position as f32);
+        self.status = format!("{} loop A at {}", deck_label(deck), format_time(position));
     }
 
-    pub fn set_loop_b(&mut self) {
-        self.set_param(ParamId::DECK_LOOP_END_SECONDS, self.position as f32);
-        self.status = format!("Loop B at {}", format_time(self.position));
+    pub fn set_loop_b(&mut self, deck: usize) {
+        let position = self.deck_positions[deck];
+        self.set_param(ParamId::DECK_LOOP_ENDS[deck], position as f32);
+        self.status = format!("{} loop B at {}", deck_label(deck), format_time(position));
     }
 
-    pub fn toggle_loop_ab(&mut self) {
-        self.toggle_param(ParamId::DECK_LOOP_AB);
-        self.status = if self.params.get_bool(ParamId::DECK_LOOP_AB) {
-            "A/B loop enabled".into()
+    pub fn toggle_loop_ab(&mut self, deck: usize) {
+        self.toggle_param(ParamId::DECK_LOOP_ABS[deck]);
+        self.status = if self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]) {
+            format!("{} A/B loop enabled", deck_label(deck))
         } else {
-            "A/B loop disabled".into()
+            format!("{} A/B loop disabled", deck_label(deck))
+        };
+    }
+
+    pub fn toggle_deck_loop(&mut self, deck: usize) {
+        self.toggle_param(ParamId::DECK_LOOPS[deck]);
+    }
+
+    pub fn set_nudge(&mut self, deck: usize, direction: i8, active: bool) {
+        let id = ParamId::DECK_NUDGES[deck];
+        if self.arm_learn(id) {
+            return;
+        }
+        let value = if active {
+            f32::from(direction.signum()) * NUDGE_PERCENT
+        } else {
+            0.0
+        };
+        self.params.set(id, value);
+    }
+
+    pub fn toggle_headphone_cue(&mut self, deck: usize) {
+        self.toggle_param(ParamId::DECK_MONITOR_CUES[deck]);
+    }
+
+    pub fn toggle_cue_split(&mut self) {
+        self.toggle_param(ParamId::CUE_SPLIT_MONO);
+        self.status = if self.params.get_bool(ParamId::CUE_SPLIT_MONO) {
+            "Headphone split mono: master left, cue mix right.".into()
+        } else {
+            "Headphone split off: normal stereo master.".into()
+        };
+    }
+
+    pub fn reset_crossfader(&mut self) {
+        if self.arm_learn(ParamId::CROSSFADER) {
+            return;
+        }
+        self.params.set(ParamId::CROSSFADER, 0.0);
+        self.status = "Crossfader centred.".into();
+    }
+
+    pub fn toggle_crossfader_curve(&mut self) {
+        if self.arm_learn(ParamId::CROSSFADER_CURVE) {
+            return;
+        }
+        let cut = self.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
+        self.params
+            .set(ParamId::CROSSFADER_CURVE, if cut { 0.0 } else { 1.0 });
+        self.status = if cut {
+            "Crossfader curve: Blend (equal power).".into()
+        } else {
+            "Crossfader curve: Cut (sharp drop).".into()
         };
     }
 
@@ -547,9 +677,16 @@ impl State {
         }
     }
 
-    pub fn seek_fraction(&mut self, fraction: f32) {
-        self.engine.seek_fraction(fraction);
-        self.position = self.engine.position_seconds();
+    pub fn seek_fraction(&mut self, deck: usize, fraction: f32) {
+        self.engine.seek_deck_fraction(deck, fraction);
+        self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+    }
+
+    pub fn seek_relative(&mut self, deck: usize, seconds: f64) {
+        let position = self.deck_positions[deck];
+        let duration = self.deck_durations[deck].max(0.001);
+        let fraction = ((position + seconds) / duration).clamp(0.0, 1.0) as f32;
+        self.seek_fraction(deck, fraction);
     }
 
     pub fn load_sample_async(&mut self, slot: usize, path: std::path::PathBuf) {
@@ -652,6 +789,11 @@ impl State {
         match preset.apply(&self.params) {
             Ok(()) => {
                 self.module_presets = [None; 4];
+                // The persisted layout owns the unseen-crossfader override.
+                self.params.set_bool(
+                    ParamId::SINGLE_DECK_MODE,
+                    self.settings.layout == LayoutMode::SingleDeck,
+                );
                 if self.params.get_bool(ParamId::INPUT_ENABLED) {
                     if let Err(error) = self.engine.enable_input() {
                         self.params.set_bool(ParamId::INPUT_ENABLED, false);
@@ -803,10 +945,10 @@ impl State {
         };
         self.crate_list.selected = index;
         self.pending_crate_load = Some((index, entry.path.clone()));
-        match self.engine.load_track_async(entry.path) {
+        match self.engine.load_deck_async(0, entry.path) {
             Ok(()) => {
-                self.loading = true;
-                self.status = format!("Loading crate track: {}", entry.title);
+                self.deck_loading[0] = true;
+                self.status = format!("Loading crate track on Deck A: {}", entry.title);
             }
             Err(error) => {
                 self.pending_crate_load = None;
@@ -864,14 +1006,16 @@ impl State {
         }
     }
 
-    pub fn load_external_track(&mut self, path: std::path::PathBuf) {
-        self.pending_crate_load = None;
-        self.crate_list.loaded = None;
+    pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
+        if deck == 0 {
+            self.pending_crate_load = None;
+            self.crate_list.loaded = None;
+        }
         let label = path.display().to_string();
-        match self.engine.load_track_async(path) {
+        match self.engine.load_deck_async(deck, path) {
             Ok(()) => {
-                self.loading = true;
-                self.status = format!("Loading {label}…");
+                self.deck_loading[deck] = true;
+                self.status = format!("Loading {label} on {}…", deck_label(deck));
             }
             Err(error) => self.status = format!("Could not load that file: {error}"),
         }
@@ -884,7 +1028,9 @@ impl State {
 
     fn perform_midi_action(&mut self, action: MidiAction, tx: &mut Tx) {
         match action {
-            MidiAction::PlayPause => self.toggle_play(),
+            MidiAction::PlayPause => self.toggle_play(0),
+            MidiAction::DeckPlayPause(deck) => self.toggle_play(deck.min(1)),
+            MidiAction::DeckCue(deck) => self.jump_to_cue(deck.min(1)),
             MidiAction::ToggleRecord => self.toggle_recording(tx),
             MidiAction::TapTempo => self.tap_tempo(),
             MidiAction::TriggerPad(slot) => self.trigger_sample(slot.min(7)),
@@ -1017,11 +1163,13 @@ impl State {
             changed = true;
         }
 
-        let ended = self.engine.take_track_ended();
-        if ended
+        let ended_a = self.engine.take_deck_ended(0);
+        let ended_b = self.engine.take_deck_ended(1);
+        changed |= ended_b;
+        if ended_a
             && self.crate_list.auto_next
-            && !self.params.get_bool(ParamId::DECK_LOOP)
-            && !self.params.get_bool(ParamId::DECK_LOOP_AB)
+            && !self.params.get_bool(ParamId::DECK_LOOPS[0])
+            && !self.params.get_bool(ParamId::DECK_LOOP_ABS[0])
         {
             if self.crate_list.entries.is_empty() {
                 self.status = "Auto-next: the crate is empty.".into();
@@ -1034,46 +1182,52 @@ impl State {
             changed = true;
         }
 
-        let loading = self.engine.is_loading();
-        if loading != self.loading {
-            self.loading = loading;
-            changed = true;
-        }
-        if let Some(error) = self.engine.take_load_error() {
-            self.loading = false;
-            self.pending_crate_load = None;
-            self.status = format!("Could not load that file: {error}");
-            changed = true;
-        }
-        let generation = self.engine.load_generation();
-        if generation != self.track_generation {
-            self.track_generation = generation;
-            self.track_name = self.engine.track_name();
-            self.track_duration = self.engine.duration_seconds();
-            self.position = self.engine.position_seconds();
-            self.is_demo = false;
-            if let Some((index, path)) = self.pending_crate_load.take() {
-                let resolved = if self
-                    .crate_list
-                    .entries
-                    .get(index)
-                    .is_some_and(|entry| entry.path == path)
-                {
-                    Some(index)
-                } else {
-                    self.crate_list
-                        .entries
-                        .iter()
-                        .position(|entry| entry.path == path)
-                };
-                if let Some(index) = resolved {
-                    self.crate_list.selected = index;
-                    self.crate_list
-                        .mark_loaded(index, Some(self.track_duration));
-                    self.save_crate();
-                }
+        for deck in 0..2 {
+            let loading = self.engine.deck_loading(deck);
+            if loading != self.deck_loading[deck] {
+                self.deck_loading[deck] = loading;
+                changed = true;
             }
-            changed = true;
+            if let Some(error) = self.engine.take_deck_load_error(deck) {
+                self.deck_loading[deck] = false;
+                if deck == 0 {
+                    self.pending_crate_load = None;
+                }
+                self.status = format!("Could not load that file on {}: {error}", deck_label(deck));
+                changed = true;
+            }
+            let generation = self.engine.deck_load_generation(deck);
+            if generation != self.deck_generations[deck] {
+                self.deck_generations[deck] = generation;
+                self.deck_names[deck] = self.engine.track_deck_name(deck);
+                self.deck_durations[deck] = self.engine.duration_deck_seconds(deck);
+                self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+                self.deck_is_demo[deck] = false;
+                if deck == 0
+                    && let Some((index, path)) = self.pending_crate_load.take()
+                {
+                    let resolved = if self
+                        .crate_list
+                        .entries
+                        .get(index)
+                        .is_some_and(|entry| entry.path == path)
+                    {
+                        Some(index)
+                    } else {
+                        self.crate_list
+                            .entries
+                            .iter()
+                            .position(|entry| entry.path == path)
+                    };
+                    if let Some(index) = resolved {
+                        self.crate_list.selected = index;
+                        self.crate_list
+                            .mark_loaded(index, Some(self.deck_durations[0]));
+                        self.save_crate();
+                    }
+                }
+                changed = true;
+            }
         }
 
         let sample_generation = self.engine.sample_generation();
@@ -1131,15 +1285,14 @@ impl State {
                 .set(format!("UR {underruns} · OR {overruns}"));
         }
 
-        let position = self.engine.position_seconds();
-        let duration = self.engine.duration_seconds();
-        self.position = position;
-        self.track_duration = duration;
-
         let block = self.engine.meters();
         for (index, value) in block.bands.into_iter().enumerate() {
             self.meter_hold[index] = (self.meter_hold[index] * 0.82).max(value);
-            self.live_meters[index].set(self.meter_hold[index] * 300.0);
+            self.live_meters[index].set(self.meter_hold[index] * 200.0);
+        }
+        for (index, value) in block.bands_b.into_iter().enumerate() {
+            self.meter_hold_b[index] = (self.meter_hold_b[index] * 0.82).max(value);
+            self.live_meters_b[index].set(self.meter_hold_b[index] * 200.0);
         }
         for (index, value) in block.pads.into_iter().enumerate() {
             self.pad_meter_hold[index] = (self.pad_meter_hold[index] * 0.85).max(value);
@@ -1173,21 +1326,25 @@ impl State {
             changed = true;
         }
 
-        let progress = if duration > 0.0 {
-            (position / duration).clamp(0.0, 1.0) as f32 * 300.0
-        } else {
-            0.0
-        };
-        self.live_progress.set(progress);
-        self.live_time.set(format!(
-            "{} / {}",
-            format_time(position),
-            format_time(duration)
-        ));
+        for deck in 0..2 {
+            let position = self.engine.position_deck_seconds(deck);
+            let duration = self.engine.duration_deck_seconds(deck);
+            self.deck_positions[deck] = position;
+            self.deck_durations[deck] = duration;
+            let progress = if duration > 0.0 {
+                (position / duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            self.live_progress[deck].set(progress);
+            self.live_elapsed[deck].set(format_time(position));
+            self.live_remaining[deck]
+                .set(format!("-{}", format_time((duration - position).max(0.0))));
 
-        let playing = self.engine.is_playing();
-        changed |= playing != self.playing;
-        self.playing = playing;
+            let playing = self.engine.is_playing_deck(deck);
+            changed |= playing != self.deck_playing[deck];
+            self.deck_playing[deck] = playing;
+        }
         if changed {
             return true;
         }
@@ -1213,10 +1370,34 @@ pub fn format_time(seconds: f64) -> String {
     format!("{minutes:.0}:{remainder:02.0}")
 }
 
+pub fn deck_label(deck: usize) -> &'static str {
+    if deck == 0 { "Deck A" } else { "Deck B" }
+}
+
+fn settings_from_env(mut settings: AppSettings) -> AppSettings {
+    if let Ok(layout) = std::env::var("SLKTR_LAYOUT") {
+        settings.layout = match layout.to_ascii_lowercase().as_str() {
+            "1" | "single" | "single_deck" | "1deck" => LayoutMode::SingleDeck,
+            "2" | "dual" | "dual_deck" | "2deck" => LayoutMode::DualDeck,
+            _ => settings.layout,
+        };
+    }
+    if let Ok(theme) = std::env::var("SLKTR_THEME") {
+        settings.theme = match theme.to_ascii_lowercase().as_str() {
+            "matte" => Theme::Matte,
+            "rasta" | "pitch_black" => Theme::Rasta,
+            "preamp" => Theme::Preamp,
+            "vintage" | "vintage_rasta" | "roots" => Theme::VintageRasta,
+            _ => settings.theme,
+        };
+    }
+    settings
+}
+
 fn meter_px(amplitude: f32) -> f32 {
     let db = 20.0 * amplitude.max(1.0e-6).log10();
     let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    normalized * 52.0
+    normalized * 120.0
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1273,12 +1454,25 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Text(text) if text == " " => {
-            state.toggle_play();
+            state.toggle_play(0);
             true
         }
-        Key::Text(text) if text == "1" || text == "2" || text == "3" || text == "4" => {
+        Key::Text(text) if matches!(text.as_str(), "1" | "2" | "3" | "4") => {
             let index = text.parse::<usize>().unwrap_or(1) - 1;
-            state.toggle_kill(index);
+            state.toggle_band_kill(0, index);
+            true
+        }
+        Key::Text(text) if matches!(text.as_str(), "5" | "6" | "7" | "8") => {
+            let index = text.parse::<usize>().unwrap_or(5) - 5;
+            state.toggle_band_kill(1, index);
+            true
+        }
+        Key::Text(text) if text == "\\" => {
+            state.toggle_layout();
+            true
+        }
+        Key::Text(text) if text == "/" => {
+            state.cycle_theme();
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("s") => {
@@ -1293,8 +1487,56 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.tap_tempo();
             true
         }
+        Key::Text(text) if text.eq_ignore_ascii_case("k") => {
+            state.toggle_play(1);
+            true
+        }
         Key::Text(text) if text.eq_ignore_ascii_case("l") => {
-            state.toggle_param(ParamId::DECK_LOOP);
+            if event.mods.shift {
+                state.toggle_loop_ab(0);
+            } else {
+                state.toggle_deck_loop(0);
+            }
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("o") => {
+            if event.mods.shift {
+                state.toggle_loop_ab(1);
+            } else {
+                state.toggle_deck_loop(1);
+            }
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("a") => {
+            state.set_cue(0);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("g") => {
+            state.jump_to_cue(0);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("h") => {
+            state.set_cue(1);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("j") => {
+            state.jump_to_cue(1);
+            true
+        }
+        Key::Text(text) if text == "[" => {
+            state.set_nudge(0, -1, true);
+            true
+        }
+        Key::Text(text) if text == "]" => {
+            state.set_nudge(0, 1, true);
+            true
+        }
+        Key::Text(text) if text == "-" => {
+            state.set_nudge(1, -1, true);
+            true
+        }
+        Key::Text(text) if text == "=" => {
+            state.set_nudge(1, 1, true);
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("d") => {
@@ -1311,18 +1553,20 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.trigger_sample(slot);
                 true
             } else if let Some(index) = "zxcv".find(character) {
-                state.set_momentary_kill(index, true);
+                state.set_band_momentary_kill(if event.mods.shift { 1 } else { 0 }, index, true);
                 true
             } else {
                 false
             }
         }
         Key::Left => {
-            state.seek_fraction(((state.position - 5.0) / state.track_duration.max(0.01)) as f32);
+            let deck = if event.mods.shift { 1 } else { 0 };
+            state.seek_relative(deck, -5.0);
             true
         }
         Key::Right => {
-            state.seek_fraction(((state.position + 5.0) / state.track_duration.max(0.01)) as f32);
+            let deck = if event.mods.shift { 1 } else { 0 };
+            state.seek_relative(deck, 5.0);
             true
         }
         _ => false,
@@ -1338,7 +1582,7 @@ fn on_key_up(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
     {
         let character = text.chars().next().unwrap_or(' ').to_ascii_lowercase();
         if let Some(index) = "zxcv".find(character) {
-            state.set_momentary_kill(index, false);
+            state.set_band_momentary_kill(if event.mods.shift { 1 } else { 0 }, index, false);
             return true;
         }
         if character == 's' {
@@ -1353,6 +1597,25 @@ fn on_key_up(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
             state.set_punch(ParamId::REVERB_PUNCH, false);
             return true;
         }
+        match character {
+            '[' => {
+                state.set_nudge(0, -1, false);
+                return true;
+            }
+            ']' => {
+                state.set_nudge(0, 1, false);
+                return true;
+            }
+            '-' => {
+                state.set_nudge(1, -1, false);
+                return true;
+            }
+            '=' => {
+                state.set_nudge(1, 1, false);
+                return true;
+            }
+            _ => {}
+        }
     }
     false
 }
@@ -1365,8 +1628,8 @@ fn main() {
         })],
         poll: Some(State::poll),
         on_key: Some(on_key),
-        min_size: Some((1_180.0, 820.0)),
-        ..AppSpec::new("SLKTR", (1280.0, 820.0), State::new, view::view)
+        min_size: Some((1_360.0, 860.0)),
+        ..AppSpec::new("SLKTR", (1_600.0, 960.0), State::new, view::view)
     };
     rune::App::new(spec)
         .on_key_capture(on_key_capture)

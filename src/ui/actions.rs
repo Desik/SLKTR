@@ -3,22 +3,6 @@
 use crate::State;
 use rune::{FileDialogOptions, Tx};
 
-pub(crate) fn choose_track(tx: &mut Tx) {
-    let options = FileDialogOptions::new()
-        .filter(
-            "Audio",
-            &[
-                "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
-            ],
-        )
-        .filter_label("Audio");
-    tx.open_file(options, |state: &mut State, result, _| match result {
-        Ok(Some(path)) => state.load_external_track(path),
-        Ok(None) => state.status = "Load cancelled.".into(),
-        Err(error) => state.status = format!("File dialog error: {error}"),
-    });
-}
-
 fn json_options(title: &str, file_name: &str) -> FileDialogOptions {
     FileDialogOptions {
         title: title.into(),
@@ -92,6 +76,31 @@ pub(crate) fn choose_crate_files(tx: &mut Tx) {
     tx.open_files(options, |state: &mut State, result, _| match result {
         Ok(Some(paths)) => state.add_crate_files(paths),
         Ok(None) => state.status = "Crate file selection cancelled.".into(),
+        Err(error) => state.status = format!("File dialog error: {error}"),
+    });
+}
+
+pub(crate) fn choose_deck_track(tx: &mut Tx, deck: usize) {
+    let options = FileDialogOptions::new()
+        .filter(
+            "Audio",
+            &[
+                "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
+            ],
+        )
+        .filter_label("Audio");
+    let title = if deck == 0 {
+        "Load a track on Deck A"
+    } else {
+        "Load a track on Deck B"
+    };
+    let options = FileDialogOptions {
+        title: title.into(),
+        ..options
+    };
+    tx.open_file(options, move |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.load_external_track_to(deck, path),
+        Ok(None) => state.status = "Load cancelled.".into(),
         Err(error) => state.status = format!("File dialog error: {error}"),
     });
 }

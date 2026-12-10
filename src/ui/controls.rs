@@ -1,14 +1,22 @@
 //! Reusable rack controls. These are intentionally local to SLKTR rather than generic
 //! rune-kit widgets: the fader and knob gestures are part of the instrument's feel.
+//!
+//! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
+//! backlit LED only when the control is active.
 
-use super::theme::{BAND_COLORS, BG, DIM, INK, LEARN, LINE, MUTED, PANEL_HI};
+use super::theme::{HARDWARE_RADIUS, Palette};
 use crate::State;
 use crate::audio::Band;
 use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use rune::{Color, Cursor, Drag, El, Live, Phase, TextStyle, col, el, text};
 
+fn button_label(p: &Palette, caption: &'static str, active: bool, size: f32) -> El {
+    super::theme::label(caption, size, 750.0, if active { p.bg } else { p.muted })
+}
+
 pub(crate) fn chip<F>(
-    key: &'static str,
+    p: &Palette,
+    key: impl Into<String>,
     caption: &'static str,
     active: bool,
     accent: Color,
@@ -21,23 +29,19 @@ where
         .role("button")
         .label(caption)
         .focusable(true)
-        .px(10.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(if active { accent } else { PANEL_HI })
-        .border(1.0, if active { accent } else { LINE })
+        .px(8.0)
+        .py(4.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| on_press(state))
-        .child(super::theme::label(
-            caption,
-            10.0,
-            750.0,
-            if active { BG } else { INK },
-        ))
+        .child(button_label(p, caption, active, 8.5))
 }
 
 pub(crate) fn chip_tx<F>(
-    key: &'static str,
+    p: &Palette,
+    key: impl Into<String>,
     caption: &'static str,
     active: bool,
     accent: Color,
@@ -50,23 +54,20 @@ where
         .role("button")
         .label(caption)
         .focusable(true)
-        .px(10.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(if active { accent } else { PANEL_HI })
-        .border(1.0, if active { accent } else { LINE })
+        .px(8.0)
+        .py(4.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
-        .child(super::theme::label(
-            caption,
-            10.0,
-            750.0,
-            if active { BG } else { INK },
-        ))
+        .child(button_label(p, caption, active, 8.5))
 }
 
-pub(crate) fn tiny_button<F>(
-    key: &'static str,
+/// A tighter button for deck rows and dense module headers.
+pub(crate) fn dense_chip<F>(
+    p: &Palette,
+    key: impl Into<String>,
     caption: &'static str,
     active: bool,
     accent: Color,
@@ -79,23 +80,44 @@ where
         .role("button")
         .label(caption)
         .focusable(true)
-        .px(8.0)
-        .py(5.0)
-        .radius(4.0)
-        .fill(if active { accent } else { PANEL_HI })
-        .border(1.0, if active { accent } else { LINE })
+        .px(6.0)
+        .py(3.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| on_press(state))
-        .child(super::theme::label(
-            caption,
-            9.0,
-            700.0,
-            if active { BG } else { MUTED },
-        ))
+        .child(button_label(p, caption, active, 8.0))
+}
+
+pub(crate) fn tiny_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .px(5.0)
+        .py(2.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(button_label(p, caption, active, 7.5))
 }
 
 pub(crate) fn tiny_button_tx<F>(
-    key: &'static str,
+    p: &Palette,
+    key: impl Into<String>,
     caption: &'static str,
     active: bool,
     accent: Color,
@@ -108,23 +130,44 @@ where
         .role("button")
         .label(caption)
         .focusable(true)
-        .px(8.0)
-        .py(5.0)
-        .radius(4.0)
-        .fill(if active { accent } else { PANEL_HI })
-        .border(1.0, if active { accent } else { LINE })
+        .px(5.0)
+        .py(2.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
-        .child(super::theme::label(
-            caption,
-            9.0,
-            700.0,
-            if active { BG } else { MUTED },
-        ))
+        .child(button_label(p, caption, active, 7.5))
+}
+
+/// A selector: matte housing with a coloured legend, never a lamp until it opens a menu.
+pub(crate) fn selector<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &str,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(caption.to_owned())
+        .focusable(true)
+        .px(6.0)
+        .py(3.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(super::theme::label(caption, 8.0, 750.0, accent))
 }
 
 pub(crate) fn momentary_button<F>(
-    key: &'static str,
+    p: &Palette,
+    key: impl Into<String>,
     caption: &'static str,
     active: bool,
     accent: Color,
@@ -137,11 +180,11 @@ where
         .role("button")
         .label(caption)
         .focusable(true)
-        .px(8.0)
-        .py(5.0)
-        .radius(4.0)
-        .fill(if active { accent } else { PANEL_HI })
-        .border(1.0, if active { accent } else { LINE })
+        .px(6.0)
+        .py(3.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
         .cursor(Cursor::Pointer)
         .on_drag(
             move |state: &mut State, drag: &mut Drag, _| match drag.phase {
@@ -150,18 +193,17 @@ where
                 Phase::Move => {}
             },
         )
-        .child(super::theme::label(
-            caption,
-            9.0,
-            700.0,
-            if active { BG } else { MUTED },
-        ))
+        .child(button_label(p, caption, active, 8.0))
 }
+
+/// The one vertical gap every knob uses between its ring, silkscreen caption and value
+/// readout. Keeping this in one place makes every knob size share the same rhythm.
+const KNOB_LABEL_GAP: f32 = 2.0;
 
 #[allow(clippy::too_many_arguments)]
 fn knob(
     state: &State,
-    key: &'static str,
+    key: impl Into<String>,
     caption: &'static str,
     id: ParamId,
     accent: Color,
@@ -169,22 +211,23 @@ fn knob(
     width: f32,
     caption_size: f32,
     value_size: f32,
-    stacked: bool,
+    bright_value: bool,
 ) -> El {
+    let p = super::theme::palette(state.settings.theme);
     let spec = id.spec();
     let value = state.param(id);
     let fraction = spec.normalize(value);
     let angle = -2.356 + fraction * 4.712;
     let radius = size * 0.5;
-    let pointer_height = radius - 7.0;
-    let dot = (size * 0.09).clamp(2.5, 4.0);
+    let pointer_height = radius - 6.0;
+    let dot = (size * 0.09).clamp(2.0, 3.5);
     let learning = state.learn.armed() == Some(id);
-    let accent = if learning { LEARN } else { accent };
+    let accent = if learning { p.learn } else { accent };
 
     let pointer = el()
-        .absolute(radius - 1.5, 7.0)
-        .size(3.0, pointer_height.max(4.0))
-        .radius(1.5)
+        .absolute(radius - 1.25, 5.0)
+        .size(2.5, pointer_height.max(4.0))
+        .radius(1.0)
         .fill(accent)
         .origin(0.5, 1.0)
         .rotate(angle);
@@ -192,10 +235,10 @@ fn knob(
     let dial = el()
         .size(size, size)
         .radius(radius)
-        .fill(PANEL_HI)
+        .fill(p.panel_hi)
         .border(
-            if learning { 2.0 } else { 1.5 },
-            if learning { LEARN } else { LINE },
+            if learning { 2.0 } else { 1.0 },
+            if learning { p.learn } else { p.line },
         )
         .child(pointer)
         .child(
@@ -205,13 +248,14 @@ fn knob(
                 .fill(accent),
         );
 
-    let root = if stacked { col().gap(1.0) } else { el() };
-    root.key(key)
+    col()
+        .key(key)
         .role("slider")
         .label(caption)
         .focusable(true)
         .w(width)
         .items_center()
+        .gap(KNOB_LABEL_GAP)
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
@@ -225,27 +269,21 @@ fn knob(
         })
         .child(dial)
         .child(
-            col()
-                .items_center()
-                .gap(1.0)
-                .child(
-                    super::theme::label(caption, caption_size, 700.0, MUTED)
-                        .truncate()
-                        .max_w(width),
-                )
-                .child(super::theme::mono(
-                    spec.format(value),
-                    value_size,
-                    600.0,
-                    DIM,
-                )),
+            super::theme::label(caption, caption_size, 700.0, p.muted)
+                .truncate()
+                .max_w(width),
         )
+        .child(super::theme::mono(
+            spec.format(value),
+            value_size,
+            600.0,
+            if bright_value { p.muted } else { p.dim },
+        ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn param_knob(
     state: &State,
-    key: &'static str,
+    key: impl Into<String>,
     caption: &'static str,
     id: ParamId,
     accent: Color,
@@ -258,9 +296,9 @@ pub(crate) fn param_knob(
         id,
         accent,
         size,
-        (size + 20.0).max(60.0),
-        8.5,
+        (size + 24.0).max(68.0),
         8.0,
+        7.5,
         false,
     )
 }
@@ -268,7 +306,7 @@ pub(crate) fn param_knob(
 /// A tighter knob for dense rack rows. Still draggable and double-click resettable.
 pub(crate) fn compact_knob(
     state: &State,
-    key: &'static str,
+    key: impl Into<String>,
     caption: &'static str,
     id: ParamId,
     accent: Color,
@@ -281,9 +319,9 @@ pub(crate) fn compact_knob(
         id,
         accent,
         size,
-        (size + 12.0).max(44.0),
+        (size + 14.0).max(46.0),
         7.0,
-        6.8,
+        6.6,
         false,
     )
 }
@@ -291,84 +329,155 @@ pub(crate) fn compact_knob(
 /// A compact knob with its caption and value under the dial, for crowded aux rows.
 pub(crate) fn stacked_knob(
     state: &State,
-    key: &'static str,
+    key: impl Into<String>,
     caption: &'static str,
     id: ParamId,
     accent: Color,
     size: f32,
 ) -> El {
-    knob(state, key, caption, id, accent, size, 44.0, 6.5, 6.5, true)
+    knob(
+        state,
+        key,
+        caption,
+        id,
+        accent,
+        size,
+        (size + 12.0).max(40.0),
+        6.5,
+        6.4,
+        false,
+    )
 }
 
-pub(crate) fn band_fader(state: &State, index: usize) -> El {
-    let value = state.param(ParamId::BAND_GAIN[index]);
+/// The smallest knob, for the global utility bar. The 40 pt bar leaves only 30 pt of inner
+/// height, so the ring is 17 pt and the caption/value keep the standard two-point rhythm;
+/// the whole column then clears the top and bottom silkscreen by just over two points. The
+/// value uses the brighter muted tone so the dB readout still reads at this size.
+pub(crate) fn mini_knob(
+    state: &State,
+    key: impl Into<String>,
+    caption: &'static str,
+    id: ParamId,
+    accent: Color,
+) -> El {
+    knob(state, key, caption, id, accent, 17.0, 34.0, 5.8, 5.8, true)
+}
+
+/// Fallback drag sensitivity for a band fader. The live meter is published on a 0..200 point
+/// scale, so the LED ladder is bottom-anchored in its well.
+pub(crate) const BAND_FADER_TRAVEL: f32 = 200.0;
+
+pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
+    let p = super::theme::palette(state.settings.theme);
+    let id = ParamId::BAND_GAINS[deck][index];
+    let value = state.param(id);
     let fraction = gain_db_to_fader(value);
-    let travel = 300.0;
-    let fill_height = fraction * travel;
-    let learning = state.learn.armed() == Some(ParamId::BAND_GAIN[index]);
-    let accent = if learning { LEARN } else { BAND_COLORS[index] };
-    let meter: Live<f32> = state.live_meters[index].clone();
-    let unity_y = travel * (1.0 - GAIN_UNITY_FADER);
+    let learning = state.learn.armed() == Some(id);
+    let accent = if learning {
+        p.learn
+    } else {
+        p.band_colors[index]
+    };
+    let meter: Live<f32> = if deck == 0 {
+        state.live_meters[index].clone()
+    } else {
+        state.live_meters_b[index].clone()
+    };
 
     let track = el()
-        .absolute(24.0, 0.0)
-        .size(8.0, travel)
-        .radius(4.0)
-        .fill(Color { a: 0.55, ..DIM });
+        .absolute(16.0, 0.0)
+        .w(10.0)
+        .h_full()
+        .fill(p.well)
+        .border(1.0, p.line);
 
-    let fill = el()
-        .absolute(24.0, travel - fill_height)
-        .size(8.0, fill_height.max(1.0))
-        .radius(4.0)
-        .fill(accent);
+    let fill = col()
+        .absolute(17.0, 0.0)
+        .w(8.0)
+        .h_full()
+        .justify_end()
+        .child(
+            el().w_full()
+                .h_frac(fraction.max(0.004))
+                .fill(accent.alpha(0.72))
+                .child(
+                    el().absolute(-9.0, -5.0)
+                        .size(28.0, 10.0)
+                        .fill(p.panel_hi)
+                        .border(1.0, accent),
+                ),
+        );
 
-    let handle = el()
-        .absolute(13.0, (travel - fill_height - 7.0).max(0.0))
-        .size(30.0, 14.0)
-        .radius(7.0)
-        .fill(INK)
-        .border(2.0, accent);
+    let unity_mark = col()
+        .absolute(26.0, 0.0)
+        .w(8.0)
+        .h_full()
+        .justify_end()
+        .child(
+            col()
+                .w_full()
+                .h_frac(GAIN_UNITY_FADER)
+                .justify_start()
+                .child(el().w_full().h(1.0).fill(p.ink.alpha(0.42))),
+        );
 
-    let unity_mark = el()
-        .absolute(34.0, unity_y)
-        .w(18.0)
-        .h(1.0)
-        .fill(INK.alpha(0.55));
+    let unity_label = col()
+        .absolute(41.0, 0.0)
+        .w(13.0)
+        .h_full()
+        .justify_end()
+        .child(
+            col()
+                .w_full()
+                .h_frac(GAIN_UNITY_FADER)
+                .justify_start()
+                .child(text("0dB").font(TextStyle::new(5.4, 650.0)).color(p.muted)),
+        );
 
-    let unity_label = el().absolute(43.5, (unity_y - 9.0).max(0.0)).w(13.0).child(
-        text("0dB")
-            .font(TextStyle::new(6.5, 650.0))
-            .color(INK.alpha(0.55)),
-    );
+    let meter_well = el()
+        .absolute(34.0, 0.0)
+        .w(6.0)
+        .h_full()
+        .fill(p.well)
+        .border(1.0, p.line);
 
     let meter_bar = el()
-        .pin(None, None, Some(8.0), Some(0.0))
+        .pin(None, None, Some(16.0), Some(1.0))
         .w(4.0)
-        .radius(2.0)
-        .fill(accent.alpha(0.55))
+        .fill(accent.alpha(0.78))
         .live_height(&meter);
 
-    el().key(format!("fader-{index}"))
+    el().key(format!("fader-{deck}-{index}"))
         .role("slider")
-        .label(format!("{} gain", Band::ALL[index].label()))
+        .label(format!(
+            "Deck {} {} gain",
+            if deck == 0 { "A" } else { "B" },
+            Band::ALL[index].label()
+        ))
         .focusable(true)
-        .size(56.0, travel)
+        .w(54.0)
+        .grow(1.0)
+        .min_h(96.0)
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
-                drag.data = gain_db_to_fader(state.param(ParamId::BAND_GAIN[index]));
+                drag.data = gain_db_to_fader(state.param(id));
             }
+            let travel = if drag.h > 1.0 {
+                drag.h
+            } else {
+                BAND_FADER_TRAVEL
+            };
             let next_position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
-            let next_db = gain_db_from_fader(next_position);
-            state.set_param(ParamId::BAND_GAIN[index], next_db);
+            state.set_param(id, gain_db_from_fader(next_position));
         })
         .on_double_press(move |state: &mut State| {
-            state.set_param(ParamId::BAND_GAIN[index], 0.0);
+            state.set_param(id, 0.0);
         })
         .child(track)
         .child(fill)
-        .child(handle)
         .child(unity_mark)
         .child(unity_label)
+        .child(meter_well)
         .child(meter_bar)
 }
