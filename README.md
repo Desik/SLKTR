@@ -3,7 +3,7 @@
 An open-source, native dub station for playing finished tracks through a sound-system-style
 preamp. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
-![SLKTR](docs/slktr.png)
+![SLKTR](.github/screenshots/slktr.png)
 
 **Status: 0.1.0 source release.** SLKTR is not a finished Amp FreQQ replacement. It is a
 clean-room exploration of the same idea: four frequency bands, per-band effects sends, a tape
