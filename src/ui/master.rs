@@ -2,16 +2,20 @@
 
 use super::controls::{dense_chip, param_knob, stacked_knob};
 use super::theme::{
-    HARDWARE_RADIUS, Palette, divider, label, mono, palette, panel_col, section_title,
+    HARDWARE_RADIUS, Palette, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, divider, label, mono,
+    palette, panel_col,
 };
 use crate::State;
 use crate::params::ParamId;
 use rune::{Color, Cursor, Drag, El, Live, TextStyle, col, el, row, text};
 
-const METER_HEIGHT: f32 = 120.0;
+/// Full-height meters in the 1-Deck master strip.
+const METER_HEIGHT: f32 = 96.0;
+/// The 2-Deck centre bridge is height-starved; keep the bars shorter but fully labelled.
+const CONSOLE_METER_HEIGHT: f32 = 96.0;
 /// Width of the dB legend to the left of the stereo bars. The same width is reserved
 /// invisibly on the right so the bars, not the legend, sit on the column's centre axis.
-const DB_SCALE_WIDTH: f32 = 19.0;
+const DB_SCALE_WIDTH: f32 = 27.0;
 const METER_GAP: f32 = 5.0;
 
 fn meter_bar(p: &Palette, peak: &Live<f32>, rms: &Live<f32>, accent: Color, height: f32) -> El {
@@ -19,6 +23,7 @@ fn meter_bar(p: &Palette, peak: &Live<f32>, rms: &Live<f32>, accent: Color, heig
         .h(height)
         .fill(p.well)
         .border(1.0, p.line)
+        .clip_y()
         .child(
             el().pin(Some(1.0), None, Some(1.0), Some(1.0))
                 .fill(accent)
@@ -43,9 +48,13 @@ fn db_scale(p: &Palette, height: f32) -> El {
         scale = scale
             .child(el().absolute(0.0, y).w(4.0).h(1.0).fill(p.muted))
             .child(
-                el().absolute(5.0, (y - 3.0).clamp(0.0, height - 7.0))
-                    .w(15.0)
-                    .child(text(caption).font(TextStyle::new(5.8, 600.0)).color(p.dim)),
+                el().absolute(5.0, (y - 6.0).clamp(0.0, height - 13.0))
+                    .w(21.0)
+                    .child(
+                        text(caption)
+                            .font(TextStyle::new(TYPE_META, 600.0))
+                            .color(p.dim),
+                    ),
             );
     }
     scale
@@ -83,9 +92,9 @@ fn stereo_meters(p: &Palette, state: &State, height: f32) -> El {
                 )
                 .child(
                     row()
-                        .gap(11.0)
-                        .child(label("L", 6.5, 700.0, p.dim))
-                        .child(label("R", 6.5, 700.0, p.dim)),
+                        .gap(13.0)
+                        .child(label("L", TYPE_META, 700.0, p.dim))
+                        .child(label("R", TYPE_META, 700.0, p.dim)),
                 ),
         )
         // Mirror the dB legend's width so the bars centre optically, not the legend.
@@ -93,7 +102,7 @@ fn stereo_meters(p: &Palette, state: &State, height: f32) -> El {
 }
 
 fn gr_readout(p: &Palette, state: &State) -> El {
-    el().px(5.0)
+    el().px(6.0)
         .py(2.0)
         .radius(HARDWARE_RADIUS)
         .fill(p.well)
@@ -101,7 +110,11 @@ fn gr_readout(p: &Palette, state: &State) -> El {
         .child(
             text("GR 0.0 dB")
                 .key("master-gr")
-                .font(TextStyle::new(7.2, 600.0).mono().features("'tnum' 1"))
+                .font(
+                    TextStyle::new(TYPE_VALUE, 600.0)
+                        .mono()
+                        .features("'tnum' 1"),
+                )
                 .color(p.dim)
                 .live_text(&state.live_gr),
         )
@@ -113,7 +126,7 @@ fn clip_button(p: &Palette, state: &State) -> El {
     })
 }
 
-fn cue_cluster(p: &Palette, state: &State) -> El {
+fn cue_cluster(p: &Palette, state: &State, knob_size: f32) -> El {
     let split = state.params.get_bool(ParamId::CUE_SPLIT_MONO);
     let cue_a = state.params.get_bool(ParamId::DECK_MONITOR_CUES[0]);
     let cue_b = state.params.get_bool(ParamId::DECK_MONITOR_CUES[1]);
@@ -127,10 +140,10 @@ fn cue_cluster(p: &Palette, state: &State) -> El {
                 .justify_center()
                 .items_center()
                 .gap(10.0)
-                .child(label("HEADPHONE CUE", 7.0, 750.0, p.ink))
+                .child(label("HEADPHONE CUE", TYPE_META, 750.0, p.ink))
                 .child(label(
                     if split { "SPLIT MONO" } else { "STEREO" },
-                    6.2,
+                    TYPE_META,
                     700.0,
                     if split { p.blue } else { p.dim },
                 )),
@@ -178,7 +191,7 @@ fn cue_cluster(p: &Palette, state: &State) -> El {
                     "CUE MIX",
                     ParamId::CUE_MIX,
                     p.blue,
-                    28.0,
+                    knob_size,
                 ))
                 .child(label(
                     if split {
@@ -186,7 +199,7 @@ fn cue_cluster(p: &Palette, state: &State) -> El {
                     } else {
                         "MASTER · CUE"
                     },
-                    6.2,
+                    TYPE_META,
                     650.0,
                     p.dim,
                 )),
@@ -203,23 +216,28 @@ fn master_bus_block(p: &Palette, state: &State) -> El {
                 .w_full()
                 .justify_between()
                 .items_center()
-                .child(label("MASTER BUS", 6.2, 800.0, p.dim))
-                .child(label("STEREO", 6.2, 650.0, p.dim)),
+                .child(label("MASTER BUS", TYPE_META, 800.0, p.dim))
+                .child(label("STEREO", TYPE_META, 650.0, p.dim)),
         )
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .items_center()
-                .child(label("LIMITER", 6.2, 600.0, p.dim))
-                .child(mono(format!("{ceiling:.1} dBFS"), 6.2, 600.0, p.muted)),
+                .child(label("LIMITER", TYPE_META, 600.0, p.dim))
+                .child(mono(
+                    format!("{ceiling:.1} dBFS"),
+                    TYPE_VALUE,
+                    600.0,
+                    p.muted,
+                )),
         )
 }
 
 fn crossfader(p: &Palette, state: &State) -> El {
     let value = state.param(ParamId::CROSSFADER).clamp(-1.0, 1.0);
     let fraction = (value + 1.0) * 0.5;
-    let travel = 226.0f32;
+    let travel = 238.0f32;
     let handle = 16.0f32;
     let handle_left = fraction * (travel - handle);
     let cut = state.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
@@ -241,7 +259,7 @@ fn crossfader(p: &Palette, state: &State) -> El {
         .role("slider")
         .label("Crossfader, minus one Deck A to plus one Deck B")
         .focusable(true)
-        .size(travel, 26.0)
+        .size(travel, 22.0)
         .cursor(Cursor::Pointer)
         .on_drag(|state: &mut State, drag: &mut Drag, _| {
             if drag.w > 0.0 {
@@ -251,18 +269,18 @@ fn crossfader(p: &Palette, state: &State) -> El {
         })
         .on_double_press(|state: &mut State| state.reset_crossfader())
         .child(
-            el().absolute(0.0, 11.0)
+            el().absolute(0.0, 9.0)
                 .size(travel, 4.0)
                 .fill(p.well)
                 .border(1.0, p.line),
         )
         .child(
-            el().absolute(travel * 0.5 - 0.5, 5.0)
+            el().absolute(travel * 0.5 - 0.5, 3.0)
                 .size(1.0, 16.0)
                 .fill(p.muted),
         )
         .child(
-            el().absolute(handle_left, 6.0)
+            el().absolute(handle_left, 4.0)
                 .size(handle, 14.0)
                 .radius(1.0)
                 .fill(accent)
@@ -272,52 +290,63 @@ fn crossfader(p: &Palette, state: &State) -> El {
     col()
         .key("crossfader-bridge")
         .w_full()
-        .gap(3.0)
+        .gap(2.0)
         .items_center()
         .child(
             row()
                 .justify_center()
                 .items_center()
                 .gap(10.0)
-                .child(label("CROSSFADER", 7.0, 800.0, p.muted))
+                .child(label("CROSSFADER", TYPE_META, 800.0, p.muted))
                 .child(
                     text(readout)
                         .key("crossfader-value")
-                        .font(TextStyle::new(7.5, 650.0).mono().features("'tnum' 1"))
+                        .font(
+                            TextStyle::new(TYPE_VALUE, 650.0)
+                                .mono()
+                                .features("'tnum' 1"),
+                        )
                         .color(accent),
                 ),
         )
         .child(slider)
         .child(
             row()
-                .w(travel)
+                .w_full()
                 .items_center()
                 .justify_between()
-                .child(label("A", 7.0, 800.0, p.deck_a))
-                .child(label("B", 7.0, 800.0, p.deck_b)),
+                .child(label("A", TYPE_META, 800.0, p.deck_a))
+                .child(dense_chip(
+                    p,
+                    "crossfader-curve",
+                    if cut { "CUT" } else { "BLEND" },
+                    cut,
+                    p.amber,
+                    |state| state.toggle_crossfader_curve(),
+                ))
+                .child(label("B", TYPE_META, 800.0, p.deck_b)),
         )
-        .child(dense_chip(
-            p,
-            "crossfader-curve",
-            if cut { "CUT" } else { "BLEND" },
-            cut,
-            p.amber,
-            |state| state.toggle_crossfader_curve(),
-        ))
 }
 
 /// The 1-Deck master strip: meters, limiter, large master gain and the headphone cue bus.
 pub(crate) fn master_strip(state: &State) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
-        .w(224.0)
-        .min_w(210.0)
+        .w(252.0)
+        .min_w(236.0)
         .h_full()
         .min_h(0.0)
         .padding(10.0)
-        .gap(8.0)
+        .gap(6.0)
         .justify_between()
-        .child(section_title(p, "MASTER", "LIMIT · CUE"))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(label("MASTER", TYPE_PANEL_TITLE, 750.0, p.ink))
+                .child(label("LIMIT · CUE", TYPE_META, 600.0, p.muted)),
+        )
         .child(
             row()
                 .w_full()
@@ -333,10 +362,10 @@ pub(crate) fn master_strip(state: &State) -> El {
             "MASTER",
             ParamId::MASTER_GAIN,
             p.green,
-            64.0,
+            56.0,
         )))
         .child(divider(p))
-        .child(cue_cluster(p, state))
+        .child(cue_cluster(p, state, 30.0))
         .child(divider(p))
         .child(master_bus_block(p, state))
 }
@@ -345,32 +374,29 @@ pub(crate) fn master_strip(state: &State) -> El {
 pub(crate) fn console_center(state: &State) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
-        .w(250.0)
-        .min_w(238.0)
+        .w(270.0)
+        .min_w(258.0)
         .h_full()
         .min_h(0.0)
         .padding(8.0)
-        .gap(5.0)
+        .gap(3.0)
         .justify_between()
         .child(
             row()
                 .w_full()
-                .justify_center()
+                .justify_between()
                 .items_center()
-                .gap(10.0)
-                .child(label("MASTER", 10.0, 800.0, p.ink))
-                .child(label("LIMIT · CUE", 6.2, 600.0, p.dim)),
+                .gap(6.0)
+                .child(label("MASTER", TYPE_PANEL_TITLE, 750.0, p.ink))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(4.0)
+                        .child(clip_button(p, state))
+                        .child(gr_readout(p, state)),
+                ),
         )
-        .child(
-            row()
-                .w_full()
-                .justify_center()
-                .items_center()
-                .gap(12.0)
-                .child(clip_button(p, state))
-                .child(gr_readout(p, state)),
-        )
-        .child(stereo_meters(p, state, METER_HEIGHT))
+        .child(stereo_meters(p, state, CONSOLE_METER_HEIGHT))
         .child(col().w_full().items_center().child(param_knob(
             state,
             "master-gain",
@@ -380,7 +406,7 @@ pub(crate) fn console_center(state: &State) -> El {
             48.0,
         )))
         .child(divider(p))
-        .child(cue_cluster(p, state))
+        .child(cue_cluster(p, state, 24.0))
         .child(divider(p))
         .child(crossfader(p, state))
 }

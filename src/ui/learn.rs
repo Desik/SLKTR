@@ -1,9 +1,17 @@
 //! MIDI learn toggle, arm status and mapping-profile actions.
 
 use super::controls::{tiny_button, tiny_button_tx};
-use super::theme::{label, mono, palette};
+use super::theme::{TYPE_META, TYPE_VALUE, label, mono, palette};
 use crate::State;
+use crate::midi::mapping::LearnTarget;
 use rune::{El, row};
+
+fn learn_target_name(target: LearnTarget) -> String {
+    match target {
+        LearnTarget::Param(id) => id.name().to_owned(),
+        LearnTarget::Action(action) => crate::action_label(action).to_owned(),
+    }
+}
 
 pub(crate) fn learn_toggle(state: &State) -> El {
     let p = palette(state.settings.theme);
@@ -27,16 +35,16 @@ pub(crate) fn learn_bar(state: &State) -> El {
     row()
         .gap(4.0)
         .items_center()
-        .child(label("ARM", 7.0, 800.0, p.muted))
+        .child(label("ARM", TYPE_META, 800.0, p.muted))
         .child(
             mono(
-                armed.map_or_else(|| "click a control".to_owned(), |id| id.name().to_owned()),
-                7.5,
+                armed.map_or_else(|| "click a control".to_owned(), learn_target_name),
+                TYPE_VALUE,
                 650.0,
                 if armed.is_some() { p.learn } else { p.dim },
             )
             .truncate()
-            .max_w(118.0),
+            .max_w(160.0),
         )
         .child(tiny_button(
             p,

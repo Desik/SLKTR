@@ -235,6 +235,7 @@ const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
 const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut"];
 const INPUT_ROUTINGS: &[&str] = &["Thru", "Deck A", "Deck B"];
+const DECK_SOURCES: &[&str] = &["File", "Live"];
 
 /// The maximum momentary pitch bend in percentage points.
 pub const NUDGE_PERCENT: f32 = 3.5;
@@ -397,10 +398,13 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 125..126 — layout-aware crossfader override and live input routing.
     boolean("Single deck mode", false),
     choice("Input routing", INPUT_ROUTINGS, 0.0),
+    // 127..128 — Phase 1.5 per-deck source selection: File or Live capture.
+    choice("Deck A source", DECK_SOURCES, 0.0),
+    choice("Deck B source", DECK_SOURCES, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 127;
+    pub const COUNT: usize = 129;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -536,6 +540,8 @@ impl ParamId {
     pub const DECK_REVERB_SENDS: [Self; 2] = [Self::DECK_A_REVERB_SEND, Self::DECK_B_REVERB_SEND];
     pub const SINGLE_DECK_MODE: Self = Self(125);
     pub const INPUT_ROUTING: Self = Self(126);
+    pub const DECK_A_SOURCE: Self = Self(127);
+    pub const DECK_B_SOURCE: Self = Self(128);
 
     /// Deck-indexed parameter groups used by the dual-deck engine and UI.
     pub const DECK_GAINS: [Self; 2] = [Self::DECK_A_GAIN, Self::DECK_B_GAIN];
@@ -551,6 +557,7 @@ impl ParamId {
     pub const DECK_LOOP_ABS: [Self; 2] = [Self::DECK_A_LOOP_AB, Self::DECK_B_LOOP_AB];
     pub const DECK_NUDGES: [Self; 2] = [Self::DECK_A_NUDGE, Self::DECK_B_NUDGE];
     pub const DECK_MONITOR_CUES: [Self; 2] = [Self::DECK_A_CUE, Self::DECK_B_CUE];
+    pub const DECK_SOURCES: [Self; 2] = [Self::DECK_A_SOURCE, Self::DECK_B_SOURCE];
 
     pub fn index(self) -> usize {
         usize::from(self.0)
@@ -739,6 +746,8 @@ mod tests {
         assert_eq!(store.get(ParamId::DECK_B_REVERB_SEND), 0.10);
         assert!(!store.get_bool(ParamId::SINGLE_DECK_MODE));
         assert_eq!(store.get_choice(ParamId::INPUT_ROUTING), 0);
+        assert_eq!(store.get_choice(ParamId::DECK_A_SOURCE), 0);
+        assert_eq!(store.get_choice(ParamId::DECK_B_SOURCE), 0);
     }
 
     #[test]
@@ -775,6 +784,8 @@ mod tests {
         assert_eq!(ParamId::DECK_B_REVERB_SEND.index(), 124);
         assert_eq!(ParamId::SINGLE_DECK_MODE.index(), 125);
         assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
+        assert_eq!(ParamId::DECK_A_SOURCE.index(), 127);
+        assert_eq!(ParamId::DECK_B_SOURCE.index(), 128);
         assert_eq!(ParamId::BAND_GAIN_B[0].key(), "deck_b_sub_gain");
         assert_eq!(ParamId::BAND_KILL_B[1].key(), "deck_b_bass_kill");
         assert_eq!(
@@ -785,6 +796,9 @@ mod tests {
         assert_eq!(ParamId::DECK_B_REVERB_SEND.key(), "deck_b_reverb_send");
         assert_eq!(ParamId::SINGLE_DECK_MODE.key(), "single_deck_mode");
         assert_eq!(ParamId::INPUT_ROUTING.key(), "input_routing");
+        assert_eq!(ParamId::DECK_A_SOURCE.key(), "deck_a_source");
+        assert_eq!(ParamId::DECK_B_SOURCE.key(), "deck_b_source");
+        assert_eq!(ParamId::DECK_A_SOURCE.spec().variants, &["File", "Live"]);
     }
 
     #[test]

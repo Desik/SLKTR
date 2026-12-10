@@ -9,9 +9,9 @@ mod ui;
 mod view;
 
 use crate::crate_list::{CrateList, CrateScanResult, scan_folder};
-use audio::Engine;
 use audio::tape_echo::division_seconds;
-use midi::mapping::{Dispatch, LearnSession, MappingTable, MidiAction};
+use audio::{Engine, OutputDevice};
+use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
 use params::{NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{AppSettings, LayoutMode, ModuleKind, SoundPreset, Theme, factory_presets};
@@ -55,10 +55,141 @@ impl TapTempo {
     }
 }
 
+pub const SOUND_PRESET_LABELS: [&str; 3] = ["Default", "Dub", "FX"];
+
+/// One floating hardware menu. The state lives in `State` so only one can be open at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropdownId {
+    Output,
+    Skin,
+    SoundPreset,
+    DeckInput(usize),
+    ModulePreset(ModuleKind),
+}
+
+impl DropdownId {
+    pub const COUNT: usize = 9;
+    pub const ALL: [DropdownId; Self::COUNT] = [
+        DropdownId::Output,
+        DropdownId::Skin,
+        DropdownId::SoundPreset,
+        DropdownId::DeckInput(0),
+        DropdownId::DeckInput(1),
+        DropdownId::ModulePreset(ModuleKind::Siren),
+        DropdownId::ModulePreset(ModuleKind::Echo),
+        DropdownId::ModulePreset(ModuleKind::Reverb),
+        DropdownId::ModulePreset(ModuleKind::Filter),
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            DropdownId::Output => 0,
+            DropdownId::Skin => 1,
+            DropdownId::SoundPreset => 2,
+            DropdownId::DeckInput(0) => 3,
+            DropdownId::DeckInput(_) => 4,
+            DropdownId::ModulePreset(ModuleKind::Siren) => 5,
+            DropdownId::ModulePreset(ModuleKind::Echo) => 6,
+            DropdownId::ModulePreset(ModuleKind::Reverb) => 7,
+            DropdownId::ModulePreset(ModuleKind::Filter) => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundPresetChoice {
+    Factory(usize),
+    User,
+}
+
+/// The action a dropdown item performs. Actions are copyable so menu rows can capture them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropdownAction {
+    SelectOutput(usize),
+    SelectDeckInput { deck: usize, index: usize },
+    SelectSkin(usize),
+    SelectSoundPreset(SoundPresetChoice),
+    SelectModulePreset { module: ModuleKind, index: usize },
+}
+
+/// Shared popup bookkeeping. Anchors are window-point rects cached by each trigger's layout pass.
+#[derive(Clone, Debug)]
+pub struct DropdownState {
+    open: Option<DropdownId>,
+    anchors: [[f32; 4]; DropdownId::COUNT],
+    window: [f32; 2],
+}
+
+impl Default for DropdownState {
+    fn default() -> Self {
+        Self {
+            open: None,
+            anchors: [[0.0; 4]; DropdownId::COUNT],
+            window: [1_600.0, 960.0],
+        }
+    }
+}
+
+impl DropdownState {
+    pub fn open(&self) -> Option<DropdownId> {
+        self.open
+    }
+
+    pub fn is_open(&self, id: DropdownId) -> bool {
+        self.open == Some(id)
+    }
+
+    /// Opening any menu replaces the previous one; toggling the same menu closes it.
+    pub fn toggle(&mut self, id: DropdownId) {
+        self.open = if self.open == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
+    }
+
+    pub fn show(&mut self, id: DropdownId) {
+        self.open = Some(id);
+    }
+
+    pub fn dismiss(&mut self) {
+        self.open = None;
+    }
+
+    /// Esc closes an open menu and reports that it consumed the key.
+    pub fn dismiss_on_escape(&mut self, key: &Key) -> bool {
+        if matches!(key, Key::Escape) && self.open.is_some() {
+            self.dismiss();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_anchor(&mut self, id: DropdownId, rect: [f32; 4]) {
+        self.anchors[id.index()] = rect;
+    }
+
+    pub fn anchor(&self, id: DropdownId) -> [f32; 4] {
+        self.anchors[id.index()]
+    }
+
+    pub fn set_window(&mut self, rect: [f32; 4]) {
+        self.window = [rect[2].max(1.0), rect[3].max(1.0)];
+    }
+
+    pub fn window(&self) -> [f32; 2] {
+        self.window
+    }
+}
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
     pub settings: AppSettings,
+    pub dropdowns: DropdownState,
+    pub user_preset_name: Option<String>,
+    pub sound_preset_active: Option<SoundPresetChoice>,
     pub deck_playing: [bool; 2],
     pub deck_loading: [bool; 2],
     pub deck_names: [String; 2],
@@ -68,17 +199,19 @@ pub struct State {
     pub deck_is_demo: [bool; 2],
 
     pub output_status: String,
+    pub output_devices: Vec<OutputDevice>,
     pub crate_list: CrateList,
     pub crate_open: bool,
     pub crate_scanning: bool,
     crate_scan: Option<Receiver<Result<CrateScanResult, String>>>,
     pending_crate_load: Option<(usize, std::path::PathBuf)>,
     pub input_devices: Vec<rune::AudioInputDevice>,
-    pub input_index: usize,
-    pub input_status: String,
-    pub input_underruns: u64,
-    pub input_overruns: u64,
-    pub live_input_stats: LiveText,
+    pub deck_input_status: [String; 2],
+    pub deck_input_underruns: [u64; 2],
+    pub deck_input_overruns: [u64; 2],
+    pub live_input_stats: [LiveText; 2],
+    pub deck_backspinning: [bool; 2],
+    source_override: bool,
 
     pub status: String,
     pub recording: bool,
@@ -120,7 +253,7 @@ pub struct State {
 impl State {
     fn new() -> Self {
         let params = Arc::new(ParamStore::new());
-        let settings = settings_from_env(match preset::load_settings() {
+        let mut settings = settings_from_env(match preset::load_settings() {
             Ok(Some(settings)) => settings,
             Ok(None) => AppSettings::default(),
             Err(error) => {
@@ -133,20 +266,29 @@ impl State {
             settings.layout == LayoutMode::SingleDeck,
         );
         let engine = Engine::new(params.clone());
+        let output_selection = engine.switch_output_device(settings.output_device.clone());
+        settings.output_device = output_selection.device;
+        let output_status = output_selection.note;
+        engine.configure_deck_inputs([
+            settings.deck_a_input_device.clone(),
+            settings.deck_b_input_device.clone(),
+        ]);
+        engine.sync_deck_sources();
+        let source_env = apply_source_env(&params);
+        let source_override = source_env && rune::is_headless();
+        if source_env && !source_override {
+            engine.sync_deck_sources();
+        }
         let deck_names = std::array::from_fn(|deck| engine.track_deck_name(deck));
         let deck_durations = std::array::from_fn(|deck| engine.duration_deck_seconds(deck));
         let deck_generations = std::array::from_fn(|deck| engine.deck_load_generation(deck));
         let deck_positions = std::array::from_fn(|deck| engine.position_deck_seconds(deck));
         let deck_loading = std::array::from_fn(|deck| engine.deck_loading(deck));
         let deck_playing = std::array::from_fn(|deck| engine.is_playing_deck(deck));
-        let input_devices = engine.input_devices();
-        let selected_input = engine.input_selected_id();
-        let input_index = input_devices
-            .iter()
-            .position(|device| Some(&device.id) == selected_input.as_ref())
-            .unwrap_or(0);
-        let input_status = engine.input_status();
-        let output_status = engine.output_status();
+        let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
+        let input_devices = engine.live_input_devices();
+        let deck_input_status = std::array::from_fn(|deck| engine.deck_input_status(deck));
+        let output_devices = engine.output_devices();
         let sample_names = engine.sample_names();
         let sample_generation = engine.sample_generation();
         let sample_loading = engine.sample_loading_slots();
@@ -156,6 +298,14 @@ impl State {
             Err(error) => {
                 eprintln!("slktr midi map: {error}");
                 MappingTable::builtin()
+            }
+        };
+        let user_preset_name = match preset::load_default_preset() {
+            Ok(Some(preset)) => Some(preset.name),
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("slktr preset: {error}");
+                None
             }
         };
         let (crate_list, crate_error) = match CrateList::load_default() {
@@ -178,6 +328,9 @@ impl State {
             params,
             engine,
             settings,
+            dropdowns: DropdownState::default(),
+            user_preset_name,
+            sound_preset_active: None,
             deck_playing,
             deck_loading,
             deck_names,
@@ -186,17 +339,19 @@ impl State {
             deck_positions,
             deck_is_demo: [true, false],
             output_status,
+            output_devices,
             crate_list,
             crate_open: false,
             crate_scanning: false,
             crate_scan: None,
             pending_crate_load: None,
             input_devices,
-            input_index,
-            input_status,
-            input_underruns: 0,
-            input_overruns: 0,
-            live_input_stats: LiveText::new("UR 0 · OR 0"),
+            deck_input_status,
+            deck_input_underruns: [0; 2],
+            deck_input_overruns: [0; 2],
+            live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
+            deck_backspinning,
+            source_override,
             status,
             recording: false,
             sample_names,
@@ -258,6 +413,7 @@ impl State {
         if self.arm_learn(id) {
             return;
         }
+        self.sound_preset_active = None;
         self.params.set(id, value);
     }
 
@@ -265,6 +421,7 @@ impl State {
         if self.arm_learn(id) {
             return;
         }
+        self.sound_preset_active = None;
         self.params.set_bool(id, !self.params.get_bool(id));
     }
 
@@ -278,14 +435,23 @@ impl State {
     }
 
     pub fn clear_armed_mapping(&mut self) {
-        let Some(param) = self.learn.armed() else {
+        let Some(target) = self.learn.armed() else {
             self.status = "MIDI learn: no control is armed.".into();
             return;
         };
-        self.mapping.clear_param(param);
+        let name = match target {
+            LearnTarget::Param(id) => {
+                self.mapping.clear_param(id);
+                id.name().to_owned()
+            }
+            LearnTarget::Action(action) => {
+                self.mapping.clear_action(action);
+                action_label(action).to_owned()
+            }
+        };
         self.learn.clear_armed();
         match preset::save_default_mapping(&self.mapping) {
-            Ok(()) => self.status = format!("Cleared MIDI bindings for {}.", param.name()),
+            Ok(()) => self.status = format!("Cleared MIDI bindings for {name}."),
             Err(error) => {
                 self.status = format!("Cleared in memory; could not save mapping: {error}")
             }
@@ -328,6 +494,7 @@ impl State {
     }
 
     pub fn set_layout(&mut self, layout: LayoutMode) {
+        self.close_dropdown();
         self.settings.layout = layout;
         self.params
             .set_bool(ParamId::SINGLE_DECK_MODE, layout == LayoutMode::SingleDeck);
@@ -342,6 +509,7 @@ impl State {
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
+        self.close_dropdown();
         self.settings.theme = theme;
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => format!("Skin: {}.", theme.label()),
@@ -619,61 +787,248 @@ impl State {
         };
     }
 
-    pub fn input_device_name(&self) -> String {
-        self.input_devices
-            .get(self.input_index)
-            .map(|device| device.name().to_owned())
-            .unwrap_or_else(|| "No input".to_owned())
+    pub fn dropdown_open(&self) -> Option<DropdownId> {
+        self.dropdowns.open()
     }
 
-    pub fn cycle_input_device(&mut self) {
-        if self.input_devices.is_empty() {
-            self.input_status = "No audio input devices".into();
-            self.status = self.input_status.clone();
-            return;
-        }
-        self.input_index = (self.input_index + 1) % self.input_devices.len();
-        let id = self.input_devices[self.input_index].id().to_owned();
-        self.engine.select_input_device(Some(id));
-        if self.params.get_bool(ParamId::INPUT_ENABLED)
-            && let Err(error) = self.engine.enable_input()
-        {
-            self.params.set_bool(ParamId::INPUT_ENABLED, false);
-            self.input_status = error.clone();
-            self.status = error;
-            return;
-        }
-        self.input_status = self.engine.input_status();
-        self.status = format!("Input device: {}", self.input_device_name());
+    pub fn dropdown_is_open(&self, id: DropdownId) -> bool {
+        self.dropdowns.is_open(id)
     }
 
-    pub fn toggle_input(&mut self) {
-        if self.arm_learn(ParamId::INPUT_ENABLED) {
+    pub fn toggle_dropdown(&mut self, id: DropdownId) {
+        if self.dropdowns.is_open(id) {
+            self.dropdowns.dismiss();
             return;
         }
-        if self.params.get_bool(ParamId::INPUT_ENABLED) {
-            self.engine.disable_input();
-            self.params.set_bool(ParamId::INPUT_ENABLED, false);
-            self.input_status = self.engine.input_status();
-            self.status = "Live input disabled.".into();
-            return;
+        match id {
+            DropdownId::Output => self.output_devices = self.engine.output_devices(),
+            DropdownId::DeckInput(_) => self.input_devices = self.engine.live_input_devices(),
+            _ => {}
         }
+        self.dropdowns.show(id);
+    }
 
-        if let Some(device) = self.input_devices.get(self.input_index) {
-            self.engine
-                .select_input_device(Some(device.id().to_owned()));
+    pub fn close_dropdown(&mut self) {
+        self.dropdowns.dismiss();
+    }
+
+    pub fn set_dropdown_anchor(&mut self, id: DropdownId, rect: [f32; 4]) {
+        self.dropdowns.set_anchor(id, rect);
+    }
+
+    pub fn dropdown_anchor(&self, id: DropdownId) -> [f32; 4] {
+        self.dropdowns.anchor(id)
+    }
+
+    pub fn set_window_rect(&mut self, rect: [f32; 4]) {
+        self.dropdowns.set_window(rect);
+    }
+
+    pub fn window_size(&self) -> [f32; 2] {
+        self.dropdowns.window()
+    }
+
+    pub fn sound_preset_label(&self) -> String {
+        match self.sound_preset_active {
+            Some(SoundPresetChoice::Factory(index)) => SOUND_PRESET_LABELS
+                .get(index)
+                .copied()
+                .unwrap_or("PRESET")
+                .to_owned(),
+            Some(SoundPresetChoice::User) => self
+                .user_preset_name
+                .clone()
+                .unwrap_or_else(|| "USER".to_owned()),
+            None => "PRESET".to_owned(),
         }
-        match self.engine.enable_input() {
+    }
+
+    pub fn select_dropdown(&mut self, action: DropdownAction) {
+        self.close_dropdown();
+        match action {
+            DropdownAction::SelectOutput(index) => {
+                let name = if index == 0 {
+                    None
+                } else {
+                    self.output_devices
+                        .get(index - 1)
+                        .map(|device| device.name.clone())
+                };
+                self.set_output_device(name);
+            }
+            DropdownAction::SelectDeckInput { deck, index } => {
+                let name = if index == 0 {
+                    None
+                } else {
+                    self.input_devices
+                        .get(index - 1)
+                        .map(|device| device.name().to_owned())
+                };
+                self.set_deck_input_device(deck, name);
+            }
+            DropdownAction::SelectSkin(index) => {
+                if let Some(theme) = Theme::ALL.get(index) {
+                    self.set_theme(*theme);
+                }
+            }
+            DropdownAction::SelectSoundPreset(choice) => match choice {
+                SoundPresetChoice::Factory(index) => self.apply_factory_preset(index),
+                SoundPresetChoice::User => self.load_preset_from_config(),
+            },
+            DropdownAction::SelectModulePreset { module, index } => {
+                self.apply_module_preset(module, index);
+            }
+        }
+    }
+
+    pub fn output_device_label(&self) -> String {
+        self.settings
+            .output_device
+            .clone()
+            .unwrap_or_else(|| "SYSTEM DEFAULT".to_owned())
+    }
+
+    pub fn refresh_output_devices(&mut self) {
+        self.output_devices = self.engine.output_devices();
+        self.output_status = self.engine.output_status();
+        self.status = if self.output_devices.is_empty() {
+            "No audio output devices; using silent output.".to_owned()
+        } else {
+            format!("Found {} output device(s).", self.output_devices.len())
+        };
+    }
+
+    pub fn cycle_output_device(&mut self) {
+        self.output_devices = self.engine.output_devices();
+        let mut options = vec![None];
+        options.extend(
+            self.output_devices
+                .iter()
+                .map(|device| Some(device.name.clone())),
+        );
+        let current = self.settings.output_device.clone();
+        let index = options
+            .iter()
+            .position(|option| option == &current)
+            .unwrap_or(0);
+        let next = options[(index + 1) % options.len()].clone();
+        self.set_output_device(next);
+    }
+
+    pub fn set_output_device(&mut self, device: Option<String>) {
+        let selection = self.engine.switch_output_device(device);
+        self.settings.output_device = selection.device;
+        self.output_devices = self.engine.output_devices();
+        self.output_status = selection.note.clone();
+        self.status = match preset::save_settings(&self.settings) {
+            Ok(()) => selection.note,
+            Err(error) => format!("{}; could not save settings: {error}", selection.note),
+        };
+    }
+
+    pub fn deck_input_device_name(&self, deck: usize) -> String {
+        let saved = if deck == 0 {
+            self.settings.deck_a_input_device.clone()
+        } else {
+            self.settings.deck_b_input_device.clone()
+        };
+        saved.unwrap_or_else(|| "SYSTEM DEFAULT".to_owned())
+    }
+
+    pub fn cycle_deck_input_device(&mut self, deck: usize) {
+        self.input_devices = self.engine.live_input_devices();
+        let mut options = vec![None];
+        options.extend(
+            self.input_devices
+                .iter()
+                .map(|device| Some(device.name().to_owned())),
+        );
+        let current = if deck == 0 {
+            self.settings.deck_a_input_device.clone()
+        } else {
+            self.settings.deck_b_input_device.clone()
+        };
+        let index = options
+            .iter()
+            .position(|option| option == &current)
+            .unwrap_or(0);
+        let next = options[(index + 1) % options.len()].clone();
+        self.set_deck_input_device(deck, next);
+    }
+
+    pub fn set_deck_input_device(&mut self, deck: usize, name: Option<String>) {
+        match self.engine.set_deck_input_device(deck, name.clone()) {
             Ok(()) => {
-                self.params.set_bool(ParamId::INPUT_ENABLED, true);
-                self.input_status = self.engine.input_status();
-                self.status = format!("Live input enabled: {}", self.input_device_name());
+                if deck == 0 {
+                    self.settings.deck_a_input_device = name;
+                } else {
+                    self.settings.deck_b_input_device = name;
+                }
+                self.status = match preset::save_settings(&self.settings) {
+                    Ok(()) => format!(
+                        "{} input: {}",
+                        deck_label(deck),
+                        self.deck_input_device_name(deck)
+                    ),
+                    Err(error) => format!("Input changed; could not save settings: {error}"),
+                };
+                self.deck_input_status[deck] = self.engine.deck_input_status(deck);
             }
             Err(error) => {
-                self.params.set_bool(ParamId::INPUT_ENABLED, false);
-                self.input_status = error.clone();
+                self.deck_input_status[deck] = error.clone();
                 self.status = error;
             }
+        }
+    }
+
+    pub fn deck_source_live(&self, deck: usize) -> bool {
+        self.params.get_bool(ParamId::DECK_SOURCES[deck.min(1)])
+    }
+
+    pub fn set_deck_source(&mut self, deck: usize, live: bool) {
+        self.close_dropdown();
+        match self.engine.set_deck_source(deck, live) {
+            Ok(()) => {
+                self.deck_input_status[deck] = self.engine.deck_input_status(deck);
+                self.status = format!(
+                    "{} source: {}",
+                    deck_label(deck),
+                    if live { "LIVE" } else { "FILE" }
+                );
+            }
+            Err(error) => {
+                self.deck_input_status[deck] = error.clone();
+                self.status = error;
+            }
+        }
+    }
+
+    pub fn trigger_backspin(&mut self, deck: usize) {
+        let action = if deck == 0 {
+            MidiAction::DeckARewind
+        } else {
+            MidiAction::DeckBRewind
+        };
+        if self.learn.active() {
+            self.learn.arm_action(action);
+            self.status = format!(
+                "MIDI learn: {} armed. Send a Note On or CC.",
+                action_label(action)
+            );
+            return;
+        }
+        if self.deck_source_live(deck) {
+            self.status = format!(
+                "{} is in LIVE mode; backspin is a FILE action.",
+                deck_label(deck)
+            );
+            return;
+        }
+        if self.engine.trigger_backspin(deck) {
+            self.deck_backspinning[deck] = true;
+            self.status = format!("{} backspin / pull-up.", deck_label(deck));
+        } else if self.deck_durations[deck] <= 0.0 {
+            self.status = format!("Load a track on {} first.", deck_label(deck));
         }
     }
 
@@ -763,12 +1118,12 @@ impl State {
     }
 
     pub fn apply_module_preset(&mut self, module: ModuleKind, index: usize) {
-        let Some(preset) = module.presets().get(index) else {
+        let Some(name) = apply_module_preset_to_store(&self.params, module, index) else {
             return;
         };
-        preset.apply(&self.params);
+        self.sound_preset_active = None;
         self.module_presets[module.index()] = Some(index);
-        self.status = format!("{} preset: {}", module.label(), preset.name);
+        self.status = format!("{} preset: {name}", module.label());
     }
 
     pub fn cycle_module_preset(&mut self, module: ModuleKind, forward: bool) {
@@ -794,17 +1149,10 @@ impl State {
                     ParamId::SINGLE_DECK_MODE,
                     self.settings.layout == LayoutMode::SingleDeck,
                 );
-                if self.params.get_bool(ParamId::INPUT_ENABLED) {
-                    if let Err(error) = self.engine.enable_input() {
-                        self.params.set_bool(ParamId::INPUT_ENABLED, false);
-                        self.input_status = self.engine.input_status();
-                        self.status = format!("Preset loaded, but input failed: {error}");
-                        return;
-                    }
-                } else {
-                    self.engine.disable_input();
+                self.engine.sync_deck_sources();
+                for deck in 0..2 {
+                    self.deck_input_status[deck] = self.engine.deck_input_status(deck);
                 }
-                self.input_status = self.engine.input_status();
                 self.status = format!("Preset loaded: {}", preset.name);
             }
             Err(error) => self.status = format!("Could not apply preset: {error}"),
@@ -814,20 +1162,29 @@ impl State {
     pub fn apply_factory_preset(&mut self, index: usize) {
         if let Some(preset) = factory_presets().into_iter().nth(index) {
             self.apply_preset(&preset);
+            self.sound_preset_active = Some(SoundPresetChoice::Factory(index));
         }
     }
 
     pub fn save_preset_to_config(&mut self) {
         let preset = SoundPreset::from_store(&self.params, "User");
         match preset::save_default_preset(&preset) {
-            Ok(()) => self.status = format!("Preset saved to {}", preset::preset_path().display()),
+            Ok(()) => {
+                self.user_preset_name = Some(preset.name.clone());
+                self.sound_preset_active = Some(SoundPresetChoice::User);
+                self.status = format!("Preset saved to {}", preset::preset_path().display());
+            }
             Err(error) => self.status = format!("Could not save preset: {error}"),
         }
     }
 
     pub fn load_preset_from_config(&mut self) {
         match preset::load_default_preset() {
-            Ok(Some(preset)) => self.apply_preset(&preset),
+            Ok(Some(preset)) => {
+                self.apply_preset(&preset);
+                self.user_preset_name = Some(preset.name);
+                self.sound_preset_active = Some(SoundPresetChoice::User);
+            }
             Ok(None) => self.status = "No saved preset yet.".into(),
             Err(error) => self.status = format!("Could not load preset: {error}"),
         }
@@ -843,7 +1200,11 @@ impl State {
 
     pub fn import_preset_from(&mut self, path: &std::path::Path) {
         match preset::import_preset(path) {
-            Ok(preset) => self.apply_preset(&preset),
+            Ok(preset) => {
+                self.user_preset_name = Some(preset.name.clone());
+                self.apply_preset(&preset);
+                self.sound_preset_active = Some(SoundPresetChoice::User);
+            }
             Err(error) => self.status = format!("Could not import preset: {error}"),
         }
     }
@@ -897,6 +1258,7 @@ impl State {
     }
 
     pub fn toggle_crate(&mut self) {
+        self.close_dropdown();
         self.crate_open = !self.crate_open;
         self.status = if self.crate_open {
             "Crate open. Use Up/Down, Enter to load, Tab to close.".into()
@@ -906,6 +1268,7 @@ impl State {
     }
 
     pub fn open_crate(&mut self) {
+        self.close_dropdown();
         self.crate_open = true;
     }
 
@@ -1031,6 +1394,8 @@ impl State {
             MidiAction::PlayPause => self.toggle_play(0),
             MidiAction::DeckPlayPause(deck) => self.toggle_play(deck.min(1)),
             MidiAction::DeckCue(deck) => self.jump_to_cue(deck.min(1)),
+            MidiAction::DeckARewind => self.trigger_backspin(0),
+            MidiAction::DeckBRewind => self.trigger_backspin(1),
             MidiAction::ToggleRecord => self.toggle_recording(tx),
             MidiAction::TapTempo => self.tap_tempo(),
             MidiAction::TriggerPad(slot) => self.trigger_sample(slot.min(7)),
@@ -1045,7 +1410,7 @@ impl State {
     /// One dispatch path for the built-in profile, learned bindings and imported profiles.
     fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
         if self.learn.active() {
-            let Some(param) = self.learn.armed() else {
+            let Some(target) = self.learn.armed() else {
                 self.status = "MIDI learn: click a control first.".into();
                 return true;
             };
@@ -1053,15 +1418,21 @@ impl State {
                 self.status = "MIDI learn: send a Note On or a CC.".into();
                 return true;
             }
-            self.mapping.learn_binding(param, event);
+            let name = match target {
+                LearnTarget::Param(id) => {
+                    self.mapping.learn_binding(id, event);
+                    id.name().to_owned()
+                }
+                LearnTarget::Action(action) => {
+                    self.mapping.learn_action_binding(action, event);
+                    action_label(action).to_owned()
+                }
+            };
             self.learn.clear_armed();
             let saved = preset::save_default_mapping(&self.mapping);
             self.status = match saved {
-                Ok(()) => format!("MIDI bound to {}.", param.name()),
-                Err(error) => format!(
-                    "MIDI bound to {}; could not save mapping: {error}",
-                    param.name()
-                ),
+                Ok(()) => format!("MIDI bound to {name}."),
+                Err(error) => format!("MIDI bound to {name}; could not save mapping: {error}"),
             };
             return true;
         }
@@ -1253,36 +1624,48 @@ impl State {
         let output_status = self.engine.output_status();
         if output_status != self.output_status {
             if output_status.starts_with("Audio device lost") {
-                self.status = output_status.clone();
+                let selection = self.engine.switch_output_device(None);
+                self.settings.output_device = selection.device;
+                self.output_devices = self.engine.output_devices();
+                self.output_status = selection.note;
+                self.status = format!("{output_status}; switched to System Default.");
+                let _ = preset::save_settings(&self.settings);
+            } else {
+                self.output_status = output_status;
             }
-            self.output_status = output_status;
             changed = true;
         }
 
-        let input_status = self.engine.input_status();
-        if input_status != self.input_status {
-            self.input_status = input_status;
-            changed = true;
-        }
-        if self.params.get_bool(ParamId::INPUT_ENABLED)
-            && (self.input_status.starts_with("Input lost")
-                || self.input_status.starts_with("Input stopped"))
-        {
-            self.engine.disable_input();
-            self.params.set_bool(ParamId::INPUT_ENABLED, false);
-            self.status = self.input_status.clone();
-            self.input_devices = self.engine.input_devices();
-            if !self.input_devices.is_empty() {
-                self.input_index = self.input_index.min(self.input_devices.len() - 1);
+        let lost_inputs = if self.source_override {
+            [None, None]
+        } else {
+            self.engine.poll_live_inputs()
+        };
+        for (deck, message) in lost_inputs.into_iter().enumerate() {
+            if let Some(message) = message {
+                self.status = format!("{} {message}; switched to FILE.", deck_label(deck));
+                self.deck_input_status[deck] = message;
+                changed = true;
+            } else {
+                let input_status = self.engine.deck_input_status(deck);
+                if input_status != self.deck_input_status[deck] {
+                    self.deck_input_status[deck] = input_status;
+                    changed = true;
+                }
             }
-            changed = true;
-        }
-        let (underruns, overruns) = self.engine.input_stats();
-        if underruns != self.input_underruns || overruns != self.input_overruns {
-            self.input_underruns = underruns;
-            self.input_overruns = overruns;
-            self.live_input_stats
-                .set(format!("UR {underruns} · OR {overruns}"));
+            let (underruns, overruns) = self.engine.deck_input_stats(deck);
+            if underruns != self.deck_input_underruns[deck]
+                || overruns != self.deck_input_overruns[deck]
+            {
+                self.deck_input_underruns[deck] = underruns;
+                self.deck_input_overruns[deck] = overruns;
+                self.live_input_stats[deck].set(format!("UR {underruns} · OR {overruns}"));
+            }
+            let backspinning = self.engine.is_backspinning(deck);
+            if backspinning != self.deck_backspinning[deck] {
+                self.deck_backspinning[deck] = backspinning;
+                changed = true;
+            }
         }
 
         let block = self.engine.meters();
@@ -1374,6 +1757,58 @@ pub fn deck_label(deck: usize) -> &'static str {
     if deck == 0 { "Deck A" } else { "Deck B" }
 }
 
+fn apply_module_preset_to_store(
+    store: &ParamStore,
+    module: ModuleKind,
+    index: usize,
+) -> Option<&'static str> {
+    let preset = module.presets().get(index)?;
+    preset.apply(store);
+    Some(preset.name)
+}
+
+fn action_label(action: MidiAction) -> &'static str {
+    match action {
+        MidiAction::DeckARewind => "Deck A rewind",
+        MidiAction::DeckBRewind => "Deck B rewind",
+        MidiAction::PlayPause => "Play / pause",
+        MidiAction::DeckPlayPause(0) => "Deck A play / pause",
+        MidiAction::DeckPlayPause(_) => "Deck B play / pause",
+        MidiAction::DeckCue(0) => "Deck A cue",
+        MidiAction::DeckCue(_) => "Deck B cue",
+        MidiAction::ToggleRecord => "Record",
+        MidiAction::TapTempo => "Tap tempo",
+        MidiAction::TriggerPad(_) => "Sample pad",
+        MidiAction::CycleFilterMode => "Filter mode",
+        MidiAction::CratePrev => "Crate previous",
+        MidiAction::CrateNext => "Crate next",
+        MidiAction::CrateLoadSelected => "Load crate selection",
+        MidiAction::CrateToggle => "Crate toggle",
+    }
+}
+
+/// Snapshot / verification hook: `SLKTR_DECK_A_SOURCE` and `SLKTR_DECK_B_SOURCE`
+/// accept `file` or `live`. Capture is intentionally not opened for this UI-only override.
+fn apply_source_env(params: &ParamStore) -> bool {
+    let mut overridden = false;
+    for (deck, variable) in ["SLKTR_DECK_A_SOURCE", "SLKTR_DECK_B_SOURCE"]
+        .into_iter()
+        .enumerate()
+    {
+        let Ok(value) = std::env::var(variable) else {
+            continue;
+        };
+        overridden = true;
+        let source = if value.eq_ignore_ascii_case("live") {
+            1.0
+        } else {
+            0.0
+        };
+        params.set(ParamId::DECK_SOURCES[deck], source);
+    }
+    overridden
+}
+
 fn settings_from_env(mut settings: AppSettings) -> AppSettings {
     if let Ok(layout) = std::env::var("SLKTR_LAYOUT") {
         settings.layout = match layout.to_ascii_lowercase().as_str() {
@@ -1397,12 +1832,15 @@ fn settings_from_env(mut settings: AppSettings) -> AppSettings {
 fn meter_px(amplitude: f32) -> f32 {
     let db = 20.0 * amplitude.max(1.0e-6).log10();
     let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    normalized * 120.0
+    normalized * 96.0
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.mods.ctrl || event.mods.cmd || event.mods.alt {
         return false;
+    }
+    if state.dropdowns.dismiss_on_escape(&event.key) {
+        return true;
     }
     match &event.key {
         Key::Tab => {
@@ -1489,6 +1927,10 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Text(text) if text.eq_ignore_ascii_case("k") => {
             state.toggle_play(1);
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("p") => {
+            state.trigger_backspin(if event.mods.shift { 1 } else { 0 });
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("l") => {
@@ -1621,6 +2063,14 @@ fn on_key_up(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 fn main() {
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1); // winres's application icon in build.rs
+    #[cfg(not(windows))]
+    if let Err(error) = rune::set_app_icon(include_bytes!("../assets/slktr-icon.png").as_slice())
+    {
+        eprintln!("Could not load the SLKTR app icon: {error}");
+    }
+
     let spec = AppSpec::<State> {
         scenes: &[("killed", |state| {
             state.params.set_bool(ParamId::BAND_KILL[1], true);
@@ -1646,5 +2096,66 @@ mod tests {
         assert_eq!(format_time(0.0), "0:00");
         assert_eq!(format_time(65.4), "1:05");
         assert_eq!(format_time(3599.0), "59:59");
+    }
+
+    #[test]
+    fn dropdown_state_opens_one_menu_and_escape_dismisses() {
+        let mut dropdowns = DropdownState::default();
+        assert_eq!(dropdowns.open(), None);
+        dropdowns.toggle(DropdownId::Output);
+        assert_eq!(dropdowns.open(), Some(DropdownId::Output));
+        dropdowns.toggle(DropdownId::Skin);
+        assert_eq!(dropdowns.open(), Some(DropdownId::Skin));
+        assert!(!dropdowns.is_open(DropdownId::Output));
+        dropdowns.dismiss();
+        assert_eq!(dropdowns.open(), None);
+        assert!(!dropdowns.is_open(DropdownId::Skin));
+
+        dropdowns.show(DropdownId::SoundPreset);
+        assert!(dropdowns.dismiss_on_escape(&Key::Escape));
+        assert_eq!(dropdowns.open(), None);
+        assert!(!dropdowns.dismiss_on_escape(&Key::Escape));
+
+        dropdowns.set_anchor(DropdownId::DeckInput(1), [10.0, 20.0, 120.0, 28.0]);
+        assert_eq!(
+            dropdowns.anchor(DropdownId::DeckInput(1)),
+            [10.0, 20.0, 120.0, 28.0]
+        );
+        for id in DropdownId::ALL {
+            dropdowns.set_anchor(id, [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(dropdowns.anchor(id), [1.0, 2.0, 3.0, 4.0]);
+        }
+        dropdowns.set_window([0.0, 0.0, 1_360.0, 860.0]);
+        assert_eq!(dropdowns.window(), [1_360.0, 860.0]);
+    }
+
+    #[test]
+    fn dropdown_ids_have_unique_slots() {
+        let mut slots = std::collections::HashSet::new();
+        for id in DropdownId::ALL {
+            assert!(
+                slots.insert(id.index()),
+                "duplicate dropdown slot for {id:?}"
+            );
+        }
+        assert_eq!(slots.len(), DropdownId::COUNT);
+    }
+
+    #[test]
+    fn module_preset_dropdown_selection_only_touches_its_module() {
+        let store = ParamStore::new();
+        for id in ParamId::all() {
+            let spec = id.spec();
+            store.set(id, spec.min + (spec.max - spec.min) * 0.37);
+        }
+        let filter_before = store.get(ParamId::FILTER_CUTOFF_HZ);
+        let echo_before = store.get(ParamId::ECHO_TIME_MS);
+        let name = apply_module_preset_to_store(&store, ModuleKind::Echo, 0).unwrap();
+        assert_eq!(name, ModuleKind::Echo.presets()[0].name);
+        assert_eq!(store.get(ParamId::FILTER_CUTOFF_HZ), filter_before);
+        assert_ne!(store.get(ParamId::ECHO_TIME_MS), echo_before);
+        for &(id, value) in ModuleKind::Echo.presets()[0].values {
+            assert_eq!(store.get(id), id.spec().clamp(value));
+        }
     }
 }

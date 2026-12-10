@@ -1,8 +1,8 @@
 //! Factory presets and preset-file actions for the top bar.
 
-use super::controls::{tiny_button, tiny_button_tx};
-use super::theme::{label, palette};
-use crate::State;
+use super::controls::{dropdown_trigger_ghost, tiny_button, tiny_button_tx};
+use super::theme::palette;
+use crate::{DropdownId, State};
 use rune::{El, row};
 
 pub(crate) fn preset_strip(state: &State) -> El {
@@ -10,26 +10,13 @@ pub(crate) fn preset_strip(state: &State) -> El {
     row()
         .gap(3.0)
         .items_center()
-        .child(label("PRESET", 6.2, 800.0, p.dim))
-        .child(tiny_button(
+        .child(dropdown_trigger_ghost(
+            state,
             p,
-            "preset-default",
-            "DEF",
-            false,
+            DropdownId::SoundPreset,
             p.green,
-            |state| state.apply_factory_preset(0),
+            150.0,
         ))
-        .child(tiny_button(
-            p,
-            "preset-heavy",
-            "DUB",
-            false,
-            p.green,
-            |state| state.apply_factory_preset(1),
-        ))
-        .child(tiny_button(p, "preset-fx", "FX", false, p.green, |state| {
-            state.apply_factory_preset(2)
-        }))
         .child(tiny_button(
             p,
             "preset-save",

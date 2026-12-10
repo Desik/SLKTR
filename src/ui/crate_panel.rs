@@ -2,7 +2,10 @@
 
 use super::actions::{choose_crate_files, choose_crate_folder};
 use super::controls::{chip_tx, tiny_button, tiny_button_tx};
-use super::theme::{HARDWARE_RADIUS, label, mono, palette, panel_col};
+use super::theme::{
+    HARDWARE_RADIUS, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
+    panel_col,
+};
 use crate::State;
 use crate::crate_list::CrateEntry;
 use rune::{Cursor, El, ScrollSpec, col, el, row};
@@ -57,9 +60,9 @@ fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
         .label(entry.title.clone())
         .focusable(true)
         .w_full()
-        .h(28.0)
+        .h(32.0)
         .radius(HARDWARE_RADIUS)
-        .padding(5.0)
+        .padding(6.0)
         .fill(fill)
         .border(1.0, accent)
         .cursor(Cursor::Pointer)
@@ -77,11 +80,11 @@ fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
                         .min_w(0.0)
                         .gap(6.0)
                         .items_center()
-                        .child(mono(format!("{:02}", index + 1), 7.5, 700.0, accent))
+                        .child(mono(format!("{:02}", index + 1), TYPE_META, 700.0, accent))
                         .child(
                             label(
                                 &entry.title,
-                                9.0,
+                                TYPE_BUTTON_SMALL,
                                 550.0,
                                 if loaded { p.ink } else { p.muted },
                             )
@@ -93,9 +96,9 @@ fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
                     row()
                         .gap(6.0)
                         .items_center()
-                        .child(mono(duration_text(entry), 7.5, 600.0, p.dim))
+                        .child(mono(duration_text(entry), TYPE_META, 600.0, p.dim))
                         .child(if loaded {
-                            label("LOADED", 6.5, 750.0, p.green)
+                            label("LOADED", TYPE_META, 750.0, p.green)
                         } else {
                             el().size(0.0, 0.0)
                         }),
@@ -115,13 +118,18 @@ pub(crate) fn crate_panel(state: &State) -> El {
             .min_h(0.0)
             .items_center()
             .justify_center()
-            .child(label("Add a folder or audio files", 9.5, 550.0, p.dim))
+            .child(label(
+                "Add a folder or audio files",
+                TYPE_BUTTON_SMALL,
+                550.0,
+                p.dim,
+            ))
     } else {
         col()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(2.0)
+            .gap(3.0)
             .scroll(ScrollSpec::default())
             .children(
                 entries
@@ -145,10 +153,10 @@ pub(crate) fn crate_panel(state: &State) -> El {
                     row()
                         .gap(8.0)
                         .items_center()
-                        .child(label("CRATE", 13.0, 800.0, p.ink))
-                        .child(mono(format!("{count} TRACKS"), 8.0, 600.0, p.muted))
+                        .child(label("CRATE", TYPE_PANEL_TITLE, 800.0, p.ink))
+                        .child(mono(format!("{count} TRACKS"), TYPE_META, 600.0, p.muted))
                         .child(if state.crate_scanning {
-                            label("SCANNING…", 8.0, 700.0, p.amber)
+                            label("SCANNING…", TYPE_META, 700.0, p.amber)
                         } else {
                             el().size(0.0, 0.0)
                         }),
@@ -235,6 +243,6 @@ pub(crate) fn crate_panel(state: &State) -> El {
                             |state| state.load_crate_selected(),
                         )),
                 )
-                .child(label("ENTER load · TAB close", 7.5, 600.0, p.dim)),
+                .child(label("ENTER load · TAB close", TYPE_META, 600.0, p.dim)),
         )
 }

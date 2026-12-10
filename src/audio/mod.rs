@@ -10,6 +10,7 @@ pub(crate) mod harness;
 pub mod input;
 pub mod master;
 pub mod meter;
+pub mod output;
 pub mod reverb;
 pub mod sampler;
 pub mod siren;
@@ -19,3 +20,4 @@ pub mod tape_echo;
 pub mod track;
 
 pub use engine::{Band, Engine};
+pub use output::OutputDevice;

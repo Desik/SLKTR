@@ -1,5 +1,5 @@
 //! Matte hardware visual tokens: sharp faceplates, recessed wells, crisp
-//! silkscreen type and backlit LED accents. Three swappable palettes, no
+//! silkscreen type and backlit LED accents. Four swappable palettes, no
 //! gradients and no shadows; corners stay at [`HARDWARE_RADIUS`].
 
 use crate::preset::Theme;
@@ -7,6 +7,50 @@ use rune::{Color, El, TextStyle, col, el, row, text};
 
 /// Corner radius ceiling for every panel, well and control on the rack.
 pub(crate) const HARDWARE_RADIUS: f32 = 2.0;
+
+// ── Typography scale ────────────────────────────────────────────────────────
+// One silkscreen tier per role. Every 10 pt readout is a first-class size, not a
+// fallback: the palette keeps `muted`/`dim` bright enough to read at that size.
+
+/// Faceplate and drawer titles.
+pub(crate) const TYPE_PANEL_TITLE: f32 = 13.5;
+/// Rack section headers.
+pub(crate) const TYPE_SECTION_TITLE: f32 = 12.5;
+/// Standard chip and momentary labels.
+pub(crate) const TYPE_BUTTON: f32 = 11.5;
+/// Dense rows and small hardware buttons.
+pub(crate) const TYPE_BUTTON_SMALL: f32 = 11.0;
+/// Knob silkscreen captions.
+pub(crate) const TYPE_KNOB: f32 = 10.5;
+/// Knob value readouts.
+pub(crate) const TYPE_VALUE: f32 = 10.0;
+/// Secondary hints, counts and statuses beside a title.
+pub(crate) const TYPE_META: f32 = 10.0;
+/// Wordmark.
+pub(crate) const TYPE_BRAND: f32 = 18.0;
+/// Deck identity line.
+pub(crate) const TYPE_DECK: f32 = 14.5;
+/// Transport time readouts.
+pub(crate) const TYPE_TIME: f32 = 11.0;
+/// Footer hints and utility text.
+pub(crate) const TYPE_FOOTER: f32 = 10.0;
+
+// ── Typographic layout ──────────────────────────────────────────────────────
+
+/// Global header band height.
+pub(crate) const HEADER_H: f32 = 54.0;
+/// Global footer band height.
+pub(crate) const FOOTER_H: f32 = 30.0;
+/// Standard control height.
+pub(crate) const CONTROL_H: f32 = 28.0;
+/// Dense control height.
+pub(crate) const CONTROL_H_SMALL: f32 = 24.0;
+/// One row in a hardware dropdown.
+pub(crate) const DROPDOWN_ROW_H: f32 = 28.0;
+/// Dropdown surface inset around its rows.
+pub(crate) const DROPDOWN_PAD: f32 = 4.0;
+/// Upper bound on visible dropdown rows before the list scrolls.
+pub(crate) const DROPDOWN_MAX_ROWS: usize = 6;
 
 /// Linear-sRGB colour, decoded from the sRGB hex noted above each constant.
 const fn lin(r: f32, g: f32, b: f32) -> Color {
@@ -25,10 +69,10 @@ pub(crate) const WELL: Color = lin(0.001_821, 0.001_821, 0.002_428);
 pub(crate) const LINE: Color = lin(0.023_153, 0.026_241, 0.035_601);
 /// `#E8EAEE` — white silkscreen ink.
 pub(crate) const INK: Color = lin(0.806_952, 0.822_786, 0.854_993);
-/// `#8A909B` — secondary silkscreen grey.
-pub(crate) const MUTED: Color = lin(0.254_152, 0.278_894, 0.327_778);
-/// `#4A4F59` — unlit silkscreen / inactive hardware.
-pub(crate) const DIM: Color = lin(0.068_478, 0.078_187, 0.099_899);
+/// `#AEB4BF` — secondary silkscreen grey, readable at 10 pt.
+pub(crate) const MUTED: Color = lin(0.423_268, 0.456_411, 0.520_996);
+/// `#737A86` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+pub(crate) const DIM: Color = lin(0.171_441, 0.194_618, 0.238_398);
 /// `#3FE0B0` — backlit green LED.
 pub(crate) const GREEN: Color = lin(0.049_707, 0.745_404, 0.434_154);
 /// `#FF4F47` — clipping / record LED.
@@ -114,10 +158,10 @@ static RASTA: Palette = Palette {
     line: lin(0.027_321, 0.024_158, 0.020_289),
     // `#EDE8DC` — bone-white silkscreen ink.
     ink: lin(0.846_873, 0.806_952, 0.715_694),
-    // `#9B958A` — warm secondary silkscreen.
-    muted: lin(0.327_778, 0.300_544, 0.254_152),
-    // `#5A554D` — unlit silkscreen / inactive hardware.
-    dim: lin(0.102_242, 0.090_842, 0.074_214),
+    // `#C2BAAB` — warm secondary silkscreen, readable at 10 pt.
+    muted: lin(0.539_479, 0.491_021, 0.407_240),
+    // `#827A6E` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+    dim: lin(0.223_228, 0.194_618, 0.155_926),
     // `#A6FF4D` — bright lime-green Tape Echo / play LED.
     green: lin(0.381_326, 1.000_000, 0.074_214),
     // `#FF2E2E` — bright crimson kill / clip / record / siren LED.
@@ -157,10 +201,10 @@ static PREAMP: Palette = Palette {
     line: lin(0.043_735, 0.034_340, 0.024_158),
     // `#E9DEC8` — muted cream silkscreen ink.
     ink: lin(0.814_847, 0.730_461, 0.577_580),
-    // `#AA9C85` — secondary silkscreen buff.
-    muted: lin(0.401_978, 0.332_452, 0.234_551),
-    // `#665C4B` — unlit silkscreen / inactive hardware.
-    dim: lin(0.132_868, 0.107_023, 0.070_360),
+    // `#CBB99D` — secondary silkscreen buff, readable at 10 pt.
+    muted: lin(0.597_202, 0.485_150, 0.337_164),
+    // `#8C7D63` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+    dim: lin(0.262_251, 0.205_079, 0.124_772),
     // `#8FAE6A` — subdued tube green LED.
     green: lin(0.274_677, 0.423_268, 0.144_128),
     // `#E0533D` — tungsten record LED.
@@ -200,10 +244,10 @@ static VINTAGE_RASTA: Palette = Palette {
     line: lin(0.042_311, 0.031_896, 0.022_174),
     // `#EAE0CE` — cream silkscreen ink.
     ink: lin(0.822_786, 0.745_404, 0.617_207),
-    // `#A69A87` — secondary silkscreen buff.
-    muted: lin(0.381_326, 0.323_143, 0.242_281),
-    // `#665C4F` — unlit silkscreen / inactive hardware.
-    dim: lin(0.132_868, 0.107_023, 0.078_187),
+    // `#C4B7A1` — secondary silkscreen buff, readable at 10 pt.
+    muted: lin(0.552_011, 0.473_531, 0.356_400),
+    // `#8A7D69` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+    dim: lin(0.254_152, 0.205_079, 0.141_263),
     // `#7FB36A` — light sage-green Tape Echo / play LED.
     green: lin(0.212_231, 0.450_786, 0.144_128),
     // `#D94A36` — vermilion kill / clip / record LED.
@@ -266,11 +310,36 @@ pub(crate) fn section_title(p: &Palette, title: &str, hint: &str) -> El {
         .w_full()
         .justify_between()
         .items_center()
-        .child(label(title, 11.0, 750.0, p.ink))
-        .child(label(hint, 9.0, 600.0, p.muted))
+        .child(label(title, TYPE_SECTION_TITLE, 750.0, p.ink))
+        .child(label(hint, TYPE_META, 600.0, p.muted))
 }
 
 /// A single-pixel silkscreen rule.
 pub(crate) fn divider(p: &Palette) -> El {
     el().h(1.0).w_full().fill(p.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typography_tiers_descend_by_role() {
+        let tiers = [
+            TYPE_BRAND,
+            TYPE_DECK,
+            TYPE_PANEL_TITLE,
+            TYPE_SECTION_TITLE,
+            TYPE_BUTTON,
+            TYPE_BUTTON_SMALL,
+            TYPE_KNOB,
+            TYPE_VALUE,
+        ];
+        assert!(tiers.windows(2).all(|pair| pair[0] >= pair[1]));
+        let meta = [TYPE_VALUE, TYPE_META, TYPE_FOOTER];
+        assert!(
+            meta.iter()
+                .all(|&size| (size - TYPE_VALUE).abs() < f32::EPSILON)
+        );
+    }
 }

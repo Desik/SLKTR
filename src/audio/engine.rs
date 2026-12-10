@@ -8,9 +8,10 @@ use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
 use super::deck::Deck;
 use super::demo;
 use super::filter::{DubFilter, FilterMode, SendBandpass};
-use super::input::{InputBus, InputController};
+use super::input::{InputBus, LiveInputController};
 use super::master::LookaheadLimiter;
 use super::meter::{MeterBus, MeterFrame};
+use super::output::OutputController;
 use super::reverb::Reverb;
 use super::sampler::{PAD_COUNT, SampleBank, Sampler};
 use super::siren::{Siren, SirenWaveform};
@@ -19,10 +20,10 @@ use super::tape_echo::{TapeEcho, division_seconds};
 use super::track::{ENGINE_RATE, Track};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat};
+use rune::AudioInputDevice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const NO_SEEK: u64 = u64::MAX;
 const BAND_COUNT: usize = 4;
@@ -137,6 +138,9 @@ struct DeckShared {
     loading: AtomicBool,
     load_generation: AtomicU64,
     load_error: Mutex<Option<String>>,
+    backspin_requested: AtomicBool,
+    backspin_cancel: AtomicBool,
+    backspinning: AtomicBool,
 }
 
 impl DeckShared {
@@ -150,6 +154,9 @@ impl DeckShared {
             loading: AtomicBool::new(false),
             load_generation: AtomicU64::new(0),
             load_error: Mutex::new(None),
+            backspin_requested: AtomicBool::new(false),
+            backspin_cancel: AtomicBool::new(false),
+            backspinning: AtomicBool::new(false),
         }
     }
 }
@@ -235,6 +242,63 @@ impl Shared {
             self.triggers[slot].fetch_add(1, ORDER);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_deck_live(&self, deck: usize, live: bool) {
+        if deck < DECK_COUNT {
+            self.params
+                .set(ParamId::DECK_SOURCES[deck], if live { 1.0 } else { 0.0 });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deck_position(&self, deck: usize, frame: u64) {
+        if deck < DECK_COUNT {
+            self.decks[deck].position.store(frame, ORDER);
+            self.decks[deck].seek.store(frame, ORDER);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deck_cue_seconds(&self, deck: usize, seconds: f32) {
+        if deck < DECK_COUNT {
+            self.params
+                .set(ParamId::DECK_CUE_POINTS[deck], seconds.max(0.0));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_backspin(&self, deck: usize) {
+        if deck < DECK_COUNT {
+            self.decks[deck].playing.store(false, ORDER);
+            self.decks[deck].backspin_cancel.store(false, ORDER);
+            self.decks[deck].backspin_requested.store(true, ORDER);
+            self.decks[deck].backspinning.store(true, ORDER);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_backspin(&self, deck: usize) {
+        if deck < DECK_COUNT {
+            self.decks[deck].backspin_requested.store(false, ORDER);
+            self.decks[deck].backspin_cancel.store(true, ORDER);
+            self.decks[deck].playing.store(true, ORDER);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_backspinning(&self, deck: usize) -> bool {
+        self.decks
+            .get(deck)
+            .is_some_and(|state| state.backspinning.load(ORDER))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deck_is_playing(&self, deck: usize) -> bool {
+        self.decks
+            .get(deck)
+            .is_some_and(|state| state.playing.load(ORDER))
+    }
 }
 
 pub struct TrackSummary {
@@ -242,91 +306,51 @@ pub struct TrackSummary {
     pub duration: f64,
 }
 
-#[derive(Clone)]
+pub struct OutputSelection {
+    pub device: Option<String>,
+    pub note: String,
+}
+
 pub struct Engine {
     shared: Arc<Shared>,
-    output: AudioOutput,
-    input: Arc<Mutex<InputController>>,
-    device_note: String,
+    dsp: Arc<Mutex<Dsp>>,
+    output: Mutex<OutputController>,
+    input: Arc<Mutex<LiveInputController>>,
 }
 
 impl Engine {
     pub fn new(params: Arc<ParamStore>) -> Self {
         let shared = Arc::new(Shared::new(params));
-        let callback_shared = shared.clone();
-        let (input_producer, input_consumer) = super::input::input_ring();
-        let input_stats = Arc::new(super::input::InputStats::default());
-        let input = Arc::new(Mutex::new(InputController::new(
-            input_producer,
-            input_stats.clone(),
+        let (producer_a, consumer_a) = super::input::input_ring();
+        let (producer_b, consumer_b) = super::input::input_ring();
+        let stats_a = Arc::new(super::input::InputStats::default());
+        let stats_b = Arc::new(super::input::InputStats::default());
+        let input = Arc::new(Mutex::new(LiveInputController::new(
+            [producer_a, producer_b],
+            [stats_a.clone(), stats_b.clone()],
         )));
-        let dsp = Arc::new(Mutex::new(Dsp::new(super::input::InputBus::new(
-            input_consumer,
-            input_stats,
-        ))));
-        let spec = AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-            .target_latency(Duration::from_millis(12))
-            .app_name("SLKTR")
-            .stream_name("SLKTR dub engine")
-            .on_render({
-                let shared = callback_shared.clone();
-                let dsp = dsp.clone();
-                move |output, info| {
-                    let channels = usize::from(info.channels());
-                    let mut dsp = dsp.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    dsp.render(&shared, output, channels);
-                    output.len() / channels.max(1)
-                }
-            });
-
-        let (output, device_note) = match AudioOutput::open(spec) {
-            Ok(output) => {
-                output.play();
-                (output, "Audio engine running".to_owned())
-            }
-            Err(error) => match AudioOutput::open_silent(
-                AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-                    .target_latency(Duration::from_millis(12))
-                    .app_name("SLKTR")
-                    .stream_name("SLKTR dub engine")
-                    .on_render({
-                        let shared = shared.clone();
-                        let dsp = dsp.clone();
-                        move |output, info| {
-                            let channels = usize::from(info.channels());
-                            let mut dsp =
-                                dsp.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            dsp.render(&shared, output, channels);
-                            output.len() / channels.max(1)
-                        }
-                    }),
-            ) {
-                Ok(output) => {
-                    output.play();
-                    (output, format!("Silent output: {error}"))
-                }
-                Err(fallback_error) => {
-                    // The app still opens so the UI can explain the problem. The silent output
-                    // keeps callback timing available.
-                    let output = AudioOutput::open_silent(
-                        AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-                            .on_render(|output, _| output.len() / 2),
-                    )
-                    .expect("the silent audio sink is always available");
-                    (output, format!("Audio unavailable: {fallback_error}"))
-                }
-            },
-        };
+        let dsp = Arc::new(Mutex::new(Dsp::new([
+            InputBus::new(consumer_a, stats_a),
+            InputBus::new(consumer_b, stats_b),
+        ])));
+        let output = Mutex::new(OutputController::open(shared.clone(), dsp.clone(), None));
 
         let engine = Self {
             shared,
+            dsp,
             output,
             input,
-            device_note,
         };
         let _ = engine.load_demo();
-        eprintln!("slktr audio: {}", engine.device_note);
+        eprintln!("slktr audio: {}", engine.output_note());
         engine
+    }
+
+    fn output_note(&self) -> String {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note()
     }
 
     fn publish_track(shared: &Shared, deck: usize, track: Track, autoplay: bool) -> TrackSummary {
@@ -341,6 +365,9 @@ impl Engine {
         state.track_ended.store(false, ORDER);
         state.track.store(Some(Arc::new(track)));
         state.load_generation.fetch_add(1, ORDER);
+        state.backspin_requested.store(false, ORDER);
+        state.backspin_cancel.store(false, ORDER);
+        state.backspinning.store(false, ORDER);
         summary
     }
 
@@ -473,57 +500,194 @@ impl Engine {
         }
     }
 
-    pub fn input_devices(&self) -> Vec<rune::AudioInputDevice> {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .devices()
-            .to_vec()
+    pub fn output_devices(&self) -> Vec<super::output::OutputDevice> {
+        super::output::output_devices()
     }
 
-    pub fn input_selected_id(&self) -> Option<String> {
-        self.input
+    pub fn output_device(&self) -> Option<String> {
+        self.output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .selected_id()
+            .selected()
             .map(str::to_owned)
     }
 
-    pub fn select_input_device(&self, id: Option<String>) {
+    /// Rebuilds the output stream on the existing `Shared` and `Dsp` state.
+    ///
+    /// A missing or failed named device falls back to System Default; the returned note explains
+    /// the fallback for the footer.
+    pub fn switch_output_device(&self, device: Option<String>) -> OutputSelection {
+        let mut output = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        output.stop();
+        let next = OutputController::open(self.shared.clone(), self.dsp.clone(), device);
+        let selection = OutputSelection {
+            device: next.selected().map(str::to_owned),
+            note: next.note(),
+        };
+        *output = next;
+        selection
+    }
+
+    pub fn live_input_devices(&self) -> Vec<AudioInputDevice> {
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        input.refresh_devices();
+        input.devices().to_vec()
+    }
+
+    pub fn configure_deck_inputs(&self, names: [Option<String>; 2]) {
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (deck, name) in names.into_iter().enumerate() {
+            input.set_device(deck, name);
+        }
+        input.sync();
+    }
+
+    pub fn set_deck_input_device(&self, deck: usize, name: Option<String>) -> Result<(), String> {
+        if deck >= DECK_COUNT {
+            return Err(format!("deck {deck} is out of range"));
+        }
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        input.set_device(deck, name);
+        input.sync();
+        let status = input.status(deck).to_owned();
+        if status.starts_with("Input error") || status.starts_with("No audio") {
+            return Err(status);
+        }
+        Ok(())
+    }
+
+    pub fn deck_input_device(&self, deck: usize) -> Option<String> {
         self.input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .select(id);
+            .device(deck)
+            .map(str::to_owned)
     }
 
-    pub fn enable_input(&self) -> Result<(), String> {
+    /// Switches one deck between FILE and LIVE and opens/releases its capture stream.
+    pub fn set_deck_source(&self, deck: usize, live: bool) -> Result<(), String> {
+        if deck >= DECK_COUNT {
+            return Err(format!("deck {deck} is out of range"));
+        }
+        self.shared
+            .params
+            .set(ParamId::DECK_SOURCES[deck], if live { 1.0 } else { 0.0 });
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        input.set_live(deck, live);
+        input.sync();
+        if live {
+            let status = input.status(deck).to_owned();
+            if status.starts_with("Input error") || status.starts_with("No audio") {
+                input.set_live(deck, false);
+                input.sync();
+                self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
+                return Err(status);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn deck_source_live(&self, deck: usize) -> bool {
+        self.shared
+            .params
+            .get_bool(ParamId::DECK_SOURCES[deck.min(DECK_COUNT - 1)])
+    }
+
+    /// Reconciles capture streams after a preset or MIDI mapping writes the source parameters.
+    pub fn sync_deck_sources(&self) {
+        let live = [
+            self.shared.params.get_bool(ParamId::DECK_A_SOURCE),
+            self.shared.params.get_bool(ParamId::DECK_B_SOURCE),
+        ];
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (deck, live) in live.into_iter().enumerate() {
+            input.set_live(deck, live);
+        }
+        input.sync();
+    }
+
+    /// Polls stream health. A lost deck is returned to FILE without touching the other deck.
+    pub fn poll_live_inputs(&self) -> [Option<String>; 2] {
+        let live = [
+            self.shared.params.get_bool(ParamId::DECK_A_SOURCE),
+            self.shared.params.get_bool(ParamId::DECK_B_SOURCE),
+        ];
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (deck, live) in live.into_iter().enumerate() {
+            input.set_live(deck, live);
+        }
+        input.sync();
+        let mut open_errors = [None, None];
+        for deck in 0..DECK_COUNT {
+            if !live[deck] {
+                continue;
+            }
+            let status = input.status(deck).to_owned();
+            if status.starts_with("Input error") || status.starts_with("No audio") {
+                self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
+                input.set_live(deck, false);
+                open_errors[deck] = Some(status);
+            }
+        }
+        if open_errors.iter().any(Option::is_some) {
+            input.sync();
+        }
+        let mut messages = input.poll();
+        for (deck, message) in messages.iter_mut().enumerate() {
+            if message.is_none() {
+                *message = open_errors[deck].take();
+            }
+        }
+        let mut changed = false;
+        for (deck, message) in messages.iter().enumerate() {
+            if message.is_some() && live[deck] {
+                self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
+                input.set_live(deck, false);
+                changed = true;
+            }
+        }
+        if changed {
+            input.sync();
+        }
+        messages
+    }
+
+    pub fn deck_input_status(&self, deck: usize) -> String {
         self.input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .enable()
+            .status(deck)
+            .to_owned()
     }
 
-    pub fn disable_input(&self) {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .disable();
-    }
-
-    pub fn input_status(&self) -> String {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .status()
-    }
-
-    pub fn input_stats(&self) -> (u64, u64) {
+    pub fn deck_input_stats(&self, deck: usize) -> (u64, u64) {
         let stats = self
             .input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stats();
-        (stats.underruns(), stats.overruns())
+            .stats(deck);
+        stats.map_or((0, 0), |stats| (stats.underruns(), stats.overruns()))
     }
 
     pub fn play_deck(&self, deck: usize) {
@@ -532,6 +696,10 @@ impl Engine {
         }
         let state = &self.shared.decks[deck];
         state.track_ended.store(false, ORDER);
+        if state.backspinning.load(ORDER) || state.backspin_requested.load(ORDER) {
+            state.backspin_requested.store(false, ORDER);
+            state.backspin_cancel.store(true, ORDER);
+        }
         let position = self.position_deck_seconds(deck);
         let duration = self.duration_deck_seconds(deck);
         if duration > 0.0 && position + 0.01 >= duration {
@@ -575,6 +743,33 @@ impl Engine {
 
     pub fn is_playing(&self) -> bool {
         self.is_playing_deck(0)
+    }
+
+    /// Triggers the Fixed-duration vinyl backspin on a FILE deck with a loaded track.
+    pub fn trigger_backspin(&self, deck: usize) -> bool {
+        if deck >= DECK_COUNT
+            || self.deck_source_live(deck)
+            || self.duration_deck_seconds(deck) <= 0.0
+        {
+            return false;
+        }
+        let state = &self.shared.decks[deck];
+        if state.backspinning.load(ORDER) || state.backspin_requested.load(ORDER) {
+            return false;
+        }
+        state.playing.store(false, ORDER);
+        state.track_ended.store(false, ORDER);
+        state.backspin_cancel.store(false, ORDER);
+        state.backspin_requested.store(true, ORDER);
+        state.backspinning.store(true, ORDER);
+        true
+    }
+
+    pub fn is_backspinning(&self, deck: usize) -> bool {
+        self.shared
+            .decks
+            .get(deck)
+            .is_some_and(|state| state.backspinning.load(ORDER))
     }
 
     pub fn take_deck_ended(&self, deck: usize) -> bool {
@@ -787,21 +982,17 @@ impl Engine {
     }
 
     pub fn output_status(&self) -> String {
-        match self.output.state() {
-            AudioOutputState::DeviceLost(reason) => {
-                for state in &self.shared.decks {
-                    state.playing.store(false, ORDER);
-                }
-                format!("Audio device lost: {reason}")
+        let health = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .health();
+        if health.lost {
+            for state in &self.shared.decks {
+                state.playing.store(false, ORDER);
             }
-            AudioOutputState::Ended => {
-                for state in &self.shared.decks {
-                    state.playing.store(false, ORDER);
-                }
-                "Audio ended".to_owned()
-            }
-            _ => self.device_note.clone(),
         }
+        health.note
     }
 
     pub fn meters(&self) -> MeterFrame {
@@ -824,7 +1015,7 @@ impl Engine {
         self.input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .disable();
+            .disable_all();
 
         let samples = {
             let mut recording = self
@@ -848,7 +1039,10 @@ impl Engine {
                 Err(error) => eprintln!("slktr audio: could not recover recording: {error}"),
             }
         }
-        self.output.finish();
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop();
     }
 }
 
@@ -962,10 +1156,8 @@ impl Crossover {
 pub(crate) struct Dsp {
     crossovers: [[Crossover; 2]; DECK_COUNT],
     decks: [Deck; DECK_COUNT],
-    input_bus: InputBus,
+    input_buses: [InputBus; DECK_COUNT],
     deck_gains: [Smoothed; DECK_COUNT],
-    input_gain: Smoothed,
-    route_input: [Smoothed; 3],
     crossfade: [Smoothed; DECK_COUNT],
     cue_gains: [Smoothed; DECK_COUNT],
     cue_mix: Smoothed,
@@ -1008,18 +1200,12 @@ struct DeckTransport<'a> {
 }
 
 impl Dsp {
-    pub(crate) fn new(input_bus: InputBus) -> Self {
+    pub(crate) fn new(input_buses: [InputBus; DECK_COUNT]) -> Self {
         let mut dsp = Self {
             crossovers: std::array::from_fn(|_| [Crossover::new(), Crossover::new()]),
             decks: std::array::from_fn(|_| Deck::new()),
-            input_bus,
+            input_buses,
             deck_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
-            input_gain: Smoothed::with_coeff(1.0, 0.002),
-            route_input: [
-                Smoothed::with_coeff(1.0, 0.004),
-                Smoothed::with_coeff(0.0, 0.004),
-                Smoothed::with_coeff(0.0, 0.004),
-            ],
             crossfade: std::array::from_fn(|_| {
                 Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002)
             }),
@@ -1112,8 +1298,13 @@ impl Dsp {
             self.decks[deck].set_nudge_percent(params.get(ParamId::DECK_NUDGES[deck]));
         }
 
-        let input_enabled = params.get_bool(ParamId::INPUT_ENABLED);
-        self.input_bus.read_block(frames, input_enabled);
+        let live_sources = [
+            params.get_bool(ParamId::DECK_A_SOURCE),
+            params.get_bool(ParamId::DECK_B_SOURCE),
+        ];
+        for (deck, live) in live_sources.into_iter().enumerate() {
+            self.input_buses[deck].read_block(frames, live);
+        }
         for deck in 0..DECK_COUNT {
             self.deck_gains[deck].set(db_to_gain(params.get(ParamId::DECK_GAINS[deck])));
             self.cue_gains[deck].set(if params.get_bool(ParamId::DECK_MONITOR_CUES[deck]) {
@@ -1131,12 +1322,38 @@ impl Dsp {
                 self.band_kill_gains[deck][band].set(if killed { 0.0 } else { 1.0 });
             }
         }
-        self.input_gain
-            .set(db_to_gain(params.get(ParamId::INPUT_GAIN)));
-        let routing = params.get_choice(ParamId::INPUT_ROUTING);
-        self.route_input[0].set(if routing == 0 { 1.0 } else { 0.0 });
-        self.route_input[1].set(if routing == 1 { 1.0 } else { 0.0 });
-        self.route_input[2].set(if routing == 2 { 1.0 } else { 0.0 });
+
+        let cue_frames: [u64; DECK_COUNT] = std::array::from_fn(|deck| {
+            let cue = (params.get(ParamId::DECK_CUE_POINTS[deck]) as f64 * f64::from(ENGINE_RATE))
+                .round()
+                .max(0.0) as u64;
+            tracks[deck].map_or(cue, |track| cue.min(track.frames().saturating_sub(1)))
+        });
+        for deck in 0..DECK_COUNT {
+            let state = &shared.decks[deck];
+            if state.backspin_cancel.swap(false, ORDER) {
+                self.decks[deck].cancel_backspin();
+            }
+            if state.backspin_requested.swap(false, ORDER) {
+                if !live_sources[deck]
+                    && tracks[deck].is_some()
+                    && !self.decks[deck].is_backspinning()
+                {
+                    self.decks[deck].start_backspin();
+                    state.backspinning.store(true, ORDER);
+                    state.playing.store(false, ORDER);
+                } else if live_sources[deck] {
+                    state.backspinning.store(false, ORDER);
+                }
+            }
+            if live_sources[deck] && self.decks[deck].is_backspinning() {
+                self.decks[deck].stop_backspin();
+                state.backspinning.store(false, ORDER);
+            } else if self.decks[deck].is_backspinning() && !state.backspinning.load(ORDER) {
+                // A new track or an external stop cleared the deck while the envelope was local.
+                self.decks[deck].stop_backspin();
+            }
+        }
 
         // A single-deck layout hides the crossfader and must never attenuate Deck A.
         let mut crossfade = crossfader_gains(
@@ -1280,6 +1497,7 @@ impl Dsp {
         let mut gain_reduction_db = 0.0f32;
         let mut clipped = false;
         let mut ended = [false; DECK_COUNT];
+        let mut backspin_landed = [false; DECK_COUNT];
 
         for frame in 0..frames {
             let sample_output = self.sampler.next_frame();
@@ -1289,7 +1507,29 @@ impl Dsp {
 
             let mut deck_output = [[0.0f32; 2]; DECK_COUNT];
             for (deck, transport) in transports.iter().enumerate() {
-                if !transport.playing || ended[deck] {
+                if live_sources[deck] {
+                    deck_output[deck] = self.input_buses[deck].frame(frame);
+                    continue;
+                }
+                if self.decks[deck].is_backspinning() {
+                    if let Some(track) = transport.track {
+                        let (sample, end) = self.decks[deck].next_backspin(track);
+                        deck_output[deck] = sample;
+                        if let Some(end) = end {
+                            if end == super::deck::BackspinEnd::Landed {
+                                self.decks[deck].land_backspin(cue_frames[deck]);
+                                shared.decks[deck].playing.store(false, ORDER);
+                                backspin_landed[deck] = true;
+                            }
+                            shared.decks[deck].backspinning.store(false, ORDER);
+                        }
+                    } else {
+                        self.decks[deck].stop_backspin();
+                        shared.decks[deck].backspinning.store(false, ORDER);
+                    }
+                    continue;
+                }
+                if !transport.playing || ended[deck] || backspin_landed[deck] {
                     continue;
                 }
                 let Some(track) = transport.track else {
@@ -1309,23 +1549,15 @@ impl Dsp {
                 }
                 deck_output[deck] = self.decks[deck].next_sample(track);
             }
-            let live = self.input_bus.frame(frame);
-            let input_gain = self.input_gain.next();
-            let live = [live[0] * input_gain, live[1] * input_gain];
-            let route = [
-                self.route_input[0].next(),
-                self.route_input[1].next(),
-                self.route_input[2].next(),
-            ];
             let deck_gain = [self.deck_gains[0].next(), self.deck_gains[1].next()];
             let deck_input = [
                 [
-                    deck_output[0][0] * deck_gain[0] + live[0] * route[1],
-                    deck_output[0][1] * deck_gain[0] + live[1] * route[1],
+                    deck_output[0][0] * deck_gain[0],
+                    deck_output[0][1] * deck_gain[0],
                 ],
                 [
-                    deck_output[1][0] * deck_gain[1] + live[0] * route[2],
-                    deck_output[1][1] * deck_gain[1] + live[1] * route[2],
+                    deck_output[1][0] * deck_gain[1],
+                    deck_output[1][1] * deck_gain[1],
                 ],
             ];
             let split_a_left = self.crossovers[0][0].split(deck_input[0][0]);
@@ -1333,15 +1565,11 @@ impl Dsp {
             let split_b_left = self.crossovers[1][0].split(deck_input[1][0]);
             let split_b_right = self.crossovers[1][1].split(deck_input[1][1]);
 
-            // Punch sends tap the pre-kill sum of both deck isolators plus Thru input, so a
-            // punched slice can still reach the FX while the dry bands are muted.
+            // Punch sends tap the pre-kill sum of both deck isolators, so a punched slice can
+            // still reach the FX while the dry bands are muted.
             let music_punch = [
-                split_a_left.iter().sum::<f32>()
-                    + split_b_left.iter().sum::<f32>()
-                    + live[0] * route[0],
-                split_a_right.iter().sum::<f32>()
-                    + split_b_right.iter().sum::<f32>()
-                    + live[1] * route[0],
+                split_a_left.iter().sum::<f32>() + split_b_left.iter().sum::<f32>(),
+                split_a_right.iter().sum::<f32>() + split_b_right.iter().sum::<f32>(),
             ];
 
             let mut post_a = [0.0f32; 2];
@@ -1388,8 +1616,8 @@ impl Dsp {
                 post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1],
             ];
             let mut dry = [
-                post_a[0] * xfade[0] + post_b[0] * xfade[1] + live[0] * route[0],
-                post_a[1] * xfade[0] + post_b[1] * xfade[1] + live[1] * route[0],
+                post_a[0] * xfade[0] + post_b[0] * xfade[1],
+                post_a[1] * xfade[0] + post_b[1] * xfade[1],
             ];
             let mut echo_input = [
                 post_a[0] * deck_echo[0] + post_b[0] * deck_echo[1],
@@ -1563,17 +1791,25 @@ fn db_to_gain(db: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn test_shared() -> Shared {
         Shared::new(Arc::new(ParamStore::new()))
     }
 
     fn test_dsp() -> Dsp {
-        let (_producer, consumer) = crate::audio::input::input_ring();
-        Dsp::new(InputBus::new(
-            consumer,
-            Arc::new(crate::audio::input::InputStats::default()),
-        ))
+        let (_producer_a, consumer_a) = crate::audio::input::input_ring();
+        let (_producer_b, consumer_b) = crate::audio::input::input_ring();
+        Dsp::new([
+            InputBus::new(
+                consumer_a,
+                Arc::new(crate::audio::input::InputStats::default()),
+            ),
+            InputBus::new(
+                consumer_b,
+                Arc::new(crate::audio::input::InputStats::default()),
+            ),
+        ])
     }
 
     #[test]
@@ -1692,6 +1928,25 @@ mod tests {
         assert_eq!(clip.sample_rate(), ENGINE_RATE);
         assert_eq!(clip.total_frames(), 2_400);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "requires a real audio output device"]
+    fn real_named_output_opens_on_the_existing_graph() {
+        let Some(device) = super::super::output::output_devices().into_iter().next() else {
+            return;
+        };
+        let engine = Engine::new(Arc::new(ParamStore::new()));
+        let selection = engine.switch_output_device(Some(device.name.clone()));
+        assert_eq!(
+            selection.device.as_deref(),
+            Some(device.name.as_str()),
+            "{}",
+            selection.note
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!engine.output_status().starts_with("Audio device lost"));
+        engine.shutdown();
     }
 
     #[test]

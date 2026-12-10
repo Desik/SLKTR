@@ -148,11 +148,18 @@ impl LayoutMode {
 }
 
 /// Persisted UI preferences, stored beside the preset and mapping profiles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub schema_version: u32,
     pub theme: Theme,
     pub layout: LayoutMode,
+    /// `None` selects the system default output.
+    #[serde(default)]
+    pub output_device: Option<String>,
+    #[serde(default)]
+    pub deck_a_input_device: Option<String>,
+    #[serde(default)]
+    pub deck_b_input_device: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -161,6 +168,9 @@ impl Default for AppSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme: Theme::default(),
             layout: LayoutMode::default(),
+            output_device: None,
+            deck_a_input_device: None,
+            deck_b_input_device: None,
         }
     }
 }
@@ -996,6 +1006,7 @@ mod tests {
                     schema_version: SETTINGS_SCHEMA_VERSION,
                     theme,
                     layout,
+                    ..AppSettings::default()
                 };
                 save_settings_file(&path, &settings).unwrap();
                 assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
@@ -1016,6 +1027,78 @@ mod tests {
                 "schema version {version} should be rejected"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_settings_device_fields_round_trip_through_json() {
+        let populated = AppSettings {
+            output_device: Some("Speakers (Realtek)".into()),
+            deck_a_input_device: Some("Line In 1/2".into()),
+            deck_b_input_device: Some("Line In 3/4".into()),
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string_pretty(&populated).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, populated);
+        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
+
+        let defaults = AppSettings::default();
+        let json = serde_json::to_string_pretty(&defaults).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, defaults);
+        assert_eq!(parsed.output_device, None);
+        assert_eq!(parsed.deck_a_input_device, None);
+        assert_eq!(parsed.deck_b_input_device, None);
+
+        let explicit_nulls = json!({
+            "schema_version": 1,
+            "theme": "matte",
+            "layout": "dual_deck",
+            "output_device": null,
+            "deck_a_input_device": null,
+            "deck_b_input_device": null
+        });
+        let parsed: AppSettings = serde_json::from_value(explicit_nulls).unwrap();
+        assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn phase_one_settings_without_device_fields_load_as_none() {
+        for theme in Theme::ALL {
+            for layout in LayoutMode::ALL {
+                let json = json!({
+                    "schema_version": SETTINGS_SCHEMA_VERSION,
+                    "theme": theme.key(),
+                    "layout": layout.key()
+                });
+                let parsed: AppSettings = serde_json::from_value(json).unwrap();
+                parsed.validate().unwrap();
+                assert_eq!(parsed.theme, theme);
+                assert_eq!(parsed.layout, layout);
+                assert_eq!(parsed.output_device, None);
+                assert_eq!(parsed.deck_a_input_device, None);
+                assert_eq!(parsed.deck_b_input_device, None);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_settings_file_still_loads_as_none() {
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert!(!path.exists());
+        assert_eq!(load_settings_file(&path).unwrap(), None);
+
+        let settings = AppSettings {
+            output_device: Some("Speakers".into()),
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

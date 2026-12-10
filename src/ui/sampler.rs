@@ -2,7 +2,9 @@
 
 use super::actions::choose_sample;
 use super::controls::{chip, chip_tx, stacked_knob, tiny_button};
-use super::theme::{HARDWARE_RADIUS, label, mono, palette, panel_col};
+use super::theme::{
+    HARDWARE_RADIUS, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette, panel_col,
+};
 use crate::State;
 use crate::params::ParamId;
 use rune::{Cursor, El, Live, col, el, row};
@@ -19,9 +21,9 @@ fn sample_pad(state: &State, index: usize) -> El {
     el().key(format!("sample-{index}"))
         .grow(1.0)
         .min_w(0.0)
-        .h(48.0)
+        .h(54.0)
         .radius(HARDWARE_RADIUS)
-        .padding(5.0)
+        .padding(6.0)
         .fill(if selected {
             accent.alpha(0.13)
         } else if loaded {
@@ -34,17 +36,18 @@ fn sample_pad(state: &State, index: usize) -> El {
         .on_press(move |state: &mut State| state.select_and_trigger_sample(index))
         .child(
             col()
+                .w_full()
                 .gap(2.0)
                 .child(
                     row()
                         .w_full()
                         .justify_between()
                         .items_center()
-                        .child(mono(format!("{:02}", index + 1), 7.8, 700.0, accent))
+                        .child(mono(format!("{:02}", index + 1), TYPE_VALUE, 700.0, accent))
                         .child(if loading {
-                            label("LOAD", 6.2, 750.0, p.amber)
+                            label("LOAD", TYPE_META, 750.0, p.amber)
                         } else if selected {
-                            label("EDIT", 6.2, 750.0, accent)
+                            label("EDIT", TYPE_META, 750.0, accent)
                         } else {
                             el().size(0.0, 0.0)
                         }),
@@ -58,18 +61,18 @@ fn sample_pad(state: &State, index: usize) -> El {
                         } else {
                             "empty"
                         },
-                        8.5,
+                        TYPE_META,
                         550.0,
                         if loaded || loading { p.ink } else { p.dim },
                     )
                     .truncate()
-                    .max_w(102.0),
+                    .max_w(140.0),
                 )
                 .child(
                     el().w_full()
-                        .h(3.0)
+                        .h(4.0)
                         .fill(p.well)
-                        .child(el().h(3.0).w(1.0).fill(accent).live_width(&meter)),
+                        .child(el().h(4.0).w(1.0).fill(accent).live_width(&meter)),
                 ),
         )
 }
@@ -88,14 +91,14 @@ pub(crate) fn sampler_panel(state: &State) -> El {
     let selected_name = state.selected_pad_name();
 
     // One fixed header row: the title group, the knob rings and the pad buttons all share
-    // the same 24 pt centreline. The captions and values hang below it, and the row's
-    // 44 pt height plus the 8 pt gap keeps the pad grid's top/bottom paddings equal.
-    const HEADER_HEIGHT: f32 = 44.0;
-    const RING_HEIGHT: f32 = 24.0;
+    // the same 28 pt centreline. The captions and values hang below it, and the row's
+    // 58 pt height plus the 8 pt gap keeps the pad grid's top/bottom paddings equal.
+    const HEADER_HEIGHT: f32 = 58.0;
+    const RING_HEIGHT: f32 = 28.0;
 
     panel_col(p)
         .w_full()
-        .h(116.0)
+        .h(136.0)
         .padding(8.0)
         .gap(8.0)
         .child(
@@ -109,10 +112,10 @@ pub(crate) fn sampler_panel(state: &State) -> El {
                         .h(RING_HEIGHT)
                         .items_center()
                         .gap(7.0)
-                        .child(label("SAMPLE PLAYER", 10.5, 750.0, p.ink))
+                        .child(label("SAMPLE PLAYER", TYPE_PANEL_TITLE, 750.0, p.ink))
                         .child(mono(
                             format!("PAD {:02}", selected + 1),
-                            8.0,
+                            TYPE_VALUE,
                             700.0,
                             p.green,
                         ))
@@ -123,7 +126,7 @@ pub(crate) fn sampler_panel(state: &State) -> El {
                                 } else {
                                     selected_name
                                 },
-                                8.0,
+                                TYPE_META,
                                 550.0,
                                 if selected_name.is_empty() {
                                     p.dim
@@ -132,7 +135,7 @@ pub(crate) fn sampler_panel(state: &State) -> El {
                                 },
                             )
                             .truncate()
-                            .max_w(100.0),
+                            .max_w(120.0),
                         )
                         .child(tiny_button(
                             p,
@@ -153,7 +156,7 @@ pub(crate) fn sampler_panel(state: &State) -> El {
                             "GAIN",
                             ParamId::SAMPLE_GAIN[selected],
                             p.green,
-                            24.0,
+                            26.0,
                         ))
                         .child(stacked_knob(
                             state,
@@ -161,7 +164,7 @@ pub(crate) fn sampler_panel(state: &State) -> El {
                             "ECHO",
                             ParamId::SAMPLE_ECHO_SEND[selected],
                             p.green,
-                            24.0,
+                            26.0,
                         ))
                         .child(stacked_knob(
                             state,
@@ -169,7 +172,7 @@ pub(crate) fn sampler_panel(state: &State) -> El {
                             "VERB",
                             ParamId::SAMPLE_REVERB_SEND[selected],
                             p.violet,
-                            24.0,
+                            26.0,
                         ))
                         .child(
                             row()

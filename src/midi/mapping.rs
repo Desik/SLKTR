@@ -37,6 +37,8 @@ pub enum MidiAction {
     PlayPause,
     DeckPlayPause(usize),
     DeckCue(usize),
+    DeckARewind,
+    DeckBRewind,
     ToggleRecord,
     TapTempo,
     TriggerPad(usize),
@@ -101,10 +103,16 @@ impl Default for MappingTable {
 }
 
 /// UI-side learn state. The mapping itself remains in `MappingTable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LearnTarget {
+    Param(ParamId),
+    Action(MidiAction),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LearnSession {
     active: bool,
-    armed: Option<ParamId>,
+    armed: Option<LearnTarget>,
 }
 
 impl LearnSession {
@@ -116,8 +124,15 @@ impl LearnSession {
         self.active
     }
 
-    pub fn armed(&self) -> Option<ParamId> {
+    pub fn armed(&self) -> Option<LearnTarget> {
         self.armed
+    }
+
+    pub fn armed_param(&self) -> Option<ParamId> {
+        match self.armed {
+            Some(LearnTarget::Param(id)) => Some(id),
+            _ => None,
+        }
     }
 
     pub fn toggle(&mut self) -> bool {
@@ -138,7 +153,16 @@ impl LearnSession {
         if !self.active {
             return false;
         }
-        self.armed = Some(id);
+        self.armed = Some(LearnTarget::Param(id));
+        true
+    }
+
+    /// Arms a performance action while learn is active.
+    pub fn arm_action(&mut self, action: MidiAction) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.armed = Some(LearnTarget::Action(action));
         true
     }
 
@@ -257,6 +281,31 @@ impl MappingTable {
     pub fn clear_param(&mut self, id: ParamId) {
         self.bindings.retain(
             |binding| !matches!(binding.target, Target::Param { id: target, .. } if target == id),
+        );
+    }
+
+    /// Binds one controller message to a performance action and replaces its previous binding.
+    pub fn learn_action_binding(&mut self, action: MidiAction, event: MidiEvent) {
+        self.clear_action(action);
+        let (kind, number, mode) = match event {
+            MidiEvent::Control { controller, .. } => {
+                (BindingKind::Cc, controller, BindingMode::Absolute)
+            }
+            MidiEvent::Note { note, .. } => (BindingKind::Note, note, BindingMode::Toggle),
+        };
+        self.bindings
+            .retain(|binding| binding.kind != kind || binding.number != number);
+        self.bindings.push(Binding {
+            kind,
+            number,
+            mode,
+            target: Target::Action(action),
+        });
+    }
+
+    pub fn clear_action(&mut self, action: MidiAction) {
+        self.bindings.retain(
+            |binding| !matches!(binding.target, Target::Action(target) if target == action),
         );
     }
 
@@ -563,6 +612,8 @@ fn akai_profile() -> MappingProfile {
         note_spec(38, Toggle, ParamId::DECK_B_CUE),
         action_spec(39, MidiAction::DeckPlayPause(1)),
         action_spec(40, MidiAction::DeckCue(1)),
+        action_spec(41, MidiAction::DeckARewind),
+        action_spec(42, MidiAction::DeckBRewind),
     ];
 
     // Keep the table deterministic for JSON round-trips and tests.
@@ -702,7 +753,11 @@ mod tests {
         assert!(!learn.arm(ParamId::MASTER_GAIN));
         learn.toggle();
         assert!(learn.arm(ParamId::MASTER_GAIN));
-        assert_eq!(learn.armed(), Some(ParamId::MASTER_GAIN));
+        assert_eq!(
+            learn.armed(),
+            Some(LearnTarget::Param(ParamId::MASTER_GAIN))
+        );
+        assert_eq!(learn.armed_param(), Some(ParamId::MASTER_GAIN));
         learn.clear_armed();
         assert_eq!(learn.armed(), None);
         learn.exit();
@@ -850,6 +905,45 @@ mod tests {
             Dispatch::Action(MidiAction::CratePrev)
         );
         assert_eq!(encoder.dispatch(cc(99, 64), &params), Dispatch::Handled);
+    }
+
+    #[test]
+    fn builtin_rewind_actions_and_action_learn() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        assert_eq!(
+            table.dispatch(note(41, 127), &params),
+            Dispatch::Action(MidiAction::DeckARewind)
+        );
+        assert_eq!(
+            table.dispatch(note(42, 127), &params),
+            Dispatch::Action(MidiAction::DeckBRewind)
+        );
+
+        let mut learned = MappingTable::builtin();
+        learned.clear_action(MidiAction::DeckARewind);
+        assert_eq!(
+            learned.dispatch(note(41, 127), &params),
+            Dispatch::Unhandled
+        );
+        learned.learn_action_binding(MidiAction::DeckARewind, note(70, 127));
+        assert_eq!(
+            learned.dispatch(note(70, 127), &params),
+            Dispatch::Action(MidiAction::DeckARewind)
+        );
+        learned.clear_action(MidiAction::DeckARewind);
+        assert_eq!(
+            learned.dispatch(note(70, 127), &params),
+            Dispatch::Unhandled
+        );
+
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(learn.arm_action(MidiAction::DeckBRewind));
+        assert_eq!(
+            learn.armed(),
+            Some(LearnTarget::Action(MidiAction::DeckBRewind))
+        );
     }
 
     #[test]

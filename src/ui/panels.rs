@@ -1,15 +1,18 @@
 //! Rack sections: deck isolators, the post-isolator sends and the five FX modules.
 
-use super::controls::{band_fader, compact_knob, momentary_button, stacked_knob, tiny_button};
-use super::theme::{
-    HARDWARE_RADIUS, Palette, divider, label, mono, palette, panel_col, section_title,
+use super::controls::{
+    band_fader, compact_knob, dropdown_trigger_ghost, momentary_button, stacked_knob, tiny_button,
 };
-use crate::State;
+use super::theme::{
+    HARDWARE_RADIUS, Palette, TYPE_KNOB, TYPE_META, TYPE_PANEL_TITLE, TYPE_SECTION_TITLE,
+    TYPE_VALUE, divider, label, mono, palette, panel_col, section_title,
+};
 use crate::audio::Band;
 use crate::audio::tape_echo::division_seconds;
 use crate::params::{ParamId, format_gain_db};
 use crate::preset::{LayoutMode, ModuleKind};
-use rune::{Color, Cursor, El, col, el, row};
+use crate::{DropdownId, State};
+use rune::{Color, El, ScrollSpec, col, el, row};
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
@@ -19,19 +22,19 @@ const SIREN_WAVE_LABELS: [&str; 3] = ["SINE", "SQR", "SAW"];
 /// The dual-deck rack gives every card one fixed vertical rhythm: a header band, a reserved
 /// group-label eyebrow, a primary knob row anchored at the same Y, then a secondary group
 /// pinned to the card's bottom baseline.
-const CARD_HEADER_H: f32 = 18.0;
-const CARD_EYEBROW_H: f32 = 9.0;
-const CARD_PRIMARY_H: f32 = 56.0;
-const CARD_SECONDARY_H: f32 = 58.0;
+const CARD_HEADER_H: f32 = 28.0;
+const CARD_EYEBROW_H: f32 = 13.0;
+const CARD_PRIMARY_H: f32 = 62.0;
+const CARD_SECONDARY_H: f32 = 62.0;
 const CARD_GAP: f32 = 3.0;
 const CARD_BOTTOM_PAD: f32 = 2.0;
-const CARD_KNOB: f32 = 28.0;
-const CARD_SIREN_KNOB: f32 = 28.0;
+const CARD_KNOB: f32 = 26.0;
+const CARD_SIREN_KNOB: f32 = 17.0;
 
 /// The single-deck rack's primary dial sizes and internal module gap; every module is laid
 /// out on four equal column guides through `grid_cell` and `knob_grid`.
-const RACK_KNOB: f32 = 28.0;
-const RACK_SIREN_KNOB: f32 = 24.0;
+const RACK_KNOB: f32 = 24.0;
+const RACK_SIREN_KNOB: f32 = 20.0;
 const MODULE_GAP: f32 = 2.0;
 
 /// An equal-width cell in a module's column grid, centring its control.
@@ -67,7 +70,7 @@ fn card_eyebrow(title: Option<(&str, Color)>) -> El {
         .min_h(CARD_EYEBROW_H)
         .items_center();
     match title {
-        Some((text, accent)) => band.child(label(text, 6.5, 800.0, accent)),
+        Some((text, accent)) => band.child(label(text, TYPE_META, 800.0, accent)),
         None => band,
     }
 }
@@ -121,16 +124,15 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
         .gap(1.0)
         .child(label(
             band.label(),
-            if single { 12.0 } else { 9.5 },
+            if single {
+                TYPE_SECTION_TITLE
+            } else {
+                TYPE_KNOB
+            },
             800.0,
             accent,
         ))
-        .child(mono(
-            gain_text,
-            if single { 8.5 } else { 7.2 },
-            600.0,
-            p.muted,
-        ));
+        .child(mono(gain_text, TYPE_VALUE, 600.0, p.muted));
 
     col()
         .key(format!("band-{deck}-{index}"))
@@ -201,18 +203,8 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         legend.items_start()
     };
     let legend = legend
-        .child(label(
-            "POST-ISOLATOR",
-            if single { 6.5 } else { 5.4 },
-            800.0,
-            p.muted,
-        ))
-        .child(label(
-            &send_hint,
-            if single { 5.8 } else { 5.2 },
-            600.0,
-            p.dim,
-        ));
+        .child(label("POST-ISOLATOR", TYPE_META, 800.0, p.muted))
+        .child(label(&send_hint, TYPE_META, 600.0, p.dim));
     let sends = row()
         .gap(if single { 12.0 } else { 8.0 })
         .items_center()
@@ -239,15 +231,14 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         send_strip.child(legend).child(el().grow(1.0)).child(sends)
     };
 
-    let title_group = row().gap(8.0).items_center().child(label(
-        &title,
-        if single { 12.0 } else { 8.5 },
-        800.0,
-        p.ink,
-    ));
+    let title_group =
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(label(&title, TYPE_PANEL_TITLE, 800.0, p.ink));
     // The single-deck header keeps its Deck A tag; the dual headers already name the deck.
     let title_group = if single {
-        title_group.child(label(deck_caption, 8.0, 750.0, accent))
+        title_group.child(label(deck_caption, TYPE_META, 750.0, accent))
     } else {
         title_group
     };
@@ -257,14 +248,14 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .padding(if single { 10.0 } else { 4.0 })
-        .gap(if single { 6.0 } else { 4.0 })
+        .gap(if single { 6.0 } else { 3.0 })
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .items_center()
                 .child(title_group)
-                .child(label(hint, if single { 7.5 } else { 5.5 }, 600.0, p.dim)),
+                .child(label(hint, TYPE_META, 600.0, p.dim)),
         )
         .child(divider(p))
         .child(strips)
@@ -289,44 +280,12 @@ fn preset_step_button(
     tiny_button(p, key, caption, false, p.muted, on_press)
 }
 
-fn preset_name_button(
-    state: &State,
-    p: &Palette,
-    module: ModuleKind,
-    accent: Color,
-    name_width: f32,
-) -> El {
-    let caption = state.module_preset_label(module);
-    let active =
-        state.module_presets[module.index()].is_some() && !state.module_preset_tweaked(module);
-    el().key(format!("{}-module-preset", module.key()))
-        .role("button")
-        .label(caption.clone())
-        .focusable(true)
-        .px(4.0)
-        .py(1.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active {
-            accent.alpha(0.16)
-        } else {
-            p.panel_hi
-        })
-        .border(1.0, if active { accent } else { p.line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.cycle_module_preset(module, true))
-        .child(
-            label(&caption, 7.0, 700.0, if active { accent } else { p.muted })
-                .truncate()
-                .max_w(name_width),
-        )
-}
-
 fn module_preset_cycler(
     state: &State,
     p: &Palette,
     module: ModuleKind,
     accent: Color,
-    name_width: f32,
+    preset_width: f32,
 ) -> El {
     row()
         .gap(2.0)
@@ -337,7 +296,13 @@ fn module_preset_cycler(
             "<",
             move |state| state.cycle_module_preset(module, false),
         ))
-        .child(preset_name_button(state, p, module, accent, name_width))
+        .child(dropdown_trigger_ghost(
+            state,
+            p,
+            DropdownId::ModulePreset(module),
+            accent,
+            preset_width,
+        ))
         .child(preset_step_button(
             p,
             format!("{}-preset-next", module.key()),
@@ -352,16 +317,15 @@ fn module_header(
     title: &str,
     module: ModuleKind,
     accent: Color,
-    name_width: f32,
-    title_size: f32,
+    preset_width: f32,
 ) -> El {
     row()
         .w_full()
-        .justify_between()
         .items_center()
         .gap(4.0)
-        .child(label(title, title_size, 750.0, p.ink))
-        .child(module_preset_cycler(state, p, module, accent, name_width))
+        .child(label(title, TYPE_PANEL_TITLE, 750.0, p.ink))
+        .child(el().grow(1.0))
+        .child(module_preset_cycler(state, p, module, accent, preset_width))
 }
 
 /// TAPE ECHO: TIME/FB/TONE/RET on the four column guides in the vertical rack, with MOD in
@@ -404,7 +368,7 @@ fn echo_section(state: &State, p: &Palette, vertical: bool) -> El {
             "{display_ms:.0} ms · {} · {bpm:.1} BPM",
             ECHO_DIVISION_LABELS[division.min(2)]
         ),
-        6.6,
+        TYPE_META,
         600.0,
         p.dim,
     );
@@ -420,8 +384,7 @@ fn echo_section(state: &State, p: &Palette, vertical: bool) -> El {
                 "TAPE ECHO",
                 ModuleKind::Echo,
                 p.green,
-                96.0,
-                10.5,
+                180.0,
             ))
             .child(knob_grid([
                 grid_cell([compact_knob(
@@ -489,8 +452,7 @@ fn echo_section(state: &State, p: &Palette, vertical: bool) -> El {
             "TAPE ECHO",
             ModuleKind::Echo,
             p.green,
-            58.0,
-            9.5,
+            110.0,
         )]),
         card_eyebrow(None),
         card_primary([
@@ -539,10 +501,9 @@ fn echo_section(state: &State, p: &Palette, vertical: bool) -> El {
                 p.green,
                 knob,
             )]))
-            .child(grid_blank())
             .child(
                 col()
-                    .grow(2.0)
+                    .grow(3.0)
                     .min_w(0.0)
                     .items_end()
                     .gap(2.0)
@@ -582,8 +543,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
                 "REVERB",
                 ModuleKind::Reverb,
                 p.violet,
-                96.0,
-                10.5,
+                180.0,
             ))
             .child(knob_grid([
                 grid_cell([compact_knob(
@@ -630,7 +590,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
                             .grow(3.0)
                             .min_w(0.0)
                             .items_end()
-                            .child(mono(caption, 6.6, 600.0, p.dim)),
+                            .child(mono(caption, TYPE_META, 600.0, p.dim)),
                     ),
             );
     }
@@ -642,8 +602,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
             "REVERB",
             ModuleKind::Reverb,
             p.violet,
-            58.0,
-            9.5,
+            110.0,
         )]),
         card_eyebrow(None),
         card_primary([
@@ -687,7 +646,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
             .gap(4.0)
             .child(type_button)
             .child(el().grow(1.0))
-            .child(mono(caption, 6.6, 600.0, p.dim))]),
+            .child(mono(caption, TYPE_META, 600.0, p.dim))]),
     ])
 }
 
@@ -738,7 +697,7 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
             "{cutoff_text} · {}",
             if master { "MASTER" } else { "MUSIC" }
         ),
-        6.6,
+        TYPE_META,
         600.0,
         p.dim,
     );
@@ -754,8 +713,7 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
                 "DUB FILTER",
                 ModuleKind::Filter,
                 p.amber,
-                108.0,
-                10.5,
+                180.0,
             ))
             .child(knob_grid([
                 grid_cell([compact_knob(
@@ -796,8 +754,7 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
             "DUB FILTER",
             ModuleKind::Filter,
             p.amber,
-            68.0,
-            9.5,
+            110.0,
         )]),
         card_eyebrow(None),
         card_primary([row()
@@ -853,11 +810,11 @@ fn send_group(
     punch_key: &'static str,
 ) -> El {
     let punch = state.params.get_bool(punch_id);
-    let knob = 22.0;
+    let knob = 20.0;
     col()
         .w_full()
         .gap(1.0)
-        .child(label(title, 6.5, 800.0, accent))
+        .child(label(title, TYPE_META, 800.0, accent))
         .child(knob_grid([
             grid_cell([stacked_knob(state, send_key, "SEND", send_id, accent, knob)]),
             grid_cell([stacked_knob(state, hz_key, "BP", hz_id, accent, knob)]),
@@ -896,20 +853,20 @@ fn aux_send_row(
         .items_center()
         .child(
             col()
-                .w(44.0)
+                .w(36.0)
                 .items_start()
-                .child(label(tag, 7.0, 800.0, accent)),
+                .child(label(tag, TYPE_META, 800.0, accent)),
         )
-        .child(grid_cell([compact_knob(
+        .child(grid_cell([stacked_knob(
             state, send_key, "SEND", send_id, accent, CARD_KNOB,
         )]))
-        .child(grid_cell([compact_knob(
+        .child(grid_cell([stacked_knob(
             state, hz_key, "BP", hz_id, accent, CARD_KNOB,
         )]))
-        .child(grid_cell([compact_knob(
+        .child(grid_cell([stacked_knob(
             state, q_key, "Q", q_id, accent, CARD_KNOB,
         )]))
-        .child(col().w(44.0).items_end().child(momentary_button(
+        .child(col().w(56.0).items_end().child(momentary_button(
             p,
             punch_key,
             "PUNCH",
@@ -922,13 +879,12 @@ fn aux_send_row(
 /// AUX PUNCH: both send rows share one centred five-part row — inline ECHO/VERB micro-tag,
 /// SEND/BP/Q on three equal central cells, and a PUNCH button flush right.
 fn aux_section(state: &State, p: &Palette, vertical: bool) -> El {
-    let title_size = if vertical { 10.5 } else { 9.5 };
     let header = row()
         .w_full()
         .justify_between()
         .items_center()
-        .child(label("AUX PUNCH", title_size, 750.0, p.ink))
-        .child(label("GLOBAL", 6.2, 600.0, p.dim));
+        .child(label("AUX PUNCH", TYPE_PANEL_TITLE, 750.0, p.ink))
+        .child(label("GLOBAL", TYPE_META, 600.0, p.dim));
 
     if vertical {
         return col()
@@ -1098,8 +1054,7 @@ fn siren_section(state: &State, p: &Palette, vertical: bool) -> El {
         "DUB SIREN",
         ModuleKind::Siren,
         p.red,
-        if vertical { 92.0 } else { 58.0 },
-        if vertical { 10.5 } else { 9.5 },
+        if vertical { 180.0 } else { 110.0 },
     );
 
     if vertical {
@@ -1175,7 +1130,6 @@ fn siren_section(state: &State, p: &Palette, vertical: bool) -> El {
             .gap(CARD_GAP)
             .child(knob_grid(top_row))
             .child(knob_grid(bottom_row)),
-        el().grow(1.0).min_h(0.0),
         fire_row,
     ])
 }
@@ -1196,7 +1150,8 @@ fn rack_rule(p: &Palette) -> El {
 }
 
 /// The single-deck centre rack: five modules stacked in one hardware column, all knobs on the
-/// same four vertical column guides.
+/// same four vertical column guides. At 1360×860 the 10 pt typography makes the full stack
+/// taller than the available bay, so the module column scrolls instead of clipping.
 pub(crate) fn effects_rack_vertical(state: &State) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
@@ -1205,26 +1160,38 @@ pub(crate) fn effects_rack_vertical(state: &State) -> El {
         .h_full()
         .min_h(0.0)
         .padding(8.0)
-        .gap(1.0)
-        .justify_between()
-        .child(section_title(p, "EFFECTS RACK", "POST-ISOLATOR · SERIES"))
+        .gap(4.0)
+        .child(section_title(
+            p,
+            "EFFECTS RACK",
+            "POST-ISOLATOR · SERIES · SCROLL",
+        ))
         .child(divider(p))
-        .child(echo_section(state, p, true))
-        .child(divider(p))
-        .child(reverb_section(state, p, true))
-        .child(divider(p))
-        .child(filter_section(state, p, true))
-        .child(divider(p))
-        .child(aux_section(state, p, true))
-        .child(divider(p))
-        .child(siren_section(state, p, true))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(4.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(20.0)
+                .child(echo_section(state, p, true))
+                .child(divider(p))
+                .child(reverb_section(state, p, true))
+                .child(divider(p))
+                .child(filter_section(state, p, true))
+                .child(divider(p))
+                .child(aux_section(state, p, true))
+                .child(divider(p))
+                .child(siren_section(state, p, true)),
+        )
 }
 
 /// The dual-deck full-width five-column FX rack: every card shares one header height, one
 /// primary knob-row Y and one secondary lower baseline.
 pub(crate) fn effects_rack_horizontal(state: &State) -> El {
     let p = palette(state.settings.theme);
-    panel_col(p).w_full().h(180.0).padding(8.0).gap(6.0).child(
+    panel_col(p).w_full().h(196.0).padding(8.0).gap(6.0).child(
         row()
             .w_full()
             .grow(1.0)

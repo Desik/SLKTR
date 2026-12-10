@@ -1,7 +1,8 @@
-//! Offline render harness for DSP and parameter-boundary tests.
+//! Offline render harness for DSP, per-deck source and parameter-boundary tests.
 //!
-//! This is the Phase 0 regression harness: it constructs the same graph the output callback
-//! uses, but drives it synchronously without opening an audio device.
+//! It constructs the same graph the output callback uses, but drives it synchronously without
+//! opening an audio device. Both decks own an independent simulated capture ring, so FILE/LIVE
+//! routing and vinyl backspin can be exercised without a sound card.
 
 use super::demo;
 use super::engine::{Dsp, Shared};
@@ -15,35 +16,41 @@ pub(crate) struct OfflineGraph {
     pub params: Arc<ParamStore>,
     shared: Shared,
     dsp: Dsp,
-    input_producer: rtrb::Producer<f32>,
-    input_stats: Arc<InputStats>,
+    input_producers: [rtrb::Producer<f32>; 2],
+    input_stats: [Arc<InputStats>; 2],
 }
 
 impl OfflineGraph {
     pub(crate) fn new() -> Self {
         let params = Arc::new(ParamStore::new());
         let shared = Shared::new(params.clone());
-        let (input_producer, consumer) = super::input::input_ring();
-        let input_stats = Arc::new(InputStats::default());
-        let dsp = Dsp::new(InputBus::new(consumer, input_stats.clone()));
+        let (producer_a, consumer_a) = super::input::input_ring();
+        let (producer_b, consumer_b) = super::input::input_ring();
+        let stats_a = Arc::new(InputStats::default());
+        let stats_b = Arc::new(InputStats::default());
+        let dsp = Dsp::new([
+            InputBus::new(consumer_a, stats_a.clone()),
+            InputBus::new(consumer_b, stats_b.clone()),
+        ]);
         Self {
             params,
             shared,
             dsp,
-            input_producer,
-            input_stats,
+            input_producers: [producer_a, producer_b],
+            input_stats: [stats_a, stats_b],
         }
     }
 
-    /// Pushes interleaved stereo samples into the simulated capture ring.
-    pub(crate) fn push_input(&mut self, samples: &[f32]) {
+    /// Pushes interleaved stereo samples into one deck's simulated capture ring.
+    pub(crate) fn push_deck_input(&mut self, deck: usize, samples: &[f32]) {
+        assert!(deck < 2, "deck {deck} has no capture ring");
         for &sample in samples {
-            let _ = self.input_producer.push(sample);
+            let _ = self.input_producers[deck].push(sample);
         }
     }
 
-    pub(crate) fn input_underruns(&self) -> u64 {
-        self.input_stats.underruns()
+    pub(crate) fn deck_input_underruns(&self, deck: usize) -> u64 {
+        self.input_stats[deck].underruns()
     }
 
     pub(crate) fn load_demo(&mut self) -> Result<(), String> {
@@ -81,6 +88,34 @@ impl OfflineGraph {
 
     pub(crate) fn pause_deck(&mut self, deck: usize) {
         self.shared.set_deck_playing(deck, false);
+    }
+
+    pub(crate) fn set_deck_live(&mut self, deck: usize, live: bool) {
+        self.shared.set_deck_live(deck, live);
+    }
+
+    pub(crate) fn set_deck_position(&mut self, deck: usize, frame: u64) {
+        self.shared.set_deck_position(deck, frame);
+    }
+
+    pub(crate) fn set_deck_cue(&mut self, deck: usize, seconds: f32) {
+        self.shared.set_deck_cue_seconds(deck, seconds);
+    }
+
+    pub(crate) fn request_backspin(&mut self, deck: usize) {
+        self.shared.request_backspin(deck);
+    }
+
+    pub(crate) fn cancel_backspin(&mut self, deck: usize) {
+        self.shared.cancel_backspin(deck);
+    }
+
+    pub(crate) fn backspinning(&self, deck: usize) -> bool {
+        self.shared.is_backspinning(deck)
+    }
+
+    pub(crate) fn deck_is_playing(&self, deck: usize) -> bool {
+        self.shared.deck_is_playing(deck)
     }
 
     pub(crate) fn render_into(&mut self, output: &mut [f32]) {
@@ -123,7 +158,9 @@ mod tests {
         // Legacy signal-path tests address Deck A, so park the crossfader fully left.
         graph.params.set(ParamId::CROSSFADER, -1.0);
         graph.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
-        graph.params.set(ParamId::INPUT_ROUTING, 0.0);
+        for deck in 0..2 {
+            graph.params.set(ParamId::DECK_SOURCES[deck], 0.0);
+        }
         graph.params.set_bool(ParamId::FILTER_ENABLED, false);
         graph.params.set_bool(ParamId::SIREN_TRIGGER, false);
         graph.params.set(ParamId::ECHO_RETURN, 0.0);
@@ -174,6 +211,26 @@ mod tests {
             return 0.0;
         }
         (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    /// Renders `blocks` short buffers so live-input blocks stay under `MAX_INPUT_BLOCK_FRAMES`.
+    fn render_blocks(graph: &mut OfflineGraph, blocks: usize, frames: usize) -> Vec<f32> {
+        let mut buffer = vec![0.0f32; frames * 2];
+        let mut output = Vec::with_capacity(blocks * frames * 2);
+        for _ in 0..blocks {
+            graph.render_into(&mut buffer);
+            output.extend_from_slice(&buffer);
+        }
+        output
+    }
+
+    fn assert_finite_bounded(output: &[f32], context: &str) {
+        assert!(
+            output
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+            "{context} produced a non-finite or limiter-breaking sample"
+        );
     }
 
     /// Routes both decks through the same post-isolator send level.
@@ -583,50 +640,154 @@ mod tests {
     }
 
     #[test]
-    fn deck_and_live_input_sum_into_the_input_bus() {
+    fn deck_a_live_follows_its_gain_isolator_kills_and_crossfader() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
-        graph.set_track(Track::from_pcm("dc", ENGINE_RATE, 2, &vec![0.1f32; 48_000 * 2]).unwrap());
-        graph.push_input(&vec![0.2f32; 48_000 * 2]);
-        graph.play();
-        let output = graph.render_frames(2_048);
-        let last = output[output.len() - 2];
-        let right = output[output.len() - 1];
+        graph.set_deck_live(0, true);
+        graph.set_deck_track(1, dc_track(0.05, 10.0));
+        graph.play_deck(1);
+        // Three seconds of stereo DC into Deck A's simulated capture ring.
+        graph.push_deck_input(0, &vec![0.2f32; 48_000 * 2 * 3]);
+
+        // Deck A LIVE passes through its gain and flat isolator while Deck B FILE is fully out.
+        let output = render_blocks(&mut graph, 24, 2_048);
+        assert_finite_bounded(&output, "Deck A live");
+        let (left, right) = settled_levels(&output, 0.2);
         assert!(
-            (last - 0.3).abs() < 0.005,
-            "expected deck + input sum on L, got {last}"
+            (left - 0.2).abs() < 0.005 && (right - 0.2).abs() < 0.005,
+            "Deck A live should reach the master at 0.2, got L {left:.4} R {right:.4}"
         );
+
+        // The live signal follows the Deck A gain stage.
+        graph.params.set(ParamId::DECK_GAINS[0], -6.0);
+        let output = render_blocks(&mut graph, 12, 2_048);
+        assert_finite_bounded(&output, "Deck A live with gain trim");
+        let (left, _) = settled_levels(&output, 0.2);
+        let trimmed = 0.2 * 10.0f32.powf(-6.0 / 20.0);
         assert!(
-            (right - 0.3).abs() < 0.005,
-            "expected deck + input sum on R, got {right}"
+            (left - trimmed).abs() < 0.005,
+            "Deck A at -6 dB should pass {trimmed:.4}, got {left:.4}"
+        );
+        graph.params.set(ParamId::DECK_GAINS[0], 0.0);
+
+        // An all-band kill on Deck A removes the live signal from the master.
+        for band in 0..4 {
+            graph.params.set_bool(ParamId::BAND_KILLS[0][band], true);
+        }
+        let output = render_blocks(&mut graph, 12, 2_048);
+        assert_finite_bounded(&output, "Deck A live with all bands killed");
+        let (left, right) = settled_levels(&output, 0.2);
+        assert!(
+            left < 1.0e-3 && right < 1.0e-3,
+            "killed Deck A live should be silent, got L {left:.6} R {right:.6}"
+        );
+
+        // Clearing the kill and taking the crossfader to Deck B exposes the FILE deck alone.
+        for band in 0..4 {
+            graph.params.set_bool(ParamId::BAND_KILLS[0][band], false);
+        }
+        graph.params.set(ParamId::CROSSFADER, 1.0);
+        let output = render_blocks(&mut graph, 16, 2_048);
+        assert_finite_bounded(&output, "Deck A live with crossfader full B");
+        let (left, right) = settled_levels(&output, 0.2);
+        assert!(
+            (left - 0.05).abs() < 0.005 && (right - 0.05).abs() < 0.005,
+            "full-B crossfader should keep Deck B at 0.05 and remove Deck A live, got L {left:.4} R {right:.4}"
+        );
+
+        // Deck B's FILE transport advanced independently across every live-input block.
+        let deck_b = graph.position_deck_seconds(1);
+        assert!(
+            (deck_b - 2.730_7).abs() < 0.03,
+            "Deck B should advance for the whole run, got {deck_b:.4} s"
         );
     }
 
     #[test]
-    fn deck_a_deck_b_and_live_input_sum_cleanly_into_the_input_bus() {
+    fn both_decks_live_capture_independently_without_nan() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.1, 2.0));
-        graph.set_deck_track(1, dc_track(0.2, 2.0));
-        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
+        for deck in 0..2 {
+            graph.set_deck_live(deck, true);
+        }
         graph.params.set(ParamId::CROSSFADER, 0.0);
-        graph.push_input(&vec![0.3f32; 48_000 * 2]);
+        graph.push_deck_input(0, &vec![0.15f32; 48_000 * 2 * 2]);
+        graph.push_deck_input(1, &vec![0.08f32; 48_000 * 2 * 2]);
+
+        let output = render_blocks(&mut graph, 24, 2_048);
+        assert_finite_bounded(&output, "both decks live");
+        let (left, right) = settled_levels(&output, 0.2);
+        let expected = (0.15 + 0.08) * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (left - expected).abs() < 0.01 && (right - expected).abs() < 0.01,
+            "centre blend should sum both live decks to {expected:.4}, got L {left:.4} R {right:.4}"
+        );
+
+        let frame = graph.meters();
+        assert!(
+            frame.bands[0] > 0.05 && frame.bands.iter().all(|peak| peak.is_finite()),
+            "Deck A live meter should show energy: {:?}",
+            frame.bands
+        );
+        assert!(
+            frame.bands_b[0] > 0.02 && frame.bands_b.iter().all(|peak| peak.is_finite()),
+            "Deck B live meter should show energy: {:?}",
+            frame.bands_b
+        );
+        assert!(
+            frame.peak_l.is_finite()
+                && frame.peak_r.is_finite()
+                && frame.rms_l.is_finite()
+                && frame.rms_r.is_finite()
+                && frame.gain_reduction_db.is_finite(),
+            "both-live meters should be finite"
+        );
+    }
+
+    #[test]
+    fn switching_a_deck_between_file_and_live_keeps_the_other_deck_moving() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::CROSSFADER, 0.0);
+        graph.set_deck_track(0, dc_track(0.1, 10.0));
+        graph.set_deck_track(1, dc_track(0.06, 10.0));
         graph.play_deck(0);
         graph.play_deck(1);
-        let output = graph.render_frames(2_048);
-        let left = output[output.len() - 2];
-        let right = output[output.len() - 1];
-        let expected = (0.1 + 0.2) * std::f32::consts::FRAC_1_SQRT_2 + 0.3;
+
+        let mut output = render_blocks(&mut graph, 8, 1_024);
+        let a_file = graph.position_deck_seconds(0);
+        let b_file = graph.position_deck_seconds(1);
+        assert!(a_file > 0.0 && b_file > 0.0);
+
+        // FILE -> LIVE: the Deck A playhead freezes while its capture ring feeds the graph.
+        graph.set_deck_live(0, true);
+        graph.push_deck_input(0, &vec![0.2f32; 48_000 * 2]);
+        output.extend(render_blocks(&mut graph, 8, 1_024));
+        let a_live = graph.position_deck_seconds(0);
+        let b_live = graph.position_deck_seconds(1);
         assert!(
-            (left - expected).abs() < 0.005,
-            "source sum should be {expected:.4} on L, got {left:.4}"
+            (a_live - a_file).abs() < 1.0e-9,
+            "a LIVE deck should not advance its file playhead: {a_file} -> {a_live}"
         );
         assert!(
-            (right - expected).abs() < 0.005,
-            "source sum should be {expected:.4} on R, got {right:.4}"
+            b_live > b_file + 0.1,
+            "Deck B should keep advancing while Deck A is live: {b_file} -> {b_live}"
         );
-        assert!(output.iter().all(|sample| sample.is_finite()));
+
+        // LIVE -> FILE: Deck A resumes exactly where it stopped; Deck B stays independent.
+        graph.set_deck_live(0, false);
+        output.extend(render_blocks(&mut graph, 8, 1_024));
+        let a_resumed = graph.position_deck_seconds(0);
+        let b_resumed = graph.position_deck_seconds(1);
+        assert!(
+            a_resumed > a_live + 0.1,
+            "Deck A should resume its FILE playhead: {a_live} -> {a_resumed}"
+        );
+        assert!(
+            b_resumed > b_live + 0.1,
+            "Deck B should keep advancing after the source switch: {b_live} -> {b_resumed}"
+        );
+        assert_finite_bounded(&output, "FILE/LIVE/FILE switching");
     }
 
     #[test]
@@ -805,71 +966,6 @@ mod tests {
                 "dual-deck mode curve {curve} should follow the crossfader to Deck B, got {dual:.4}"
             );
         }
-    }
-
-    /// Pushes a DC live input and reports the settled master after routing it through the graph.
-    fn input_routing_level(
-        routing: f32,
-        mute_a: bool,
-        mute_b: bool,
-        crossfader: f32,
-    ) -> (f32, f32) {
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
-        graph.params.set(ParamId::INPUT_ROUTING, routing);
-        graph.params.set(ParamId::CROSSFADER, crossfader);
-        for band in 0..4 {
-            if mute_a {
-                graph.params.set(ParamId::BAND_GAINS[0][band], -60.0);
-            }
-            if mute_b {
-                graph.params.set(ParamId::BAND_GAINS[1][band], -60.0);
-            }
-        }
-        graph.push_input(&vec![0.2f32; 48_000 * 2]);
-        // The input bus caps each render block at 4096 frames, so pull several blocks while the
-        // routing and gain smoothers settle.
-        let mut output = vec![0.0f32; 2_048 * 2];
-        for _ in 0..8 {
-            graph.render_into(&mut output);
-        }
-        (output[output.len() - 2], output[output.len() - 1])
-    }
-
-    #[test]
-    fn input_routing_thru_bypasses_isolators() {
-        // Thru reaches the master even when both deck isolators are hard-muted.
-        let (left, right) = input_routing_level(0.0, true, true, -1.0);
-        assert!(
-            (left - 0.2).abs() < 0.005 && (right - 0.2).abs() < 0.005,
-            "Thru should bypass both isolators, got L {left:.4} R {right:.4}"
-        );
-
-        // Routed into Deck A, the live input follows Deck A's band gains.
-        let (left, _) = input_routing_level(1.0, true, false, -1.0);
-        assert!(left < 1.0e-5, "muted Deck A isolator leaked {left}");
-        let (left, _) = input_routing_level(1.0, false, false, -1.0);
-        assert!(
-            (left - 0.2).abs() < 0.005,
-            "flat Deck A isolator should pass the input, got {left:.4}"
-        );
-
-        // Mirror for Deck B.
-        let (left, _) = input_routing_level(2.0, false, true, 1.0);
-        assert!(left < 1.0e-5, "muted Deck B isolator leaked {left}");
-        let (left, _) = input_routing_level(2.0, false, false, 1.0);
-        assert!(
-            (left - 0.2).abs() < 0.005,
-            "flat Deck B isolator should pass the input, got {left:.4}"
-        );
-
-        // Input routed into Deck A still obeys the crossfader.
-        let (left, _) = input_routing_level(1.0, false, false, 1.0);
-        assert!(
-            left < 1.0e-5,
-            "Deck A input should leave the master when the crossfader is full B, got {left:.4}"
-        );
     }
 
     #[test]
@@ -1068,15 +1164,24 @@ mod tests {
     }
 
     #[test]
-    fn input_underrun_is_silent_and_counted() {
+    fn deck_input_underrun_is_silent_and_counted_per_deck() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.params.set_bool(ParamId::INPUT_ENABLED, true);
-        let before = graph.input_underruns();
+        graph.set_deck_live(0, true);
+        let before_a = graph.deck_input_underruns(0);
+        let before_b = graph.deck_input_underruns(1);
         let output = graph.render_frames(512);
         assert!(output.iter().all(|sample| *sample == 0.0));
         assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(graph.input_underruns() > before);
+        assert!(
+            graph.deck_input_underruns(0) > before_a,
+            "an empty LIVE Deck A ring should count an underrun"
+        );
+        assert_eq!(
+            graph.deck_input_underruns(1),
+            before_b,
+            "a FILE deck should drain stale capture frames without an underrun"
+        );
     }
 
     #[test]
@@ -1703,6 +1808,185 @@ mod tests {
         assert!(
             momentary < before * 0.1,
             "momentary kill should attenuate the band meter: {before} -> {momentary}"
+        );
+    }
+
+    fn backspin_graph(cue_seconds: f32) -> OfflineGraph {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.2, 10.0));
+        graph.set_deck_cue(0, cue_seconds);
+        graph.set_deck_position(0, 4 * u64::from(ENGINE_RATE));
+        graph
+    }
+
+    #[test]
+    fn backspin_moves_the_playhead_backward_and_stays_bounded() {
+        let mut graph = backspin_graph(0.0);
+        graph.request_backspin(0);
+        let _ = graph.render_frames(256); // apply the seek and the first brake frames
+        let start = graph.position_deck_seconds(0);
+        assert!(graph.backspinning(0));
+        let output = graph.render_seconds(0.3);
+        let end = graph.position_deck_seconds(0);
+        assert_finite_bounded(&output, "backspin");
+        assert!(
+            end < start - 0.05,
+            "the platter should reverse: {start:.3} s -> {end:.3} s"
+        );
+        assert!(
+            graph.backspinning(0),
+            "the fixed-duration spin should still be running after 0.3 s"
+        );
+    }
+
+    #[test]
+    fn backspin_near_frame_zero_never_underflows_or_panics() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, dc_track(0.2, 2.0));
+        graph.set_deck_position(0, 64);
+        graph.request_backspin(0);
+        let output = graph.render_seconds(1.0);
+        assert_finite_bounded(&output, "backspin at frame zero");
+        assert_eq!(
+            graph.position_deck_seconds(0),
+            0.0,
+            "reverse playback must clamp at frame zero"
+        );
+        assert!(!graph.backspinning(0));
+    }
+
+    #[test]
+    fn backspin_lands_on_the_cue_point_and_parks_the_deck() {
+        let mut graph = backspin_graph(1.5);
+        graph.request_backspin(0);
+        let output = graph.render_seconds(1.0);
+        assert_finite_bounded(&output, "backspin landing on cue");
+        assert!(
+            (graph.position_deck_seconds(0) - 1.5).abs() < 1.0e-3,
+            "the spin should land on the cue point, got {:.4} s",
+            graph.position_deck_seconds(0)
+        );
+        assert!(!graph.backspinning(0));
+        assert!(
+            !graph.deck_is_playing(0),
+            "a landed deck must stay paused for the drop"
+        );
+
+        // A landed deck is paused: rendering more does not move the playhead.
+        let held = graph.render_seconds(0.2);
+        assert_finite_bounded(&held, "landed backspin hold");
+        assert!(
+            (graph.position_deck_seconds(0) - 1.5).abs() < 1.0e-9,
+            "a landed deck should stay parked at the cue point"
+        );
+    }
+
+    #[test]
+    fn backspin_without_a_cue_lands_at_frame_zero() {
+        let mut graph = backspin_graph(0.0);
+        graph.request_backspin(0);
+        let output = graph.render_seconds(1.0);
+        assert_finite_bounded(&output, "backspin landing at zero");
+        assert_eq!(graph.position_deck_seconds(0), 0.0);
+        assert!(!graph.backspinning(0));
+    }
+
+    #[test]
+    fn play_cancel_mid_spin_resumes_forward_without_jumping_to_cue() {
+        let mut graph = backspin_graph(0.0);
+        graph.request_backspin(0);
+        let _ = graph.render_seconds(0.2);
+        let cancel_point = graph.position_deck_seconds(0);
+        assert!(graph.backspinning(0));
+        assert!(
+            (cancel_point - 4.0).abs() < 0.05,
+            "0.2 s into the envelope the playhead should be near the start: {cancel_point:.3} s"
+        );
+
+        graph.cancel_backspin(0);
+        let output = graph.render_seconds(0.05);
+        assert_finite_bounded(&output, "backspin PLAY cancel");
+        let released = graph.position_deck_seconds(0);
+        assert!(
+            !graph.backspinning(0),
+            "PLAY should end the backspin envelope"
+        );
+        assert!(
+            graph.deck_is_playing(0),
+            "PLAY should resume the transport after the cancel ramp"
+        );
+        assert!(
+            released > cancel_point,
+            "the 10 ms cancel ramp should hand back forward playback: {cancel_point:.3} -> {released:.3}"
+        );
+        assert!(
+            (released - cancel_point).abs() < 0.1,
+            "cancel should keep the playhead near the cancel point: {cancel_point:.3} -> {released:.3}"
+        );
+        assert!(
+            released > 1.0,
+            "cancel must not jump to the cue point: {released:.3} s"
+        );
+    }
+
+    #[test]
+    fn backspin_with_active_echo_and_reverb_sends_stays_finite() {
+        let mut graph = backspin_graph(0.0);
+        graph.params.set(ParamId::ECHO_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.9);
+        graph.params.set(ParamId::ECHO_TIME_MS, 60.0);
+        graph.params.set(ParamId::REVERB_SEND, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.9);
+        for deck in 0..2 {
+            graph.params.set(ParamId::DECK_ECHO_SENDS[deck], 0.8);
+            graph.params.set(ParamId::DECK_REVERB_SENDS[deck], 0.8);
+        }
+        graph.set_deck_track(0, sine_track_amp(220.0, 10.0, 0.25));
+        graph.set_deck_position(0, 4 * u64::from(ENGINE_RATE));
+        graph.play_deck(0);
+        let _ = graph.render_seconds(0.5); // prime both FX tails
+
+        graph.request_backspin(0);
+        let output = graph.render_seconds(1.0);
+        assert_finite_bounded(&output, "backspin with echo and reverb sends");
+        assert!(!graph.backspinning(0));
+    }
+
+    #[test]
+    fn phase_one_five_parameter_indices_are_frozen_and_appended() {
+        assert_eq!(ParamId::COUNT, 129);
+        assert_eq!(ParamId::all().count(), 129);
+        assert_eq!(ParamId::DECK_GAIN.index(), 56);
+        assert_eq!(ParamId::BAND_GAIN_B[3].index(), 112);
+        assert_eq!(ParamId::DECK_A_ECHO_SEND.index(), 121);
+        assert_eq!(ParamId::DECK_B_REVERB_SEND.index(), 124);
+        assert_eq!(ParamId::SINGLE_DECK_MODE.index(), 125);
+        assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
+        assert_eq!(ParamId::DECK_A_SOURCE.index(), 127);
+        assert_eq!(ParamId::DECK_B_SOURCE.index(), 128);
+        assert_eq!(
+            ParamId::DECK_SOURCES,
+            [ParamId::DECK_A_SOURCE, ParamId::DECK_B_SOURCE]
+        );
+
+        let graph = OfflineGraph::new();
+        assert_eq!(graph.params.get_choice(ParamId::DECK_A_SOURCE), 0);
+        assert_eq!(graph.params.get_choice(ParamId::DECK_B_SOURCE), 0);
+        assert_eq!(ParamId::DECK_A_SOURCE.key(), "deck_a_source");
+        assert_eq!(ParamId::DECK_B_SOURCE.key(), "deck_b_source");
+        assert_eq!(
+            ParamId::DECK_A_SOURCE.spec().variants,
+            &["File", "Live"],
+            "Deck A source must stay a File/Live choice"
+        );
+        assert_eq!(
+            ParamId::DECK_B_SOURCE.spec().variants,
+            &["File", "Live"],
+            "Deck B source must stay a File/Live choice"
         );
     }
 }
