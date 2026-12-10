@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Headless UI snapshot (debug)
+        run: cargo run --locked -- --snap target/ci.png --size 1280x820
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Verify release metadata
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/release/slktr.exe).VersionInfo
+          if ($v.ProductName -ne 'SLKTR') { throw "ProductName was $($v.ProductName)" }
+          if ($v.FileVersion -ne '0.1.0') { throw "FileVersion was $($v.FileVersion)" }
+          if ($v.CompanyName -ne 'SLKTR') { throw "CompanyName was $($v.CompanyName)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slktr-windows-x64
+          path: |
+            target/release/slktr.exe
+            target/ci.png
+          if-no-files-found: error
