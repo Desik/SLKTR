@@ -1,0 +1,760 @@
+//! Versioned sound presets and mapping-profile files.
+//!
+//! Presets use stable string parameter keys, never numeric `ParamId` indices. Unknown keys are
+//! ignored on load and missing keys take their parameter defaults.
+
+use crate::midi::mapping::{MappingProfile, MappingTable};
+use crate::params::{ParamId, ParamStore};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const PRESET_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SoundPreset {
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, f32>,
+}
+
+impl SoundPreset {
+    pub fn from_store(store: &ParamStore, name: &str) -> Self {
+        Self {
+            schema_version: PRESET_SCHEMA_VERSION,
+            name: name.to_owned(),
+            parameters: ParamId::all().map(|id| (id.key(), store.get(id))).collect(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version == 0 || self.schema_version > PRESET_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported preset schema version {}",
+                self.schema_version
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies the preset as one batch. Missing keys use defaults; unknown keys are ignored.
+    pub fn apply(&self, store: &ParamStore) -> Result<(), String> {
+        self.validate()?;
+        let mut values = ParamStore::default_values();
+        for (key, value) in &self.parameters {
+            if let Some(id) = ParamId::from_key(key) {
+                values[id.index()] = id.spec().clamp(*value);
+            }
+        }
+        store.apply_values(&values);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|error| format!("{error}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let preset: Self =
+            serde_json::from_str(json).map_err(|error| format!("invalid preset JSON: {error}"))?;
+        preset.validate()?;
+        Ok(preset)
+    }
+}
+
+/// The four independently recallable effect modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    Siren = 0,
+    Echo = 1,
+    Reverb = 2,
+    Filter = 3,
+}
+
+impl ModuleKind {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Siren => "siren",
+            Self::Echo => "echo",
+            Self::Reverb => "reverb",
+            Self::Filter => "filter",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Siren => "Dub siren",
+            Self::Echo => "Tape echo",
+            Self::Reverb => "Reverb",
+            Self::Filter => "Dub filter",
+        }
+    }
+
+    pub fn presets(self) -> &'static [ModulePreset] {
+        match self {
+            Self::Siren => &SIREN_PRESETS,
+            Self::Echo => &ECHO_PRESETS,
+            Self::Reverb => &REVERB_PRESETS,
+            Self::Filter => &FILTER_PRESETS,
+        }
+    }
+}
+
+/// A code-defined preset for one effect module. Applying it never writes another module.
+#[derive(Clone, Copy, Debug)]
+pub struct ModulePreset {
+    pub name: &'static str,
+    pub values: &'static [(ParamId, f32)],
+}
+
+impl ModulePreset {
+    /// Applies this registry entry as one batch, leaving every unrelated parameter untouched.
+    pub fn apply(&self, store: &ParamStore) {
+        let mut values = store
+            .snapshot()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+        for &(id, value) in self.values {
+            values[id.index()] = id.spec().clamp(value);
+        }
+        store.apply_values(&values);
+    }
+}
+
+const SIREN_PRESETS: [ModulePreset; 5] = [
+    ModulePreset {
+        name: "Lickshot (Classic Yard)",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_PITCH_HZ, 780.0),
+            (ParamId::SIREN_RATE_HZ, 7.5),
+            (ParamId::SIREN_DEPTH, 0.85),
+            (ParamId::SIREN_DRY, 0.95),
+            (ParamId::SIREN_ECHO_SEND, 0.85),
+            (ParamId::SIREN_REVERB_SEND, 0.35),
+        ],
+    },
+    ModulePreset {
+        name: "Slow Wail",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 580.0),
+            (ParamId::SIREN_RATE_HZ, 1.4),
+            (ParamId::SIREN_DEPTH, 0.90),
+            (ParamId::SIREN_DRY, 0.85),
+            (ParamId::SIREN_ECHO_SEND, 0.95),
+            (ParamId::SIREN_REVERB_SEND, 0.30),
+        ],
+    },
+    ModulePreset {
+        name: "Laser Zap",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 1_150.0),
+            (ParamId::SIREN_RATE_HZ, 13.0),
+            (ParamId::SIREN_DEPTH, 0.95),
+            (ParamId::SIREN_DRY, 0.80),
+            (ParamId::SIREN_ECHO_SEND, 0.90),
+            (ParamId::SIREN_REVERB_SEND, 0.20),
+        ],
+    },
+    ModulePreset {
+        name: "Foghorn",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 210.0),
+            (ParamId::SIREN_RATE_HZ, 0.7),
+            (ParamId::SIREN_DEPTH, 0.65),
+            (ParamId::SIREN_DRY, 0.90),
+            (ParamId::SIREN_ECHO_SEND, 0.55),
+            (ParamId::SIREN_REVERB_SEND, 0.90),
+        ],
+    },
+    ModulePreset {
+        name: "Dub Chirp",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 920.0),
+            (ParamId::SIREN_RATE_HZ, 10.0),
+            (ParamId::SIREN_DEPTH, 0.55),
+            (ParamId::SIREN_DRY, 0.35),
+            (ParamId::SIREN_ECHO_SEND, 1.0),
+            (ParamId::SIREN_REVERB_SEND, 0.12),
+        ],
+    },
+];
+
+const ECHO_PRESETS: [ModulePreset; 4] = [
+    ModulePreset {
+        name: "Classic Dub",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 1.0),
+            (ParamId::ECHO_TIME_MS, 360.0),
+            (ParamId::ECHO_FEEDBACK, 0.68),
+            (ParamId::ECHO_TONE, 0.45),
+            (ParamId::ECHO_MODULATION, 0.25),
+            (ParamId::ECHO_RETURN, 0.75),
+        ],
+    },
+    ModulePreset {
+        name: "Space Slap",
+        values: &[
+            (ParamId::ECHO_SYNC, 0.0),
+            (ParamId::ECHO_DIVISION, 0.0),
+            (ParamId::ECHO_TIME_MS, 115.0),
+            (ParamId::ECHO_FEEDBACK, 0.35),
+            (ParamId::ECHO_TONE, 0.78),
+            (ParamId::ECHO_MODULATION, 0.05),
+            (ParamId::ECHO_RETURN, 0.45),
+        ],
+    },
+    ModulePreset {
+        name: "Feedback Wash",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 0.0),
+            (ParamId::ECHO_TIME_MS, 480.0),
+            (ParamId::ECHO_FEEDBACK, 0.92),
+            (ParamId::ECHO_TONE, 0.22),
+            (ParamId::ECHO_MODULATION, 0.65),
+            (ParamId::ECHO_RETURN, 1.0),
+        ],
+    },
+    ModulePreset {
+        name: "Fast Skank",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 2.0),
+            (ParamId::ECHO_TIME_MS, 160.0),
+            (ParamId::ECHO_FEEDBACK, 0.55),
+            (ParamId::ECHO_TONE, 0.82),
+            (ParamId::ECHO_MODULATION, 0.10),
+            (ParamId::ECHO_RETURN, 0.60),
+        ],
+    },
+];
+
+const REVERB_PRESETS: [ModulePreset; 4] = [
+    ModulePreset {
+        name: "Tubby Spring",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.88),
+            (ParamId::REVERB_TONE, 0.85),
+            (ParamId::REVERB_DAMPING, 0.25),
+            (ParamId::REVERB_RETURN, 0.90),
+        ],
+    },
+    ModulePreset {
+        name: "Dark Tank",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.78),
+            (ParamId::REVERB_TONE, 0.28),
+            (ParamId::REVERB_DAMPING, 0.65),
+            (ParamId::REVERB_RETURN, 0.60),
+        ],
+    },
+    ModulePreset {
+        name: "Yard Room",
+        values: &[
+            (ParamId::REVERB_TYPE, 1.0),
+            (ParamId::REVERB_DECAY, 0.35),
+            (ParamId::REVERB_TONE, 0.55),
+            (ParamId::REVERB_DAMPING, 0.80),
+            (ParamId::REVERB_RETURN, 0.35),
+        ],
+    },
+    ModulePreset {
+        name: "Cavern Wash",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.96),
+            (ParamId::REVERB_TONE, 0.75),
+            (ParamId::REVERB_DAMPING, 0.18),
+            (ParamId::REVERB_RETURN, 1.10),
+        ],
+    },
+];
+
+const FILTER_PRESETS: [ModulePreset; 4] = [
+    ModulePreset {
+        name: "Sub Sweep",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 320.0),
+            (ParamId::FILTER_RESONANCE, 3.2),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Radio Skank",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 2.0),
+            (ParamId::FILTER_CUTOFF_HZ, 1_250.0),
+            (ParamId::FILTER_RESONANCE, 6.5),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "High-Pass Build",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 1.0),
+            (ParamId::FILTER_CUTOFF_HZ, 650.0),
+            (ParamId::FILTER_RESONANCE, 2.2),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Bypass",
+        values: &[
+            (ParamId::FILTER_ENABLED, 0.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 18_000.0),
+            (ParamId::FILTER_RESONANCE, 0.7),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+];
+
+pub fn factory_presets() -> Vec<SoundPreset> {
+    let heavy = ParamStore::new();
+    for (index, gain) in [2.0, 0.0, -2.0, -6.0].into_iter().enumerate() {
+        heavy.set(ParamId::BAND_GAIN[index], gain);
+    }
+    heavy.set(ParamId::BAND_ECHO_SEND[0], 0.05);
+    heavy.set(ParamId::BAND_ECHO_SEND[1], 0.20);
+    heavy.set(ParamId::BAND_ECHO_SEND[2], 0.35);
+    heavy.set(ParamId::BAND_ECHO_SEND[3], 0.45);
+    heavy.set(ParamId::BAND_REVERB_SEND[0], 0.02);
+    heavy.set(ParamId::BAND_REVERB_SEND[1], 0.05);
+    heavy.set(ParamId::BAND_REVERB_SEND[2], 0.12);
+    heavy.set(ParamId::BAND_REVERB_SEND[3], 0.20);
+    heavy.set(ParamId::ECHO_TIME_MS, 360.0);
+    heavy.set(ParamId::ECHO_FEEDBACK, 0.72);
+    heavy.set(ParamId::ECHO_TONE, 0.48);
+    heavy.set(ParamId::ECHO_RETURN, 0.85);
+    heavy.set(ParamId::REVERB_DECAY, 0.82);
+    heavy.set(ParamId::REVERB_DAMPING, 0.55);
+    heavy.set(ParamId::REVERB_RETURN, 0.70);
+    heavy.set_bool(ParamId::FILTER_ENABLED, true);
+    heavy.set(ParamId::FILTER_CUTOFF_HZ, 900.0);
+    heavy.set(ParamId::FILTER_RESONANCE, 1.1);
+    heavy.set(ParamId::SIREN_ECHO_SEND, 0.50);
+    heavy.set(ParamId::SIREN_REVERB_SEND, 0.20);
+
+    let fx = ParamStore::new();
+    fx.set_bool(ParamId::FILTER_ENABLED, true);
+    fx.set(ParamId::FILTER_CUTOFF_HZ, 4_000.0);
+    fx.set(ParamId::FILTER_RESONANCE, 0.8);
+    fx.set_bool(ParamId::ECHO_SYNC, true);
+    fx.set(ParamId::ECHO_DIVISION, 2.0);
+    fx.set(ParamId::ECHO_FEEDBACK, 0.60);
+    fx.set(ParamId::ECHO_RETURN, 0.70);
+    fx.set(ParamId::REVERB_TYPE, 0.0);
+    fx.set(ParamId::REVERB_DECAY, 0.75);
+    fx.set(ParamId::REVERB_TONE, 0.60);
+    fx.set(ParamId::REVERB_RETURN, 0.60);
+    fx.set(ParamId::SIREN_WAVEFORM, 1.0);
+    fx.set(ParamId::SIREN_DRY, 0.80);
+    fx.set(ParamId::SIREN_ECHO_SEND, 0.50);
+    fx.set(ParamId::SIREN_REVERB_SEND, 0.30);
+    for index in 0..8 {
+        fx.set(ParamId::SAMPLE_ECHO_SEND[index], 0.30);
+        fx.set(ParamId::SAMPLE_REVERB_SEND[index], 0.15);
+    }
+
+    vec![
+        SoundPreset::from_store(&ParamStore::new(), "Default"),
+        SoundPreset::from_store(&heavy, "Heavy Dub"),
+        SoundPreset::from_store(&fx, "Siren / FX Ready"),
+    ]
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("SLKTR");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("slktr");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        #[cfg(target_os = "macos")]
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("SLKTR");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return PathBuf::from(home).join(".config").join("slktr");
+        }
+    }
+    std::env::temp_dir().join("slktr")
+}
+
+pub fn preset_path() -> PathBuf {
+    config_dir().join("preset.json")
+}
+
+pub fn mapping_path() -> PathBuf {
+    config_dir().join("mapping.json")
+}
+
+pub fn save_default_preset(preset: &SoundPreset) -> Result<(), String> {
+    save_json(&preset_path(), preset)
+}
+
+pub fn load_default_preset() -> Result<Option<SoundPreset>, String> {
+    if !preset_path().exists() {
+        return Ok(None);
+    }
+    load_json(&preset_path()).map(Some)
+}
+
+pub fn export_preset(path: &Path, preset: &SoundPreset) -> Result<(), String> {
+    save_json(path, preset)
+}
+
+pub fn import_preset(path: &Path) -> Result<SoundPreset, String> {
+    load_json(path)
+}
+
+pub fn save_default_mapping(table: &MappingTable) -> Result<(), String> {
+    save_json(&mapping_path(), &table.to_profile("SLKTR"))
+}
+
+pub fn load_default_mapping() -> Result<Option<MappingTable>, String> {
+    if !mapping_path().exists() {
+        return Ok(None);
+    }
+    let profile: MappingProfile = load_json(&mapping_path())?;
+    MappingTable::from_profile(&profile).map(Some)
+}
+
+pub fn export_mapping(path: &Path, table: &MappingTable) -> Result<(), String> {
+    save_json(path, &table.to_profile("SLKTR"))
+}
+
+pub fn import_mapping(path: &Path) -> Result<MappingTable, String> {
+    let profile: MappingProfile = load_json(path)?;
+    MappingTable::from_profile(&profile)
+}
+
+fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(value).map_err(|error| format!("{error}"))?;
+    std::fs::write(path, json)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::mapping::{BindingKind, BindingMode, BindingSpec};
+    use serde_json::json;
+
+    fn expected_module_params(module: ModuleKind) -> Vec<ParamId> {
+        match module {
+            ModuleKind::Siren => vec![
+                ParamId::SIREN_WAVEFORM,
+                ParamId::SIREN_PITCH_HZ,
+                ParamId::SIREN_RATE_HZ,
+                ParamId::SIREN_DEPTH,
+                ParamId::SIREN_DRY,
+                ParamId::SIREN_ECHO_SEND,
+                ParamId::SIREN_REVERB_SEND,
+            ],
+            ModuleKind::Echo => vec![
+                ParamId::ECHO_SYNC,
+                ParamId::ECHO_DIVISION,
+                ParamId::ECHO_TIME_MS,
+                ParamId::ECHO_FEEDBACK,
+                ParamId::ECHO_TONE,
+                ParamId::ECHO_MODULATION,
+                ParamId::ECHO_RETURN,
+            ],
+            ModuleKind::Reverb => vec![
+                ParamId::REVERB_TYPE,
+                ParamId::REVERB_DECAY,
+                ParamId::REVERB_TONE,
+                ParamId::REVERB_DAMPING,
+                ParamId::REVERB_RETURN,
+            ],
+            ModuleKind::Filter => vec![
+                ParamId::FILTER_ENABLED,
+                ParamId::FILTER_MODE,
+                ParamId::FILTER_CUTOFF_HZ,
+                ParamId::FILTER_RESONANCE,
+                ParamId::DUB_FILTER_ROUTING,
+            ],
+        }
+    }
+
+    #[test]
+    fn module_presets_only_touch_their_own_parameters() {
+        const MODULES: [ModuleKind; 4] = [
+            ModuleKind::Siren,
+            ModuleKind::Echo,
+            ModuleKind::Reverb,
+            ModuleKind::Filter,
+        ];
+        for module in MODULES {
+            let allowed = expected_module_params(module)
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>();
+            for preset in module.presets() {
+                let store = ParamStore::new();
+                for id in ParamId::all() {
+                    let spec = id.spec();
+                    let value = spec.min + (spec.max - spec.min) * 0.37;
+                    store.set(id, value);
+                }
+                let before = store.snapshot();
+                preset.apply(&store);
+
+                for (id, before_value) in before {
+                    if allowed.contains(&id) {
+                        continue;
+                    }
+                    assert!(
+                        (store.get(id) - before_value).abs() < 1.0e-6,
+                        "{} preset {:?} wrote {}",
+                        module.key(),
+                        preset.name,
+                        id.name()
+                    );
+                }
+                for &(id, value) in preset.values {
+                    assert_eq!(
+                        store.get(id),
+                        id.spec().clamp(value),
+                        "{} preset {:?} did not apply {}",
+                        module.key(),
+                        preset.name,
+                        id.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn module_presets_cover_each_module_and_stay_in_spec() {
+        const MODULES: [ModuleKind; 4] = [
+            ModuleKind::Siren,
+            ModuleKind::Echo,
+            ModuleKind::Reverb,
+            ModuleKind::Filter,
+        ];
+        for module in MODULES {
+            let mut expected = expected_module_params(module);
+            expected.sort_by_key(|id| id.index());
+            assert!(
+                !module.presets().is_empty(),
+                "{} has no presets",
+                module.key()
+            );
+
+            for preset in module.presets() {
+                let mut ids = preset.values.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+                ids.sort_by_key(|id| id.index());
+                ids.dedup();
+                assert_eq!(
+                    ids,
+                    expected,
+                    "{} preset {:?} does not cover the module",
+                    module.key(),
+                    preset.name
+                );
+
+                for &(id, value) in preset.values {
+                    let spec = id.spec();
+                    assert!(
+                        value.is_finite(),
+                        "{} is not finite in {:?}",
+                        id.name(),
+                        preset.name
+                    );
+                    assert!(
+                        value >= spec.min && value <= spec.max,
+                        "{} = {value} is outside {}..={}",
+                        id.name(),
+                        spec.min,
+                        spec.max
+                    );
+                    assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn module_preset_apply_clamps_out_of_range_values() {
+        const EXTREME_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, 999.0)];
+        const NAN_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, f32::NAN)];
+        let store = ParamStore::new();
+        let extreme = ModulePreset {
+            name: "Extreme",
+            values: EXTREME_VALUES,
+        };
+        extreme.apply(&store);
+        assert_eq!(
+            store.get(ParamId::SIREN_RATE_HZ),
+            ParamId::SIREN_RATE_HZ.spec().max
+        );
+
+        let nan_preset = ModulePreset {
+            name: "Not finite",
+            values: NAN_VALUES,
+        };
+        nan_preset.apply(&store);
+        assert_eq!(
+            store.get(ParamId::SIREN_RATE_HZ),
+            ParamId::SIREN_RATE_HZ.spec().default
+        );
+    }
+
+    #[test]
+    fn sound_preset_round_trips_and_applies() {
+        let store = ParamStore::new();
+        store.set(ParamId::BAND_GAIN[1], -3.0);
+        store.set(ParamId::ECHO_FEEDBACK, 0.71);
+        let preset = SoundPreset::from_store(&store, "Test");
+        let json = preset.to_json_pretty().unwrap();
+        let parsed = SoundPreset::from_json(&json).unwrap();
+        let target = ParamStore::new();
+        parsed.apply(&target).unwrap();
+        assert_eq!(target.get(ParamId::BAND_GAIN[1]), -3.0);
+        assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_and_missing_keys_use_defaults() {
+        let json = json!({
+            "schema_version": 1,
+            "name": "Future",
+            "parameters": {
+                "future_parameter": 42.0,
+                "echo_feedback": 0.9
+            }
+        })
+        .to_string();
+        let preset = SoundPreset::from_json(&json).unwrap();
+        let store = ParamStore::new();
+        store.set(ParamId::ECHO_FEEDBACK, 0.1);
+        store.set(ParamId::BAND_GAIN[2], 4.0);
+        preset.apply(&store).unwrap();
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.9);
+        assert_eq!(store.get(ParamId::BAND_GAIN[2]), 0.0);
+    }
+
+    #[test]
+    fn preset_schema_version_is_validated() {
+        let mut preset = SoundPreset::from_store(&ParamStore::new(), "Test");
+        preset.schema_version = 0;
+        assert!(preset.validate().is_err());
+        preset.schema_version = 2;
+        assert!(preset.validate().is_err());
+    }
+
+    #[test]
+    fn mapping_profile_json_round_trips_with_unknown_params() {
+        let table = MappingTable::builtin();
+        let mut profile = table.to_profile("Test");
+        profile.bindings.push(BindingSpec {
+            kind: BindingKind::Cc,
+            number: 100,
+            mode: BindingMode::Absolute,
+            param: Some("future_parameter".into()),
+            law: None,
+            action: None,
+        });
+        let json = serde_json::to_string_pretty(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        let params = ParamStore::new();
+        assert_eq!(
+            restored.dispatch(
+                crate::midi::MidiEvent::Control {
+                    controller: 100,
+                    value: 127
+                },
+                &params
+            ),
+            crate::midi::mapping::Dispatch::Unhandled
+        );
+    }
+
+    #[test]
+    fn factory_presets_apply() {
+        let presets = factory_presets();
+        assert_eq!(presets.len(), 3);
+        let store = ParamStore::new();
+        presets[1].apply(&store).unwrap();
+        assert!(store.get_bool(ParamId::FILTER_ENABLED));
+        presets[0].apply(&store).unwrap();
+        assert!(!store.get_bool(ParamId::FILTER_ENABLED));
+    }
+
+    #[test]
+    fn config_files_round_trip_in_a_temp_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "slktr-preset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let preset_file = dir.join("preset.json");
+        let mapping_file = dir.join("mapping.json");
+        let store = ParamStore::new();
+        store.set(ParamId::REVERB_DECAY, 0.88);
+        let preset = SoundPreset::from_store(&store, "File Test");
+        export_preset(&preset_file, &preset).unwrap();
+        let loaded = import_preset(&preset_file).unwrap();
+        let target = ParamStore::new();
+        loaded.apply(&target).unwrap();
+        assert_eq!(target.get(ParamId::REVERB_DECAY), 0.88);
+
+        let table = MappingTable::builtin();
+        export_mapping(&mapping_file, &table).unwrap();
+        let loaded_table = import_mapping(&mapping_file).unwrap();
+        let params = ParamStore::new();
+        assert_eq!(
+            loaded_table.dispatch(
+                crate::midi::MidiEvent::Note {
+                    note: 3,
+                    velocity: 127
+                },
+                &params
+            ),
+            crate::midi::mapping::Dispatch::Action(crate::midi::mapping::MidiAction::TriggerPad(0))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
