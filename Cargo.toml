@@ -1,11 +1,11 @@
 [package]
 name = "slktr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Desik"]
 license = "MIT"
-description = "A native dub station: four-way isolator, tape echo, spring reverb, MIDI learn and sampler"
+description = "A native dual-deck dub console: per-deck isolators, tape echo, spring reverb and sampler"
 repository = "https://github.com/desik/slktr"
 readme = "README.md"
 keywords = ["audio", "dub", "music", "midi", "realtime"]
