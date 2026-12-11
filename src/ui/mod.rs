@@ -20,12 +20,17 @@ use rune::{Color, Cx, El, col, el, row};
 
 fn with_crate(state: &State, area: El) -> El {
     if state.crate_open {
-        area.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(theme::palette(state.settings.theme).bg.alpha(0.72))
-                .on_press(|state: &mut State| state.close_crate()),
-        )
-        .child(crate_panel::crate_panel(state).pin(None, Some(0.0), Some(0.0), Some(0.0)))
+        // The scrim dims the console but stays inert, so deck and pad drop targets underneath
+        // still receive a desktop drag while the drawer is open. Presses on the empty console
+        // still close the drawer.
+        let p = theme::palette(state.settings.theme);
+        area.on_background_press(|state: &mut State| state.close_crate())
+            .child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(p.bg.alpha(0.72))
+                    .inert(),
+            )
+            .child(crate_panel::crate_panel(state).pin(None, Some(0.0), Some(0.0), Some(0.0)))
     } else {
         area
     }

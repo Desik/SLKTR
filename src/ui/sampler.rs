@@ -6,8 +6,10 @@ use super::theme::{
     HARDWARE_RADIUS, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette, panel_col,
 };
 use crate::State;
+use crate::drop_files::{DropTarget, accepts_audio_file};
 use crate::params::ParamId;
 use rune::{Cursor, El, Live, col, el, row};
+use std::path::PathBuf;
 
 fn sample_pad(state: &State, index: usize) -> El {
     let p = palette(state.settings.theme);
@@ -17,6 +19,7 @@ fn sample_pad(state: &State, index: usize) -> El {
     let selected = state.selected_pad == index;
     let accent = p.band_colors[index % p.band_colors.len()];
     let meter: Live<f32> = state.live_pad_meters[index].clone();
+    let drop_hover = state.drag_hover_target(DropTarget::SamplePad(index));
 
     el().key(format!("sample-{index}"))
         .grow(1.0)
@@ -24,14 +27,39 @@ fn sample_pad(state: &State, index: usize) -> El {
         .h(54.0)
         .radius(HARDWARE_RADIUS)
         .padding(6.0)
-        .fill(if selected {
+        .fill(if drop_hover {
+            accent.alpha(0.22)
+        } else if selected {
             accent.alpha(0.13)
         } else if loaded {
             p.panel_hi
         } else {
             p.well
         })
-        .border(1.0, if selected || loaded { accent } else { p.line })
+        .border(
+            if drop_hover { 2.0 } else { 1.0 },
+            if drop_hover || selected || loaded {
+                accent
+            } else {
+                p.line
+            },
+        )
+        .accepts_drag(|_: &State, paths: &[PathBuf]| {
+            paths.iter().any(|path| accepts_audio_file(path))
+        })
+        .on_drop_files(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_file_drop(DropTarget::SamplePad(index), paths);
+            },
+        )
+        .on_drop_rejected(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_rejected_drop(DropTarget::SamplePad(index), paths);
+            },
+        )
+        .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
+            state.set_drag_hover(DropTarget::SamplePad(index), over);
+        })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| state.select_and_trigger_sample(index))
         .child(

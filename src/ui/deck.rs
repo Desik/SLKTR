@@ -9,9 +9,11 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_VALUE, label, palette,
     panel_col,
 };
+use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::params::ParamId;
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, TextStyle, col, el, row, text};
+use std::path::PathBuf;
 
 /// Hardware waveform columns drawn from the 384-bucket engine overview (three buckets each).
 const WAVE_COLUMNS: usize = 128;
@@ -577,46 +579,105 @@ fn single_identity(state: &State, accent: Color) -> El {
         )
 }
 
+/// One deck's whole column is the drop target, so a drag anywhere over the transport or its
+/// isolator lands on that deck. A 2 pt accent ring marks the target while a drag is over it.
 fn deck_column(state: &State, deck: usize) -> El {
+    let p = palette(state.settings.theme);
+    let accent = deck_accent(p, deck);
+    let drop_hover = state.drag_hover_target(DropTarget::Deck(deck));
     col()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
         .gap(6.0)
+        .padding(1.0)
+        .radius(HARDWARE_RADIUS)
+        .border(
+            1.0,
+            if drop_hover {
+                accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .accepts_drag(|_: &State, paths: &[PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_file_drop(DropTarget::Deck(deck), paths);
+            },
+        )
+        .on_drop_rejected(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_rejected_drop(DropTarget::Deck(deck), paths);
+            },
+        )
+        .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
+            state.set_drag_hover(DropTarget::Deck(deck), over);
+        })
         .child(deck_transport(state, deck))
         .child(super::panels::deck_isolator(state, deck))
 }
 
-/// Full-width Deck A transport strip for the single-deck preamp.
+/// Full-width Deck A transport strip for the single-deck preamp. The strip itself is the deck
+/// drop target so a drop over its readout, transport or knobs loads Deck A.
 pub(crate) fn single_deck_strip(state: &State) -> El {
     let p = palette(state.settings.theme);
     let accent = p.deck_a;
+    let drop_hover = state.drag_hover_target(DropTarget::Deck(0));
     let readout = if state.deck_source_live(0) {
         live_input_row(state, 0, accent, false)
     } else {
         progress_row(state, 0, accent, false)
     };
-    panel_col(p).w_full().h(86.0).padding(7.0).gap(8.0).child(
-        row()
-            .w_full()
-            .h_full()
-            .items_center()
-            .gap(8.0)
-            .child(single_identity(state, accent))
-            .child(el().w(1.0).h(48.0).fill(p.line))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(5.0)
-                    .justify_center()
-                    .child(readout)
-                    .child(transport_buttons(state, 0, accent)),
-            )
-            .child(el().w(1.0).h(48.0).fill(p.line))
-            .child(knob_group(state, 0, accent, 38.0)),
-    )
+    panel_col(p)
+        .w_full()
+        .h(86.0)
+        .padding(7.0)
+        .gap(8.0)
+        .fill(if drop_hover { p.control_hover } else { p.panel })
+        .border(
+            if drop_hover { 2.0 } else { 1.0 },
+            if drop_hover { accent } else { p.line },
+        )
+        .accepts_drag(|_: &State, paths: &[PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_file_drop(DropTarget::Deck(0), paths);
+            },
+        )
+        .on_drop_rejected(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_rejected_drop(DropTarget::Deck(0), paths);
+            },
+        )
+        .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
+            state.set_drag_hover(DropTarget::Deck(0), over);
+        })
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .items_center()
+                .gap(8.0)
+                .child(single_identity(state, accent))
+                .child(el().w(1.0).h(48.0).fill(p.line))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(5.0)
+                        .justify_center()
+                        .child(readout)
+                        .child(transport_buttons(state, 0, accent)),
+                )
+                .child(el().w(1.0).h(48.0).fill(p.line))
+                .child(knob_group(state, 0, accent, 38.0)),
+        )
 }
 
 /// The entire 2-Deck main bay: Deck A, the centre master/cue/crossfader bridge and Deck B.
