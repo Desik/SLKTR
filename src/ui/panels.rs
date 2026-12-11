@@ -19,6 +19,7 @@ const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
 const FILTER_MODE_KEYS: [&str; 3] = ["filter-mode-lp", "filter-mode-hp", "filter-mode-bp"];
 const SIREN_WAVE_LABELS: [&str; 4] = ["SINE", "SQR", "SAW", "TRI"];
+const SIREN_LFO_LABELS: [&str; 5] = ["SINE", "SQR", "DOWN", "UP", "CHOP"];
 
 /// Every horizontal FX card shares one fixed vertical rhythm: a single inline header band and
 /// two 58 pt control rows distributed with space-evenly, so the space above, between and below
@@ -39,12 +40,14 @@ const FILTER_STRIP_H: f32 = 92.0;
 /// Dub Siren's right-hand action strip mirrors the AUX PUNCH column width; the meter takes a
 /// narrow gutter beyond it.
 const SIREN_ACTION_W: f32 = 56.0;
-const SIREN_ACTION_H: f32 = 24.0;
+const SIREN_ACTION_H: f32 = 22.0;
 const SIREN_METER_W: f32 = 6.0;
 const SIREN_ROW_GAP: f32 = 4.0;
-/// Dub Siren's three action buttons read as one deliberate cluster: an 8 pt gap inside the
-/// stretched body instead of `justify_between` pinning them to the card edges.
-const SIREN_ACTION_GAP: f32 = 8.0;
+/// Dub Siren's four action buttons plus the LFO tag read as one deliberate cluster: a 5 pt gap
+/// inside the stretched body instead of `justify_between` pinning them to the card edges. The
+/// shorter 22 pt faces keep the whole cluster inside the 135 pt body of the 184 pt dual-rack
+/// card without clipping or forcing the card taller.
+const SIREN_ACTION_GAP: f32 = 5.0;
 
 /// An equal-width cell in a module's column grid, centring its control.
 fn grid_cell(children: impl IntoIterator<Item = El>) -> El {
@@ -701,10 +704,12 @@ fn siren_action_button(button: El) -> El {
         .center()
 }
 
-/// FIRE / LATCH / waveform, centred as one compact cluster in the AUX PUNCH column so the
-/// right edge reads as the same deliberate affordance in both racks.
+/// FIRE / LATCH / carrier waveform / LFO shape, centred as one compact cluster in the AUX PUNCH
+/// column so the right edge reads as the same deliberate affordance in both racks. The tiny LFO
+/// tag separates the two lettered cyclers, whose labels can otherwise both read SINE at startup.
 fn siren_action_column(state: &State, p: &Palette) -> El {
     let waveform = state.params.get_choice(ParamId::SIREN_WAVEFORM);
+    let shape = state.params.get_choice(ParamId::SIREN_LFO_SHAPE);
     let latch = state.params.get_bool(ParamId::SIREN_LATCH);
     let on = state.params.get_bool(ParamId::SIREN_TRIGGER);
     col()
@@ -738,6 +743,20 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
             p.red,
             |state| state.cycle_siren_waveform(),
         )))
+        .child(
+            col()
+                .items_center()
+                .gap(1.0)
+                .child(label("LFO", TYPE_META, 700.0, p.dim))
+                .child(siren_action_button(tiny_button(
+                    p,
+                    "siren-lfo-shape",
+                    SIREN_LFO_LABELS[shape],
+                    shape != 0,
+                    p.red,
+                    |state| state.cycle_siren_lfo_shape(),
+                ))),
+        )
 }
 
 /// The far-right level well: a recessed vertical strip that stretches with the card body, its
@@ -757,8 +776,8 @@ fn siren_meter(state: &State, p: &Palette) -> El {
         )
 }
 
-/// DUB SIREN: two balanced rows of three knobs, a compact FIRE/LATCH/waveform cluster in the
-/// right-hand action column, and a full-height level well on the far right.
+/// DUB SIREN: two balanced rows of three knobs, a compact FIRE/LATCH/waveform/LFO cluster in
+/// the right-hand action column, and a full-height level well on the far right.
 fn siren_section(state: &State, p: &Palette) -> El {
     let action = siren_action_column(state, p);
     let meter = siren_meter(state, p);

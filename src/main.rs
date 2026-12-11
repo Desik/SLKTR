@@ -853,6 +853,16 @@ impl State {
         self.status = format!("Siren waveform: {}", variants[waveform]);
     }
 
+    pub fn cycle_siren_lfo_shape(&mut self) {
+        if self.arm_learn(ParamId::SIREN_LFO_SHAPE) {
+            return;
+        }
+        let variants = ParamId::SIREN_LFO_SHAPE.spec().variants;
+        let shape = (self.params.get_choice(ParamId::SIREN_LFO_SHAPE) + 1) % variants.len();
+        self.params.set(ParamId::SIREN_LFO_SHAPE, shape as f32);
+        self.status = format!("Siren LFO: {}", variants[shape]);
+    }
+
     pub fn toggle_sampler_through_kills(&mut self) {
         self.toggle_param(ParamId::SAMPLER_THROUGH_KILLS);
         self.status = if self.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
