@@ -20,7 +20,7 @@ fn version_badge(p: &Palette) -> El {
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
         .border(1.0, p.line)
-        .child(label("0.2.0", TYPE_META, 800.0, p.amber))
+        .child(label(env!("CARGO_PKG_VERSION"), TYPE_META, 800.0, p.amber))
 }
 
 fn layout_toggle(p: &Palette, state: &State) -> El {

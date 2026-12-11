@@ -2111,7 +2111,7 @@ mod tests {
         // A pre-Phase-4 file: stable keys only, no `siren_lfo_shape` entry.
         let json = r#"{
             "schema_version": 1,
-            "name": "Legacy 0.2.0 pre-Phase-4",
+            "name": "Legacy 0.1.0 pre-Phase-4",
             "parameters": {
                 "echo_feedback": 0.82,
                 "master_gain": -6.0,

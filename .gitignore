@@ -1,2 +1,9 @@
 /target
 /docs/
+/dist/
+/AGENTS.md
+/EXPLORATION.md
+*.log
+*.tmp
+Thumbs.db
+.DS_Store

@@ -367,7 +367,7 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 92..93 - Phase 5 siren level and hold.
     linear("Siren dry level", "gain", 0.0, 1.0, 1.0),
     boolean("Siren latch", false),
-    // 94..100 - SLKTR 0.2.0 Deck B. Existing DECK_* parameters remain Deck A.
+    // 94..100 - SLKTR 0.1.0 Deck B. Existing DECK_* parameters remain Deck A.
     linear("Deck B gain", "dB", -60.0, 12.0, 0.0),
     linear("Deck B pitch", "%", -12.0, 12.0, 0.0),
     boolean("Deck B loop", true),

@@ -647,7 +647,7 @@ fn akai_profile() -> MappingProfile {
 mod tests {
     use super::*;
 
-    /// The ten parameters appended for SLKTR 0.2.0, indices 139–148.
+    /// The ten parameters appended for SLKTR 0.1.0, indices 139–148.
     const PHASE5_PARAMS: [ParamId; 10] = [
         ParamId::COLOR_FILTER_ENABLED,
         ParamId::COLOR_FILTER_SWEEP,

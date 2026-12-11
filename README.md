@@ -5,24 +5,16 @@ preamp. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ![SLKTR](.github/screenshots/slktr.png)
 
-**Status: 0.2.0 — 1-deck preamp and 2-deck DJ console with the Option 2 master, per-deck FX,
-37 presets, a folder-tree crate browser and OS drag-and-drop.** SLKTR is not a finished Amp FreQQ
-replacement. It is a clean-room exploration of the same idea: one or two decks into a
-sound-system preamp with independent per-deck isolators, per-deck FX sends, a tape echo, spring and
-room reverbs, a resonant filter, a master Colour Filter and Bus Glue, a five-shape Dub Siren and a
-sampler, all playable from one window. The name comes from the selector at a sound system — the
-person who picks and plays the records.
+**Status: 0.1.0 — initial release: a 1-deck preamp and 2-deck DJ console with the Option 2 master,
+per-deck FX, 37 presets, a folder-tree crate browser and OS drag-and-drop.** SLKTR is not a
+finished Amp FreQQ replacement. It is a clean-room exploration of the same idea: one or two decks
+into a sound-system preamp with independent per-deck isolators, per-deck FX sends, a tape echo,
+spring and room reverbs, a resonant filter, a master Colour Filter and Bus Glue, a five-shape Dub
+Siren and a sampler, all playable from one window. The name comes from the selector at a sound
+system — the person who picks and plays the records.
 
 Amp FreQQ is a commercial product by Slawter Studios Ltd. SLKTR is independent and is not
 affiliated with or endorsed by them. See [Independence and naming](#independence-and-naming).
-
-The architecture audit and staged integration plan live in
-[docs/TECHNICAL-AUDIT.md](docs/TECHNICAL-AUDIT.md). Phase status is recorded in the 0.1.0 reports
-([docs/PHASE-0.md](docs/PHASE-0.md) through [docs/PHASE-7.md](docs/PHASE-7.md)) and the 0.2.0
-reports [docs/PHASE-1-02.md](docs/PHASE-1-02.md), [docs/PHASE-1.5-02.md](docs/PHASE-1.5-02.md),
-[docs/PHASE-2-02.md](docs/PHASE-2-02.md), [docs/PHASE-3-02.md](docs/PHASE-3-02.md) and
-[docs/PHASE-4-PRESETS.md](docs/PHASE-4-PRESETS.md). Release sign-off is tracked in
-[docs/RELEASE-0.2.0.md](docs/RELEASE-0.2.0.md).
 
 ## Why
 
@@ -117,7 +109,7 @@ instrument could become:
   recessed wells.
 - **MIDI learn and mapping profiles**: click **MIDI LEARN**, click a control, then send a CC or
   Note. Absolute/relative CC, momentary/toggle Notes, built-in and user JSON profiles. All ten
-  0.2.0 controls are learnable and persisted by stable key.
+  master, deck-FX, phones and siren controls below are learnable and persisted by stable key.
 - **Sound presets**: five factory recalls — Default, Heavy Dub, Siren / FX Ready, Sound System and
   Steppers / Club — plus Save/Load in the user config directory and Export/Import through file
   dialogs.
@@ -138,7 +130,7 @@ instrument could become:
   and `H`/`J` deck cue set/jump, `[`/`]` and `-`/`=` momentary nudge, `P` / `Shift`+`P` backspin,
   `\` toggles 1/2-deck layout, `/` cycles skins, `M` record, `Q W E R T Y U I` sample pads, arrows
   seek Deck A and Shift+arrows Deck B; `Tab` opens the crate, `Up`/`Down` navigate and `Enter`
-  loads. See [docs/KEYBOARD.md](docs/KEYBOARD.md).
+  loads.
 - Headless screenshots and tests (`--snap`), so UI changes can be checked without a display.
 
 ## Quickstart
@@ -153,15 +145,15 @@ instrument could become:
    Expand folders with the chevrons; use the centre crossfader, `CUE SPLIT`, `CUE MIX` and
    **PHONES** to monitor both decks.
 4. Throw a hit into the echo with `D` (or the aux **PUNCH** button), and tap tempo with `B`. Open
-   the master **COLOR** or **GLUE** insert, or cycle the Dub Siren’s LFO shape, for the 0.2.0
-   master and siren controls. Hold a deck’s **FX HOLD** paddle for a wet punch or a clean dry
+   the master **COLOR** or **GLUE** insert, or cycle the Dub Siren’s LFO shape, for the master and
+   siren controls. Hold a deck’s **FX HOLD** paddle for a wet punch or a clean dry
    punch, depending on that deck’s stored FX switch.
 5. Click **MIDI LEARN** for mapping, or use the **PRESET** dropdown in the top utility bar for the
    five factory sound presets. Try the `<` / `>` preset chips in the effect headers for the 32
    module presets.
 
-The full keyboard map is in [docs/KEYBOARD.md](docs/KEYBOARD.md). MIDI learn and preset files are
-documented in [docs/MIDI-MAP.md](docs/MIDI-MAP.md).
+Keyboard shortcuts are summarised under **What works today**. MIDI learn, mapping profiles, sound
+presets and the crate files are described in the sections below.
 
 ## Build and run
 
@@ -184,6 +176,22 @@ cargo run --release --locked -- --autoplay
 Install Rust, the **MSVC** C++ build tools, and a recent Windows SDK (the resource compiler embeds
 the application icon and version metadata). Visual Studio Build Tools with the "Desktop development
 with C++" workload is sufficient. SLKTR is currently QA'd on Windows 11.
+
+### Portable Windows package
+
+`scripts/package-release.ps1` builds a self-contained portable zip for Windows x64:
+
+```powershell
+.\scripts\package-release.ps1
+```
+
+The script reads the version from `Cargo.toml`, runs `cargo build --release --locked`, checks the
+executable’s `ProductName` and `ProductVersion` metadata, stages
+`dist/SLKTR-<version>-win-x64/` with the binary, `README.md`, `CHANGELOG.md` and `LICENSE`, then
+runs a headless `--snap` smoke test from the staged folder with an empty `APPDATA` to prove the
+package has no hidden dependency on the repository root. It writes
+`dist/SLKTR-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`. Pass `-SkipBuild` to reuse an
+existing release binary.
 
 ### macOS
 
@@ -245,9 +253,8 @@ one uncontended mutex around the DSP state (Rune's `on_render` callback is an `F
 ## MIDI
 
 The default map is an 8-fader + master layout: faders 1–4 are Deck A bands, 5–8 are Deck B bands
-and fader 9 is master, with crossfader, deck sends and effect controls on the knobs. See
-[docs/MIDI-MAP.md](docs/MIDI-MAP.md). The status line in the footer shows the connected port;
-**RESCAN** drops and reopens the connection.
+and fader 9 is master, with crossfader, deck sends and effect controls on the knobs. The status
+line in the footer shows the connected port; **RESCAN** drops and reopens the connection.
 
 **MIDI LEARN** in the top utility bar arms MIDI learn. Click a control, then move a controller or
 send a Note On; the next message is bound to that parameter or momentary action. Backspace/Delete
@@ -256,10 +263,10 @@ or the learn bar’s **CLEAR** removes the armed target’s bindings. Mappings a
 Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn bar also exposes
 built-in reset, save/load and JSON export/import.
 
-### 0.2.0 controls
+### 0.1.0 controls
 
-The ten parameters added in 0.2.0 are ordinary automatable controls and can be learned, saved in
-a mapping profile and exported/imported like any other binding:
+The ten parameters introduced in 0.1.0 are ordinary automatable controls and can be learned, saved
+in a mapping profile and exported/imported like any other binding:
 
 | Index | Key | Control |
 | --- | --- | --- |
@@ -388,8 +395,8 @@ current `ParamSpec` range.
 - Recording is capped at three minutes and uses a `try_lock` tap; a ring buffer is the right fix.
 - Rune is pre-release. The app is pinned to a `dev` revision and must be checked against new Rune
   bundles before upgrading.
-- No installers, code signing or auto-update. The 0.2.0 distribution is the source tree and the
-  `target/release/slktr` executable.
+- No installers, code signing or auto-update yet. The 0.1.0 Windows distribution is a portable x64
+  zip built by `scripts/package-release.ps1`; other platforms build from source.
 - Tested on Windows 11 only. Rune supports macOS and Linux, but the audio and MIDI paths need a
   pass on each platform.
 

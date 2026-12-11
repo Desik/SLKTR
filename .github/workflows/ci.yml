@@ -53,7 +53,7 @@ jobs:
         run: |
           $v = (Get-Item target/release/slktr.exe).VersionInfo
           if ($v.ProductName -ne 'SLKTR') { throw "ProductName was $($v.ProductName)" }
-          if ($v.FileVersion -ne '0.2.0') { throw "FileVersion was $($v.FileVersion)" }
+          if ($v.FileVersion -ne '0.1.0') { throw "FileVersion was $($v.FileVersion)" }
           if ($v.CompanyName -ne 'SLKTR') { throw "CompanyName was $($v.CompanyName)" }
 
       - uses: actions/upload-artifact@v4
