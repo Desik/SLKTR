@@ -43,8 +43,12 @@ instrument could become:
   double-click centre reset and 1.5 s **auto-crossfade** A/B buttons.
 - **Momentary pitch nudge** at ±3.5% on top of varispeed, with a smooth return to the base pitch on
   release.
-- **Headphone cue bus** with per-deck cue toggles, CUE MIX, split-mono monitoring (master left,
-  cue/master blend right), a dedicated PHONES trim and a protective ceiling.
+- **Dedicated PHONES OUT selector** beside the master OUT: **Off / Split** keeps the historical
+  single-stream cue monitor; **Main Ch 3/4** opens a four-channel main stream and sends clean
+  stereo master to 1/2 and stereo cue to 3/4 on one clock; any second OS output can carry the cue
+  through a pre-allocated, drift-compensated stereo ring. While a dedicated route is active the
+  main output stays clean stereo master regardless of CUE SPLIT. Per-deck cue toggles, CUE MIX,
+  a dedicated PHONES trim and a protective ceiling shape the cue.
 - Load and play **WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF** files, decoded on a background
   worker with a visible loading state.
 - **Varispeed deck pitch** at ±12%, with linear fractional-frame interpolation.
@@ -104,9 +108,11 @@ instrument could become:
   controller that sends the same CCs works.
 - **Toggleable 1-deck preamp and 2-deck DJ layouts**, persisted with the active skin in
   `settings.json`. The 1-deck layout hides Deck B and forces the hidden crossfader to full Deck A.
-- **Four matte hardware skins**: Matte charcoal, Pitch Black / Rasta sound-system LEDs, warm
-  Vintage Preamp, and aged Vintage Rasta (ROOTS), with sharp 1–2 px silkscreen geometry and
-  recessed wells.
+- **Four matte hardware skins**, selected from the SKIN dropdown: each entry pairs a five-colour
+  palette preview (faceplate background plus four LED accents) with its name, while the closed
+  control shows only the active palette. Skins are Matte charcoal, Pitch Black / Rasta
+  sound-system LEDs, warm Vintage Preamp, and aged Vintage Rasta (ROOTS), with sharp 1-2 px
+  silkscreen geometry and recessed wells.
 - **MIDI learn and mapping profiles**: click **MIDI LEARN**, click a control, then send a CC or
   Note. Absolute/relative CC, momentary/toggle Notes, built-in and user JSON profiles. All ten
   master, deck-FX, phones and siren controls below are learnable and persisted by stable key.
@@ -143,7 +149,7 @@ instrument could become:
 3. Load a track with **LOAD** in either deck panel, or press `Tab` to open the **CRATE** and add a
    folder or files. Drag audio or a folder straight onto a deck, the crate drawer or a sample pad.
    Expand folders with the chevrons; use the centre crossfader, `CUE SPLIT`, `CUE MIX` and
-   **PHONES** to monitor both decks.
+   **PHONES** to monitor both decks, or pick a dedicated **PHONES OUT** route in the header.
 4. Throw a hit into the echo with `D` (or the aux **PUNCH** button), and tap tempo with `B`. Open
    the master **COLOR** or **GLUE** insert, or cycle the Dub Siren’s LFO shape, for the master and
    siren controls. Hold a deck’s **FX HOLD** paddle for a wet punch or a clean dry
@@ -293,9 +299,10 @@ mapping profiles, but those inserts are inert and are not offered as active lear
 Sound presets live beside the mapping as `preset.json`. The top utility bar has a **PRESET**
 dropdown plus `SAV`, `LOD`, `EXP` and `IMP` buttons: factory recalls, config-directory save/load,
 and file dialogs for export/import. The active skin and 1-/2-deck layout persist in
-`settings.json`; the crate list persists as `crate.json` in the same directory. Output and deck-input
-device choices also persist, except that upgrading a pre-v2 settings file resets the saved output
-once so that first launch starts on System Default.
+`settings.json`; the crate list persists as `crate.json` in the same directory. Output, PHONES OUT
+and deck-input device choices also persist. A pre-selector settings file loads with PHONES OUT set
+to Off/Split, and a pre-v2 settings file resets the saved output once so that first launch starts
+on System Default.
 
 ## Crate
 
@@ -357,6 +364,7 @@ current `ParamSpec` range.
 | `src/midi/mod.rs` | MIDI port connection and event queue |
 | `src/midi/mapping.rs` | Mapping table, built-in 8-fader profile and MIDI learn bindings |
 | `src/audio/engine.rs` | Real-time graph, parameters, transport, routing, FX gates and recorder |
+| `src/audio/graph.rs` | Lock-free phone cue ring, linear resampler and drift-compensated fill servo |
 | `src/audio/inserts.rs` | Master Colour Filter and Bus Glue compressor |
 | `src/audio/deck.rs` | Fractional playhead, varispeed pitch, cue/loop and backspin support |
 | `src/audio/input.rs` | Per-deck live input controller, SPSC rings, resampler and stats |
@@ -374,8 +382,8 @@ current `ParamSpec` range.
 
 ## Known gaps
 
-- Pitch is varispeed, not key-lock/time-stretch. The headphone cue shares the main stereo output
-  through split-mono monitoring; a separate cue output device is not implemented yet.
+- Pitch is varispeed, not key-lock/time-stretch. A separate-device phone cue uses a linear
+  resampler with a small fill servo rather than a full asynchronous sample-rate converter.
 - No MIDI Out LED feedback, pickup mode or 14-bit CC pairs yet.
 - Crossover frequencies live in `ParamStore` and update the DSP, but have no UI controls yet.
 - No graphic/parametric EQ, per-band compressor, distortion or per-band FX beyond echo/reverb
@@ -404,7 +412,7 @@ current `ParamSpec` range.
 
 1. **Controller feedback and expansion.** MIDI Out LED feedback, 14-bit CC, pickup mode and a
    profile library.
-2. **Inputs and routing.** Cue output, phono/mic gain, four input channels, full ASRC.
+2. **Inputs and routing.** Phono/mic gain, four input channels, full ASRC.
 3. **Preset library and session recovery.** Multi-preset browser, sample-set bundles and
    last-session restore.
 4. **More preamp.** Adjustable crossover UI, graphic EQ, parametric EQ, input drive.

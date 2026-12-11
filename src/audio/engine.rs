@@ -20,9 +20,11 @@ use super::spring_reverb::SpringReverb;
 use super::tape_echo::{TapeEcho, division_seconds};
 use super::track::{ENGINE_RATE, Track};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
+use crate::preset::PhonesOutput;
 use arc_swap::{ArcSwap, ArcSwapOption};
+use rtrb::Producer;
 use rune::AudioInputDevice;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +37,11 @@ const PUNCH_SMOOTH_COEFF: f32 = 0.02; // ~4 ms de-click ramp at 48 kHz
 /// Headphone monitor ceiling, 0.5 dB below full scale.
 pub(crate) const CUE_PROTECT_CEILING: f32 = 0.944;
 const ORDER: Ordering = Ordering::Relaxed;
+
+/// Cue transport selected by the output controller.
+pub(crate) const CUE_ROUTE_OFF: u8 = 0;
+pub(crate) const CUE_ROUTE_MAIN_CH34: u8 = 1;
+pub(crate) const CUE_ROUTE_SEPARATE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Band {
@@ -330,7 +337,9 @@ pub struct TrackSummary {
 
 pub struct OutputSelection {
     pub device: Option<String>,
+    pub phones_output: PhonesOutput,
     pub note: String,
+    pub phones_note: String,
 }
 
 pub struct Engine {
@@ -355,7 +364,12 @@ impl Engine {
             InputBus::new(consumer_a, stats_a),
             InputBus::new(consumer_b, stats_b),
         ])));
-        let output = Mutex::new(OutputController::open(shared.clone(), dsp.clone(), None));
+        let output = Mutex::new(OutputController::open(
+            shared.clone(),
+            dsp.clone(),
+            None,
+            PhonesOutput::Off,
+        ));
 
         let engine = Self {
             shared,
@@ -550,6 +564,30 @@ impl Engine {
         super::output::output_devices()
     }
 
+    pub fn phones_output_devices(&self) -> Vec<super::output::OutputDevice> {
+        let main = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .endpoint_name()
+            .map(str::to_owned);
+        super::output::phones_output_devices(main.as_deref())
+    }
+
+    /// Whether the active main OUT can supply channels 3/4 on the same clock.
+    pub fn main_supports_ch34(&self) -> bool {
+        let selected = self.output_device();
+        super::output::supports_main_ch34(selected.as_deref())
+    }
+
+    /// The open main stream's channel count.
+    pub fn main_output_channels(&self) -> u16 {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .main_channels()
+    }
+
     pub fn output_device(&self) -> Option<String> {
         self.output
             .lock()
@@ -558,23 +596,80 @@ impl Engine {
             .map(str::to_owned)
     }
 
+    pub fn phones_output(&self) -> PhonesOutput {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .phones_output()
+    }
+
+    pub fn phones_note(&self) -> String {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .phones_note()
+    }
+
+    fn output_selection(output: &super::output::OutputController) -> OutputSelection {
+        OutputSelection {
+            device: output.selected().map(str::to_owned),
+            phones_output: output.phones_output(),
+            note: output.status(),
+            phones_note: output.phones_note(),
+        }
+    }
+
     /// Rebuilds the output stream on the existing `Shared` and `Dsp` state.
     ///
     /// A missing or failed named device falls back to System Default; the returned note explains
-    /// the fallback for the footer.
+    /// the fallback for the footer. The current dedicated phone route is re-applied when possible.
     pub fn switch_output_device(&self, device: Option<String>) -> OutputSelection {
         let mut output = self
             .output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let phones = output.phones_output();
         output.stop();
-        let next = OutputController::open(self.shared.clone(), self.dsp.clone(), device);
-        let selection = OutputSelection {
-            device: next.selected().map(str::to_owned),
-            note: next.note(),
-        };
+        let next = OutputController::open(self.shared.clone(), self.dsp.clone(), device, phones);
+        let selection = Self::output_selection(&next);
         *output = next;
         selection
+    }
+
+    /// Selects the dedicated headphone route.
+    ///
+    /// `Off` and a second device can be swapped without touching the main stream. Entering or
+    /// leaving `MainCh34` rebuilds the main stream because its channel count changes. A phone
+    /// device that fails to open leaves the main stream running and falls back to `Off`.
+    pub fn switch_phones_output(&self, phones: PhonesOutput) -> OutputSelection {
+        let mut output = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if output.phones_output() == phones && phones != PhonesOutput::Off {
+            return Self::output_selection(&output);
+        }
+        if phones == PhonesOutput::MainCh34 && !super::output::supports_main_ch34(output.selected())
+        {
+            output.fall_back_phones(
+                "PHONES OUT MAIN CH 3/4 unavailable (main OUT has fewer than 4 channels); using OFF / SPLIT"
+                    .to_owned(),
+            );
+            return Self::output_selection(&output);
+        }
+        let rebuild_main =
+            output.phones_output() == PhonesOutput::MainCh34 || phones == PhonesOutput::MainCh34;
+        if rebuild_main {
+            let device = output.selected().map(str::to_owned);
+            output.stop();
+            let next =
+                OutputController::open(self.shared.clone(), self.dsp.clone(), device, phones);
+            let selection = Self::output_selection(&next);
+            *output = next;
+            return selection;
+        }
+        let _ = output.set_phones(self.shared.clone(), self.dsp.clone(), phones);
+        Self::output_selection(&output)
     }
 
     pub fn live_input_devices(&self) -> Vec<AudioInputDevice> {
@@ -1068,11 +1163,11 @@ impl Engine {
     }
 
     pub fn output_status(&self) -> String {
-        let health = self
+        let mut output = self
             .output
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .health();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let health = output.health();
         if health.lost {
             for state in &self.shared.decks {
                 state.playing.store(false, ORDER);
@@ -1279,6 +1374,10 @@ pub(crate) struct Dsp {
     sampler: Sampler,
     sampler_crossovers: [Crossover; 2],
     sampler_routing: Smoothed,
+    /// Atomic so a phone-device failure can drop the route without waiting on the main DSP lock.
+    cue_route: Arc<AtomicU8>,
+    /// Interleaved stereo cue frames at the engine rate, drained by a secondary output callback.
+    cue_producer: Option<Producer<f32>>,
 }
 
 struct DeckTransport<'a> {
@@ -1347,6 +1446,8 @@ impl Dsp {
             sampler: Sampler::new(ENGINE_RATE as f32),
             sampler_crossovers: [Crossover::new(), Crossover::new()],
             sampler_routing: Smoothed::with_coeff(0.0, 0.002),
+            cue_route: Arc::new(AtomicU8::new(CUE_ROUTE_OFF)),
+            cue_producer: None,
         };
         dsp.echo.set_time(0.321);
         dsp.echo.set_feedback(0.55);
@@ -1355,6 +1456,20 @@ impl Dsp {
         dsp.reverb.set_size(0.62);
         dsp.reverb.set_damping(0.42);
         dsp
+    }
+
+    /// The output controller keeps this handle so a failed phone device can be detached with a
+    /// single atomic store, even while the main render callback holds the DSP lock.
+    pub(crate) fn cue_route_handle(&self) -> Arc<AtomicU8> {
+        self.cue_route.clone()
+    }
+
+    pub(crate) fn set_cue_producer(&mut self, producer: Option<Producer<f32>>) {
+        self.cue_producer = producer;
+    }
+
+    pub(crate) fn clear_cue_producer(&mut self) {
+        self.cue_producer = None;
     }
 
     pub(crate) fn render(&mut self, shared: &Shared, output: &mut [f32], channels: usize) {
@@ -1634,6 +1749,9 @@ impl Dsp {
         let mut clipped = false;
         let mut ended = [false; DECK_COUNT];
         let mut backspin_landed = [false; DECK_COUNT];
+        let cue_route = self.cue_route.load(ORDER);
+        let dedicated_cue = cue_route != CUE_ROUTE_OFF;
+        let separate_cue = cue_route == CUE_ROUTE_SEPARATE;
 
         for frame in 0..frames {
             let sample_output = self.sampler.next_frame();
@@ -1888,19 +2006,39 @@ impl Dsp {
                 self.limiter
                     .process(left * master_gain, right * master_gain, limiter_ceiling);
 
-            // Split-mono monitoring keeps the master on the left ear and a cue/master blend on
-            // the right. Both transitions are smoothed, and the monitor passes through a soft
-            // ceiling so headphones never receive a clipped signal. The recorder stays on the
-            // stereo master, before the headphone split.
+            // A dedicated phone route always leaves the main stream in clean stereo. The cue
+            // monitor is still shaped by the per-deck cue switches, CUE MIX and PHONES, but it
+            // keeps both channels instead of collapsing to the split-mono right ear.
+            //
+            // With no dedicated route, preserve the historical split-mono monitoring: master on
+            // the left ear and a cue/master blend on the right. Both transitions are smoothed,
+            // and the monitor passes through a soft ceiling so headphones never receive a
+            // clipped signal. The recorder stays on the stereo master, before any split.
             let cue_mix = self.cue_mix.next();
             let cue_split = self.cue_split.next();
             let phones = self.phones.next();
             let master_mono = (master_left + master_right) * 0.5;
             let cue_mono = (cue[0] + cue[1]) * 0.5;
-            let cue_blend = cue_mono + (master_mono - cue_mono) * cue_mix;
-            let cue_monitor = protect_cue(cue_blend * phones);
-            let left = master_left + (master_mono - master_left) * cue_split;
-            let right = master_right + (cue_monitor - master_right) * cue_split;
+            let mono_blend = cue_mono + (master_mono - cue_mono) * cue_mix;
+            let cue_monitor = protect_cue(mono_blend * phones);
+            let (left, right) = if dedicated_cue {
+                (master_left, master_right)
+            } else {
+                (
+                    master_left + (master_mono - master_left) * cue_split,
+                    master_right + (cue_monitor - master_right) * cue_split,
+                )
+            };
+            let (cue_left, cue_right) = if dedicated_cue {
+                let left_blend = cue[0] + (master_left - cue[0]) * cue_mix;
+                let right_blend = cue[1] + (master_right - cue[1]) * cue_mix;
+                (
+                    protect_cue(left_blend * phones),
+                    protect_cue(right_blend * phones),
+                )
+            } else {
+                (cue_monitor, cue_monitor)
+            };
 
             peak_l = peak_l.max(left.abs());
             peak_r = peak_r.max(right.abs());
@@ -1925,18 +2063,51 @@ impl Dsp {
                 }
             }
 
-            match channels {
-                0 => {}
-                1 => output[frame] = (left + right) * 0.5,
-                2 => {
-                    output[frame * 2] = left;
-                    output[frame * 2 + 1] = right;
+            if dedicated_cue {
+                match channels {
+                    0 => {}
+                    1 => output[frame] = (left + right) * 0.5,
+                    _ => {
+                        output[frame * channels] = left;
+                        output[frame * channels + 1] = right;
+                        if channels >= 4 {
+                            // Main Ch 3/4: one hardware clock, master on 1/2 and stereo cue on
+                            // 3/4. Any further channels stay silent.
+                            output[frame * channels + 2] = cue_left;
+                            output[frame * channels + 3] = cue_right;
+                            for channel in 4..channels {
+                                output[frame * channels + channel] = 0.0;
+                            }
+                        } else {
+                            for channel in 2..channels {
+                                output[frame * channels + channel] = 0.0;
+                            }
+                        }
+                    }
                 }
-                _ => {
-                    output[frame * channels] = left;
-                    output[frame * channels + 1] = right;
-                    for channel in 2..channels {
-                        output[frame * channels + channel] = 0.0;
+                if separate_cue
+                    && let Some(producer) = self.cue_producer.as_mut()
+                    && producer.slots() >= 2
+                {
+                    // The producer never waits and the consumer never waits on it. A full ring
+                    // drops the newest frame; the receiver's fill servo absorbs the slip.
+                    let _ = producer.push(cue_left);
+                    let _ = producer.push(cue_right);
+                }
+            } else {
+                match channels {
+                    0 => {}
+                    1 => output[frame] = (left + right) * 0.5,
+                    2 => {
+                        output[frame * 2] = left;
+                        output[frame * 2 + 1] = right;
+                    }
+                    _ => {
+                        output[frame * channels] = left;
+                        output[frame * channels + 1] = right;
+                        for channel in 2..channels {
+                            output[frame * channels + channel] = 0.0;
+                        }
                     }
                 }
             }
@@ -2074,6 +2245,98 @@ mod tests {
         dsp.render(&shared, &mut output, 2);
         assert!(output.iter().all(|sample| sample.is_finite()));
         assert!(output.iter().all(|sample| sample.abs() <= 1.0));
+    }
+
+    #[test]
+    fn main_ch34_keeps_master_clean_and_sends_stereo_cue_to_channels_three_four() {
+        let shared = test_shared();
+        let mut samples = Vec::with_capacity(4_096 * 2);
+        for _ in 0..4_096 {
+            samples.push(0.5);
+            samples.push(0.0);
+        }
+        let track = Track::from_pcm("stereo", ENGINE_RATE, 2, &samples).unwrap();
+        shared.set_deck_track(0, track);
+        shared.set_deck_playing(0, true);
+        shared.params.set_bool(ParamId::DECK_A_CUE, true);
+        shared.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        shared.params.set(ParamId::CUE_MIX, 0.0);
+        shared.params.set(ParamId::PHONES_LEVEL, 0.8);
+
+        let mut dsp = test_dsp();
+        dsp.cue_route_handle()
+            .store(CUE_ROUTE_MAIN_CH34, Ordering::Relaxed);
+        let mut output = vec![0.0f32; 2_048 * 4];
+        dsp.render(&shared, &mut output, 4);
+
+        let mut peaks = [0.0f32; 4];
+        for frame in output.as_chunks::<4>().0 {
+            for (channel, value) in frame.iter().enumerate() {
+                peaks[channel] = peaks[channel].max(value.abs());
+            }
+        }
+        assert!(peaks[0] > 0.1, "master left is missing: {peaks:?}");
+        assert!(
+            peaks[0] > peaks[1] * 4.0,
+            "dedicated routing must ignore CUE SPLIT on the master: {peaks:?}"
+        );
+        assert!(peaks[2] > 0.1, "stereo cue left is missing: {peaks:?}");
+        assert!(
+            peaks[3] < 0.01,
+            "the silent cue channel must stay silent: {peaks:?}"
+        );
+    }
+
+    #[test]
+    fn separate_cue_ring_receives_cue_while_main_carries_clean_master() {
+        let shared = test_shared();
+        let mut samples = Vec::with_capacity(4_096 * 2);
+        for _ in 0..4_096 {
+            samples.push(0.5);
+            samples.push(0.0);
+        }
+        let track = Track::from_pcm("stereo", ENGINE_RATE, 2, &samples).unwrap();
+        shared.set_deck_track(0, track);
+        shared.set_deck_playing(0, true);
+        shared.params.set_bool(ParamId::DECK_A_CUE, true);
+        shared.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        shared.params.set(ParamId::CUE_MIX, 0.0);
+        shared.params.set(ParamId::PHONES_LEVEL, 0.8);
+
+        let (producer, mut consumer) = super::super::graph::cue_ring();
+        let mut dsp = test_dsp();
+        dsp.set_cue_producer(Some(producer));
+        dsp.cue_route_handle()
+            .store(CUE_ROUTE_SEPARATE, Ordering::Relaxed);
+        let mut output = vec![0.0f32; 1_024 * 2];
+        dsp.render(&shared, &mut output, 2);
+
+        assert!(
+            output
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|frame| frame[0] > 0.1 && frame[1].abs() < 0.01),
+            "the main stream must stay clean stereo master with CUE SPLIT on"
+        );
+
+        let mut cue = Vec::new();
+        while let Ok(sample) = consumer.pop() {
+            cue.push(sample);
+        }
+        let mut cue_peaks = [0.0f32; 2];
+        for frame in cue.as_chunks::<2>().0 {
+            cue_peaks[0] = cue_peaks[0].max(frame[0].abs());
+            cue_peaks[1] = cue_peaks[1].max(frame[1].abs());
+        }
+        assert!(
+            cue_peaks[0] > 0.1,
+            "the separate cue ring stayed empty: {cue_peaks:?}"
+        );
+        assert!(
+            cue_peaks[1] < 0.01,
+            "the separate cue ring must preserve stereo: {cue_peaks:?}"
+        );
     }
 
     #[test]

@@ -68,7 +68,7 @@ fn brand(p: &Palette, state: &State) -> El {
         .child(layout_toggle(p, state))
 }
 
-/// Master-output dropdown with SCAN immediately beside it.
+/// Master output and dedicated PHONES OUT selectors, with one SCAN for both endpoint lists.
 fn output_cluster(p: &Palette, state: &State) -> El {
     row()
         .items_center()
@@ -79,7 +79,15 @@ fn output_cluster(p: &Palette, state: &State) -> El {
             p,
             DropdownId::Output,
             p.green,
-            170.0,
+            150.0,
+        ))
+        .child(label("PHONES OUT", TYPE_META, 800.0, p.dim))
+        .child(dropdown_trigger(
+            state,
+            p,
+            DropdownId::PhonesOutput,
+            p.amber,
+            150.0,
         ))
         .child(tiny_button(
             p,
@@ -110,13 +118,7 @@ pub(crate) fn header(state: &State) -> El {
             .child(super::presets::preset_strip(state))
             .child(rule(p))
             .child(label("SKIN", TYPE_META, 800.0, p.dim))
-            .child(dropdown_trigger(
-                state,
-                p,
-                DropdownId::Skin,
-                p.violet,
-                105.0,
-            ))
+            .child(dropdown_trigger(state, p, DropdownId::Skin, p.violet, 90.0))
             .child(super::learn::learn_toggle(state))
             .child(chip_tx(
                 p,

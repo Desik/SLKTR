@@ -22,7 +22,9 @@ use audio::{Engine, OutputDevice};
 use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
 use params::{NUDGE_PERCENT, ParamId, ParamStore};
-use preset::{AppSettings, LayoutMode, ModuleKind, SoundPreset, Theme, factory_presets};
+use preset::{
+    AppSettings, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme, factory_presets,
+};
 use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -149,6 +151,7 @@ impl AutoCrossfade {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownId {
     Output,
+    PhonesOutput,
     Skin,
     SoundPreset,
     DeckInput(usize),
@@ -156,9 +159,10 @@ pub enum DropdownId {
 }
 
 impl DropdownId {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
     pub const ALL: [DropdownId; Self::COUNT] = [
         DropdownId::Output,
+        DropdownId::PhonesOutput,
         DropdownId::Skin,
         DropdownId::SoundPreset,
         DropdownId::DeckInput(0),
@@ -172,14 +176,15 @@ impl DropdownId {
     pub fn index(self) -> usize {
         match self {
             DropdownId::Output => 0,
-            DropdownId::Skin => 1,
-            DropdownId::SoundPreset => 2,
-            DropdownId::DeckInput(0) => 3,
-            DropdownId::DeckInput(_) => 4,
-            DropdownId::ModulePreset(ModuleKind::Siren) => 5,
-            DropdownId::ModulePreset(ModuleKind::Echo) => 6,
-            DropdownId::ModulePreset(ModuleKind::Reverb) => 7,
-            DropdownId::ModulePreset(ModuleKind::Filter) => 8,
+            DropdownId::PhonesOutput => 1,
+            DropdownId::Skin => 2,
+            DropdownId::SoundPreset => 3,
+            DropdownId::DeckInput(0) => 4,
+            DropdownId::DeckInput(_) => 5,
+            DropdownId::ModulePreset(ModuleKind::Siren) => 6,
+            DropdownId::ModulePreset(ModuleKind::Echo) => 7,
+            DropdownId::ModulePreset(ModuleKind::Reverb) => 8,
+            DropdownId::ModulePreset(ModuleKind::Filter) => 9,
         }
     }
 }
@@ -190,10 +195,19 @@ pub enum SoundPresetChoice {
     User,
 }
 
+/// One row in the PHONES OUT menu. Device indices address `State::phones_output_devices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhonesMenuChoice {
+    Off,
+    MainCh34,
+    Device(usize),
+}
+
 /// The action a dropdown item performs. Actions are copyable so menu rows can capture them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownAction {
     SelectOutput(usize),
+    SelectPhonesOutput(PhonesMenuChoice),
     SelectDeckInput { deck: usize, index: usize },
     SelectSkin(usize),
     SelectSoundPreset(SoundPresetChoice),
@@ -319,6 +333,8 @@ pub struct State {
 
     pub output_status: String,
     pub output_devices: Vec<OutputDevice>,
+    pub phones_output_devices: Vec<OutputDevice>,
+    pub main_ch34_available: bool,
     pub crate_a: CrateList,
     pub crate_b: CrateList,
     pub crate_open: bool,
@@ -411,7 +427,9 @@ impl State {
         let engine = Engine::new(params.clone());
         let output_selection = engine.switch_output_device(settings.output_device.clone());
         settings.output_device = output_selection.device;
-        let output_status = output_selection.note;
+        let phones_selection = engine.switch_phones_output(settings.phones_output.clone());
+        settings.phones_output = phones_selection.phones_output;
+        let output_status = phones_selection.note;
         engine.configure_deck_inputs([
             settings.deck_a_input_device.clone(),
             settings.deck_b_input_device.clone(),
@@ -432,6 +450,8 @@ impl State {
         let input_devices = engine.live_input_devices();
         let deck_input_status = std::array::from_fn(|deck| engine.deck_input_status(deck));
         let output_devices = engine.output_devices();
+        let phones_output_devices = engine.phones_output_devices();
+        let main_ch34_available = engine.main_supports_ch34();
         let sample_names = engine.sample_names();
         let sample_generation = engine.sample_generation();
         let sample_loading = engine.sample_loading_slots();
@@ -487,6 +507,8 @@ impl State {
             deck_is_demo: [true, false],
             output_status,
             output_devices,
+            phones_output_devices,
+            main_ch34_available,
             crate_a,
             crate_b,
             crate_open: false,
@@ -560,6 +582,9 @@ impl State {
             state.deck_playing[0] = true;
         }
         apply_crate_stage_env(&mut state);
+        // A missing device or an unavailable phone route is normalised to a valid fallback at
+        // boot; write that back so the next launch does not repeat the same failed open.
+        let _ = preset::save_settings(&state.settings);
         state
     }
 
@@ -1055,6 +1080,10 @@ impl State {
         }
         match id {
             DropdownId::Output => self.output_devices = self.engine.output_devices(),
+            DropdownId::PhonesOutput => {
+                self.phones_output_devices = self.engine.phones_output_devices();
+                self.main_ch34_available = self.engine.main_supports_ch34();
+            }
             DropdownId::DeckInput(_) => self.input_devices = self.engine.live_input_devices(),
             _ => {}
         }
@@ -1109,6 +1138,19 @@ impl State {
                 };
                 self.set_output_device(name);
             }
+            DropdownAction::SelectPhonesOutput(choice) => {
+                let phones = match choice {
+                    PhonesMenuChoice::Off => Some(PhonesOutput::Off),
+                    PhonesMenuChoice::MainCh34 => Some(PhonesOutput::MainCh34),
+                    PhonesMenuChoice::Device(index) => self
+                        .phones_output_devices
+                        .get(index)
+                        .map(|device| PhonesOutput::Device(device.name.clone())),
+                };
+                if let Some(phones) = phones {
+                    self.set_phones_output(phones);
+                }
+            }
             DropdownAction::SelectDeckInput { deck, index } => {
                 let name = if index == 0 {
                     None
@@ -1141,13 +1183,23 @@ impl State {
             .unwrap_or_else(|| "SYSTEM DEFAULT".to_owned())
     }
 
+    pub fn phones_output_label(&self) -> String {
+        self.settings.phones_output.label()
+    }
+
     pub fn refresh_output_devices(&mut self) {
         self.output_devices = self.engine.output_devices();
+        self.phones_output_devices = self.engine.phones_output_devices();
+        self.main_ch34_available = self.engine.main_supports_ch34();
         self.output_status = self.engine.output_status();
         self.status = if self.output_devices.is_empty() {
             "No audio output devices; using silent output.".to_owned()
         } else {
-            format!("Found {} output device(s).", self.output_devices.len())
+            format!(
+                "Found {} OUT and {} PHONES endpoint(s).",
+                self.output_devices.len(),
+                self.phones_output_devices.len()
+            )
         };
     }
 
@@ -1171,11 +1223,33 @@ impl State {
     pub fn set_output_device(&mut self, device: Option<String>) {
         let selection = self.engine.switch_output_device(device);
         self.settings.output_device = selection.device;
+        self.settings.phones_output = selection.phones_output.clone();
         self.output_devices = self.engine.output_devices();
+        self.phones_output_devices = self.engine.phones_output_devices();
+        self.main_ch34_available = self.engine.main_supports_ch34();
         self.output_status = selection.note.clone();
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => selection.note,
             Err(error) => format!("{}; could not save settings: {error}", selection.note),
+        };
+    }
+
+    pub fn set_phones_output(&mut self, phones: PhonesOutput) {
+        let requested = phones.clone();
+        let selection = self.engine.switch_phones_output(phones);
+        let fell_back = selection.phones_output != requested;
+        self.settings.phones_output = selection.phones_output.clone();
+        self.output_status = selection.note.clone();
+        self.phones_output_devices = self.engine.phones_output_devices();
+        self.main_ch34_available = self.engine.main_supports_ch34();
+        let changed = if fell_back {
+            selection.phones_note.clone()
+        } else {
+            format!("PHONES OUT: {}.", selection.phones_output.label())
+        };
+        self.status = match preset::save_settings(&self.settings) {
+            Ok(()) => changed,
+            Err(error) => format!("{changed}; could not save settings: {error}"),
         };
     }
 
@@ -2346,18 +2420,35 @@ impl State {
         }
 
         let output_status = self.engine.output_status();
+        let phones_output = self.engine.phones_output();
+        let phones_changed = phones_output != self.settings.phones_output;
+        if phones_changed {
+            self.settings.phones_output = phones_output;
+            self.phones_output_devices = self.engine.phones_output_devices();
+            self.main_ch34_available = self.engine.main_supports_ch34();
+            changed = true;
+        }
         if output_status != self.output_status {
             if output_status.starts_with("Audio device lost") {
                 let selection = self.engine.switch_output_device(None);
                 self.settings.output_device = selection.device;
+                self.settings.phones_output = selection.phones_output.clone();
                 self.output_devices = self.engine.output_devices();
+                self.phones_output_devices = self.engine.phones_output_devices();
+                self.main_ch34_available = self.engine.main_supports_ch34();
                 self.output_status = selection.note;
                 self.status = format!("{output_status}; switched to System Default.");
                 let _ = preset::save_settings(&self.settings);
             } else {
-                self.output_status = output_status;
+                self.output_status = output_status.clone();
+                if phones_changed {
+                    self.status = output_status;
+                }
             }
             changed = true;
+        }
+        if phones_changed {
+            let _ = preset::save_settings(&self.settings);
         }
 
         let lost_inputs = if self.source_override {

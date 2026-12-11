@@ -148,6 +148,45 @@ impl LayoutMode {
     }
 }
 
+/// Where the headphone cue mix is sent. Persisted in `settings.json`.
+///
+/// `Off` keeps the historical single-stream routing: the main output carries the stereo
+/// master, or split-mono master/cue when `CUE SPLIT` is enabled. `MainCh34` uses the main
+/// interface's channels 3/4 on one hardware clock. `Device` feeds a second output endpoint
+/// through a drift-compensated ring buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhonesOutput {
+    #[default]
+    #[serde(alias = "Off")]
+    Off,
+    #[serde(alias = "MainCh34", alias = "Main Ch 3/4")]
+    MainCh34,
+    #[serde(alias = "Device")]
+    Device(String),
+}
+
+impl PhonesOutput {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Off => "OFF / SPLIT".to_owned(),
+            Self::MainCh34 => "MAIN CH 3/4".to_owned(),
+            Self::Device(name) => name.clone(),
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        match self {
+            Self::Device(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
 /// Persisted UI preferences, stored beside the preset and mapping profiles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -161,6 +200,9 @@ pub struct AppSettings {
     pub deck_a_input_device: Option<String>,
     #[serde(default)]
     pub deck_b_input_device: Option<String>,
+    /// Dedicated headphone cue routing. Older files without this field load as `Off`.
+    #[serde(default)]
+    pub phones_output: PhonesOutput,
 }
 
 impl Default for AppSettings {
@@ -172,6 +214,7 @@ impl Default for AppSettings {
             output_device: None,
             deck_a_input_device: None,
             deck_b_input_device: None,
+            phones_output: PhonesOutput::Off,
         }
     }
 }
@@ -1580,6 +1623,74 @@ mod tests {
         });
         let parsed: AppSettings = serde_json::from_value(explicit_nulls).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn phones_output_round_trips_and_older_settings_default_to_off() {
+        for phones in [
+            PhonesOutput::Off,
+            PhonesOutput::MainCh34,
+            PhonesOutput::Device("USB Headset".into()),
+        ] {
+            let settings = AppSettings {
+                phones_output: phones.clone(),
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.phones_output, phones);
+            assert_eq!(parsed, settings);
+        }
+
+        // A v2 file written before the selector existed must load cleanly as Off.
+        let legacy = json!({
+            "schema_version": SETTINGS_SCHEMA_VERSION,
+            "theme": "preamp",
+            "layout": "dual_deck",
+            "output_device": "Speakers (Realtek)",
+            "deck_a_input_device": null,
+            "deck_b_input_device": null
+        });
+        let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.phones_output, PhonesOutput::Off);
+        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
+
+        assert_eq!(
+            serde_json::to_value(PhonesOutput::Off).unwrap(),
+            json!("off")
+        );
+        assert_eq!(
+            serde_json::to_value(PhonesOutput::MainCh34).unwrap(),
+            json!("main_ch34")
+        );
+        assert_eq!(
+            serde_json::to_value(PhonesOutput::Device("USB Headset".into())).unwrap(),
+            json!({ "device": "USB Headset" })
+        );
+        assert_eq!(
+            serde_json::from_value::<PhonesOutput>(json!("Off")).unwrap(),
+            PhonesOutput::Off
+        );
+        assert_eq!(
+            serde_json::from_value::<PhonesOutput>(json!("MainCh34")).unwrap(),
+            PhonesOutput::MainCh34
+        );
+        assert_eq!(
+            serde_json::from_value::<PhonesOutput>(json!({ "Device": "USB Headset" })).unwrap(),
+            PhonesOutput::Device("USB Headset".into())
+        );
+        assert_eq!(PhonesOutput::Off.label(), "OFF / SPLIT");
+        assert_eq!(PhonesOutput::MainCh34.label(), "MAIN CH 3/4");
+        assert_eq!(
+            PhonesOutput::Device("USB Headset".into()).label(),
+            "USB Headset"
+        );
+        assert!(PhonesOutput::Off.is_off());
+        assert!(!PhonesOutput::MainCh34.is_off());
+        assert_eq!(
+            PhonesOutput::Device("USB Headset".into()).device_name(),
+            Some("USB Headset")
+        );
     }
 
     #[test]

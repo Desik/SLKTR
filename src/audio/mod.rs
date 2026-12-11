@@ -5,6 +5,7 @@ pub mod deck;
 pub mod demo;
 pub mod engine;
 pub mod filter;
+pub mod graph;
 #[cfg(test)]
 pub(crate) mod harness;
 pub mod input;

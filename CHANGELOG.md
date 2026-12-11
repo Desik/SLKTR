@@ -78,6 +78,12 @@ Rust DSP engine.
   and LIVE sources feed the same pre-isolator deck strip.
 - Headphone cue bus with per-deck cue toggles, CUE MIX, split-mono monitoring and a dedicated
   `PHONES_LEVEL` trim.
+- Header **PHONES OUT** selector with **Off / Split**, **Main Ch 3/4** and any second OS output
+  device. Main Ch 3/4 opens one four-channel stream (master on 1/2, stereo cue on 3/4); a separate
+  device drains a pre-allocated lock-free cue ring with a resampling, drift-compensated receiver.
+  Dedicated routing always keeps Main OUT on clean stereo master, falls back to Off/Split without
+  interrupting it if the phone endpoint is lost, and persists the selection in `settings.json`.
+  `SCAN` refreshes both endpoint lists.
 - **8-pad polyphonic sample player** with targeted per-pad load/clear, per-pad gain and
   echo/reverb sends, click-free retrigger/steal and a `DIRECT` / `THRU KILLS` isolator-routing
   switch.
@@ -104,7 +110,9 @@ Rust DSP engine.
   enable/sweep/resonance, Bus Glue enable/threshold/mix, Deck A/B FX enable, phones level and siren
   LFO shape — persisted by stable key and available to MIDI Learn.
 - Four matte hardware skins: Matte charcoal, Pitch Black / Rasta sound-system LEDs, warm Vintage
-  Preamp, and aged Vintage Rasta (ROOTS), with sharp 1–2 px silkscreen geometry and recessed wells.
+  Preamp, and aged Vintage Rasta (ROOTS), with sharp 1-2 px silkscreen geometry and recessed wells.
+  The SKIN dropdown pairs each skin name with five compact palette swatches (faceplate background
+  plus four LED accents); the closed control shows only the active palette.
 - Keyboard control for transport, kills, HOLD, echo/reverb punch, tap tempo, siren, loops, cue
   set/jump, nudge, backspin, layout, skins, recording, sample pads, seeking and the crate.
 - Stable contracts: `ParamId` values `0..=148` (`ParamId::COUNT` is 149), preset schema v1 and

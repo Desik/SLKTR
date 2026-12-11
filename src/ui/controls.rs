@@ -13,7 +13,7 @@ use crate::State;
 use crate::audio::Band;
 use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::preset::{ModuleKind, Theme};
-use crate::{DropdownAction, DropdownId, SOUND_PRESET_LABELS, SoundPresetChoice};
+use crate::{DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS, SoundPresetChoice};
 use rune::{Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, TextStyle, col, el, icon, row, text};
 
 // One 12 pt grid and a 1.6 pt stroke for every selector chevron, so the preset steppers and
@@ -749,11 +749,13 @@ struct MenuOption {
     label: String,
     action: DropdownAction,
     active: bool,
+    /// Exactly five swatches for the skin menu: faceplate background plus four accents.
+    swatches: Option<[Color; 5]>,
 }
 
 fn dropdown_width(id: DropdownId) -> f32 {
     match id {
-        DropdownId::Output => 250.0,
+        DropdownId::Output | DropdownId::PhonesOutput => 250.0,
         DropdownId::DeckInput(_) => 230.0,
         DropdownId::Skin => 150.0,
         DropdownId::SoundPreset => 220.0,
@@ -763,6 +765,33 @@ fn dropdown_width(id: DropdownId) -> f32 {
 
 fn dropdown_height(row_count: usize) -> f32 {
     row_count.min(DROPDOWN_MAX_ROWS) as f32 * DROPDOWN_ROW_H + 2.0 * DROPDOWN_PAD
+}
+
+/// Five representative colours for one skin: the faceplate background plus the four isolator
+/// LED accents. `Theme::ALL` order matters only for the row order, not for this palette.
+fn skin_palette_preview(theme: Theme) -> [Color; 5] {
+    let p = super::theme::palette(theme);
+    [
+        p.bg,
+        p.band_colors[0],
+        p.band_colors[1],
+        p.band_colors[2],
+        p.band_colors[3],
+    ]
+}
+
+/// A compact five-chip palette preview. The border keeps the dark background chip visible
+/// against the menu surface.
+fn palette_swatches(p: &Palette, colors: [Color; 5], size: f32, gap: f32) -> El {
+    row()
+        .items_center()
+        .gap(gap)
+        .children(colors.into_iter().map(move |color| {
+            el().size(size, size)
+                .radius(1.0)
+                .fill(color)
+                .border(1.0, p.line)
+        }))
 }
 
 fn module_accent(p: &Palette, module: ModuleKind) -> Color {
@@ -777,6 +806,7 @@ fn module_accent(p: &Palette, module: ModuleKind) -> Color {
 fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
     match id {
         DropdownId::Output | DropdownId::SoundPreset => p.green,
+        DropdownId::PhonesOutput => p.amber,
         DropdownId::Skin => p.violet,
         DropdownId::DeckInput(0) => p.deck_a,
         DropdownId::DeckInput(_) => p.deck_b,
@@ -787,6 +817,7 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
 fn dropdown_name(id: DropdownId) -> &'static str {
     match id {
         DropdownId::Output => "Master output",
+        DropdownId::PhonesOutput => "Phones output",
         DropdownId::Skin => "Skin",
         DropdownId::SoundPreset => "Sound preset",
         DropdownId::DeckInput(0) => "Deck A input",
@@ -801,6 +832,7 @@ fn dropdown_name(id: DropdownId) -> &'static str {
 fn dropdown_value(state: &State, id: DropdownId) -> String {
     match id {
         DropdownId::Output => state.output_device_label(),
+        DropdownId::PhonesOutput => state.phones_output_label(),
         DropdownId::DeckInput(deck) => state.deck_input_device_name(deck),
         DropdownId::Skin => state.settings.theme.label().to_owned(),
         DropdownId::SoundPreset => state.sound_preset_label(),
@@ -850,7 +882,16 @@ fn dropdown_trigger_impl(
         Some(value) => (value.to_owned(), true),
         None => (full_value, false),
     };
-    let height = if field { CONTROL_H } else { PRESET_CONTROL_H };
+    let skin_swatches =
+        (id == DropdownId::Skin).then(|| skin_palette_preview(state.settings.theme));
+    let height = if skin_swatches.is_some() {
+        // Match the compact header chips beside it rather than a full value field.
+        20.0
+    } else if field {
+        CONTROL_H
+    } else {
+        PRESET_CONTROL_H
+    };
     let mut trigger = row()
         .key(format!("dropdown-trigger-{}", id.index()))
         .role("button")
@@ -873,6 +914,12 @@ fn dropdown_trigger_impl(
             state.set_dropdown_anchor(id, rect);
         });
     if field {
+        if let Some(colors) = skin_swatches {
+            // The skin face is a palette strip only: no value label and no chevron.
+            return trigger
+                .justify_center()
+                .child(palette_swatches(p, colors, 9.0, 2.0));
+        }
         trigger = trigger.justify_between().child(
             super::theme::label(&value, TYPE_BUTTON, 650.0, p.ink)
                 .truncate()
@@ -905,6 +952,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                 label: "System Default".to_owned(),
                 action: DropdownAction::SelectOutput(0),
                 active: current.is_none(),
+                swatches: None,
             });
             options.extend(
                 state
@@ -915,8 +963,34 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                         label: device.name.clone(),
                         action: DropdownAction::SelectOutput(index + 1),
                         active: current == Some(device.name.as_str()),
+                        swatches: None,
                     }),
             );
+        }
+        DropdownId::PhonesOutput => {
+            let current = &state.settings.phones_output;
+            options.push(MenuOption {
+                label: "Off / Split".to_owned(),
+                action: DropdownAction::SelectPhonesOutput(PhonesMenuChoice::Off),
+                active: current.is_off(),
+                swatches: None,
+            });
+            if state.main_ch34_available {
+                options.push(MenuOption {
+                    label: "Main Ch 3/4".to_owned(),
+                    action: DropdownAction::SelectPhonesOutput(PhonesMenuChoice::MainCh34),
+                    active: matches!(current, crate::preset::PhonesOutput::MainCh34),
+                    swatches: None,
+                });
+            }
+            options.extend(state.phones_output_devices.iter().enumerate().map(
+                |(index, device)| MenuOption {
+                    label: device.name.clone(),
+                    action: DropdownAction::SelectPhonesOutput(PhonesMenuChoice::Device(index)),
+                    active: current.device_name() == Some(device.name.as_str()),
+                    swatches: None,
+                },
+            ));
         }
         DropdownId::DeckInput(deck) => {
             let saved = if deck == 0 {
@@ -928,6 +1002,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                 label: "System Default".to_owned(),
                 action: DropdownAction::SelectDeckInput { deck, index: 0 },
                 active: saved.is_none(),
+                swatches: None,
             });
             options.extend(
                 state
@@ -941,6 +1016,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                             index: index + 1,
                         },
                         active: saved == Some(device.name()),
+                        swatches: None,
                     }),
             );
         }
@@ -953,6 +1029,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                         label: theme.label().to_owned(),
                         action: DropdownAction::SelectSkin(index),
                         active: state.settings.theme == *theme,
+                        swatches: Some(skin_palette_preview(*theme)),
                     }),
             );
         }
@@ -968,6 +1045,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                         )),
                         active: state.sound_preset_active
                             == Some(SoundPresetChoice::Factory(index)),
+                        swatches: None,
                     }),
             );
             if let Some(name) = &state.user_preset_name {
@@ -979,6 +1057,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                     },
                     action: DropdownAction::SelectSoundPreset(SoundPresetChoice::User),
                     active: state.sound_preset_active == Some(SoundPresetChoice::User),
+                    swatches: None,
                 });
             }
         }
@@ -995,6 +1074,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                     label,
                     action: DropdownAction::SelectModulePreset { module, index },
                     active,
+                    swatches: None,
                 }
             }));
         }
@@ -1013,7 +1093,16 @@ fn dropdown_row(
         label,
         action,
         active,
+        swatches,
     } = option;
+    let marker = match swatches {
+        Some(colors) => palette_swatches(p, colors, 10.0, 2.0),
+        None => el()
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .fill(if active { accent } else { p.line })
+            .shrink_by(0.0),
+    };
     row()
         .key(format!("dropdown-row-{}-{index}", id.index()))
         .role("button")
@@ -1034,12 +1123,7 @@ fn dropdown_row(
         .hover_fill(p.panel_hi)
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| state.select_dropdown(action))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(if active { accent } else { p.line })
-                .shrink_by(0.0),
-        )
+        .child(marker)
         .child(
             super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)
                 .truncate()
@@ -1092,6 +1176,7 @@ mod tests {
     #[test]
     fn dropdown_widths_fit_their_contents() {
         assert_eq!(dropdown_width(DropdownId::Output), 250.0);
+        assert_eq!(dropdown_width(DropdownId::PhonesOutput), 250.0);
         assert_eq!(dropdown_width(DropdownId::DeckInput(0)), 230.0);
         assert_eq!(dropdown_width(DropdownId::DeckInput(1)), 230.0);
         assert_eq!(dropdown_width(DropdownId::Skin), 150.0);
@@ -1100,6 +1185,23 @@ mod tests {
             dropdown_width(DropdownId::ModulePreset(ModuleKind::Siren)),
             210.0
         );
+    }
+
+    #[test]
+    fn skin_previews_are_exactly_five_colours_and_warm_skins_stay_warm() {
+        for theme in Theme::ALL {
+            let swatches = skin_palette_preview(theme);
+            assert_eq!(swatches.len(), 5, "{theme:?} should preview five colours");
+            if theme != Theme::Matte {
+                // The first chip is the near-black faceplate; judge only the four accents.
+                for color in &swatches[1..] {
+                    assert!(
+                        color.b <= color.r.max(color.g) + 1.0e-6,
+                        "{theme:?} preview introduced a blue/purple accent"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

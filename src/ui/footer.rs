@@ -47,7 +47,7 @@ pub(crate) fn footer(state: &State) -> El {
                 .child(
                     label(&state.output_status, TYPE_META, 500.0, p.dim)
                         .truncate()
-                        .max_w(300.0),
+                        .max_w(430.0),
                 )
         })
 }
