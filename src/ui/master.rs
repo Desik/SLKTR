@@ -304,14 +304,12 @@ fn inserts_tray(state: &State, p: &Palette, sizes: MasterSizes) -> El {
         .fill(p.panel)
         .border(1.0, p.line)
         .radius(HARDWARE_RADIUS)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(label("MASTER INSERTS", TYPE_META, 800.0, p.muted))
-                .child(label("50 / 50", TYPE_META, 600.0, p.dim)),
-        )
+        .child(row().w_full().justify_between().items_center().child(label(
+            "MASTER INSERTS",
+            TYPE_META,
+            800.0,
+            p.muted,
+        )))
         .child(divider(p))
         .child(
             row()
@@ -664,6 +662,7 @@ pub(crate) fn console_center(state: &State) -> El {
     let p = palette(state.settings.theme);
     let sizes = CONSOLE;
     panel_col(p)
+        .key("master-bridge")
         .w(270.0)
         .min_w(258.0)
         .h_full()
