@@ -13,6 +13,7 @@ pub enum SirenWaveform {
     Sine = 0,
     Square = 1,
     Sawtooth = 2,
+    Triangle = 3,
 }
 
 impl SirenWaveform {
@@ -20,6 +21,7 @@ impl SirenWaveform {
         match choice {
             1 => Self::Square,
             2 => Self::Sawtooth,
+            3 => Self::Triangle,
             _ => Self::Sine,
         }
     }
@@ -77,6 +79,7 @@ impl Siren {
                 square + poly_blep(self.phase, step) - poly_blep((self.phase + 0.5).fract(), step)
             }
             SirenWaveform::Sawtooth => 2.0 * self.phase - 1.0 - poly_blep(self.phase, step),
+            SirenWaveform::Triangle => 1.0 - 4.0 * (self.phase - 0.5).abs(),
         };
 
         let tone = self.lowpass.process(tone);
@@ -111,6 +114,7 @@ mod tests {
             SirenWaveform::Sine,
             SirenWaveform::Square,
             SirenWaveform::Sawtooth,
+            SirenWaveform::Triangle,
         ] {
             let mut siren = Siren::new(48_000.0);
             siren.set_waveform(waveform);

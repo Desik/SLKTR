@@ -230,7 +230,7 @@ const fn choice(name: &'static str, variants: &'static [&'static str], default: 
 
 const DUB_FILTER_ROUTING: &[&str] = &["Music only", "Master"];
 const FILTER_MODES: &[&str] = &["LP", "HP", "BP"];
-const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth"];
+const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth", "Triangle"];
 const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
 const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut"];
@@ -401,10 +401,21 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 127..128 — Phase 1.5 per-deck source selection: File or Live capture.
     choice("Deck A source", DECK_SOURCES, 0.0),
     choice("Deck B source", DECK_SOURCES, 0.0),
+    // 129..138 — rack bypasses and master insert effects.
+    boolean("Echo enabled", true),
+    boolean("Reverb enabled", true),
+    boolean("Aux punch enabled", true),
+    boolean("Siren enabled", true),
+    boolean("Dub drive enabled", false),
+    linear("Dub drive amount", "dB", 0.0, 24.0, 12.0),
+    linear("Dub drive mix", "gain", 0.0, 1.0, 0.55),
+    boolean("Tremolo enabled", false),
+    log("Tremolo rate", "Hz", 0.1, 18.0, 4.0),
+    linear("Tremolo depth", "gain", 0.0, 1.0, 0.65),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 129;
+    pub const COUNT: usize = 139;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -542,6 +553,16 @@ impl ParamId {
     pub const INPUT_ROUTING: Self = Self(126);
     pub const DECK_A_SOURCE: Self = Self(127);
     pub const DECK_B_SOURCE: Self = Self(128);
+    pub const ECHO_ENABLED: Self = Self(129);
+    pub const REVERB_ENABLED: Self = Self(130);
+    pub const AUX_PUNCH_ENABLED: Self = Self(131);
+    pub const SIREN_ENABLED: Self = Self(132);
+    pub const DUB_DRIVE_ENABLED: Self = Self(133);
+    pub const DUB_DRIVE_AMOUNT: Self = Self(134);
+    pub const DUB_DRIVE_MIX: Self = Self(135);
+    pub const TREMOLO_ENABLED: Self = Self(136);
+    pub const TREMOLO_RATE_HZ: Self = Self(137);
+    pub const TREMOLO_DEPTH: Self = Self(138);
 
     /// Deck-indexed parameter groups used by the dual-deck engine and UI.
     pub const DECK_GAINS: [Self; 2] = [Self::DECK_A_GAIN, Self::DECK_B_GAIN];

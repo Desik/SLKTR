@@ -1,5 +1,5 @@
 //! The real-time dub engine: four-way isolator, per-band echo/reverb sends, tape echo, reverb,
-//! resonant filter, siren and a soft limiter.
+//! resonant filter, siren, master inserts and a limiter.
 //!
 //! Control values cross the UI/audio boundary through atomics; only the immutable track is
 //! swapped with `arc-swap`. The render callback never allocates.
@@ -9,6 +9,7 @@ use super::deck::Deck;
 use super::demo;
 use super::filter::{DubFilter, FilterMode, SendBandpass};
 use super::input::{InputBus, LiveInputController};
+use super::inserts::Inserts;
 use super::master::LookaheadLimiter;
 use super::meter::{MeterBus, MeterFrame};
 use super::output::OutputController;
@@ -1167,12 +1168,15 @@ pub(crate) struct Dsp {
     deck_echo_sends: [Smoothed; DECK_COUNT],
     deck_reverb_sends: [Smoothed; DECK_COUNT],
     echo: TapeEcho,
+    echo_gate: Smoothed,
     reverb: Reverb,
     spring: SpringReverb,
     reverb_type: Smoothed,
+    reverb_gate: Smoothed,
     dub_filter_music: DubFilter,
     dub_filter_master: DubFilter,
     filter_routing: Smoothed,
+    inserts: Inserts,
     echo_send: Smoothed,
     reverb_send: Smoothed,
     echo_punch: Smoothed,
@@ -1227,12 +1231,15 @@ impl Dsp {
                 Smoothed::with_coeff(0.10, 0.002),
             ],
             echo: TapeEcho::new(ENGINE_RATE as f32),
+            echo_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             reverb: Reverb::new(ENGINE_RATE as f32),
             spring: SpringReverb::new(ENGINE_RATE as f32),
             reverb_type: Smoothed::with_coeff(0.0, 0.001),
+            reverb_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             dub_filter_music: DubFilter::new(ENGINE_RATE as f32),
             dub_filter_master: DubFilter::new(ENGINE_RATE as f32),
             filter_routing: Smoothed::with_coeff(0.0, 0.002),
+            inserts: Inserts::new(),
             echo_send: Smoothed::with_coeff(1.0, 0.002),
             reverb_send: Smoothed::with_coeff(1.0, 0.002),
             echo_punch: Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF),
@@ -1417,7 +1424,8 @@ impl Dsp {
         let filter_mode = FilterMode::from_choice(params.get_choice(ParamId::FILTER_MODE));
         let filter_enabled = params.get_bool(ParamId::FILTER_ENABLED);
         let filter_routing = params.get_choice(ParamId::DUB_FILTER_ROUTING);
-        let siren_on = params.get_bool(ParamId::SIREN_TRIGGER);
+        let siren_on =
+            params.get_bool(ParamId::SIREN_ENABLED) && params.get_bool(ParamId::SIREN_TRIGGER);
         let siren_waveform = SirenWaveform::from_choice(params.get_choice(ParamId::SIREN_WAVEFORM));
         let siren_pitch = params.get(ParamId::SIREN_PITCH_HZ);
         let siren_rate = params.get(ParamId::SIREN_RATE_HZ);
@@ -1435,6 +1443,18 @@ impl Dsp {
         let mut recorder = shared.recording.try_lock().ok();
         self.sampler.begin_block(&sample_bank, &triggers);
 
+        self.echo_gate
+            .set(if params.get_bool(ParamId::ECHO_ENABLED) {
+                1.0
+            } else {
+                0.0
+            });
+        self.reverb_gate
+            .set(if params.get_bool(ParamId::REVERB_ENABLED) {
+                1.0
+            } else {
+                0.0
+            });
         self.echo.set_time(echo_time);
         self.echo.set_feedback(echo_feedback);
         self.echo.set_tone(echo_tone);
@@ -1459,10 +1479,19 @@ impl Dsp {
         );
         self.filter_routing
             .set(if filter_routing == 0 { 0.0 } else { 1.0 });
-        self.echo_send.set(echo_send);
-        self.reverb_send.set(reverb_send);
-        self.echo_punch.set(if echo_punch { 1.0 } else { 0.0 });
-        self.reverb_punch.set(if reverb_punch { 1.0 } else { 0.0 });
+        let aux_enabled = params.get_bool(ParamId::AUX_PUNCH_ENABLED);
+        self.echo_send
+            .set(if aux_enabled { echo_send } else { 1.0 });
+        self.reverb_send
+            .set(if aux_enabled { reverb_send } else { 1.0 });
+        self.echo_punch
+            .set(if aux_enabled && echo_punch { 1.0 } else { 0.0 });
+        self.reverb_punch.set(if aux_enabled && reverb_punch {
+            1.0
+        } else {
+            0.0
+        });
+        self.inserts.set_targets(params);
         self.echo_punch_bp.set(echo_punch_hz, echo_punch_q);
         self.reverb_punch_bp.set(reverb_punch_hz, reverb_punch_q);
         self.siren.set_waveform(siren_waveform);
@@ -1672,7 +1701,13 @@ impl Dsp {
             reverb_input[1] =
                 (reverb_input[1] + reverb_punch_slice[1] * reverb_punch_gain) * reverb_send;
 
-            let echo = self.echo.process(echo_input);
+            // Bypass both the input and return so an off module can't accumulate new tails.
+            let echo_gate = self.echo_gate.next();
+            let reverb_gate = self.reverb_gate.next();
+            let echo = self
+                .echo
+                .process(echo_input.map(|sample| sample * echo_gate));
+            let reverb_input = reverb_input.map(|sample| sample * reverb_gate);
             let spring = self.spring.process(reverb_input);
             let room = self.reverb.process(reverb_input);
             let reverb_mix = self.reverb_type.next();
@@ -1680,6 +1715,8 @@ impl Dsp {
                 spring[0] + (room[0] - spring[0]) * reverb_mix,
                 spring[1] + (room[1] - spring[1]) * reverb_mix,
             ];
+            let echo_return = echo_return * echo_gate;
+            let reverb_return = reverb_return * reverb_gate;
             let wet = [
                 echo[0] * echo_return + reverb[0] * reverb_return,
                 echo[1] * echo_return + reverb[1] * reverb_return,
@@ -1699,6 +1736,7 @@ impl Dsp {
                 + wet[1]
                 + (filtered_master[1] - filtered_music[1] - wet[1]) * routing;
 
+            let [left, right] = self.inserts.process([left, right]);
             let master_gain = self.master.next();
             let (master_left, master_right, reduction_db, limited) =
                 self.limiter

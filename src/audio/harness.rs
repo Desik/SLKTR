@@ -1372,6 +1372,12 @@ mod tests {
                 .chain(after.iter())
                 .all(|sample| sample.is_finite())
         );
+
+        graph.params.set_bool(ParamId::AUX_PUNCH_ENABLED, false);
+        graph.params.set_bool(ParamId::ECHO_PUNCH, true);
+        graph.render_seconds(0.15);
+        assert!(rms(&graph.render_seconds(0.05)) < 1.0e-5);
+        assert!(graph.params.get_bool(ParamId::ECHO_PUNCH));
     }
 
     #[test]
@@ -1528,7 +1534,7 @@ mod tests {
 
     #[test]
     fn siren_waveforms_are_finite_bounded_and_feed_the_aux_buses() {
-        for waveform in 0..3 {
+        for waveform in 0..ParamId::SIREN_WAVEFORM.spec().variants.len() {
             let dry_only = render_siren_case(waveform, 0.0, 0.0, true);
             let with_fx = render_siren_case(waveform, 1.0, 1.0, true);
             let dry_rms = rms(&dry_only[dry_only.len() / 2..]);
@@ -1555,7 +1561,13 @@ mod tests {
             let dry = render_siren_module_preset(preset, 0.0, 0.0);
             let with_fx = render_siren_module_preset(preset, 1.0, 1.0);
             let dry_rms = rms(&dry[dry.len() / 2..]);
-            let fx_rms = rms(&with_fx[with_fx.len() / 2..]);
+            // Delayed audio can cancel part of the dry signal at some pitches.
+            let wet_only: Vec<_> = with_fx
+                .iter()
+                .zip(&dry)
+                .skip(dry.len() / 2)
+                .map(|(wet, dry)| wet - dry)
+                .collect();
             let peak = with_fx
                 .iter()
                 .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
@@ -1571,8 +1583,8 @@ mod tests {
             );
             assert!(dry_rms > 0.001, "siren preset {:?} was silent", preset.name);
             assert!(
-                fx_rms > dry_rms * 1.02,
-                "siren preset {:?} did not feed the aux buses: {fx_rms} vs {dry_rms}",
+                rms(&wet_only) > dry_rms * 0.02,
+                "siren preset {:?} did not feed the aux buses",
                 preset.name
             );
         }
@@ -1649,6 +1661,113 @@ mod tests {
             "siren did not release to silence: {}",
             rms(settled)
         );
+    }
+
+    #[test]
+    fn siren_bypass_silences_a_held_trigger_without_changing_it() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+        assert!(rms(&graph.render_seconds(0.1)) > 0.01);
+
+        graph.params.set_bool(ParamId::SIREN_ENABLED, false);
+        graph.render_seconds(0.05);
+        assert!(rms(&graph.render_seconds(0.05)) < 1.0e-5);
+        assert!(graph.params.get_bool(ParamId::SIREN_TRIGGER));
+
+        graph.params.set_bool(ParamId::SIREN_ENABLED, true);
+        assert!(rms(&graph.render_seconds(0.1)) > 0.01);
+    }
+
+    #[test]
+    fn echo_and_reverb_bypasses_fade_wet_returns_without_changing_music() {
+        for (enabled, send, return_id) in [
+            (
+                ParamId::ECHO_ENABLED,
+                ParamId::DECK_A_ECHO_SEND,
+                ParamId::ECHO_RETURN,
+            ),
+            (
+                ParamId::REVERB_ENABLED,
+                ParamId::DECK_A_REVERB_SEND,
+                ParamId::REVERB_RETURN,
+            ),
+        ] {
+            let mut dry = OfflineGraph::new();
+            let mut wet = OfflineGraph::new();
+            for graph in [&mut dry, &mut wet] {
+                set_unity(graph);
+                graph.set_track(sine_track_amp(217.0, 2.0, 0.2));
+                graph.play();
+                graph.params.set(send, 1.0);
+                graph.params.set(ParamId::ECHO_TIME_MS, 50.0);
+            }
+            wet.params.set(return_id, 1.0);
+            let dry_on = dry.render_seconds(0.5);
+            let wet_on = wet.render_seconds(0.5);
+            assert!(
+                dry_on
+                    .iter()
+                    .zip(&wet_on)
+                    .any(|(a, b)| (a - b).abs() > 0.005)
+            );
+
+            wet.params.set_bool(enabled, false);
+            dry.render_seconds(0.05);
+            wet.render_seconds(0.05);
+            let dry_off = dry.render_seconds(0.1);
+            let wet_off = wet.render_seconds(0.1);
+            assert!(
+                dry_off
+                    .iter()
+                    .zip(&wet_off)
+                    .all(|(a, b)| (a - b).abs() < 1.0e-5)
+            );
+            assert_eq!(wet.params.get(return_id), 1.0);
+
+            // Leave an active send running while bypassed. On re-enable, a clean echo
+            // buffer cannot return it before the 50 ms delay has elapsed.
+            if enabled == ParamId::ECHO_ENABLED {
+                dry.render_seconds(0.8);
+                wet.render_seconds(0.8);
+                wet.params.set_bool(enabled, true);
+                let dry_before_echo = dry.render_seconds(0.02);
+                let wet_before_echo = wet.render_seconds(0.02);
+                assert!(
+                    dry_before_echo
+                        .iter()
+                        .zip(&wet_before_echo)
+                        .all(|(a, b)| (a - b).abs() < 1.0e-4)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn master_inserts_change_the_mix_and_restore_the_dry_signal_on_bypass() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(Track::from_pcm("dc", ENGINE_RATE, 2, &[0.12; 48_000 * 2]).unwrap());
+        graph.play();
+        graph.render_seconds(0.1);
+        let dry = rms(&graph.render_seconds(0.025));
+
+        graph.params.set_bool(ParamId::DUB_DRIVE_ENABLED, true);
+        graph.render_seconds(0.1);
+        let driven = rms(&graph.render_seconds(0.025));
+        assert!(driven > dry * 1.15);
+
+        graph.params.set_bool(ParamId::TREMOLO_ENABLED, true);
+        graph.params.set(ParamId::TREMOLO_DEPTH, 1.0);
+        let pulsed = graph.render_seconds(0.3);
+        assert_finite_bounded(&pulsed, "both master inserts");
+        assert!(pulsed.iter().any(|sample| sample.abs() < driven * 0.05));
+        assert!(pulsed.iter().any(|sample| sample.abs() > driven * 0.9));
+
+        graph.params.set_bool(ParamId::DUB_DRIVE_ENABLED, false);
+        graph.params.set_bool(ParamId::TREMOLO_ENABLED, false);
+        graph.render_seconds(0.15);
+        assert!((rms(&graph.render_seconds(0.025)) - dry).abs() < 1.0e-5);
     }
 
     #[test]
@@ -1958,8 +2077,7 @@ mod tests {
 
     #[test]
     fn phase_one_five_parameter_indices_are_frozen_and_appended() {
-        assert_eq!(ParamId::COUNT, 129);
-        assert_eq!(ParamId::all().count(), 129);
+        assert_eq!(ParamId::all().count(), ParamId::COUNT);
         assert_eq!(ParamId::DECK_GAIN.index(), 56);
         assert_eq!(ParamId::BAND_GAIN_B[3].index(), 112);
         assert_eq!(ParamId::DECK_A_ECHO_SEND.index(), 121);
@@ -1968,6 +2086,7 @@ mod tests {
         assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
         assert_eq!(ParamId::DECK_A_SOURCE.index(), 127);
         assert_eq!(ParamId::DECK_B_SOURCE.index(), 128);
+        assert_eq!(ParamId::ECHO_ENABLED.index(), 129);
         assert_eq!(
             ParamId::DECK_SOURCES,
             [ParamId::DECK_A_SOURCE, ParamId::DECK_B_SOURCE]

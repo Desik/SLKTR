@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const PRESET_SCHEMA_VERSION: u32 = 1;
-pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+/// v2 resets a legacy saved output device once; future output choices persist again.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SoundPreset {
@@ -176,6 +177,20 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Brings an older settings file forward. v1 stored an output-device choice; the next launch
+    /// deliberately starts on System Default once. Theme, layout and input choices are kept.
+    fn migrate(&mut self) -> Result<bool, String> {
+        match self.schema_version {
+            1 => {
+                self.output_device = None;
+                self.schema_version = SETTINGS_SCHEMA_VERSION;
+                Ok(true)
+            }
+            SETTINGS_SCHEMA_VERSION => Ok(false),
+            other => Err(format!("unsupported settings schema version {other}")),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SETTINGS_SCHEMA_VERSION {
             return Err(format!(
@@ -251,7 +266,7 @@ impl ModulePreset {
     }
 }
 
-const SIREN_PRESETS: [ModulePreset; 5] = [
+const SIREN_PRESETS: [ModulePreset; 12] = [
     ModulePreset {
         name: "Lickshot (Classic Yard)",
         values: &[
@@ -310,6 +325,90 @@ const SIREN_PRESETS: [ModulePreset; 5] = [
             (ParamId::SIREN_DRY, 0.35),
             (ParamId::SIREN_ECHO_SEND, 1.0),
             (ParamId::SIREN_REVERB_SEND, 0.12),
+        ],
+    },
+    ModulePreset {
+        name: "Yard Beacon",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 3.0),
+            (ParamId::SIREN_PITCH_HZ, 510.0),
+            (ParamId::SIREN_RATE_HZ, 3.2),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 0.85),
+            (ParamId::SIREN_ECHO_SEND, 0.60),
+            (ParamId::SIREN_REVERB_SEND, 0.45),
+        ],
+    },
+    ModulePreset {
+        name: "Submarine",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 105.0),
+            (ParamId::SIREN_RATE_HZ, 0.28),
+            (ParamId::SIREN_DEPTH, 0.8),
+            (ParamId::SIREN_DRY, 0.7),
+            (ParamId::SIREN_ECHO_SEND, 0.28),
+            (ParamId::SIREN_REVERB_SEND, 0.75),
+        ],
+    },
+    ModulePreset {
+        name: "8-Bit Alarm",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_PITCH_HZ, 680.0),
+            (ParamId::SIREN_RATE_HZ, 5.0),
+            (ParamId::SIREN_DEPTH, 0.72),
+            (ParamId::SIREN_DRY, 0.78),
+            (ParamId::SIREN_ECHO_SEND, 0.12),
+            (ParamId::SIREN_REVERB_SEND, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Ghost Signal",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 3.0),
+            (ParamId::SIREN_PITCH_HZ, 430.0),
+            (ParamId::SIREN_RATE_HZ, 0.45),
+            (ParamId::SIREN_DEPTH, 0.36),
+            (ParamId::SIREN_DRY, 0.18),
+            (ParamId::SIREN_ECHO_SEND, 0.72),
+            (ParamId::SIREN_REVERB_SEND, 1.0),
+        ],
+    },
+    ModulePreset {
+        name: "Space Rattle",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 390.0),
+            (ParamId::SIREN_RATE_HZ, 19.0),
+            (ParamId::SIREN_DEPTH, 0.92),
+            (ParamId::SIREN_DRY, 0.56),
+            (ParamId::SIREN_ECHO_SEND, 0.70),
+            (ParamId::SIREN_REVERB_SEND, 0.40),
+        ],
+    },
+    ModulePreset {
+        name: "High Whistle",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 1_180.0),
+            (ParamId::SIREN_RATE_HZ, 2.3),
+            (ParamId::SIREN_DEPTH, 0.24),
+            (ParamId::SIREN_DRY, 0.62),
+            (ParamId::SIREN_ECHO_SEND, 0.90),
+            (ParamId::SIREN_REVERB_SEND, 0.28),
+        ],
+    },
+    ModulePreset {
+        name: "Motor Pulse",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_PITCH_HZ, 155.0),
+            (ParamId::SIREN_RATE_HZ, 11.5),
+            (ParamId::SIREN_DEPTH, 0.96),
+            (ParamId::SIREN_DRY, 0.75),
+            (ParamId::SIREN_ECHO_SEND, 0.42),
+            (ParamId::SIREN_REVERB_SEND, 0.15),
         ],
     },
 ];
@@ -556,8 +655,13 @@ fn load_settings_file(path: &Path) -> Result<Option<AppSettings>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let settings: AppSettings = load_json(path)?;
+    let mut settings: AppSettings = load_json(path)?;
+    let migrated = settings.migrate()?;
     settings.validate()?;
+    if migrated {
+        // Best effort: a read-only config still gets the in-memory migration for this run.
+        let _ = save_settings_file(path, &settings);
+    }
     Ok(Some(settings))
 }
 
@@ -959,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn app_settings_default_to_schema_one_matte_dual_deck() {
+    fn app_settings_default_to_current_schema_matte_dual_deck() {
         let settings = AppSettings::default();
         assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
         assert_eq!(settings.theme, Theme::Matte);
@@ -1052,7 +1156,7 @@ mod tests {
         assert_eq!(parsed.deck_b_input_device, None);
 
         let explicit_nulls = json!({
-            "schema_version": 1,
+            "schema_version": SETTINGS_SCHEMA_VERSION,
             "theme": "matte",
             "layout": "dual_deck",
             "output_device": null,
@@ -1061,6 +1165,41 @@ mod tests {
         });
         let parsed: AppSettings = serde_json::from_value(explicit_nulls).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn legacy_settings_reset_the_output_device_once_and_persist() {
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let legacy = json!({
+            "schema_version": 1,
+            "theme": "rasta",
+            "layout": "single_deck",
+            "output_device": "Speakers (Realtek)",
+            "deck_a_input_device": "Line In 1/2",
+            "deck_b_input_device": null
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+
+        let migrated = load_settings_file(&path).unwrap().unwrap();
+        assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(migrated.output_device, None);
+        assert_eq!(migrated.theme, Theme::Rasta);
+        assert_eq!(migrated.layout, LayoutMode::SingleDeck);
+        assert_eq!(migrated.deck_a_input_device.as_deref(), Some("Line In 1/2"));
+
+        // The reset is written straight back, so later launches keep their new output choice.
+        let on_disk: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, migrated);
+        assert_eq!(on_disk.output_device, None);
+
+        let mut next = on_disk;
+        next.output_device = Some("Speakers (Realtek)".into());
+        save_settings_file(&path, &next).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

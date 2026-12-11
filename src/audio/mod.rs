@@ -8,6 +8,7 @@ pub mod filter;
 #[cfg(test)]
 pub(crate) mod harness;
 pub mod input;
+mod inserts;
 pub mod master;
 pub mod meter;
 pub mod output;
