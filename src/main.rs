@@ -2,13 +2,21 @@
 
 mod audio;
 mod crate_list;
+mod drop_files;
 mod midi;
 mod params;
 mod preset;
 mod ui;
 mod view;
 
-use crate::crate_list::{CrateList, CrateScanResult, scan_folder};
+#[cfg(test)]
+mod verification_tests;
+
+use crate::crate_list::{CrateActivation, CrateList, CrateScanResult, scan_folder};
+use crate::drop_files::{
+    DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
+    summarize_paths, target_label,
+};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, OutputDevice};
 use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
@@ -16,6 +24,8 @@ use midi::{MidiEvent, MidiHub};
 use params::{NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{AppSettings, LayoutMode, ModuleKind, SoundPreset, Theme, factory_presets};
 use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -316,6 +326,10 @@ pub struct State {
     pub crate_deck: usize,
     pub crate_scanning: [bool; 2],
     crate_scan: [Option<Receiver<Result<CrateScanResult, String>>>; 2],
+    crate_scan_queue: [VecDeque<PathBuf>; 2],
+    /// Which deck/crate/pad is under a desktop drag right now. The UI draws accent borders
+    /// from this; every drop, reject and drag-leave clears it.
+    pub drag_hover: DropHover,
     pending_crate_load: [Option<(usize, std::path::PathBuf)>; 2],
     pub input_devices: Vec<rune::AudioInputDevice>,
     pub deck_input_status: [String; 2],
@@ -330,6 +344,7 @@ pub struct State {
     pub sample_names: [String; 8],
     pub sample_generation: u64,
     pub sample_loading: [bool; 8],
+    pending_sample_load: Option<usize>,
     pub selected_pad: usize,
     pub midi: MidiHub,
     pub mapping: MappingTable,
@@ -434,11 +449,15 @@ impl State {
                 None
             }
         };
-        let (crate_a, crate_b, crate_error) = match crate_list::load_default_crates() {
+        let (mut crate_a, mut crate_b, crate_error) = match crate_list::load_default_crates() {
             Ok(Some((crate_a, crate_b))) => (crate_a, crate_b, None),
             Ok(None) => (CrateList::new(), CrateList::new(), None),
             Err(error) => (CrateList::new(), CrateList::new(), Some(error)),
         };
+        // The engine always boots onto its generated demo (Deck A) or an empty deck. A
+        // persisted `loaded` index describes the previous session, so never paint LOADED
+        // until this session has actually loaded that row.
+        clear_session_crate_markers(&mut crate_a, &mut crate_b);
         let status = crate_error.map_or_else(
             || {
                 if settings.layout == LayoutMode::SingleDeck {
@@ -472,6 +491,8 @@ impl State {
             crate_deck: 0,
             crate_scanning: [false; 2],
             crate_scan: [None, None],
+            crate_scan_queue: std::array::from_fn(|_| VecDeque::new()),
+            drag_hover: DropHover::default(),
             pending_crate_load: [None, None],
             input_devices,
             deck_input_status,
@@ -485,6 +506,7 @@ impl State {
             sample_names,
             sample_generation,
             sample_loading,
+            pending_sample_load: None,
             selected_pad: 0,
             midi: MidiHub::new(),
             mapping,
@@ -534,6 +556,7 @@ impl State {
             state.engine.play_deck(0);
             state.deck_playing[0] = true;
         }
+        apply_crate_stage_env(&mut state);
         state
     }
 
@@ -1230,6 +1253,7 @@ impl State {
         match self.engine.load_sample_async(slot, path) {
             Ok(()) => {
                 self.sample_loading[slot] = true;
+                self.pending_sample_load = Some(slot.min(7));
                 self.status = format!("Loading sample {:02}…", slot + 1);
             }
             Err(error) => self.status = format!("Could not load sample: {error}"),
@@ -1479,6 +1503,14 @@ impl State {
         self.crate_scanning[deck.min(1)]
     }
 
+    /// The flat entry index currently decoding for this deck, so the crate row can show a
+    /// LOADING state without waiting for the completion poll.
+    pub fn crate_loading_index(&self, deck: usize) -> Option<usize> {
+        self.pending_crate_load[deck.min(1)]
+            .as_ref()
+            .map(|(index, _)| *index)
+    }
+
     pub fn toggle_crate(&mut self, deck: usize) {
         let deck = self.crate_deck_target(deck);
         self.close_dropdown();
@@ -1490,7 +1522,7 @@ impl State {
         self.crate_open = true;
         self.crate_deck = deck;
         self.status = format!(
-            "Crate {} open. Use Up/Down, Enter to load, Tab to close.",
+            "Crate {} open. Up/Down moves the tree, Enter opens folders or loads tracks, Tab closes.",
             if deck == 0 { "A" } else { "B" }
         );
     }
@@ -1530,28 +1562,65 @@ impl State {
         self.active_crate_mut().select(index);
     }
 
+    /// Selects a visible tree row (folder or track) in the open deck crate.
+    pub fn select_crate_row(&mut self, row: usize) {
+        let deck = self.active_crate_deck();
+        self.crate_for_mut(deck).select_visible(row);
+    }
+
     pub fn crate_step(&mut self, delta: i8, tx: &mut Tx) {
         let deck = self.active_crate_deck();
         self.crate_open = true;
         let selected = {
             let list = self.crate_for_mut(deck);
-            if delta < 0 { list.prev() } else { list.next() }
+            list.step_visible(if delta < 0 { -1 } else { 1 })
         };
-        if let Some(index) = selected {
-            tx.scroll_into_view(format!("crate-row-{deck}-{index}"));
-            if let Some(entry) = self.crate_for(deck).entries.get(index) {
-                self.status = format!("Crate {} selected: {}", deck_label(deck), entry.title);
+        if let Some(row) = selected {
+            tx.scroll_into_view(format!("crate-row-{deck}-{row}"));
+            if let Some(row) = self.crate_for(deck).visible_rows().get(row) {
+                let name = if row.is_folder() {
+                    format!("folder {} ({} tracks)", row.label, row.track_count)
+                } else {
+                    row.label.clone()
+                };
+                self.status = format!("Crate {} selected: {name}", deck_label(deck));
             }
         } else {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
         }
     }
 
+    /// Enter / double-click on the selected row: toggle a folder or load a track.
     pub fn load_crate_selected(&mut self) {
         let deck = self.active_crate_deck();
-        self.load_crate_index_for(deck, self.crate_for(deck).selected);
+        self.activate_crate_row(deck, self.crate_for(deck).selected_row);
     }
 
+    /// Returns true when the row produced an action (folder toggle or track load).
+    pub fn activate_crate_row(&mut self, deck: usize, row: usize) -> bool {
+        let deck = deck.min(1);
+        match self.crate_for_mut(deck).activate_visible(row) {
+            Some(CrateActivation::Folder { path, expanded }) => {
+                self.crate_open = true;
+                self.crate_deck = deck;
+                let state = if expanded { "expanded" } else { "collapsed" };
+                self.status = format!(
+                    "Crate {} folder {state}: {}",
+                    if deck == 0 { "A" } else { "B" },
+                    path.display()
+                );
+                true
+            }
+            Some(CrateActivation::Track { index, .. }) => {
+                self.load_crate_index_for(deck, index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Loads a flat entry index. Kept for direct entry loads (auto-next, tests and the
+    /// external API); tree rows go through [`Self::activate_crate_row`].
     pub fn load_crate_index(&mut self, index: usize) {
         let deck = self.active_crate_deck();
         self.load_crate_index_for(deck, index);
@@ -1563,7 +1632,8 @@ impl State {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return;
         };
-        self.crate_for_mut(deck).selected = index;
+        // Reveal the row before loading so a track inside a closed folder is visible.
+        self.crate_for_mut(deck).reveal_entry(index);
         self.pending_crate_load[deck] = Some((index, entry.path.clone()));
         match self.engine.load_deck_async(deck, entry.path) {
             Ok(()) => {
@@ -1584,30 +1654,25 @@ impl State {
 
     pub fn add_crate_folder(&mut self, path: std::path::PathBuf) {
         let deck = self.active_crate_deck();
-        if self.crate_scanning[deck] {
-            self.status = format!(
-                "A crate {} scan is already running.",
-                if deck == 0 { "A" } else { "B" }
-            );
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
-        self.crate_scan[deck] = Some(receiver);
-        self.crate_scanning[deck] = true;
-        self.status = format!(
-            "Scanning crate {} folder: {}",
-            if deck == 0 { "A" } else { "B" },
-            path.display()
-        );
-        std::thread::spawn(move || {
-            let result = Ok(scan_folder(&path));
-            let _ = sender.send(result);
-        });
+        self.queue_crate_folder(deck, path);
     }
 
     pub fn add_crate_files(&mut self, paths: Vec<std::path::PathBuf>) {
         let deck = self.active_crate_deck();
-        let added = self.crate_for_mut(deck).add_paths(paths);
+        self.add_crate_files_for(deck, paths);
+    }
+
+    pub fn add_crate_files_for(&mut self, deck: usize, paths: Vec<std::path::PathBuf>) -> usize {
+        let deck = deck.min(1);
+        let added = self.crate_for_mut(deck).add_paths(paths.clone());
+        if let Some(index) = paths.iter().find_map(|path| {
+            self.crate_for(deck)
+                .entries
+                .iter()
+                .position(|e| &e.path == path)
+        }) {
+            self.crate_for_mut(deck).reveal_entry(index);
+        }
         self.save_crate();
         self.status = if added == 0 {
             "No new supported audio files were added.".into()
@@ -1617,11 +1682,211 @@ impl State {
                 if deck == 0 { "A" } else { "B" }
             )
         };
+        added
+    }
+
+    // ── Desktop drag and drop ──────────────────────────────────────────────────────────────
+
+    pub fn drag_hover_target(&self, target: DropTarget) -> bool {
+        match target.normalized() {
+            DropTarget::Deck(deck) => self.drag_hover.deck(deck),
+            DropTarget::Crate(_) => self.drag_hover.crate_drawer(),
+            DropTarget::SamplePad(pad) => self.drag_hover.pad(pad),
+        }
+    }
+
+    pub fn set_drag_hover(&mut self, target: DropTarget, over: bool) {
+        self.drag_hover.set(target, over);
+    }
+
+    pub fn handle_file_drop(&mut self, target: DropTarget, paths: &[PathBuf]) {
+        self.drag_hover.clear();
+        match plan_drop(target, paths) {
+            DropAction::Deck { deck, batch } => self.drop_batch_on_deck(deck, batch),
+            DropAction::Crate { deck, batch } => self.drop_batch_on_crate(deck, batch),
+            DropAction::Pad { pad, batch } => self.drop_batch_on_pad(pad, batch),
+        }
+    }
+
+    /// A drag with no supported files is claimed by the target so the footer can explain why
+    /// it landed nowhere. Nothing is loaded and no target stays highlighted.
+    pub fn handle_rejected_drop(&mut self, target: DropTarget, paths: &[PathBuf]) {
+        self.drag_hover.clear();
+        let names = summarize_paths(paths);
+        let accepted = match target.normalized() {
+            DropTarget::SamplePad(_) => "one supported audio file",
+            _ => "supported audio files or a folder",
+        };
+        self.status = format!(
+            "Can't drop {names} on {}: expected {accepted} ({SUPPORTED_AUDIO_LABEL}).",
+            target_label(target)
+        );
+    }
+
+    fn drop_batch_on_deck(&mut self, deck: usize, batch: DropBatch) {
+        let deck = deck.min(1);
+        if batch.is_empty() {
+            self.status = format!("Nothing was loaded on {}.", deck_label(deck));
+            return;
+        }
+        let crate_name = if deck == 0 { "A" } else { "B" };
+        let mut notes = Vec::new();
+
+        if let Some(first) = batch.audio.first().cloned() {
+            let added = self.crate_for_mut(deck).add_paths(batch.audio.clone());
+            if added > 0 {
+                notes.push(format!("added {added} to crate {crate_name}"));
+            }
+            if let Some(index) = self
+                .crate_for(deck)
+                .entries
+                .iter()
+                .position(|entry| entry.path == first)
+            {
+                self.crate_for_mut(deck).reveal_entry(index);
+                self.load_crate_index_for(deck, index);
+            } else {
+                self.load_external_track_to(deck, first);
+            }
+            if batch.audio.len() > 1 {
+                notes.push(format!(
+                    "ignored {} extra file(s) (one deck loads one track)",
+                    batch.audio.len() - 1
+                ));
+            }
+        }
+
+        for folder in batch.folders {
+            self.queue_crate_folder(deck, folder);
+            self.crate_open = true;
+            self.crate_deck = deck;
+            notes.push("indexing folder".to_owned());
+        }
+        if !batch.unsupported.is_empty() {
+            notes.push(format!(
+                "ignored {} unsupported file(s)",
+                batch.unsupported.len()
+            ));
+        }
+        if !notes.is_empty() {
+            self.status = format!("{} · {}", self.status, notes.join(" · "));
+        } else if batch.audio.is_empty() {
+            // An existing crate track still loads even when `add_paths` added nothing; only
+            // report an empty drop when no audio file was present at all.
+            self.status = format!("Nothing was loaded on {}.", deck_label(deck));
+        }
+    }
+
+    fn drop_batch_on_crate(&mut self, deck: usize, batch: DropBatch) {
+        let deck = self.crate_deck_target(deck);
+        self.crate_open = true;
+        self.crate_deck = deck;
+        let crate_name = if deck == 0 { "A" } else { "B" };
+        if batch.is_empty() {
+            self.status = format!("Nothing was added to crate {crate_name}.");
+            return;
+        }
+        let mut notes = Vec::new();
+
+        if !batch.audio.is_empty() {
+            let added = self.crate_for_mut(deck).add_paths(batch.audio.clone());
+            if let Some(index) = batch.audio.iter().find_map(|path| {
+                self.crate_for(deck)
+                    .entries
+                    .iter()
+                    .position(|entry| &entry.path == path)
+            }) {
+                self.crate_for_mut(deck).reveal_entry(index);
+            }
+            notes.push(format!("added {added} track(s)"));
+        }
+        let folder_count = batch.folders.len();
+        for folder in batch.folders {
+            self.queue_crate_folder(deck, folder);
+        }
+        if folder_count > 0 {
+            notes.push(format!("indexing {folder_count} folder(s)"));
+        }
+        if !batch.unsupported.is_empty() {
+            notes.push(format!(
+                "ignored {} unsupported file(s)",
+                batch.unsupported.len()
+            ));
+        }
+        self.status = if notes.is_empty() {
+            format!("Nothing was added to crate {crate_name}.")
+        } else {
+            format!("Crate {crate_name}: {}.", notes.join(" · "))
+        };
+    }
+
+    fn drop_batch_on_pad(&mut self, pad: usize, batch: DropBatch) {
+        let pad = pad.min(7);
+        let mut notes = Vec::new();
+        if let Some(first) = batch.audio.first().cloned() {
+            self.load_sample_async(pad, first);
+            if batch.audio.len() > 1 {
+                notes.push(format!(
+                    "ignored {} extra file(s) (one file per pad)",
+                    batch.audio.len() - 1
+                ));
+            }
+        }
+        if !batch.folders.is_empty() {
+            notes.push("folders cannot load a sample pad".to_owned());
+        }
+        if !batch.unsupported.is_empty() {
+            notes.push(format!(
+                "ignored {} unsupported file(s)",
+                batch.unsupported.len()
+            ));
+        }
+        if !notes.is_empty() {
+            self.status = format!("{} · {}", self.status, notes.join(" · "));
+        }
+    }
+
+    /// Queues a folder scan on the deck's worker. One scan runs per deck; extra dropped
+    /// folders wait their turn so a multi-folder drop is not silently discarded.
+    fn queue_crate_folder(&mut self, deck: usize, path: PathBuf) {
+        let deck = deck.min(1);
+        self.crate_scan_queue[deck].push_back(path.clone());
+        if let Some(started) = self.begin_next_crate_scan(deck) {
+            self.status = format!(
+                "Scanning crate {} folder: {}",
+                if deck == 0 { "A" } else { "B" },
+                started.display()
+            );
+        } else {
+            self.status = format!(
+                "Queued crate {} folder: {}",
+                if deck == 0 { "A" } else { "B" },
+                path.display()
+            );
+        }
+    }
+
+    fn begin_next_crate_scan(&mut self, deck: usize) -> Option<PathBuf> {
+        let deck = deck.min(1);
+        if self.crate_scan[deck].is_some() {
+            return None;
+        }
+        let path = self.crate_scan_queue[deck].pop_front()?;
+        let (sender, receiver) = mpsc::channel();
+        self.crate_scan[deck] = Some(receiver);
+        self.crate_scanning[deck] = true;
+        let scan_path = path.clone();
+        std::thread::spawn(move || {
+            let result = Ok(scan_folder(&scan_path));
+            let _ = sender.send(result);
+        });
+        Some(path)
     }
 
     pub fn clear_crate(&mut self) {
         let deck = self.active_crate_deck();
         self.crate_scan[deck] = None;
+        self.crate_scan_queue[deck].clear();
         self.crate_scanning[deck] = false;
         self.crate_for_mut(deck).clear();
         self.save_crate();
@@ -1831,15 +2096,34 @@ impl State {
                     });
             if let Some(result) = scan_event {
                 self.crate_scan[deck] = None;
-                self.crate_scanning[deck] = false;
                 match result {
                     Ok(scan) => {
-                        let added = self.crate_for_mut(deck).add_scan(scan);
-                        self.save_crate();
-                        self.status = format!(
-                            "Crate {} scan complete: {added} new track(s).",
-                            if deck == 0 { "A" } else { "B" }
-                        );
+                        let crate_name = if deck == 0 { "A" } else { "B" };
+                        let folder = scan.folder.clone();
+                        let truncated = scan.truncated;
+                        let skipped = scan.skipped;
+                        let root_error = scan.root_error.clone();
+                        if let Some(error) = root_error {
+                            self.status = format!(
+                                "Crate {crate_name} scan could not read {}: {error}",
+                                folder.display()
+                            );
+                        } else {
+                            let added = self.crate_for_mut(deck).add_scan(scan);
+                            self.save_crate();
+                            let mut status =
+                                format!("Crate {crate_name} scan complete: {added} new track(s).");
+                            if truncated {
+                                status.push_str(" Folder is very large; results were capped.");
+                            }
+                            if skipped > 0 {
+                                status.push_str(&format!(
+                                    " Skipped {skipped} unreadable entr{}.",
+                                    if skipped == 1 { "y" } else { "ies" }
+                                ));
+                            }
+                            self.status = status;
+                        }
                     }
                     Err(error) => {
                         self.status = format!(
@@ -1848,6 +2132,18 @@ impl State {
                         );
                     }
                 }
+                if let Some(next) = self.begin_next_crate_scan(deck) {
+                    self.status = format!(
+                        "{} Next: {}",
+                        self.status,
+                        next.file_name().map_or_else(
+                            || next.display().to_string(),
+                            |name| { name.to_string_lossy().into_owned() }
+                        )
+                    );
+                }
+                self.crate_scanning[deck] =
+                    self.crate_scan[deck].is_some() || !self.crate_scan_queue[deck].is_empty();
                 changed = true;
             }
         }
@@ -1924,6 +2220,15 @@ impl State {
                         self.save_crate();
                     }
                 }
+                let name = self.deck_names[deck].clone();
+                if !name.is_empty() && name != "No track loaded" {
+                    self.status = format!(
+                        "{} loaded: {} ({})",
+                        deck_label(deck),
+                        name,
+                        format_time(self.deck_durations[deck])
+                    );
+                }
                 changed = true;
             }
         }
@@ -1936,6 +2241,12 @@ impl State {
             self.selected_pad = self
                 .selected_pad
                 .min(self.sample_names.len().saturating_sub(1));
+            if let Some(slot) = self.pending_sample_load.take() {
+                let name = self.sample_names.get(slot).cloned().unwrap_or_default();
+                if !name.is_empty() {
+                    self.status = format!("Sample {:02} loaded: {name}", slot + 1);
+                }
+            }
             changed = true;
         }
         let sample_loading = self.engine.sample_loading_slots();
@@ -1944,6 +2255,7 @@ impl State {
             changed = true;
         }
         if let Some(error) = self.engine.take_sample_error() {
+            self.pending_sample_load = None;
             self.status = format!("Could not load sample: {error}");
             changed = true;
         }
@@ -2135,6 +2447,13 @@ pub fn deck_label(deck: usize) -> &'static str {
     if deck == 0 { "Deck A" } else { "Deck B" }
 }
 
+/// A persisted crate row belongs to the previous session; the deck starts on the generated
+/// demo, so clear the LOADED marker until this session loads a track.
+fn clear_session_crate_markers(crate_a: &mut CrateList, crate_b: &mut CrateList) {
+    crate_a.loaded = None;
+    crate_b.loaded = None;
+}
+
 fn apply_module_preset_to_store(
     store: &ParamStore,
     module: ModuleKind,
@@ -2221,6 +2540,48 @@ fn settings_from_env(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
+/// Snapshot / verification hook: `SLKTR_CRATE_ROOT` scans a folder synchronously and opens
+/// the drawer with the whole tree expanded. `SLKTR_CRATE_DECK` chooses `a` (default) or
+/// `b`. Headless runs only, so a normal window never touches the user's crate on launch.
+fn apply_crate_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(root) = std::env::var("SLKTR_CRATE_ROOT") else {
+        return;
+    };
+    let deck = match std::env::var("SLKTR_CRATE_DECK") {
+        Ok(value) if value.eq_ignore_ascii_case("b") => 1,
+        _ => 0,
+    };
+    let deck = if state.settings.layout == LayoutMode::SingleDeck {
+        0
+    } else {
+        deck
+    };
+    let scan = scan_folder(Path::new(&root));
+    if let Some(error) = &scan.root_error {
+        state.status = format!("Crate staging could not read {root}: {error}");
+        return;
+    }
+    let added = state.crate_for_mut(deck).add_scan(scan);
+    state.crate_for_mut(deck).expand_all();
+    if let Some(row) = state
+        .crate_for(deck)
+        .visible_rows()
+        .iter()
+        .position(|row| row.track_index().is_some())
+    {
+        state.crate_for_mut(deck).select_visible(row);
+    }
+    state.crate_open = true;
+    state.crate_deck = deck;
+    state.status = format!(
+        "Crate {} staged: {added} track(s) from {root}",
+        if deck == 0 { "A" } else { "B" }
+    );
+}
+
 fn meter_px(amplitude: f32) -> f32 {
     let db = 20.0 * amplitude.max(1.0e-6).log10();
     let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -2239,7 +2600,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             let deck = state.active_crate_deck();
             state.toggle_crate(deck);
             if state.crate_open {
-                let selected = state.crate_for(deck).selected;
+                let selected = state.crate_for(deck).selected_row;
                 tx.scroll_into_view(format!("crate-row-{deck}-{selected}"));
             }
             true
