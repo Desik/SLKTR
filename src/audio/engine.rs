@@ -15,7 +15,7 @@ use super::meter::{MeterBus, MeterFrame};
 use super::output::OutputController;
 use super::reverb::Reverb;
 use super::sampler::{PAD_COUNT, SampleBank, Sampler};
-use super::siren::{Siren, SirenWaveform};
+use super::siren::{Siren, SirenLfoShape, SirenWaveform};
 use super::spring_reverb::SpringReverb;
 use super::tape_echo::{TapeEcho, division_seconds};
 use super::track::{ENGINE_RATE, Track};
@@ -1508,6 +1508,8 @@ impl Dsp {
         let siren_on =
             params.get_bool(ParamId::SIREN_ENABLED) && params.get_bool(ParamId::SIREN_TRIGGER);
         let siren_waveform = SirenWaveform::from_choice(params.get_choice(ParamId::SIREN_WAVEFORM));
+        let siren_lfo_shape =
+            SirenLfoShape::from_choice(params.get_choice(ParamId::SIREN_LFO_SHAPE));
         let siren_pitch = params.get(ParamId::SIREN_PITCH_HZ);
         let siren_rate = params.get(ParamId::SIREN_RATE_HZ);
         let siren_depth = params.get(ParamId::SIREN_DEPTH);
@@ -1578,6 +1580,7 @@ impl Dsp {
         self.echo_punch_bp.set(echo_punch_hz, echo_punch_q);
         self.reverb_punch_bp.set(reverb_punch_hz, reverb_punch_q);
         self.siren.set_waveform(siren_waveform);
+        self.siren.set_lfo_shape(siren_lfo_shape);
         self.siren_dry.set(siren_dry);
         self.siren_echo.set(siren_echo_send);
         self.siren_reverb.set(siren_reverb_send);
