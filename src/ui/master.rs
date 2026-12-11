@@ -295,12 +295,13 @@ fn insert_block(state: &State, p: &Palette, insert: InsertSpec, knob: f32) -> El
 }
 
 /// Zone 2: a bordered 50/50 master-inserts tray. COLOR is amber; GLUE uses the green bus LED.
+/// The tray uses the same skin panel face as the FX modules so it blends with every palette.
 fn inserts_tray(state: &State, p: &Palette, sizes: MasterSizes) -> El {
     col()
         .w_full()
         .padding(sizes.tray_pad)
         .gap(2.0)
-        .fill(p.well)
+        .fill(p.panel)
         .border(1.0, p.line)
         .radius(HARDWARE_RADIUS)
         .child(
