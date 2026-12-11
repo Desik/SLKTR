@@ -65,8 +65,13 @@ instrument could become:
 - **Resonant dub filter** with low-pass, high-pass and band-pass modes, smoothed cutoff/resonance
   and music-only/master routing. Echo and reverb returns survive kills and, by default, filter
   sweeps.
-- **Dub siren** with sine, square and band-limited sawtooth waveforms, pitch/rate/depth, a
-  momentary de-clicked FIRE gate, optional latch, dry level and echo/reverb sends.
+- **Dub siren** with 12 presets, sine/square/sawtooth/triangle waveforms, pitch/rate/depth,
+  a momentary de-clicked FIRE gate, optional latch, dry level and echo/reverb sends.
+- **Dub Drive and Tremolo** on the master bus before the limiter: blend in soft saturation
+  with Drive/Mix or pulse the entire mix with Rate/Depth.
+- **ON/OFF on every effects rack module** preserves the controls' settings. Tape Echo and
+  Reverb fade out their returns and stop taking input; Aux Punch bypasses its punch buttons
+  and global send trims while leaving individual sends active. Dub Drive and Tremolo start off.
 - **8-pad polyphonic sample player** with targeted per-pad load/clear, per-pad gain and
   echo/reverb sends, click-free retrigger/steal and a `DIRECT` / `THRU KILLS` isolator-routing
   switch.
@@ -92,9 +97,10 @@ instrument could become:
   config directory and Export/Import through file dialogs.
 - **Per-module effect presets**: code-defined Siren, Tape Echo, Reverb and Dub Filter presets
   recalled from each panel header without touching the rest of the rack.
-- **DJ crate browser**: add folders or files, scan large directories off the UI thread, persist
-  `crate.json`, navigate with wrapping Prev/Next, and load with double-click or Enter. Auto-Next
-  advances through the crate when the deck loop is off.
+- **DJ crate browser**: Deck A and Deck B each keep an independent crate — track list, folder
+  roots, selection, loaded row and Auto-Next state. Add folders or files, scan large directories
+  off the UI thread, persist both crates in `crate.json`, navigate with wrapping Prev/Next, and
+  load with double-click or Enter. Auto-Next advances the deck's own crate when its loop is off.
 - **Keyboard control**: Space Deck A play/pause, `K` Deck B play/pause, `1`–`4` Deck A latch
   kills, `5`–`8` Deck B latch kills, `Z`/`X`/`C`/`V` and Shift+`Z`/`X`/`C`/`V` momentary kills,
   `D`/`F` echo/reverb punch, `B` tap tempo, hold `S` for the siren, `L`/`O` deck loops, `A`/`G`
@@ -194,9 +200,9 @@ dry music ─────────────────► dub filter (mus
                                                       ├─ routing crossfade
 dry music + echo + reverb ─► dub filter (master) ─────┘
                                                       │
-                          master gain ─► limiter ─┬─► recorder (stereo master)
-                                                  └─► normal stereo or split-mono monitor
-                                                      (L master, R cue/master blend)
+     Dub Drive ─► Tremolo ─► master gain ─► limiter ─┬─► recorder (stereo master)
+                                                    └─► normal stereo or split-mono monitor
+                                                        (L master, R cue/master blend)
 ```
 
 The engine reads parameters from atomics once per render block. The decoded deck tracks and sample
@@ -221,25 +227,31 @@ built-in reset, save/load and JSON export/import.
 Sound presets live beside it as `preset.json`. The top utility bar has `DEF`, `DUB`, `FX`, `SAV`,
 `LOD`, `EXP` and `IMP` buttons: factory presets, config-directory save/load, and file dialogs for
 export/import. The active skin and 1-/2-deck layout persist in `settings.json`; the crate list
-persists as `crate.json` in the same directory.
+persists as `crate.json` in the same directory. Output and deck-input device choices also persist,
+except that upgrading a pre-v2 settings file resets the saved output once so that first launch
+starts on System Default.
 
 ## Crate
 
-Press **CRATE** in the top utility bar or `Tab` to open the crate drawer. **ADD FOLDER** scans recursively
+Press **CRATE** on a deck header (or the top utility bar) or `Tab` to open that deck's crate
+drawer; switch crates with the **DECK A** / **DECK B** tabs. **ADD FOLDER** scans recursively
 off the UI thread for WAV, MP3, FLAC, M4A/AAC, OGG, OPUS, AIFF and AIF files; **ADD FILES** adds a
 multi-file selection. Rows show the title, format or cached duration, with a blue selected border
 and a green loaded border. Double-click, `Enter` or **LOAD** loads the highlighted track through
-the background decoder. `Up`/`Down`, **PREV**/**NEXT**, and the MIDI crate actions wrap through the
-list. **AUTO-NEXT** loads and plays the next track when the deck ends with Loop and A/B loop off.
-The last list, selected row, folder roots and Auto-Next state are stored in `crate.json`.
+the background decoder into the drawer's deck. `Up`/`Down`, **PREV**/**NEXT**, and the MIDI crate
+actions wrap through the active list. **AUTO-NEXT** loads and plays that crate's next track when
+its deck ends with Loop and A/B loop off. Both lists, selected/loaded rows, folder roots and
+Auto-Next states are stored in the versioned `crate.json`; an older single-crate file is migrated
+into Deck A automatically.
 
 ## Module presets
 
-Each effect panel header carries a compact preset selector: `<` and `>` step through the registry,
-and clicking the name cycles forward. The active name turns accent-coloured; turning any knob in
-that module adds a `*` and dims the name until the next preset is recalled.
+Each effect panel header carries a compact preset selector: chevron buttons step through the
+registry, and clicking the name opens the full list. The active name turns accent-coloured;
+turning any knob in that module adds a `*` and dims the name until the next preset is recalled.
 
-- **Dub Siren:** Lickshot (Classic Yard), Slow Wail, Laser Zap, Foghorn, Dub Chirp.
+- **Dub Siren:** Lickshot (Classic Yard), Slow Wail, Laser Zap, Foghorn, Dub Chirp, Yard Beacon,
+  Submarine, 8-Bit Alarm, Ghost Signal, Space Rattle, High Whistle and Motor Pulse.
 - **Tape Echo:** Classic Dub, Space Slap, Feedback Wash, Fast Skank.
 - **Reverb:** Tubby Spring, Dark Tank, Yard Room, Cavern Wash.
 - **Dub Filter:** Sub Sweep, Radio Skank, High-Pass Build, Bypass.

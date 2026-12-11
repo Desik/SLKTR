@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — Phase 2 hardening
+
+- Added seven Dub Siren presets and a triangle waveform, plus Dub Drive and Tremolo master effects.
+- Every effects rack module now has an ON/OFF control in both layouts.
+- Meters now repaint continuously while the app runs: the poll hook re-arms the next frame, so
+  master, band, pad and Dub Siren meters decay and animate without requiring a pointer or key
+  event to wake the window. Meter-only polls stay on Live bindings and skip view rebuilds.
+- Deck A and Deck B keep independent DJ crates: separate track lists, folder roots, highlighted
+  and loaded rows, and Auto-Next state. Both persist in a schema-v2 `crate.json`; a legacy
+  single-crate file migrates into Deck A on first load.
+- Per-deck **CRATE** buttons on both deck headers, plus clear **DECK A** / **DECK B** tabs in the
+  crate drawer. Crate shortcuts, MIDI actions and Auto-Next target the active deck's crate.
+- **DUB SIREN** now matches AUX PUNCH's knob size and row baselines: a 2×3 grid
+  (PITCH/RATE/DEPTH, DRY/ECHO/VERB), a stacked FIRE/LATCH/waveform action column, and a vertical
+  recessed activity meter on the far-right edge.
+- Real vector chevron icons replace ASCII `<`, `>` and `v` in preset steppers and dropdowns.
+- NUDGE `-` / `+` are now vector minus/plus icons, and the preset edited marker uses a vector
+  diamond instead of an asterisk glyph.
+- Preset selectors gained a deliberate resting surface, a brighter hover face and hairline token
+  in all four palettes, and an accent border while open.
+- Output, skin and deck-input dropdowns now share the preset trigger's raised hardware face and
+  hover/open states.
+- Settings schema v2 resets a legacy saved output device once, so the next launch starts on
+  System Default; output choices persist again after that.
+
 ## 0.2.0 — Console, Phase 1
 
 - Dual independent decks A and B with separate tracks, background loading, play/pause, seek,
