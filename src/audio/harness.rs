@@ -150,6 +150,7 @@ impl OfflineGraph {
 mod tests {
     use super::*;
     use crate::AutoCrossfade;
+    use crate::audio::track::TRACK_OVERVIEW_BUCKETS;
     use crate::params::ParamId;
     use crate::preset::{ModuleKind, factory_presets};
     use std::f32::consts::TAU;
@@ -164,6 +165,13 @@ mod tests {
         }
         graph.params.set_bool(ParamId::FILTER_ENABLED, false);
         graph.params.set_bool(ParamId::SIREN_TRIGGER, false);
+        graph.params.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
+        graph.params.set_bool(ParamId::BUS_GLUE_ENABLED, false);
+        for deck in 0..2 {
+            graph.params.set_bool(ParamId::DECK_FX_ENABLED[deck], true);
+        }
+        // Cue tests describe the monitor bus at unity; the headphone trim is tested separately.
+        graph.params.set(ParamId::PHONES_LEVEL, 1.0);
         graph.params.set(ParamId::ECHO_RETURN, 0.0);
         graph.params.set(ParamId::REVERB_RETURN, 0.0);
         for deck in 0..2 {
@@ -1269,6 +1277,36 @@ mod tests {
     }
 
     #[test]
+    fn phones_level_trims_the_cue_monitor_only() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        graph.params.set_bool(ParamId::DECK_A_CUE, true);
+        graph.params.set(ParamId::CUE_MIX, 0.0);
+        graph.params.set(ParamId::PHONES_LEVEL, 1.0);
+        graph.set_track(dc_track(0.1, 5.0));
+        graph.play();
+        let _ = graph.render_seconds(0.3);
+        let (left, right) = settled_levels(&graph.render_seconds(0.3), 0.15);
+        assert!(
+            (left - 0.1).abs() < 0.005 && (right - 0.1).abs() < 0.005,
+            "unity phones should pass master and cue at 0.1, got L {left:.4} R {right:.4}"
+        );
+
+        graph.params.set(ParamId::PHONES_LEVEL, 0.5);
+        let _ = graph.render_seconds(0.1);
+        let (left, right) = settled_levels(&graph.render_seconds(0.3), 0.15);
+        assert!(
+            (left - 0.1).abs() < 0.005,
+            "phones level must not trim the master, got L {left:.4}"
+        );
+        assert!(
+            (right - 0.05).abs() < 0.005,
+            "half phones level should trim the cue to 0.05, got R {right:.4}"
+        );
+    }
+
+    #[test]
     fn deck_input_underrun_is_silent_and_counted_per_deck() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
@@ -1849,30 +1887,356 @@ mod tests {
     }
 
     #[test]
-    fn master_inserts_change_the_mix_and_restore_the_dry_signal_on_bypass() {
+    fn color_filter_sweep_lowers_tone_energy_and_centre_is_neutral() {
+        fn render_color(enabled: bool, sweep: f32) -> Vec<f32> {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph
+                .params
+                .set_bool(ParamId::COLOR_FILTER_ENABLED, enabled);
+            graph.params.set(ParamId::COLOR_FILTER_SWEEP, sweep);
+            graph.params.set(ParamId::COLOR_FILTER_RESONANCE, 2.0);
+            graph.set_track(sine_track_amp(1_000.0, 2.5, 0.2));
+            graph.play();
+            let _ = graph.render_seconds(0.5); // settle the sweep and colour blend
+            let output = graph.render_seconds(0.75);
+            let _ = graph.meters();
+            output
+        }
+
+        let bypass = render_color(false, 0.0);
+        let centre = render_color(true, 0.0);
+        let low_pass = render_color(true, -1.0);
+        let high_pass = render_color(true, 1.0);
+
+        let bypass_rms = rms(&bypass);
+        let centre_rms = rms(&centre);
+        assert!(
+            (centre_rms - bypass_rms).abs() < 1.0e-5,
+            "the colour filter must be neutral at centre: bypass {bypass_rms} vs centre {centre_rms}"
+        );
+
+        let low_rms = rms(&low_pass);
+        let high_rms = rms(&high_pass);
+        assert!(
+            low_rms < centre_rms * 0.2,
+            "LP 80 Hz should strongly attenuate 1 kHz: {low_rms} vs {centre_rms}"
+        );
+        assert!(
+            high_rms < centre_rms * 0.3,
+            "HP 4 kHz should attenuate 1 kHz: {high_rms} vs {centre_rms}"
+        );
+        for output in [&bypass, &centre, &low_pass, &high_pass] {
+            assert_finite_bounded(output, "colour filter sweep");
+        }
+    }
+
+    #[test]
+    fn bus_glue_lowers_a_hot_master_and_mix_zero_is_a_clean_bypass() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_track(Track::from_pcm("dc", ENGINE_RATE, 2, &[0.12; 48_000 * 2]).unwrap());
+        graph.set_track(sine_track_amp(220.0, 4.0, 0.3));
         graph.play();
-        graph.render_seconds(0.1);
-        let dry = rms(&graph.render_seconds(0.025));
+        let _ = graph.render_seconds(0.5);
+        let dry = rms(&graph.render_seconds(0.5));
 
-        graph.params.set_bool(ParamId::DUB_DRIVE_ENABLED, true);
-        graph.render_seconds(0.1);
-        let driven = rms(&graph.render_seconds(0.025));
-        assert!(driven > dry * 1.15);
+        graph.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        graph.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
+        graph.params.set(ParamId::BUS_GLUE_MIX, 1.0);
+        let _ = graph.render_seconds(1.0); // settled ballistics
+        let compressed = rms(&graph.render_seconds(0.5));
+        assert!(
+            compressed < dry * 0.6,
+            "bus glue should lower a hot master: dry {dry} vs compressed {compressed}"
+        );
+        assert!(
+            compressed > 0.0 && compressed.is_finite(),
+            "bus glue output should stay alive and finite: {compressed}"
+        );
 
-        graph.params.set_bool(ParamId::TREMOLO_ENABLED, true);
-        graph.params.set(ParamId::TREMOLO_DEPTH, 1.0);
-        let pulsed = graph.render_seconds(0.3);
-        assert_finite_bounded(&pulsed, "both master inserts");
-        assert!(pulsed.iter().any(|sample| sample.abs() < driven * 0.05));
-        assert!(pulsed.iter().any(|sample| sample.abs() > driven * 0.9));
+        graph.params.set(ParamId::BUS_GLUE_MIX, 0.0);
+        let _ = graph.render_seconds(1.0); // release the compressor and the mix smoother
+        let bypassed = rms(&graph.render_seconds(0.5));
+        assert!(
+            (bypassed - dry).abs() < 2.0e-3,
+            "mix 0 should restore the dry master: dry {dry} vs bypassed {bypassed}"
+        );
 
-        graph.params.set_bool(ParamId::DUB_DRIVE_ENABLED, false);
-        graph.params.set_bool(ParamId::TREMOLO_ENABLED, false);
-        graph.render_seconds(0.15);
-        assert!((rms(&graph.render_seconds(0.025)) - dry).abs() < 1.0e-5);
+        let output = graph.render_seconds(0.2);
+        assert_finite_bounded(&output, "bus glue mix 0");
+    }
+
+    #[test]
+    fn aux_return_meters_track_echo_and_reverb_and_clear_when_zeroed() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::ECHO_ENABLED, true);
+        graph.params.set_bool(ParamId::REVERB_ENABLED, true);
+        graph.params.set(ParamId::ECHO_TIME_MS, 25.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.4);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.8);
+        set_deck_sends(&graph, 1.0, 1.0);
+        graph.set_track(sine_track_amp(220.0, 5.0, 0.3));
+        graph.play();
+
+        let _ = graph.render_seconds(0.6); // seed both tails
+        let _ = graph.meters(); // drop the startup hold so the next frame is fresh
+        let _ = graph.render_seconds(0.2);
+        let active = graph.meters();
+        assert!(
+            active.echo_return > 0.0,
+            "the echo return meter should show wet energy, got {}",
+            active.echo_return
+        );
+        assert!(
+            active.reverb_return > 0.0,
+            "the reverb return meter should show wet energy, got {}",
+            active.reverb_return
+        );
+        assert!(active.echo_return.is_finite() && active.reverb_return.is_finite());
+
+        // Zeroing the returns must zero the freshly published peaks even while the internal
+        // tails keep ringing; take() clears the previous hold first.
+        graph.params.set(ParamId::ECHO_RETURN, 0.0);
+        graph.params.set(ParamId::REVERB_RETURN, 0.0);
+        let _ = graph.meters();
+        let _ = graph.render_seconds(0.1);
+        let zeroed = graph.meters();
+        assert_eq!(zeroed.echo_return, 0.0);
+        assert_eq!(zeroed.reverb_return, 0.0);
+
+        // A bypassed module reports zero as well, even with its return fader raised.
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set_bool(ParamId::ECHO_ENABLED, false);
+        graph.params.set_bool(ParamId::REVERB_ENABLED, false);
+        let _ = graph.render_seconds(0.2); // settle the module gates
+        let _ = graph.meters();
+        let _ = graph.render_seconds(0.1);
+        let bypassed = graph.meters();
+        assert_eq!(bypassed.echo_return, 0.0);
+        assert_eq!(bypassed.reverb_return, 0.0);
+    }
+
+    /// Deck A alone through the crossfader with high sends and returns; Deck B carries no signal.
+    fn deck_a_fx_case(fx_a: bool, fx_b: bool) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::ECHO_ENABLED, true);
+        graph.params.set_bool(ParamId::REVERB_ENABLED, true);
+        graph.params.set(ParamId::ECHO_TIME_MS, 30.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.5);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_DECAY, 0.8);
+        graph.params.set_bool(ParamId::DECK_A_FX_ENABLED, fx_a);
+        graph.params.set_bool(ParamId::DECK_B_FX_ENABLED, fx_b);
+        graph.params.set(ParamId::DECK_ECHO_SENDS[0], 1.0);
+        graph.params.set(ParamId::DECK_REVERB_SENDS[0], 1.0);
+        graph.set_deck_track(0, sine_track_amp(330.0, 6.0, 0.25));
+        graph.play_deck(0);
+        let _ = graph.render_seconds(0.8); // settle the gate and prime the returns
+        graph.render_seconds(0.5)
+    }
+
+    #[test]
+    fn deck_fx_toggle_preserves_dry_and_gates_only_its_own_deck() {
+        let fx_on = deck_a_fx_case(true, true);
+        let fx_off = deck_a_fx_case(false, true);
+        let on_rms = rms(&fx_on);
+        let off_rms = rms(&fx_off);
+        assert_finite_bounded(&fx_on, "Deck A FX on");
+        assert_finite_bounded(&fx_off, "Deck A FX off");
+        assert!(
+            off_rms > 0.05,
+            "FX OFF must still pass Deck A's dry signal, got {off_rms}"
+        );
+        assert!(
+            on_rms > off_rms * 1.1,
+            "FX ON should add wet energy: on {on_rms} vs off {off_rms}"
+        );
+
+        // Deck B's toggle cannot gate Deck A's dry or wet path.
+        let deck_b_off = deck_a_fx_case(true, false);
+        let deck_b_diff = deck_b_off
+            .iter()
+            .zip(&fx_on)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            deck_b_diff < 1.0e-6,
+            "Deck B FX OFF changed Deck A's output by {deck_b_diff}"
+        );
+
+        // Repeated toggles on both decks stay finite and bounded.
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_deck_track(0, sine_track_amp(440.0, 3.0, 0.2));
+        graph.play_deck(0);
+        for index in 0..16 {
+            graph
+                .params
+                .set_bool(ParamId::DECK_A_FX_ENABLED, index % 2 == 0);
+            graph
+                .params
+                .set_bool(ParamId::DECK_B_FX_ENABLED, index % 3 == 0);
+            let output = graph.render_frames(512);
+            assert_finite_bounded(&output, "deck FX toggle");
+        }
+    }
+
+    #[test]
+    fn deck_fx_bypass_skips_the_master_inserts() {
+        fn render(fx_enabled: bool) -> f32 {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.params.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+            graph.params.set(ParamId::COLOR_FILTER_SWEEP, -1.0);
+            graph
+                .params
+                .set_bool(ParamId::DECK_A_FX_ENABLED, fx_enabled);
+            graph.set_track(sine_track_amp(1_000.0, 2.0, 0.2));
+            graph.play();
+            let _ = graph.render_seconds(0.5); // settle the colour sweep and FX gate
+            rms(&graph.render_seconds(0.5))
+        }
+
+        let coloured = render(true);
+        let bypassed = render(false);
+        assert!(
+            coloured < bypassed * 0.2,
+            "FX ON should pass through the LP 80 Hz insert: on {coloured} vs off {bypassed}"
+        );
+        assert!(
+            bypassed > 0.1,
+            "FX OFF should skip the colour filter and keep the dry level, got {bypassed}"
+        );
+    }
+
+    #[test]
+    fn silent_waveform_overview_is_all_zero_and_finite() {
+        let track = Track::from_pcm("silent", ENGINE_RATE, 2, &vec![0.0; 4_800 * 2]).unwrap();
+        assert_eq!(track.overview().len(), TRACK_OVERVIEW_BUCKETS);
+        assert!(
+            track
+                .overview()
+                .iter()
+                .all(|peak| peak.is_finite() && *peak == 0.0),
+            "silence should produce an all-zero, finite overview"
+        );
+        assert_eq!(track.overview_arc().as_ref(), track.overview());
+
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(track);
+        graph.play();
+        let output = graph.render_frames(1_024);
+        assert_finite_bounded(&output, "silent waveform");
+        assert!(
+            output.iter().all(|sample| *sample == 0.0),
+            "a silent track must reach the master as exact silence"
+        );
+    }
+
+    #[test]
+    fn impulse_and_sine_waveform_overviews_peak_in_the_expected_region() {
+        let mut impulse_samples = vec![0.0f32; 4_800 * 2];
+        impulse_samples[0] = 0.9;
+        impulse_samples[1] = 0.9;
+        let impulse = Track::from_pcm("impulse", ENGINE_RATE, 2, &impulse_samples).unwrap();
+        assert!(
+            impulse.overview()[0] > 0.5,
+            "the impulse bucket should carry its peak, got {}",
+            impulse.overview()[0]
+        );
+        assert!(
+            impulse.overview()[1..].iter().all(|peak| *peak == 0.0),
+            "an impulse should not smear into later buckets"
+        );
+
+        let sine = sine_track_amp(220.0, 1.0, 0.5);
+        assert!(
+            sine.overview()
+                .iter()
+                .all(|peak| peak.is_finite() && *peak > 0.4 && *peak <= 1.0),
+            "a full-length 220 Hz sine should fill every bucket near its amplitude"
+        );
+
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(impulse);
+        graph.play();
+        let impulse_output = graph.render_frames(2_048);
+        assert_finite_bounded(&impulse_output, "impulse waveform");
+        assert!(impulse_output.iter().any(|sample| sample.abs() > 1.0e-4));
+
+        graph.set_track(sine);
+        graph.play();
+        let sine_output = graph.render_frames(2_048);
+        assert_finite_bounded(&sine_output, "sine waveform");
+        assert!(sine_output.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn short_waveform_overviews_keep_exactly_384_finite_buckets() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        for frames in [1usize, 2, 17, 191, 382, 383] {
+            let track = Track::from_pcm("short", ENGINE_RATE, 2, &vec![0.5; frames * 2]).unwrap();
+            let overview = track.overview();
+            assert_eq!(
+                overview.len(),
+                TRACK_OVERVIEW_BUCKETS,
+                "{frames} frames did not produce a fixed overview"
+            );
+            assert!(
+                overview
+                    .iter()
+                    .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak)),
+                "{frames} frames produced an invalid bucket"
+            );
+            assert!(
+                overview.iter().all(|peak| (*peak - 0.5).abs() < 1.0e-6),
+                "{frames} frames should stretch the constant signal across all buckets"
+            );
+
+            graph.set_track(track);
+            graph.play();
+            let output = graph.render_frames(256);
+            assert_finite_bounded(&output, "short waveform");
+            assert!(
+                output.iter().any(|sample| sample.abs() > 1.0e-4),
+                "{frames} frames should still play through the graph"
+            );
+            graph.pause();
+        }
+    }
+
+    #[test]
+    fn demo_waveform_overview_is_non_zero_and_the_graph_renders_it() {
+        let track = crate::audio::demo::make().unwrap();
+        let overview = track.overview_arc();
+        assert_eq!(overview.len(), TRACK_OVERVIEW_BUCKETS);
+        assert!(
+            overview
+                .iter()
+                .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak)),
+            "the demo overview should be finite and normalized"
+        );
+        assert!(
+            overview.iter().any(|peak| *peak > 0.0),
+            "the demo overview should contain signal"
+        );
+
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(track);
+        graph.play();
+        let output = graph.render_frames(4_096);
+        assert_finite_bounded(&output, "demo waveform");
+        assert!(output.iter().any(|sample| sample.abs() > 1.0e-4));
     }
 
     #[test]
