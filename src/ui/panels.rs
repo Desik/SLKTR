@@ -104,7 +104,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
     let band = Band::ALL[index];
     let accent = p.band_colors[index];
     let kill = state.params.get_bool(ParamId::BAND_KILLS[deck][index]);
-    let momentary = state
+    let hold = state
         .params
         .get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][index]);
     let gain_text = format_gain_db(state.param(ParamId::BAND_GAINS[deck][index]));
@@ -149,9 +149,9 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                 ))
                 .child(momentary_button(
                     p,
-                    format!("band-{deck}-{index}-mom"),
-                    "MOM",
-                    momentary,
+                    format!("band-{deck}-{index}-hold"),
+                    "HOLD",
+                    hold,
                     p.red,
                     move |state, active| state.set_band_momentary_kill(deck, index, active),
                 )),
