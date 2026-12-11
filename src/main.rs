@@ -261,6 +261,37 @@ impl DropdownState {
     }
 }
 
+/// Three-zone segmented LED ballistics shared by the master, GR, isolator and return ladders.
+///
+/// Each value is a normalized 0..1 fill for one palette zone (normal, warning, hot). Publishing
+/// through `Live<f32>` keeps the segmented ladders animating at 30 Hz without rebuilding the view.
+pub struct SegmentMeter {
+    pub low: Live<f32>,
+    pub mid: Live<f32>,
+    pub hot: Live<f32>,
+    pub peak: Live<f32>,
+}
+
+impl SegmentMeter {
+    fn new() -> Self {
+        Self {
+            low: Live::new(0.0),
+            mid: Live::new(0.0),
+            hot: Live::new(0.0),
+            peak: Live::new(0.0),
+        }
+    }
+
+    /// `level` and `peak` are normalized to the full meter height.
+    fn update(&self, level: f32, peak: f32) {
+        let level = level.clamp(0.0, 1.0);
+        self.low.set((level / 0.50).clamp(0.0, 1.0));
+        self.mid.set(((level - 0.50) / 0.28).clamp(0.0, 1.0));
+        self.hot.set(((level - 0.78) / 0.22).clamp(0.0, 1.0));
+        self.peak.set(peak.clamp(0.0, 1.0));
+    }
+}
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
@@ -314,6 +345,15 @@ pub struct State {
     pub live_rms_l: Live<f32>,
     pub live_rms_r: Live<f32>,
     pub live_gr: LiveText,
+    pub live_gr_segment: SegmentMeter,
+    pub live_master_segments: [SegmentMeter; 2],
+    pub live_band_segments: [[SegmentMeter; 4]; 2],
+    pub live_echo_return: Live<f32>,
+    pub live_reverb_return: Live<f32>,
+    pub live_echo_return_segment: SegmentMeter,
+    pub live_reverb_return_segment: SegmentMeter,
+    pub deck_time_warning: [bool; 2],
+    pub live_time_warning: [Live<f32>; 2],
     pub clip_hold: bool,
     pub live_progress: [Live<f32>; 2],
     pub live_elapsed: [LiveText; 2],
@@ -327,6 +367,9 @@ pub struct State {
     peak_hold_r: f32,
     rms_hold_l: f32,
     rms_hold_r: f32,
+    echo_return_hold: f32,
+    reverb_return_hold: f32,
+    gr_hold: f32,
     clip_until: f64,
     last_poll: f64,
     auto_crossfade: AutoCrossfade,
@@ -347,6 +390,7 @@ impl State {
             ParamId::SINGLE_DECK_MODE,
             settings.layout == LayoutMode::SingleDeck,
         );
+        apply_transport_stage(&params);
         let engine = Engine::new(params.clone());
         let output_selection = engine.switch_output_device(settings.output_device.clone());
         settings.output_device = output_selection.device;
@@ -455,6 +499,17 @@ impl State {
             live_rms_l: Live::new(0.0),
             live_rms_r: Live::new(0.0),
             live_gr: LiveText::new("GR 0.0 dB"),
+            live_gr_segment: SegmentMeter::new(),
+            live_master_segments: std::array::from_fn(|_| SegmentMeter::new()),
+            live_band_segments: std::array::from_fn(|_| {
+                std::array::from_fn(|_| SegmentMeter::new())
+            }),
+            live_echo_return: Live::new(0.0),
+            live_reverb_return: Live::new(0.0),
+            live_echo_return_segment: SegmentMeter::new(),
+            live_reverb_return_segment: SegmentMeter::new(),
+            deck_time_warning: [false; 2],
+            live_time_warning: std::array::from_fn(|_| Live::new(1.0)),
             clip_hold: false,
             live_progress: std::array::from_fn(|_| Live::new(0.0)),
             live_elapsed: std::array::from_fn(|_| LiveText::new("0:00")),
@@ -468,6 +523,9 @@ impl State {
             peak_hold_r: 0.0,
             rms_hold_l: 0.0,
             rms_hold_r: 0.0,
+            echo_return_hold: 0.0,
+            reverb_return_hold: 0.0,
+            gr_hold: 0.0,
             clip_until: 0.0,
             last_poll: -1.0,
             auto_crossfade: AutoCrossfade::default(),
@@ -1095,6 +1153,11 @@ impl State {
         self.params.get_bool(ParamId::DECK_SOURCES[deck.min(1)])
     }
 
+    /// The decoded peak envelope for the deck waveform, shared with zero audio-thread work.
+    pub fn deck_overview(&self, deck: usize) -> Option<std::sync::Arc<[f32]>> {
+        self.engine.track_deck_overview(deck)
+    }
+
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
         self.close_dropdown();
         match self.engine.set_deck_source(deck, live) {
@@ -1143,8 +1206,17 @@ impl State {
     }
 
     pub fn seek_fraction(&mut self, deck: usize, fraction: f32) {
+        let fraction = fraction.clamp(0.0, 1.0);
         self.engine.seek_deck_fraction(deck, fraction);
-        self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+        let duration = self.deck_durations[deck];
+        self.deck_positions[deck] = f64::from(fraction) * duration;
+        self.deck_time_warning[deck] = false;
+    }
+
+    /// Waveform click/drag scrub. Both decks share the same clamped seek action as the
+    /// progress bar, so a drag anywhere in the well lands on an exact fractional position.
+    pub fn scrub_deck(&mut self, deck: usize, fraction: f32) {
+        self.seek_fraction(deck, fraction);
     }
 
     pub fn seek_relative(&mut self, deck: usize, seconds: f64) {
@@ -1927,10 +1999,14 @@ impl State {
         for (index, value) in block.bands.into_iter().enumerate() {
             self.meter_hold[index] = decay_meter(self.meter_hold[index], value, 0.82);
             self.live_meters[index].set(self.meter_hold[index] * 200.0);
+            let level = meter_px(self.meter_hold[index]) / 96.0;
+            self.live_band_segments[0][index].update(level, level);
         }
         for (index, value) in block.bands_b.into_iter().enumerate() {
             self.meter_hold_b[index] = decay_meter(self.meter_hold_b[index], value, 0.82);
             self.live_meters_b[index].set(self.meter_hold_b[index] * 200.0);
+            let level = meter_px(self.meter_hold_b[index]) / 96.0;
+            self.live_band_segments[1][index].update(level, level);
         }
         for (index, value) in block.pads.into_iter().enumerate() {
             self.pad_meter_hold[index] = decay_meter(self.pad_meter_hold[index], value, 0.85);
@@ -1947,6 +2023,24 @@ impl State {
         self.live_peak_r.set(meter_px(self.peak_hold_r));
         self.live_rms_l.set(meter_px(self.rms_hold_l));
         self.live_rms_r.set(meter_px(self.rms_hold_r));
+        let master_l = meter_px(self.rms_hold_l) / 96.0;
+        let master_r = meter_px(self.rms_hold_r) / 96.0;
+        self.live_master_segments[0].update(master_l, meter_px(self.peak_hold_l) / 96.0);
+        self.live_master_segments[1].update(master_r, meter_px(self.peak_hold_r) / 96.0);
+
+        self.echo_return_hold = decay_meter(self.echo_return_hold, block.echo_return, 0.82);
+        self.reverb_return_hold = decay_meter(self.reverb_return_hold, block.reverb_return, 0.82);
+        let echo_level = meter_px(self.echo_return_hold) / 96.0;
+        let reverb_level = meter_px(self.reverb_return_hold) / 96.0;
+        self.live_echo_return.set(echo_level);
+        self.live_reverb_return.set(reverb_level);
+        self.live_echo_return_segment.update(echo_level, echo_level);
+        self.live_reverb_return_segment
+            .update(reverb_level, reverb_level);
+
+        self.gr_hold = decay_meter(self.gr_hold, block.gain_reduction_db, 0.85);
+        let gr_level = (self.gr_hold / 24.0).clamp(0.0, 1.0);
+        self.live_gr_segment.update(gr_level, gr_level);
         self.live_gr
             .set(format!("GR {:.1} dB", block.gain_reduction_db));
 
@@ -1982,6 +2076,20 @@ impl State {
             let playing = self.engine.is_playing_deck(deck);
             changed |= playing != self.deck_playing[deck];
             self.deck_playing[deck] = playing;
+            let looping = self.params.get_bool(ParamId::DECK_LOOPS[deck]);
+            let threshold = (duration * 0.2).min(30.0);
+            let warning =
+                playing && !looping && duration > 0.0 && (duration - position) < threshold;
+            if warning != self.deck_time_warning[deck] {
+                self.deck_time_warning[deck] = warning;
+                changed = true;
+            }
+            let pulse = if warning {
+                (0.55 + 0.45 * (time * std::f64::consts::TAU * 1.2).sin().abs()) as f32
+            } else {
+                1.0
+            };
+            self.live_time_warning[deck].set(pulse);
         }
         if changed {
             return true;
@@ -2055,6 +2163,20 @@ fn action_label(action: MidiAction) -> &'static str {
         MidiAction::CrateLoadSelected => "Load crate selection",
         MidiAction::CrateToggle => "Crate toggle",
     }
+}
+
+/// Snapshot / verification hook: stage a cue marker, an A/B loop band and Loop-off playback so
+/// the waveform markers and remaining-time warning can be captured headlessly. Never runs in a
+/// real window.
+fn apply_transport_stage(params: &ParamStore) {
+    if !rune::is_headless() || std::env::var("SLKTR_STAGE_TRANSPORT").is_err() {
+        return;
+    }
+    params.set_bool(ParamId::DECK_LOOP, false);
+    params.set(ParamId::DECK_CUE_SECONDS, 2.5);
+    params.set(ParamId::DECK_LOOP_START_SECONDS, 5.0);
+    params.set(ParamId::DECK_LOOP_END_SECONDS, 9.0);
+    params.set_bool(ParamId::DECK_LOOP_AB, false);
 }
 
 /// Snapshot / verification hook: `SLKTR_DECK_A_SOURCE` and `SLKTR_DECK_B_SOURCE`
@@ -2442,6 +2564,26 @@ mod tests {
         assert!((hold - 0.8).abs() < f32::EPSILON);
         let fallen = decay_meter(0.8, 0.0, 0.82);
         assert!((fallen - 0.8 * 0.82).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn segmented_meter_zones_fill_progressively_and_hold_a_peak() {
+        let meter = SegmentMeter::new();
+        meter.update(0.25, 0.30);
+        assert!((meter.low.get() - 0.5).abs() < 1.0e-6);
+        assert_eq!(meter.mid.get(), 0.0);
+        assert_eq!(meter.hot.get(), 0.0);
+        assert!((meter.peak.get() - 0.30).abs() < 1.0e-6);
+
+        meter.update(0.65, 0.70);
+        assert_eq!(meter.low.get(), 1.0);
+        assert!((meter.mid.get() - 0.535_714_3).abs() < 1.0e-5);
+        assert_eq!(meter.hot.get(), 0.0);
+
+        meter.update(1.0, 1.0);
+        assert_eq!(meter.mid.get(), 1.0);
+        assert_eq!(meter.hot.get(), 1.0);
+        assert_eq!(meter.peak.get(), 1.0);
     }
 
     #[test]
