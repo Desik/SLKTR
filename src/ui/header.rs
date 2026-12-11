@@ -7,11 +7,11 @@ use super::theme::{
 };
 use crate::preset::LayoutMode;
 use crate::{DropdownId, State};
-use rune::{El, Icon, TextStyle, el, icon, row, text};
+use rune::{El, Family, Icon, TextStyle, el, icon, row, text};
 
 static SLKTR_MARK: Icon = Icon::svg(
     "slktr-mark",
-    include_str!("../../assets/icons/slktr-color-faders.svg"),
+    include_str!("../../assets/icons/slktr-dub-stripes-color-black.svg"),
 );
 
 fn version_badge(p: &Palette) -> El {
@@ -61,7 +61,7 @@ fn brand(p: &Palette, state: &State) -> El {
         .child(icon(&SLKTR_MARK, 30.0))
         .child(
             text("SLKTR")
-                .font(TextStyle::new(TYPE_BRAND, 850.0).tracking(0.7))
+                .font(TextStyle::new(TYPE_BRAND, 900.0).family(Family::Named("OpenMono")))
                 .color(p.ink),
         )
         .child(version_badge(p))

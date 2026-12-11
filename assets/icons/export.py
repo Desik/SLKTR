@@ -8,6 +8,7 @@ from PIL import Image
 from resvg_py import svg_to_bytes
 
 ICONS = Path(__file__).resolve().parent
+APP_ICON = "dub-stripes-color-black"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
@@ -35,10 +36,9 @@ def icon_bitmap(png, size):
 
 def main():
     assets = ICONS.parent
-    full_size = render("color-faders", 256)
+    full_size = render(APP_ICON, 256)
     (assets / "slktr-icon.png").write_bytes(full_size)
-    (ICONS / "slktr-color-faders.png").write_bytes(full_size)
-    for variant in ("color", "mono", "light"):
+    for variant in ("color-faders", "color", "mono", "light"):
         (ICONS / f"slktr-{variant}.png").write_bytes(render(variant, 256))
 
     directory = [pack("<HHH", 0, 1, len(SIZES))]
@@ -48,8 +48,7 @@ def main():
         if size == 256:
             payload = full_size
         else:
-            drawing = "small" if size <= 24 else "color-faders"
-            payload = icon_bitmap(render(drawing, size), size)
+            payload = icon_bitmap(render(APP_ICON, size), size)
         dimension = size % 256  # ICO stores a 256-pixel dimension as zero.
         directory.append(pack("<BBBBHHII", dimension, dimension, 0, 0, 1, 32, len(payload), offset))
         payloads.append(payload)

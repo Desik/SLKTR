@@ -2914,6 +2914,9 @@ fn main() {
     }
 
     let spec = AppSpec::<State> {
+        fonts: &[include_bytes!(
+            "../assets/fonts/OpenMono-CondensedBlack.ttf"
+        )],
         scenes: &[("killed", |state| {
             state.params.set_bool(ParamId::BAND_KILL[1], true);
             state.status = "Bass cut. This is the space where a dub lives.".into();

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">SLKTR Dub Stripes in color on black</title>
+  <defs>
+    <path id="wave" d="M77 109C107 89 128 61 157 43"/>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="53" fill="#000"/>
+  <g fill="none" stroke-width="35" stroke-linecap="round">
+    <use href="#wave" stroke="#30CC58"/>
+    <use href="#wave" x="11" y="52" stroke="#FFCC25"/>
+    <use href="#wave" x="22" y="104" stroke="#FA463B"/>
+  </g>
+</svg>

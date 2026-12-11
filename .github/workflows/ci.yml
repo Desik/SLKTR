@@ -55,12 +55,14 @@ jobs:
           if ($v.ProductName -ne 'SLKTR') { throw "ProductName was $($v.ProductName)" }
           if ($v.FileVersion -ne '0.1.0') { throw "FileVersion was $($v.FileVersion)" }
           if ($v.CompanyName -ne 'SLKTR') { throw "CompanyName was $($v.CompanyName)" }
+          Copy-Item assets/fonts/OpenMono-OFL.txt target/release/
 
       - uses: actions/upload-artifact@v4
         with:
           name: slktr-windows-x64
           path: |
             target/release/slktr.exe
+            target/release/OpenMono-OFL.txt
             target/phase1-1deck.png
             target/phase1-1deck-rasta.png
             target/phase1-1deck-preamp.png
