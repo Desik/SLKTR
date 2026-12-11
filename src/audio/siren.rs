@@ -3,7 +3,8 @@
 //!
 //! The LFO phase resets on the rising edge of the trigger gate, so every FIRE starts from the top
 //! of the sweep or chop cycle. Square and ramp transitions pass through a short one-pole slew to
-//! remove DC clicks without softening the character of the sweep.
+//! remove DC clicks without softening the character of the sweep. Live shape changes reuse those
+//! slews, so cycling modes on a latched note glides instead of re-seeding mid-note.
 
 #![allow(dead_code)]
 
@@ -124,14 +125,25 @@ impl Siren {
 
     pub fn set_lfo_shape(&mut self, shape: SirenLfoShape) {
         if self.lfo_shape != shape {
-            // Re-seed the slews so a mode change cannot drag the previous shape's value across
-            // the carve. The trigger edge remains the only phase reset.
-            self.lfo_slew = shape.value(self.lfo_phase);
-            self.chop_slew = if shape.is_chopper() {
-                shape.value(self.lfo_phase)
-            } else {
-                1.0
-            };
+            // Re-seed only while the voice is idle. On a live/latched note the existing
+            // one-pole slews carry the current pitch and chopper value into the new shape,
+            // so cycling modes cannot step the note. The trigger edge remains the only
+            // phase reset.
+            let live = self.on || self.gate > 1.0e-3;
+            if !live {
+                // The chopper parks pitch at the base note; pitch shapes start on their
+                // own curve value so a fresh attack has no glide-in.
+                self.lfo_slew = if shape.is_chopper() {
+                    0.0
+                } else {
+                    shape.value(self.lfo_phase)
+                };
+                self.chop_slew = if shape.is_chopper() {
+                    shape.value(self.lfo_phase)
+                } else {
+                    1.0
+                };
+            }
             self.lfo_shape = shape;
         }
     }
@@ -142,7 +154,11 @@ impl Siren {
         self.on = on;
         if rising {
             self.lfo_phase = 0.0;
-            self.lfo_slew = self.lfo_shape.value(0.0);
+            self.lfo_slew = if self.lfo_shape.is_chopper() {
+                0.0
+            } else {
+                self.lfo_shape.value(0.0)
+            };
             self.chop_slew = if self.lfo_shape.is_chopper() {
                 self.lfo_shape.value(0.0)
             } else {
@@ -158,21 +174,21 @@ impl Siren {
 
         let depth = depth.clamp(0.0, 1.0);
         let shape = self.lfo_shape.value(self.lfo_phase);
+        // Both slews always chase their target rather than snapping when the mode changes.
+        // A chopper parks the pitch at the base note and moves the VCA; every other shape
+        // parks the VCA open and moves the pitch. Switching between them therefore glides
+        // the outgoing property instead of stepping it.
         if self.lfo_shape.is_chopper() {
+            self.lfo_slew += (0.0 - self.lfo_slew) * PITCH_SLEW_COEFF;
             self.chop_slew += (shape - self.chop_slew) * CHOP_SLEW_COEFF;
-            self.lfo_slew = 0.0;
         } else {
             self.lfo_slew += (shape - self.lfo_slew) * PITCH_SLEW_COEFF;
-            self.chop_slew = 1.0;
+            self.chop_slew += (1.0 - self.chop_slew) * CHOP_SLEW_COEFF;
         }
 
         // One-pole slews make the exponential exponent continuous even across square/ramp wraps.
-        let pitch_hz = if self.lfo_shape.is_chopper() {
-            pitch
-        } else {
-            pitch * 2.0f32.powf(self.lfo_slew * depth * DEPTH_OCTAVES)
-        }
-        .clamp(MIN_PITCH_HZ, MAX_PITCH_HZ);
+        let pitch_hz = (pitch * 2.0f32.powf(self.lfo_slew * depth * DEPTH_OCTAVES))
+            .clamp(MIN_PITCH_HZ, MAX_PITCH_HZ);
         self.last_pitch_hz = pitch_hz;
 
         let step = (pitch_hz / self.sample_rate).clamp(0.0, 0.45);
@@ -196,11 +212,9 @@ impl Siren {
             SirenWaveform::Triangle => 1.0 - 4.0 * (self.phase - 0.5).abs(),
         };
 
-        let amplitude = if self.lfo_shape.is_chopper() {
-            1.0 - depth * 0.5 * (1.0 - self.chop_slew)
-        } else {
-            1.0
-        };
+        // `chop_slew` parks at 1.0 outside chopper mode, so this is unity for pitch shapes
+        // and the full depth-scaled gate for the chopper.
+        let amplitude = 1.0 - depth * 0.5 * (1.0 - self.chop_slew);
 
         let tone = self.lowpass.process(tone);
         (tone * OUTPUT_GAIN * self.gate * amplitude).tanh()
@@ -344,6 +358,69 @@ mod tests {
         assert!(
             (siren.last_pitch_hz() - expected).abs() < 1.0,
             "ramp down should attack from its top: {} vs {expected}",
+            siren.last_pitch_hz()
+        );
+    }
+
+    #[test]
+    fn lfo_shape_change_glides_instead_of_reseeding_mid_note() {
+        let mut siren = Siren::new(48_000.0);
+        siren.set_waveform(SirenWaveform::Sine);
+        siren.set_lfo_shape(SirenLfoShape::Sine);
+        // Hold a latched note at phase 0, where sine is centred and square is high.
+        for _ in 0..4_800 {
+            let _ = siren.process(true, 330.0, 0.0, 0.8);
+        }
+        let before = siren.last_pitch_hz();
+        siren.set_lfo_shape(SirenLfoShape::Square);
+        let _ = siren.process(true, 330.0, 0.0, 0.8);
+        let after = siren.last_pitch_hz();
+        assert!(
+            after / before < 1.05,
+            "live shape change stepped the pitch: {before} -> {after}"
+        );
+
+        // The one-pole still reaches the new shape, so this is a glide rather than a freeze.
+        for _ in 0..4_800 {
+            let _ = siren.process(true, 330.0, 0.0, 0.8);
+        }
+        assert!(
+            siren.last_pitch_hz() / before > 2.0,
+            "glide never arrived at the square target: {}",
+            siren.last_pitch_hz()
+        );
+    }
+
+    #[test]
+    fn switching_to_chopper_glides_pitch_and_amplitude() {
+        let mut siren = Siren::new(48_000.0);
+        siren.set_waveform(SirenWaveform::Sine);
+        siren.set_lfo_shape(SirenLfoShape::Sine);
+        // A second of sweep lands in the second half of the cycle, where the chopper closes.
+        for _ in 0..36_000 {
+            let _ = siren.process(true, 330.0, 1.0, 0.8);
+        }
+        let before_pitch = siren.last_pitch_hz();
+        let before_chop = siren.chop_slew;
+        siren.set_lfo_shape(SirenLfoShape::Chopper);
+        let _ = siren.process(true, 330.0, 1.0, 0.8);
+        let after_pitch = siren.last_pitch_hz();
+        assert!(
+            after_pitch / before_pitch < 1.05,
+            "chopper entry stepped the pitch: {before_pitch} -> {after_pitch}"
+        );
+        assert!(
+            (before_chop - siren.chop_slew).abs() < 0.03,
+            "chopper entry stepped the VCA: {before_chop} -> {}",
+            siren.chop_slew
+        );
+
+        for _ in 0..4_800 {
+            let _ = siren.process(true, 330.0, 1.0, 0.8);
+        }
+        assert!(
+            (siren.last_pitch_hz() - 330.0).abs() < 1.0,
+            "chopper should settle on the base pitch: {}",
             siren.last_pitch_hz()
         );
     }
