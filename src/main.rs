@@ -67,7 +67,13 @@ impl TapTempo {
     }
 }
 
-pub const SOUND_PRESET_LABELS: [&str; 3] = ["Default", "Dub", "FX"];
+pub const SOUND_PRESET_LABELS: [&str; 5] = [
+    "Default",
+    "Heavy Dub",
+    "Siren / FX Ready",
+    "Sound System",
+    "Steppers / Club",
+];
 
 /// A full two-unit throw (Deck A to Deck B) takes this long at the UI poll rate.
 const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
@@ -3026,6 +3032,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_preset_labels_match_the_factory_bank() {
+        let presets = factory_presets();
+        assert_eq!(SOUND_PRESET_LABELS.len(), presets.len());
+        for (label, preset) in SOUND_PRESET_LABELS.iter().zip(&presets) {
+            assert_eq!(
+                *label, preset.name,
+                "header label drifted from factory bank"
+            );
+        }
+        assert!(SOUND_PRESET_LABELS.contains(&"Steppers / Club"));
+    }
 
     #[test]
     fn meter_poll_and_decay_advance_without_pointer_events() {
