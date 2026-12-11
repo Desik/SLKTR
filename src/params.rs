@@ -115,6 +115,14 @@ impl ParamSpec {
                     format!("{:.0}%", value * 100.0)
                 } else if self.unit == "semitones" {
                     format!("{value:+.1} st")
+                } else if self.unit == "sweep" {
+                    if value.abs() < 0.005 {
+                        "CENTER".to_owned()
+                    } else if value < 0.0 {
+                        format!("LP {:.0}%", value * 100.0)
+                    } else {
+                        format!("HP +{:.0}%", value * 100.0)
+                    }
                 } else if self.unit == "%" {
                     format!("{value:+.1}%")
                 } else if self.unit == "s" {
@@ -412,10 +420,26 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     boolean("Tremolo enabled", false),
     log("Tremolo rate", "Hz", 0.1, 18.0, 4.0),
     linear("Tremolo depth", "gain", 0.0, 1.0, 0.65),
+    // 139..141 — DJM-style master colour filter. The sweep is bipolar: centre is neutral,
+    // negative sweeps a resonant low-pass towards 80 Hz, positive a resonant high-pass towards
+    // 4 kHz. The legacy Tremolo slots above remain addressable for old presets.
+    boolean("Color filter enabled", false),
+    linear("Color filter sweep", "sweep", -1.0, 1.0, 0.0),
+    linear("Color filter resonance", "Q", 0.2, 12.0, 2.0),
+    // 142..144 — master bus glue compressor and parallel blend.
+    boolean("Bus glue enabled", false),
+    linear("Bus glue threshold", "dB", -48.0, 0.0, -18.0),
+    linear("Bus glue mix", "gain", 0.0, 1.0, 0.5),
+    // 145..146 — per-deck universal FX enable. Off feeds a clean dry bypass around the
+    // inserts/FX path while the module tails ring out naturally.
+    boolean("Deck A FX enabled", true),
+    boolean("Deck B FX enabled", true),
+    // 147 — headphone output trim for the cue monitor.
+    linear("Phones level", "gain", 0.0, 1.0, 0.8),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 139;
+    pub const COUNT: usize = 148;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -563,6 +587,18 @@ impl ParamId {
     pub const TREMOLO_ENABLED: Self = Self(136);
     pub const TREMOLO_RATE_HZ: Self = Self(137);
     pub const TREMOLO_DEPTH: Self = Self(138);
+    pub const COLOR_FILTER_ENABLED: Self = Self(139);
+    pub const COLOR_FILTER_SWEEP: Self = Self(140);
+    pub const COLOR_FILTER_RESONANCE: Self = Self(141);
+    pub const BUS_GLUE_ENABLED: Self = Self(142);
+    pub const BUS_GLUE_THRESHOLD_DB: Self = Self(143);
+    pub const BUS_GLUE_MIX: Self = Self(144);
+    pub const DECK_A_FX_ENABLED: Self = Self(145);
+    pub const DECK_B_FX_ENABLED: Self = Self(146);
+    pub const PHONES_LEVEL: Self = Self(147);
+
+    /// Deck-indexed universal FX enable, aligned with every other `DECK_*` parameter group.
+    pub const DECK_FX_ENABLED: [Self; 2] = [Self::DECK_A_FX_ENABLED, Self::DECK_B_FX_ENABLED];
 
     /// Deck-indexed parameter groups used by the dual-deck engine and UI.
     pub const DECK_GAINS: [Self; 2] = [Self::DECK_A_GAIN, Self::DECK_B_GAIN];
@@ -769,6 +805,15 @@ mod tests {
         assert_eq!(store.get_choice(ParamId::INPUT_ROUTING), 0);
         assert_eq!(store.get_choice(ParamId::DECK_A_SOURCE), 0);
         assert_eq!(store.get_choice(ParamId::DECK_B_SOURCE), 0);
+        assert!(!store.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.0);
+        assert_eq!(store.get(ParamId::COLOR_FILTER_RESONANCE), 2.0);
+        assert!(!store.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(store.get(ParamId::BUS_GLUE_THRESHOLD_DB), -18.0);
+        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.5);
+        assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
+        assert_eq!(store.get(ParamId::PHONES_LEVEL), 0.8);
     }
 
     #[test]
@@ -820,6 +865,32 @@ mod tests {
         assert_eq!(ParamId::DECK_A_SOURCE.key(), "deck_a_source");
         assert_eq!(ParamId::DECK_B_SOURCE.key(), "deck_b_source");
         assert_eq!(ParamId::DECK_A_SOURCE.spec().variants, &["File", "Live"]);
+        assert_eq!(ParamId::COLOR_FILTER_ENABLED.index(), 139);
+        assert_eq!(ParamId::COLOR_FILTER_SWEEP.index(), 140);
+        assert_eq!(ParamId::COLOR_FILTER_RESONANCE.index(), 141);
+        assert_eq!(ParamId::BUS_GLUE_ENABLED.index(), 142);
+        assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.index(), 143);
+        assert_eq!(ParamId::BUS_GLUE_MIX.index(), 144);
+        assert_eq!(ParamId::DECK_A_FX_ENABLED.index(), 145);
+        assert_eq!(ParamId::DECK_B_FX_ENABLED.index(), 146);
+        assert_eq!(ParamId::PHONES_LEVEL.index(), 147);
+        assert_eq!(ParamId::COUNT, 148);
+        assert_eq!(
+            ParamId::DECK_FX_ENABLED,
+            [ParamId::DECK_A_FX_ENABLED, ParamId::DECK_B_FX_ENABLED]
+        );
+        assert_eq!(ParamId::COLOR_FILTER_SWEEP.key(), "color_filter_sweep");
+        assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.key(), "bus_glue_threshold");
+        assert_eq!(ParamId::DECK_A_FX_ENABLED.key(), "deck_a_fx_enabled");
+        assert_eq!(ParamId::PHONES_LEVEL.key(), "phones_level");
+    }
+
+    #[test]
+    fn colour_filter_sweep_formats_as_a_bipolar_readout() {
+        let spec = ParamId::COLOR_FILTER_SWEEP.spec();
+        assert_eq!(spec.format(0.0), "CENTER");
+        assert_eq!(spec.format(-0.6), "LP -60%");
+        assert_eq!(spec.format(0.6), "HP +60%");
     }
 
     #[test]
