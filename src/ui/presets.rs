@@ -1,6 +1,6 @@
 //! Factory presets and preset-file actions for the top bar.
 
-use super::controls::{dropdown_trigger_ghost, tiny_button, tiny_button_tx};
+use super::controls::{dropdown_trigger, tiny_button, tiny_button_tx};
 use super::theme::palette;
 use crate::{DropdownId, State};
 use rune::{El, row};
@@ -10,7 +10,7 @@ pub(crate) fn preset_strip(state: &State) -> El {
     row()
         .gap(3.0)
         .items_center()
-        .child(dropdown_trigger_ghost(
+        .child(dropdown_trigger(
             state,
             p,
             DropdownId::SoundPreset,

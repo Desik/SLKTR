@@ -149,6 +149,7 @@ impl OfflineGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AutoCrossfade;
     use crate::params::ParamId;
     use crate::preset::{ModuleKind, factory_presets};
     use std::f32::consts::TAU;
@@ -965,6 +966,110 @@ mod tests {
                 (dual - 0.2).abs() < 0.005,
                 "dual-deck mode curve {curve} should follow the crossfader to Deck B, got {dual:.4}"
             );
+        }
+    }
+
+    const CROSSFADER_EDGE_AMPLITUDE: f32 = 0.08;
+
+    /// Renders one deck parked on the far side of the crossfader with its sends and cue armed.
+    ///
+    /// The deck starts paused so the crossfader weight, cue gain and split-monitor smoothers
+    /// settle while the FX state is still empty. Playback then begins into a silent FX bus, so
+    /// any master output is a live dry/send leak rather than an old tail ringing out.
+    fn crossfader_edge_case(deck: usize, curve: f32, crossfader: f32) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        graph.params.set(ParamId::CROSSFADER, crossfader);
+        graph.params.set(ParamId::CROSSFADER_CURVE, curve);
+
+        // Drive both FX returns hard so a far-deck send leak cannot hide behind a quiet bus.
+        graph.params.set_bool(ParamId::AUX_PUNCH_ENABLED, false);
+        graph.params.set_bool(ParamId::ECHO_ENABLED, true);
+        graph.params.set_bool(ParamId::REVERB_ENABLED, true);
+        graph.params.set(ParamId::ECHO_SEND, 1.0);
+        graph.params.set(ParamId::REVERB_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.5);
+        graph.params.set(ParamId::ECHO_TIME_MS, 60.0);
+        graph.params.set_bool(ParamId::ECHO_SYNC, false);
+        graph.params.set(ParamId::REVERB_DECAY, 0.8);
+
+        graph.set_deck_track(
+            deck,
+            sine_track_amp(1_000.0, 6.0, CROSSFADER_EDGE_AMPLITUDE),
+        );
+        graph.params.set(ParamId::DECK_ECHO_SENDS[deck], 1.0);
+        graph.params.set(ParamId::DECK_REVERB_SENDS[deck], 1.0);
+
+        graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        graph
+            .params
+            .set_bool(ParamId::DECK_MONITOR_CUES[deck], true);
+        graph.params.set(ParamId::CUE_MIX, 0.0);
+
+        // Settle first, play second: a pre-existing FX tail is legitimate, but the send leak is
+        // only proven by starting playback after the crossfader and cue are already parked.
+        graph.pause_deck(deck);
+        let _ = graph.render_seconds(3.0);
+        graph.play_deck(deck);
+        graph.render_seconds(0.8)
+    }
+
+    fn assert_crossfader_edge_isolated(output: &[f32], deck: usize, curve: f32, crossfader: f32) {
+        let context = format!("deck {deck} curve {curve} crossfader {crossfader:+.1}");
+        assert!(
+            output.iter().all(|sample| sample.is_finite()),
+            "{context} produced a non-finite sample"
+        );
+        let (frames, remainder) = output.as_chunks::<2>();
+        assert!(
+            remainder.is_empty(),
+            "{context} output ended mid-frame: {} trailing samples",
+            remainder.len()
+        );
+
+        let master_peak = frames
+            .iter()
+            .fold(0.0f32, |peak, frame| peak.max(frame[0].abs()));
+
+        let settled = (0.2 * ENGINE_RATE as f32) as usize;
+        let cue: Vec<f32> = frames.iter().skip(settled).map(|frame| frame[1]).collect();
+        let cue_rms = rms(&cue);
+        let expected = CROSSFADER_EDGE_AMPLITUDE * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            cue_rms > 0.01,
+            "{context} cue disappeared: RMS {cue_rms:.5}"
+        );
+        assert!(
+            (cue_rms - expected).abs() < 0.01,
+            "{context} cue was attenuated by the crossfader: RMS {cue_rms:.5}, expected about {expected:.5}"
+        );
+        assert!(
+            cue.iter()
+                .all(|sample| sample.abs() <= crate::audio::engine::CUE_PROTECT_CEILING + 1.0e-4),
+            "{context} cue escaped the protective ceiling"
+        );
+        assert!(
+            frames.iter().all(|frame| frame[0] == 0.0),
+            "{context} leaked into the master: peak {master_peak:e}, expected exact silence"
+        );
+    }
+
+    #[test]
+    fn crossfader_full_b_mutes_deck_a_dry_and_wet_but_cue_survives() {
+        for curve in [0.0, 1.0] {
+            let output = crossfader_edge_case(0, curve, 1.0);
+            assert_crossfader_edge_isolated(&output, 0, curve, 1.0);
+        }
+    }
+
+    #[test]
+    fn crossfader_full_a_mutes_deck_b_dry_and_wet_but_cue_survives() {
+        for curve in [0.0, 1.0] {
+            let output = crossfader_edge_case(1, curve, -1.0);
+            assert_crossfader_edge_isolated(&output, 1, curve, -1.0);
         }
     }
 
@@ -2107,5 +2212,86 @@ mod tests {
             &["File", "Live"],
             "Deck B source must stay a File/Live choice"
         );
+    }
+
+    #[test]
+    fn auto_crossfade_ramp_advances_and_cancels_on_manual_change() {
+        let dt = 1.0 / 30.0;
+        let mut ramp = AutoCrossfade::default();
+
+        // A full throw from Deck A to Deck B: monotonic, smooth, exactly 1.5 s at 30 Hz.
+        ramp.start(1.0);
+        assert_eq!(ramp.target(), Some(1.0));
+        let mut value = -1.0f32;
+        let mut ticks = 0usize;
+        let mut passed_centre = false;
+        while let Some(next) = ramp.update(value, dt) {
+            assert!(
+                next > value,
+                "ramp should advance toward B: {value} -> {next} (tick {ticks})"
+            );
+            assert!(
+                next - value <= 0.2,
+                "ramp step should stay smooth, got {}",
+                next - value
+            );
+            passed_centre |= next.abs() < 0.05;
+            value = next;
+            ticks += 1;
+            assert!(ticks <= 60, "ramp should finish");
+        }
+        assert_eq!(value, 1.0, "ramp should land exactly on Deck B");
+        assert_eq!(ramp.target(), None, "arrival should clear the target");
+        assert!(
+            (40..=50).contains(&ticks),
+            "1.5 s at 30 Hz, got {ticks} ticks"
+        );
+        assert!(passed_centre, "a full throw should pass through the centre");
+
+        // The mirrored throw from Deck B to Deck A follows the same shape.
+        ramp.start(-1.0);
+        let mut value = 1.0f32;
+        let mut ticks = 0usize;
+        while let Some(next) = ramp.update(value, dt) {
+            assert!(
+                next < value,
+                "ramp should advance toward A: {value} -> {next} (tick {ticks})"
+            );
+            assert!(
+                value - next <= 0.2,
+                "ramp step should stay smooth, got {}",
+                value - next
+            );
+            value = next;
+            ticks += 1;
+            assert!(ticks <= 60, "ramp should finish");
+        }
+        assert_eq!(value, -1.0, "ramp should land exactly on Deck A");
+        assert_eq!(ramp.target(), None, "arrival should clear the target");
+        assert!(
+            (40..=50).contains(&ticks),
+            "1.5 s at 30 Hz, got {ticks} ticks"
+        );
+
+        // A direct write that differs from our own last ramp value is a manual takeover.
+        ramp.start(1.0);
+        let first = ramp.update(-1.0, dt).expect("ramp should start");
+        let second = ramp.update(first, dt).expect("ramp should keep running");
+        assert!(second > first);
+        assert_eq!(
+            ramp.update(0.25, dt),
+            None,
+            "manual takeovers should cancel the ramp"
+        );
+        assert_eq!(
+            ramp.target(),
+            None,
+            "manual takeover should clear the target"
+        );
+
+        ramp.start(-1.0);
+        ramp.cancel();
+        assert_eq!(ramp.update(0.0, dt), None);
+        assert_eq!(ramp.target(), None);
     }
 }

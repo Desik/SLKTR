@@ -193,10 +193,11 @@ fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
 fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
     let nudge = state.param(ParamId::DECK_NUDGES[deck]);
+    // Buttons first, caption below: the +/- pair lands on the dial band while the caption
+    // falls where the knobs print their value lines.
     col()
         .gap(1.0)
         .items_center()
-        .child(label("NUDGE", TYPE_META, 750.0, p.dim))
         .child(
             row()
                 .gap(2.0)
@@ -220,12 +221,13 @@ fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
                     move |state, active| state.set_nudge(deck, 1, active),
                 )),
         )
+        .child(label("NUDGE", TYPE_META, 750.0, p.dim))
 }
 
 fn knob_group(state: &State, deck: usize, accent: Color, size: f32) -> El {
     let p = palette(state.settings.theme);
     row()
-        .items_end()
+        .items_start()
         .gap(4.0)
         .child(compact_knob(
             state,
@@ -418,8 +420,9 @@ fn deck_transport(state: &State, deck: usize) -> El {
         .child(
             row()
                 .w_full()
-                .items_end()
+                .items_start()
                 .gap(6.0)
+                .pt(2.0)
                 .child(transport_buttons(state, deck, accent))
                 .child(el().grow(1.0))
                 .child(knob_group(state, deck, accent, 28.0)),

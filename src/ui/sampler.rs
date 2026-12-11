@@ -1,7 +1,7 @@
 //! Sample pad grid, selected-pad controls and recording controls.
 
 use super::actions::choose_sample;
-use super::controls::{chip, chip_tx, stacked_knob, tiny_button};
+use super::controls::{chip, chip_tx, inline_knob, tiny_button};
 use super::theme::{
     HARDWARE_RADIUS, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette, panel_col,
 };
@@ -90,93 +90,116 @@ pub(crate) fn sampler_panel(state: &State) -> El {
     let through = state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS);
     let selected_name = state.selected_pad_name();
 
-    // One fixed header row: the title group, the knob rings and the pad buttons all share
-    // the same 28 pt centreline. The captions and values hang below it, and the row's
-    // 58 pt height plus the 8 pt gap keeps the pad grid's top/bottom paddings equal.
-    const HEADER_HEIGHT: f32 = 58.0;
-    const RING_HEIGHT: f32 = 28.0;
+    // One tight 28 pt header row: identity, inline-labelled pad sends and pad actions share
+    // the same centreline. The pad grid sits immediately below with no dead vertical band.
+    const HEADER_HEIGHT: f32 = 28.0;
+    const KNOB: f32 = 24.0;
 
     panel_col(p)
         .w_full()
-        .h(136.0)
+        .h(104.0)
         .padding(8.0)
-        .gap(8.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
                 .h(HEADER_HEIGHT)
-                .items_start()
-                .justify_between()
+                .min_h(HEADER_HEIGHT)
+                .items_center()
                 .child(
-                    row()
-                        .h(RING_HEIGHT)
-                        .items_center()
-                        .gap(7.0)
-                        .child(label("SAMPLE PLAYER", TYPE_PANEL_TITLE, 750.0, p.ink))
-                        .child(mono(
-                            format!("PAD {:02}", selected + 1),
-                            TYPE_VALUE,
-                            700.0,
-                            p.green,
-                        ))
-                        .child(
-                            label(
-                                if selected_name.is_empty() {
-                                    "empty"
-                                } else {
-                                    selected_name
-                                },
-                                TYPE_META,
-                                550.0,
-                                if selected_name.is_empty() {
-                                    p.dim
-                                } else {
-                                    p.muted
-                                },
-                            )
-                            .truncate()
-                            .max_w(120.0),
-                        )
-                        .child(tiny_button(
-                            p,
-                            "sampler-routing",
-                            if through { "THRU KILLS" } else { "DIRECT" },
-                            through,
-                            p.amber,
-                            |state| state.toggle_sampler_through_kills(),
-                        )),
-                )
-                .child(
-                    row()
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
                         .items_start()
-                        .gap(5.0)
-                        .child(stacked_knob(
-                            state,
-                            "pad-gain",
-                            "GAIN",
-                            ParamId::SAMPLE_GAIN[selected],
-                            p.green,
-                            26.0,
-                        ))
-                        .child(stacked_knob(
-                            state,
-                            "pad-echo",
-                            "ECHO",
-                            ParamId::SAMPLE_ECHO_SEND[selected],
-                            p.green,
-                            26.0,
-                        ))
-                        .child(stacked_knob(
-                            state,
-                            "pad-verb",
-                            "VERB",
-                            ParamId::SAMPLE_REVERB_SEND[selected],
-                            p.violet,
-                            26.0,
-                        ))
+                        .justify_center()
                         .child(
                             row()
-                                .h(RING_HEIGHT)
+                                .items_center()
+                                .gap(7.0)
+                                .child(label("SAMPLE PLAYER", TYPE_PANEL_TITLE, 750.0, p.ink))
+                                .child(mono(
+                                    format!("PAD {:02}", selected + 1),
+                                    TYPE_VALUE,
+                                    700.0,
+                                    p.green,
+                                ))
+                                .child(
+                                    label(
+                                        if selected_name.is_empty() {
+                                            "empty"
+                                        } else {
+                                            selected_name
+                                        },
+                                        TYPE_META,
+                                        550.0,
+                                        if selected_name.is_empty() {
+                                            p.dim
+                                        } else {
+                                            p.muted
+                                        },
+                                    )
+                                    .truncate()
+                                    .max_w(120.0),
+                                )
+                                .child(tiny_button(
+                                    p,
+                                    "sampler-routing",
+                                    if through { "THRU KILLS" } else { "DIRECT" },
+                                    through,
+                                    p.amber,
+                                    |state| state.toggle_sampler_through_kills(),
+                                )),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(7.0)
+                                .child(inline_knob(
+                                    state,
+                                    "pad-gain",
+                                    "GAIN",
+                                    ParamId::SAMPLE_GAIN[selected],
+                                    p.green,
+                                    KNOB,
+                                ))
+                                .child(el().w(1.0).h(16.0).fill(p.line))
+                                .child(inline_knob(
+                                    state,
+                                    "pad-echo",
+                                    "ECHO",
+                                    ParamId::SAMPLE_ECHO_SEND[selected],
+                                    p.green,
+                                    KNOB,
+                                ))
+                                .child(el().w(1.0).h(16.0).fill(p.line))
+                                .child(inline_knob(
+                                    state,
+                                    "pad-verb",
+                                    "VERB",
+                                    ParamId::SAMPLE_REVERB_SEND[selected],
+                                    p.violet,
+                                    KNOB,
+                                )),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .items_end()
+                        .justify_center()
+                        .child(
+                            row()
                                 .items_center()
                                 .gap(5.0)
                                 .child(chip_tx(

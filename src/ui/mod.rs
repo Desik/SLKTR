@@ -70,14 +70,31 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let body = match state.settings.layout {
         LayoutMode::SingleDeck => {
+            // One balanced console row: tall isolator, a 3-row effects rack, and the master
+            // strip. Grow weights keep the 32 / 46 / 22 split at both supported window sizes.
             let main = row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(10.0)
-                .child(panels::deck_isolator(state, 0).min_w(348.0).max_w(490.0))
-                .child(panels::effects_rack_vertical(state))
-                .child(master::master_strip(state));
+                .child(
+                    panels::deck_isolator(state, 0)
+                        .grow(32.0)
+                        .min_w(340.0)
+                        .min_h(0.0),
+                )
+                .child(
+                    panels::effects_rack_vertical(state)
+                        .grow(46.0)
+                        .min_w(520.0)
+                        .min_h(0.0),
+                )
+                .child(
+                    master::master_strip(state)
+                        .grow(22.0)
+                        .min_w(280.0)
+                        .min_h(0.0),
+                );
             col()
                 .w_full()
                 .grow(1.0)

@@ -57,6 +57,84 @@ impl TapTempo {
 
 pub const SOUND_PRESET_LABELS: [&str; 3] = ["Default", "Dub", "FX"];
 
+/// A full two-unit throw (Deck A to Deck B) takes this long at the UI poll rate.
+const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
+/// A manual crossfader write is treated as a cancel if it differs from our last ramp write.
+const AUTO_CROSSFADE_WRITE_EPSILON: f32 = 1.0e-4;
+
+/// UI-thread auto-crossfade ramp. `target` is `Some(-1.0)` for Deck A or `Some(1.0)` for
+/// Deck B. The move is a distance-scaled smoothstep (1.5 s for a full throw) from wherever the
+/// fader was when the ramp started, so it leaves and arrives with zero velocity and always
+/// lands exactly on the edge.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AutoCrossfade {
+    target: Option<f32>,
+    origin: Option<f32>,
+    elapsed: f32,
+    last_written: Option<f32>,
+}
+
+impl AutoCrossfade {
+    pub(crate) fn target(&self) -> Option<f32> {
+        self.target
+    }
+
+    pub(crate) fn start(&mut self, target: f32) {
+        self.target = Some(if target < 0.0 { -1.0 } else { 1.0 });
+        self.origin = None;
+        self.elapsed = 0.0;
+        self.last_written = None;
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.target = None;
+        self.origin = None;
+        self.elapsed = 0.0;
+        self.last_written = None;
+    }
+
+    /// Advances one UI poll and returns the next crossfader position, or `None` when the ramp
+    /// is idle, has finished, or was cancelled by a manual write.
+    pub(crate) fn update(&mut self, current: f32, seconds: f32) -> Option<f32> {
+        if seconds <= 0.0 {
+            return None;
+        }
+        let target = self.target?;
+        if self
+            .last_written
+            .is_some_and(|written| (current - written).abs() > AUTO_CROSSFADE_WRITE_EPSILON)
+        {
+            self.cancel();
+            return None;
+        }
+        let origin = *self.origin.get_or_insert(current);
+        let span = (target - origin).abs();
+        if span <= f32::EPSILON {
+            self.target = None;
+            self.origin = None;
+            self.elapsed = 0.0;
+            return Some(target);
+        }
+        self.elapsed += seconds;
+        // Full throw (two units) takes 1.5 s; shorter moves scale with the distance covered.
+        let duration = (AUTO_CROSSFADE_SECONDS * span * 0.5).max(0.05);
+        let progress = (self.elapsed / duration).clamp(0.0, 1.0);
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let next = origin + (target - origin) * eased;
+        // Rounding can land on the target a tick before the nominal time elapses; treat exact
+        // equality as arrival so the ramp always clears its target on the final write.
+        let done = progress >= 1.0 || next.to_bits() == target.to_bits();
+        let next = if done { target } else { next };
+        self.last_written = Some(next);
+        if done {
+            self.target = None;
+            self.origin = None;
+            self.elapsed = 0.0;
+        }
+        Some(next)
+    }
+}
+
 /// One floating hardware menu. The state lives in `State` so only one can be open at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownId {
@@ -251,6 +329,7 @@ pub struct State {
     rms_hold_r: f32,
     clip_until: f64,
     last_poll: f64,
+    auto_crossfade: AutoCrossfade,
 }
 
 impl State {
@@ -391,6 +470,7 @@ impl State {
             rms_hold_r: 0.0,
             clip_until: 0.0,
             last_poll: -1.0,
+            auto_crossfade: AutoCrossfade::default(),
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
             state.engine.play_deck(0);
@@ -417,6 +497,10 @@ impl State {
     pub fn set_param(&mut self, id: ParamId, value: f32) {
         if self.arm_learn(id) {
             return;
+        }
+        if id == ParamId::CROSSFADER {
+            // Any direct drag is a manual takeover; the auto ramp must not fight it.
+            self.auto_crossfade.cancel();
         }
         self.sound_preset_active = None;
         self.params.set(id, value);
@@ -771,8 +855,32 @@ impl State {
         if self.arm_learn(ParamId::CROSSFADER) {
             return;
         }
+        self.auto_crossfade.cancel();
         self.params.set(ParamId::CROSSFADER, 0.0);
         self.status = "Crossfader centred.".into();
+    }
+
+    /// Starts the smooth UI-thread auto-crossfade. `target` is -1.0 for Deck A or +1.0 for
+    /// Deck B; the buttons pass those exact values.
+    pub fn start_auto_crossfade(&mut self, target: f32) {
+        if self.arm_learn(ParamId::CROSSFADER) {
+            return;
+        }
+        let side = if target < 0.0 { -1.0 } else { 1.0 };
+        self.auto_crossfade.start(side);
+        self.sound_preset_active = None;
+        self.status = format!(
+            "Auto-crossfade to Deck {}.",
+            if side < 0.0 { "A" } else { "B" }
+        );
+    }
+
+    /// Drives the A/B crossfader buttons: lit while ramping to that side or parked there.
+    pub fn crossfader_button_active(&self, side: f32) -> bool {
+        if let Some(target) = self.auto_crossfade.target() {
+            return (target - side).abs() < 0.5;
+        }
+        (self.params.get(ParamId::CROSSFADER) - side).abs() <= 0.01
     }
 
     pub fn toggle_crossfader_curve(&mut self) {
@@ -1603,18 +1711,40 @@ impl State {
         if !poll_due(time, self.last_poll) {
             return false;
         }
+        let elapsed = if self.last_poll < 0.0 {
+            0.0
+        } else {
+            (time - self.last_poll) as f32
+        };
         self.last_poll = time;
 
         let midi_health_changed = self.midi.poll_health();
+        let crossfader_before_midi = self.params.get(ParamId::CROSSFADER);
         let mut midi_changed = false;
         for event in self.midi.drain() {
             midi_changed |= self.handle_midi(event, tx);
+        }
+        // A MIDI crossfader write is a manual takeover, even though it bypasses `set_param`.
+        if self.auto_crossfade.target().is_some()
+            && (self.params.get(ParamId::CROSSFADER) - crossfader_before_midi).abs()
+                > AUTO_CROSSFADE_WRITE_EPSILON
+        {
+            self.auto_crossfade.cancel();
         }
         if midi_changed {
             return true;
         }
 
         let mut changed = midi_health_changed;
+
+        // Advance the UI-thread auto-crossfade smoothly at the poll rate.
+        if self.auto_crossfade.target().is_some() {
+            let current = self.params.get(ParamId::CROSSFADER);
+            if let Some(next) = self.auto_crossfade.update(current, elapsed) {
+                self.params.set(ParamId::CROSSFADER, next);
+                changed = true;
+            }
+        }
 
         for deck in 0..2 {
             let scan_event =
@@ -2271,6 +2401,39 @@ mod tests {
         assert!(!poll_due(0.033, last));
         assert!(poll_due(0.034, last));
         assert!(poll_due(1.0, last));
+    }
+
+    #[test]
+    fn auto_crossfade_ramp_reaches_both_ends_and_cancels_on_manual_takeover() {
+        let mut ramp = AutoCrossfade::default();
+        ramp.start(1.0);
+        let mut value = -1.0;
+        let mut ticks = 0;
+        while let Some(next) = ramp.update(value, 1.0 / 30.0) {
+            assert!(
+                next > value,
+                "ramp should advance toward B: {value} -> {next} (tick {ticks})"
+            );
+            assert!(next - value <= 0.2, "ramp should be a smooth step");
+            value = next;
+            ticks += 1;
+            assert!(ticks < 100, "ramp should finish");
+        }
+        assert_eq!(value, 1.0, "ramp should park exactly on Deck B");
+        assert_eq!(ramp.target(), None);
+        assert!((40..=50).contains(&ticks), "1.5 s at 30 Hz, got {ticks}");
+
+        ramp.start(-1.0);
+        let next = ramp.update(0.0, 1.0 / 30.0).unwrap();
+        assert!(next < 0.0);
+        // A direct write that differs from our last ramp value is a manual takeover.
+        assert_eq!(ramp.update(0.5, 1.0 / 30.0), None);
+        assert_eq!(ramp.target(), None);
+
+        ramp.start(-1.0);
+        ramp.cancel();
+        assert_eq!(ramp.update(0.0, 1.0 / 30.0), None);
+        assert_eq!(ramp.target(), None);
     }
 
     #[test]

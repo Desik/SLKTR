@@ -282,7 +282,15 @@ impl Smoothed {
 
     #[inline]
     pub fn next(&mut self) -> f32 {
-        self.current += self.coeff * (self.target - self.current);
+        let next = self.current + self.coeff * (self.target - self.current);
+        // A one-pole smoother approaches its target asymptotically, and near zero the
+        // remaining step can underflow f32 and stall one ULP short. Snap that no-progress
+        // step so a settled smoother means exactly the target, never a subnormal residue.
+        self.current = if next == self.current {
+            self.target
+        } else {
+            next
+        };
         self.current
     }
 
@@ -326,6 +334,23 @@ mod tests {
             dc = hp.process(1.0);
         }
         assert!(dc.abs() < 0.001, "DC should be blocked, got {dc}");
+    }
+
+    #[test]
+    fn smoother_settles_exactly_on_zero_and_one() {
+        let mut down = Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002);
+        down.set(0.0);
+        for _ in 0..192_000 {
+            down.next();
+        }
+        assert_eq!(down.current(), 0.0, "silence must be exact");
+
+        let mut up = Smoothed::with_coeff(0.0, 0.002);
+        up.set(1.0);
+        for _ in 0..192_000 {
+            up.next();
+        }
+        assert_eq!(up.current(), 1.0, "unity must be exact");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Slim global utility bar: identity and layout, master output, sound presets, skin, crate,
+//! Slim global utility bar: identity and layout, master output, sound presets, skin,
 //! MIDI learn and recording.
 
 use super::controls::{chip_tx, dense_chip, dropdown_trigger, tiny_button};
@@ -116,10 +116,6 @@ pub(crate) fn header(state: &State) -> El {
                 DropdownId::Skin,
                 p.violet,
                 105.0,
-            ))
-            .child(super::crate_panel::crate_toggle(
-                state,
-                state.active_crate_deck(),
             ))
             .child(super::learn::learn_toggle(state))
             .child(chip_tx(

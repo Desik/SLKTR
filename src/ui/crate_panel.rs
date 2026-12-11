@@ -1,7 +1,7 @@
 //! DJ crate drawer: per-deck track lists, selection, loading and crate actions.
 
 use super::actions::{choose_crate_files, choose_crate_folder};
-use super::controls::{chip_tx, tiny_button, tiny_button_tx};
+use super::controls::{tiny_button, tiny_button_tx};
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
     panel_col,
@@ -10,28 +10,6 @@ use crate::State;
 use crate::crate_list::CrateEntry;
 use crate::preset::LayoutMode;
 use rune::{Cursor, El, ScrollSpec, col, el, row};
-
-pub(crate) fn crate_toggle(state: &State, deck: usize) -> El {
-    let p = palette(state.settings.theme);
-    let active = state.crate_open && state.active_crate_deck() == deck;
-    let accent = if deck == 0 { p.deck_a } else { p.deck_b };
-    chip_tx(
-        p,
-        format!("crate-toggle-{deck}"),
-        "CRATE",
-        active,
-        accent,
-        move |state, tx| {
-            state.toggle_crate(deck);
-            if state.crate_open && state.active_crate_deck() == deck {
-                tx.scroll_into_view(format!(
-                    "crate-row-{deck}-{}",
-                    state.crate_for(deck).selected
-                ));
-            }
-        },
-    )
-}
 
 fn crate_tabs(state: &State, p: &Palette, deck: usize) -> El {
     let mut tabs = row().w_full().gap(4.0).items_center().child(tiny_button_tx(

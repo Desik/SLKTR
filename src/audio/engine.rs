@@ -74,10 +74,14 @@ impl CrossfaderCurve {
 }
 
 /// Equal-power blend at center; a sharp edge drop for cut.
+///
+/// At the last 0.1% of travel the far deck is snapped to a hard zero rather than trusting
+/// the curve's floating-point endpoint (Blend's `cos(PI/2)` is ~6e-8, not zero). This is what
+/// turns "almost muted" into a true full mute once the crossfader is parked at an edge.
 #[inline]
 pub(crate) fn crossfader_gains(position: f32, curve: CrossfaderCurve) -> [f32; 2] {
     let position = position.clamp(-1.0, 1.0);
-    match curve {
+    let mut gains = match curve {
         CrossfaderCurve::Blend => {
             let angle = (position + 1.0) * std::f32::consts::FRAC_PI_4;
             [angle.cos(), angle.sin()]
@@ -96,7 +100,13 @@ pub(crate) fn crossfader_gains(position: f32, curve: CrossfaderCurve) -> [f32; 2
             };
             [a, b]
         }
+    };
+    if position >= 0.999 {
+        gains[0] = 0.0;
+    } else if position <= -0.999 {
+        gains[1] = 0.0;
     }
+    gains
 }
 
 /// A smooth, monotonic headphone safety ceiling. Quiet signals pass untouched; the top of the
@@ -1594,11 +1604,25 @@ impl Dsp {
             let split_b_left = self.crossovers[1][0].split(deck_input[1][0]);
             let split_b_right = self.crossovers[1][1].split(deck_input[1][1]);
 
+            // The crossfader is the first post-isolator stage. Its smoothed weights gate the
+            // dry signal, the per-deck aux sends and the deck-fed punch taps together, so a
+            // deck parked fully on the far side cannot leak dry or wet signal into the master.
+            let xfade = [self.crossfade[0].next(), self.crossfade[1].next()];
+
             // Punch sends tap the pre-kill sum of both deck isolators, so a punched slice can
-            // still reach the FX while the dry bands are muted.
+            // still reach the FX while the dry bands are muted. Each deck's tap follows that
+            // deck's crossfader weight so the muted deck contributes nothing.
+            let punch_a = [
+                split_a_left.iter().sum::<f32>(),
+                split_a_right.iter().sum::<f32>(),
+            ];
+            let punch_b = [
+                split_b_left.iter().sum::<f32>(),
+                split_b_right.iter().sum::<f32>(),
+            ];
             let music_punch = [
-                split_a_left.iter().sum::<f32>() + split_b_left.iter().sum::<f32>(),
-                split_a_right.iter().sum::<f32>() + split_b_right.iter().sum::<f32>(),
+                punch_a[0] * xfade[0] + punch_b[0] * xfade[1],
+                punch_a[1] * xfade[0] + punch_b[1] * xfade[1],
             ];
 
             let mut post_a = [0.0f32; 2];
@@ -1630,7 +1654,6 @@ impl Dsp {
                 peaks_b[band] = peaks_b[band].max(left_b.abs().max(right_b.abs()));
             }
 
-            let xfade = [self.crossfade[0].next(), self.crossfade[1].next()];
             let cue_gain = [self.cue_gains[0].next(), self.cue_gains[1].next()];
             let deck_echo = [
                 self.deck_echo_sends[0].next(),
@@ -1640,6 +1663,7 @@ impl Dsp {
                 self.deck_reverb_sends[0].next(),
                 self.deck_reverb_sends[1].next(),
             ];
+            // Cue taps stay pre-crossfader so the muted deck can still be previewed.
             let cue = [
                 post_a[0] * cue_gain[0] + post_b[0] * cue_gain[1],
                 post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1],
@@ -1649,12 +1673,12 @@ impl Dsp {
                 post_a[1] * xfade[0] + post_b[1] * xfade[1],
             ];
             let mut echo_input = [
-                post_a[0] * deck_echo[0] + post_b[0] * deck_echo[1],
-                post_a[1] * deck_echo[0] + post_b[1] * deck_echo[1],
+                post_a[0] * deck_echo[0] * xfade[0] + post_b[0] * deck_echo[1] * xfade[1],
+                post_a[1] * deck_echo[0] * xfade[0] + post_b[1] * deck_echo[1] * xfade[1],
             ];
             let mut reverb_input = [
-                post_a[0] * deck_reverb[0] + post_b[0] * deck_reverb[1],
-                post_a[1] * deck_reverb[0] + post_b[1] * deck_reverb[1],
+                post_a[0] * deck_reverb[0] * xfade[0] + post_b[0] * deck_reverb[1] * xfade[1],
+                post_a[1] * deck_reverb[0] * xfade[0] + post_b[1] * deck_reverb[1] * xfade[1],
             ];
 
             // Direct mode bypasses the isolator; through-kills routes the sample's dry signal
@@ -1848,6 +1872,21 @@ mod tests {
                 Arc::new(crate::audio::input::InputStats::default()),
             ),
         ])
+    }
+
+    #[test]
+    fn crossfader_extremes_are_hard_zero_for_both_curves() {
+        for curve in [CrossfaderCurve::Blend, CrossfaderCurve::Cut] {
+            let [a, b] = crossfader_gains(1.0, curve);
+            assert_eq!(a, 0.0, "{curve:?} at full B must mute Deck A exactly");
+            assert!(b > 0.99, "{curve:?} at full B must keep Deck B open");
+            let [a, b] = crossfader_gains(-1.0, curve);
+            assert_eq!(b, 0.0, "{curve:?} at full A must mute Deck B exactly");
+            assert!(a > 0.99, "{curve:?} at full A must keep Deck A open");
+            // Just inside the gate, the curve still supplies a smooth, non-zero edge value.
+            let [inside_a, _] = crossfader_gains(0.998, curve);
+            assert!(inside_a > 0.0);
+        }
     }
 
     #[test]
