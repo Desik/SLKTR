@@ -239,6 +239,7 @@ const fn choice(name: &'static str, variants: &'static [&'static str], default: 
 const DUB_FILTER_ROUTING: &[&str] = &["Music only", "Master"];
 const FILTER_MODES: &[&str] = &["LP", "HP", "BP"];
 const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth", "Triangle"];
+const SIREN_LFO_SHAPES: &[&str] = &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper"];
 const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
 const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut"];
@@ -436,10 +437,13 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     boolean("Deck B FX enabled", true),
     // 147 — headphone output trim for the cue monitor.
     linear("Phones level", "gain", 0.0, 1.0, 0.8),
+    // 148 — Phase 4 Dub Siren LFO shape. Legacy presets default to Sine, which is the historical
+    // free-running sine sweep.
+    choice("Siren LFO shape", SIREN_LFO_SHAPES, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 148;
+    pub const COUNT: usize = 149;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -596,6 +600,7 @@ impl ParamId {
     pub const DECK_A_FX_ENABLED: Self = Self(145);
     pub const DECK_B_FX_ENABLED: Self = Self(146);
     pub const PHONES_LEVEL: Self = Self(147);
+    pub const SIREN_LFO_SHAPE: Self = Self(148);
 
     /// Deck-indexed universal FX enable, aligned with every other `DECK_*` parameter group.
     pub const DECK_FX_ENABLED: [Self; 2] = [Self::DECK_A_FX_ENABLED, Self::DECK_B_FX_ENABLED];
@@ -814,6 +819,7 @@ mod tests {
         assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
         assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
         assert_eq!(store.get(ParamId::PHONES_LEVEL), 0.8);
+        assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 0);
     }
 
     #[test]
@@ -874,7 +880,13 @@ mod tests {
         assert_eq!(ParamId::DECK_A_FX_ENABLED.index(), 145);
         assert_eq!(ParamId::DECK_B_FX_ENABLED.index(), 146);
         assert_eq!(ParamId::PHONES_LEVEL.index(), 147);
-        assert_eq!(ParamId::COUNT, 148);
+        assert_eq!(ParamId::SIREN_LFO_SHAPE.index(), 148);
+        assert_eq!(ParamId::COUNT, 149);
+        assert_eq!(ParamId::SIREN_LFO_SHAPE.key(), "siren_lfo_shape");
+        assert_eq!(
+            ParamId::SIREN_LFO_SHAPE.spec().variants,
+            &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper"]
+        );
         assert_eq!(
             ParamId::DECK_FX_ENABLED,
             [ParamId::DECK_A_FX_ENABLED, ParamId::DECK_B_FX_ENABLED]
