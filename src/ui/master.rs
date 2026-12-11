@@ -62,6 +62,7 @@ fn db_scale(p: &Palette, height: f32) -> El {
 
 fn stereo_meters(p: &Palette, state: &State, height: f32) -> El {
     row()
+        .key("master-meters")
         .w_full()
         .items_end()
         .justify_center()
@@ -396,15 +397,22 @@ pub(crate) fn console_center(state: &State) -> El {
                         .child(gr_readout(p, state)),
                 ),
         )
-        .child(stereo_meters(p, state, CONSOLE_METER_HEIGHT))
-        .child(col().w_full().items_center().child(param_knob(
-            state,
-            "master-gain",
-            "MASTER",
-            ParamId::MASTER_GAIN,
-            p.green,
-            48.0,
-        )))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap(5.0)
+                .child(stereo_meters(p, state, CONSOLE_METER_HEIGHT).w(116.0))
+                .child(param_knob(
+                    state,
+                    "master-gain",
+                    "MASTER",
+                    ParamId::MASTER_GAIN,
+                    p.green,
+                    48.0,
+                )),
+        )
         .child(divider(p))
         .child(cue_cluster(p, state, 24.0))
         .child(divider(p))

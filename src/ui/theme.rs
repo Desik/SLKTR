@@ -67,6 +67,10 @@ pub(crate) const PANEL_HI: Color = lin(0.009_134, 0.010_330, 0.014_444);
 pub(crate) const WELL: Color = lin(0.001_821, 0.001_821, 0.002_428);
 /// `#2A2D35` — crisp 1 px silkscreen rule.
 pub(crate) const LINE: Color = lin(0.023_153, 0.026_241, 0.035_601);
+/// `#20232B` — lifted control face while hovered.
+const CONTROL_HOVER: Color = lin(0.014_444, 0.016_807, 0.024_158);
+/// `#3A3F4A` — brighter hover hairline on controls.
+const CONTROL_HOVER_LINE: Color = lin(0.042_311, 0.049_707, 0.068_478);
 /// `#E8EAEE` — white silkscreen ink.
 pub(crate) const INK: Color = lin(0.806_952, 0.822_786, 0.854_993);
 /// `#AEB4BF` — secondary silkscreen grey, readable at 10 pt.
@@ -107,6 +111,8 @@ pub(crate) struct Palette {
     pub bg: Color,
     pub panel: Color,
     pub panel_hi: Color,
+    pub control_hover: Color,
+    pub control_hover_line: Color,
     pub well: Color,
     pub line: Color,
     pub ink: Color,
@@ -128,6 +134,8 @@ static MATTE: Palette = Palette {
     bg: BG,
     panel: PANEL,
     panel_hi: PANEL_HI,
+    control_hover: CONTROL_HOVER,
+    control_hover_line: CONTROL_HOVER_LINE,
     well: WELL,
     line: LINE,
     ink: INK,
@@ -152,6 +160,10 @@ static RASTA: Palette = Palette {
     panel: lin(0.004_391, 0.004_777, 0.005_605),
     // `#151311` — warm raised sub-panel / control face.
     panel_hi: lin(0.007_499, 0.006_512, 0.005_605),
+    // `#1E1B17` — lifted warm control face on hover.
+    control_hover: lin(0.012_983, 0.010_960, 0.008_568),
+    // `#3E382F` — brighter warm hover hairline.
+    control_hover_line: lin(0.048_172, 0.039_546, 0.028_426),
     // `#030304` — deep recessed well.
     well: lin(0.000_911, 0.000_911, 0.001_214),
     // `#2E2B27` — warm charcoal 1 px silkscreen rule.
@@ -195,6 +207,10 @@ static PREAMP: Palette = Palette {
     panel: lin(0.011_612, 0.009_721, 0.008_023),
     // `#262119` — raised sub-panel / control face.
     panel_hi: lin(0.019_382, 0.015_209, 0.009_721),
+    // `#322B21` — lifted anodized control face on hover.
+    control_hover: lin(0.031_896, 0.024_158, 0.015_209),
+    // `#4B4234` — brighter anodized hover hairline.
+    control_hover_line: lin(0.070_360, 0.054_480, 0.034_340),
     // `#0B0907` — deep recessed well.
     well: lin(0.003_347, 0.002_732, 0.002_125),
     // `#3B342B` — crisp 1 px silkscreen rule.
@@ -238,6 +254,10 @@ static VINTAGE_RASTA: Palette = Palette {
     panel: lin(0.014_444, 0.011_612, 0.009_134),
     // `#2A241E` — raised sub-panel / control face.
     panel_hi: lin(0.023_153, 0.017_642, 0.012_983),
+    // `#352E26` — lifted aged-steel control face on hover.
+    control_hover: lin(0.035_601, 0.027_321, 0.019_382),
+    // `#4C4236` — brighter aged-steel hover hairline.
+    control_hover_line: lin(0.072_272, 0.054_480, 0.036_889),
     // `#0C0A08` — deep recessed well.
     well: lin(0.003_677, 0.003_035, 0.002_428),
     // `#3A3229` — warm bronze-gray 1 px hairline.
@@ -341,5 +361,23 @@ mod tests {
             meta.iter()
                 .all(|&size| (size - TYPE_VALUE).abs() < f32::EPSILON)
         );
+    }
+
+    #[test]
+    fn hover_surfaces_are_lifted_in_every_theme() {
+        fn luma(c: Color) -> f32 {
+            c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+        }
+        for theme in Theme::ALL {
+            let p = palette(theme);
+            assert!(
+                luma(p.control_hover) > luma(p.panel_hi),
+                "{theme:?} hover face must sit above panel_hi"
+            );
+            assert!(
+                luma(p.control_hover_line) > luma(p.line),
+                "{theme:?} hover hairline must sit above line"
+            );
+        }
     }
 }

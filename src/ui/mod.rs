@@ -75,7 +75,7 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(10.0)
-                .child(panels::deck_isolator(state, 0))
+                .child(panels::deck_isolator(state, 0).min_w(348.0).max_w(490.0))
                 .child(panels::effects_rack_vertical(state))
                 .child(master::master_strip(state));
             col()

@@ -117,7 +117,10 @@ pub(crate) fn header(state: &State) -> El {
                 p.violet,
                 105.0,
             ))
-            .child(super::crate_panel::crate_toggle(state))
+            .child(super::crate_panel::crate_toggle(
+                state,
+                state.active_crate_deck(),
+            ))
             .child(super::learn::learn_toggle(state))
             .child(chip_tx(
                 p,

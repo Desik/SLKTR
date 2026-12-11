@@ -15,7 +15,7 @@ pub(crate) fn preset_strip(state: &State) -> El {
             p,
             DropdownId::SoundPreset,
             p.green,
-            150.0,
+            128.0,
         ))
         .child(tiny_button(
             p,

@@ -18,7 +18,7 @@ use preset::{AppSettings, LayoutMode, ModuleKind, SoundPreset, Theme, factory_pr
 use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct TapTempo {
     last: Option<Instant>,
@@ -200,11 +200,14 @@ pub struct State {
 
     pub output_status: String,
     pub output_devices: Vec<OutputDevice>,
-    pub crate_list: CrateList,
+    pub crate_a: CrateList,
+    pub crate_b: CrateList,
     pub crate_open: bool,
-    pub crate_scanning: bool,
-    crate_scan: Option<Receiver<Result<CrateScanResult, String>>>,
-    pending_crate_load: Option<(usize, std::path::PathBuf)>,
+    /// The deck whose crate is active in the drawer and targeted by crate shortcuts.
+    pub crate_deck: usize,
+    pub crate_scanning: [bool; 2],
+    crate_scan: [Option<Receiver<Result<CrateScanResult, String>>>; 2],
+    pending_crate_load: [Option<(usize, std::path::PathBuf)>; 2],
     pub input_devices: Vec<rune::AudioInputDevice>,
     pub deck_input_status: [String; 2],
     pub deck_input_underruns: [u64; 2],
@@ -308,10 +311,10 @@ impl State {
                 None
             }
         };
-        let (crate_list, crate_error) = match CrateList::load_default() {
-            Ok(Some(crate_list)) => (crate_list, None),
-            Ok(None) => (CrateList::new(), None),
-            Err(error) => (CrateList::new(), Some(error)),
+        let (crate_a, crate_b, crate_error) = match crate_list::load_default_crates() {
+            Ok(Some((crate_a, crate_b))) => (crate_a, crate_b, None),
+            Ok(None) => (CrateList::new(), CrateList::new(), None),
+            Err(error) => (CrateList::new(), CrateList::new(), Some(error)),
         };
         let status = crate_error.map_or_else(
             || {
@@ -340,11 +343,13 @@ impl State {
             deck_is_demo: [true, false],
             output_status,
             output_devices,
-            crate_list,
+            crate_a,
+            crate_b,
             crate_open: false,
-            crate_scanning: false,
-            crate_scan: None,
-            pending_crate_load: None,
+            crate_deck: 0,
+            crate_scanning: [false; 2],
+            crate_scan: [None, None],
+            pending_crate_load: [None, None],
             input_devices,
             deck_input_status,
             deck_input_underruns: [0; 2],
@@ -496,6 +501,9 @@ impl State {
     pub fn set_layout(&mut self, layout: LayoutMode) {
         self.close_dropdown();
         self.settings.layout = layout;
+        if layout == LayoutMode::SingleDeck {
+            self.crate_deck = 0;
+        }
         self.params
             .set_bool(ParamId::SINGLE_DECK_MODE, layout == LayoutMode::SingleDeck);
         self.status = match preset::save_settings(&self.settings) {
@@ -529,10 +537,6 @@ impl State {
             "Live input routing: {}.",
             ParamId::INPUT_ROUTING.spec().variants[routing]
         );
-    }
-
-    pub fn toggle_filter(&mut self) {
-        self.toggle_param(ParamId::FILTER_ENABLED);
     }
 
     pub fn set_filter_mode(&mut self, mode: usize) {
@@ -678,12 +682,10 @@ impl State {
         if self.arm_learn(ParamId::SIREN_WAVEFORM) {
             return;
         }
-        let waveform = (self.params.get_choice(ParamId::SIREN_WAVEFORM) + 1) % 3;
+        let variants = ParamId::SIREN_WAVEFORM.spec().variants;
+        let waveform = (self.params.get_choice(ParamId::SIREN_WAVEFORM) + 1) % variants.len();
         self.params.set(ParamId::SIREN_WAVEFORM, waveform as f32);
-        self.status = format!(
-            "Siren waveform: {}",
-            ParamId::SIREN_WAVEFORM.spec().variants[waveform]
-        );
+        self.status = format!("Siren waveform: {}", variants[waveform]);
     }
 
     pub fn toggle_sampler_through_kills(&mut self) {
@@ -1257,78 +1259,166 @@ impl State {
         }
     }
 
-    pub fn toggle_crate(&mut self) {
-        self.close_dropdown();
-        self.crate_open = !self.crate_open;
-        self.status = if self.crate_open {
-            "Crate open. Use Up/Down, Enter to load, Tab to close.".into()
+    /// One deck's independent crate. Deck A and Deck B keep separate lists, folders,
+    /// selections, loaded indices and auto-next state.
+    pub fn crate_for(&self, deck: usize) -> &CrateList {
+        if deck == 0 {
+            &self.crate_a
         } else {
-            "Crate closed.".into()
-        };
+            &self.crate_b
+        }
     }
 
-    pub fn open_crate(&mut self) {
+    pub fn crate_for_mut(&mut self, deck: usize) -> &mut CrateList {
+        if deck == 0 {
+            &mut self.crate_a
+        } else {
+            &mut self.crate_b
+        }
+    }
+
+    /// In 1 DECK mode the only visible deck (and therefore crate) is Deck A.
+    pub fn active_crate_deck(&self) -> usize {
+        if self.settings.layout == LayoutMode::SingleDeck {
+            0
+        } else {
+            self.crate_deck.min(1)
+        }
+    }
+
+    pub fn active_crate(&self) -> &CrateList {
+        self.crate_for(self.active_crate_deck())
+    }
+
+    pub fn active_crate_mut(&mut self) -> &mut CrateList {
+        let deck = self.active_crate_deck();
+        self.crate_for_mut(deck)
+    }
+
+    pub fn crate_scanning_deck(&self, deck: usize) -> bool {
+        self.crate_scanning[deck.min(1)]
+    }
+
+    pub fn toggle_crate(&mut self, deck: usize) {
+        let deck = self.crate_deck_target(deck);
+        self.close_dropdown();
+        if self.crate_open && self.crate_deck == deck {
+            self.crate_open = false;
+            self.status = "Crate closed.".into();
+            return;
+        }
+        self.crate_open = true;
+        self.crate_deck = deck;
+        self.status = format!(
+            "Crate {} open. Use Up/Down, Enter to load, Tab to close.",
+            if deck == 0 { "A" } else { "B" }
+        );
+    }
+
+    pub fn open_crate(&mut self, deck: usize) {
         self.close_dropdown();
         self.crate_open = true;
+        self.crate_deck = self.crate_deck_target(deck);
     }
 
     pub fn close_crate(&mut self) {
         self.crate_open = false;
     }
 
+    /// Switch the open drawer between Deck A's and Deck B's crates. Each keeps its own
+    /// selection and auto-next state.
+    pub fn select_crate_deck(&mut self, deck: usize) {
+        self.close_dropdown();
+        self.crate_deck = self.crate_deck_target(deck);
+        self.crate_open = true;
+        self.status = format!(
+            "Crate {} active. Loads go to {}.",
+            if self.crate_deck == 0 { "A" } else { "B" },
+            deck_label(self.crate_deck)
+        );
+    }
+
+    fn crate_deck_target(&self, deck: usize) -> usize {
+        if self.settings.layout == LayoutMode::SingleDeck {
+            0
+        } else {
+            deck.min(1)
+        }
+    }
+
     pub fn select_crate(&mut self, index: usize) {
-        self.crate_list.select(index);
+        self.active_crate_mut().select(index);
     }
 
     pub fn crate_step(&mut self, delta: i8, tx: &mut Tx) {
+        let deck = self.active_crate_deck();
         self.crate_open = true;
-        let selected = if delta < 0 {
-            self.crate_list.prev()
-        } else {
-            self.crate_list.next()
+        let selected = {
+            let list = self.crate_for_mut(deck);
+            if delta < 0 { list.prev() } else { list.next() }
         };
         if let Some(index) = selected {
-            tx.scroll_into_view(format!("crate-row-{index}"));
-            if let Some(entry) = self.crate_list.entries.get(index) {
-                self.status = format!("Crate selected: {}", entry.title);
+            tx.scroll_into_view(format!("crate-row-{deck}-{index}"));
+            if let Some(entry) = self.crate_for(deck).entries.get(index) {
+                self.status = format!("Crate {} selected: {}", deck_label(deck), entry.title);
             }
         } else {
-            self.status = "Crate is empty.".into();
+            self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
         }
     }
 
     pub fn load_crate_selected(&mut self) {
-        self.load_crate_index(self.crate_list.selected);
+        let deck = self.active_crate_deck();
+        self.load_crate_index_for(deck, self.crate_for(deck).selected);
     }
 
     pub fn load_crate_index(&mut self, index: usize) {
-        let Some(entry) = self.crate_list.entries.get(index).cloned() else {
-            self.status = "Crate is empty.".into();
+        let deck = self.active_crate_deck();
+        self.load_crate_index_for(deck, index);
+    }
+
+    pub fn load_crate_index_for(&mut self, deck: usize, index: usize) {
+        let deck = deck.min(1);
+        let Some(entry) = self.crate_for(deck).entries.get(index).cloned() else {
+            self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return;
         };
-        self.crate_list.selected = index;
-        self.pending_crate_load = Some((index, entry.path.clone()));
-        match self.engine.load_deck_async(0, entry.path) {
+        self.crate_for_mut(deck).selected = index;
+        self.pending_crate_load[deck] = Some((index, entry.path.clone()));
+        match self.engine.load_deck_async(deck, entry.path) {
             Ok(()) => {
-                self.deck_loading[0] = true;
-                self.status = format!("Loading crate track on Deck A: {}", entry.title);
+                self.deck_loading[deck] = true;
+                self.status = format!(
+                    "Loading crate {} track on {}: {}",
+                    if deck == 0 { "A" } else { "B" },
+                    deck_label(deck),
+                    entry.title
+                );
             }
             Err(error) => {
-                self.pending_crate_load = None;
+                self.pending_crate_load[deck] = None;
                 self.status = format!("Could not load crate track: {error}");
             }
         }
     }
 
     pub fn add_crate_folder(&mut self, path: std::path::PathBuf) {
-        if self.crate_scanning {
-            self.status = "A crate scan is already running.".into();
+        let deck = self.active_crate_deck();
+        if self.crate_scanning[deck] {
+            self.status = format!(
+                "A crate {} scan is already running.",
+                if deck == 0 { "A" } else { "B" }
+            );
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        self.crate_scan = Some(receiver);
-        self.crate_scanning = true;
-        self.status = format!("Scanning crate folder: {}", path.display());
+        self.crate_scan[deck] = Some(receiver);
+        self.crate_scanning[deck] = true;
+        self.status = format!(
+            "Scanning crate {} folder: {}",
+            if deck == 0 { "A" } else { "B" },
+            path.display()
+        );
         std::thread::spawn(move || {
             let result = Ok(scan_folder(&path));
             let _ = sender.send(result);
@@ -1336,44 +1426,55 @@ impl State {
     }
 
     pub fn add_crate_files(&mut self, paths: Vec<std::path::PathBuf>) {
-        let added = self.crate_list.add_paths(paths);
+        let deck = self.active_crate_deck();
+        let added = self.crate_for_mut(deck).add_paths(paths);
         self.save_crate();
         self.status = if added == 0 {
             "No new supported audio files were added.".into()
         } else {
-            format!("Added {added} track(s) to the crate.")
+            format!(
+                "Added {added} track(s) to crate {}.",
+                if deck == 0 { "A" } else { "B" }
+            )
         };
     }
 
     pub fn clear_crate(&mut self) {
-        self.crate_scan = None;
-        self.crate_scanning = false;
-        self.crate_list.clear();
+        let deck = self.active_crate_deck();
+        self.crate_scan[deck] = None;
+        self.crate_scanning[deck] = false;
+        self.crate_for_mut(deck).clear();
         self.save_crate();
-        self.status = "Crate cleared.".into();
+        self.status = format!("Crate {} cleared.", if deck == 0 { "A" } else { "B" });
     }
 
     pub fn toggle_crate_auto_next(&mut self) {
-        self.crate_list.auto_next = !self.crate_list.auto_next;
+        let deck = self.active_crate_deck();
+        let list = self.crate_for_mut(deck);
+        list.auto_next = !list.auto_next;
+        let on = list.auto_next;
         self.save_crate();
-        self.status = if self.crate_list.auto_next {
-            "Auto-next on: the next crate track loads when the deck ends.".into()
+        self.status = if on {
+            format!(
+                "Crate {} auto-next on: its next track loads when {} ends.",
+                if deck == 0 { "A" } else { "B" },
+                deck_label(deck)
+            )
         } else {
-            "Auto-next off.".into()
+            format!("Crate {} auto-next off.", if deck == 0 { "A" } else { "B" })
         };
     }
 
     fn save_crate(&mut self) {
-        if let Err(error) = self.crate_list.save_default() {
+        if let Err(error) = crate_list::save_default_crates(&self.crate_a, &self.crate_b) {
             self.status = format!("Could not save crate: {error}");
         }
     }
 
     pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
-        if deck == 0 {
-            self.pending_crate_load = None;
-            self.crate_list.loaded = None;
-        }
+        let deck = deck.min(1);
+        self.pending_crate_load[deck] = None;
+        self.crate_for_mut(deck).loaded = None;
         let label = path.display().to_string();
         match self.engine.load_deck_async(deck, path) {
             Ok(()) => {
@@ -1403,7 +1504,7 @@ impl State {
             MidiAction::CratePrev => self.crate_step(-1, tx),
             MidiAction::CrateNext => self.crate_step(1, tx),
             MidiAction::CrateLoadSelected => self.load_crate_selected(),
-            MidiAction::CrateToggle => self.toggle_crate(),
+            MidiAction::CrateToggle => self.toggle_crate(self.active_crate_deck()),
         }
     }
 
@@ -1494,7 +1595,12 @@ impl State {
     }
 
     fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
-        if time - self.last_poll < 1.0 / 30.0 {
+        // A shown window only runs `poll` again when a wake is armed. `request_poll` alone
+        // collapses into this frame's follow-up rounds, so a resting window would freeze its
+        // meters until the next pointer/key event. Re-arm the next frame from the poll itself;
+        // the 30 Hz throttle below still gates the actual meter sampling.
+        tx.wake_after(Duration::ZERO);
+        if !poll_due(time, self.last_poll) {
             return false;
         }
         self.last_poll = time;
@@ -1510,45 +1616,66 @@ impl State {
 
         let mut changed = midi_health_changed;
 
-        let scan_event = self
-            .crate_scan
-            .as_ref()
-            .and_then(|receiver| match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("crate scan worker stopped unexpectedly".to_owned()))
+        for deck in 0..2 {
+            let scan_event =
+                self.crate_scan[deck]
+                    .as_ref()
+                    .and_then(|receiver| match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => {
+                            Some(Err("crate scan worker stopped unexpectedly".to_owned()))
+                        }
+                    });
+            if let Some(result) = scan_event {
+                self.crate_scan[deck] = None;
+                self.crate_scanning[deck] = false;
+                match result {
+                    Ok(scan) => {
+                        let added = self.crate_for_mut(deck).add_scan(scan);
+                        self.save_crate();
+                        self.status = format!(
+                            "Crate {} scan complete: {added} new track(s).",
+                            if deck == 0 { "A" } else { "B" }
+                        );
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "Crate {} scan failed: {error}",
+                            if deck == 0 { "A" } else { "B" }
+                        );
+                    }
                 }
-            });
-        if let Some(result) = scan_event {
-            self.crate_scan = None;
-            self.crate_scanning = false;
-            match result {
-                Ok(scan) => {
-                    let added = self.crate_list.add_scan(scan);
-                    self.save_crate();
-                    self.status = format!("Crate scan complete: {added} new track(s).");
-                }
-                Err(error) => self.status = format!("Crate scan failed: {error}"),
+                changed = true;
             }
-            changed = true;
         }
 
-        let ended_a = self.engine.take_deck_ended(0);
-        let ended_b = self.engine.take_deck_ended(1);
-        changed |= ended_b;
-        if ended_a
-            && self.crate_list.auto_next
-            && !self.params.get_bool(ParamId::DECK_LOOPS[0])
-            && !self.params.get_bool(ParamId::DECK_LOOP_ABS[0])
-        {
-            if self.crate_list.entries.is_empty() {
-                self.status = "Auto-next: the crate is empty.".into();
+        let ended = [
+            self.engine.take_deck_ended(0),
+            self.engine.take_deck_ended(1),
+        ];
+        changed |= ended[1];
+        for (deck, &deck_ended) in ended.iter().enumerate() {
+            if !deck_ended
+                || !self.crate_for(deck).auto_next
+                || self.params.get_bool(ParamId::DECK_LOOPS[deck])
+                || self.params.get_bool(ParamId::DECK_LOOP_ABS[deck])
+            {
+                continue;
+            }
+            if self.crate_for(deck).entries.is_empty() {
+                self.status = format!(
+                    "Auto-next: crate {} is empty.",
+                    if deck == 0 { "A" } else { "B" }
+                );
             } else {
-                let base = self.crate_list.loaded.unwrap_or(self.crate_list.selected);
-                let next = (base + 1) % self.crate_list.entries.len();
-                self.crate_list.selected = next;
-                self.load_crate_index(next);
+                let (base, len) = {
+                    let list = self.crate_for(deck);
+                    (list.loaded.unwrap_or(list.selected), list.entries.len())
+                };
+                let next = (base + 1) % len;
+                self.crate_for_mut(deck).selected = next;
+                self.load_crate_index_for(deck, next);
             }
             changed = true;
         }
@@ -1561,9 +1688,8 @@ impl State {
             }
             if let Some(error) = self.engine.take_deck_load_error(deck) {
                 self.deck_loading[deck] = false;
-                if deck == 0 {
-                    self.pending_crate_load = None;
-                }
+                self.pending_crate_load[deck] = None;
+                self.crate_for_mut(deck).loaded = None;
                 self.status = format!("Could not load that file on {}: {error}", deck_label(deck));
                 changed = true;
             }
@@ -1574,26 +1700,25 @@ impl State {
                 self.deck_durations[deck] = self.engine.duration_deck_seconds(deck);
                 self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
                 self.deck_is_demo[deck] = false;
-                if deck == 0
-                    && let Some((index, path)) = self.pending_crate_load.take()
-                {
+                if let Some((index, path)) = self.pending_crate_load[deck].take() {
                     let resolved = if self
-                        .crate_list
+                        .crate_for(deck)
                         .entries
                         .get(index)
                         .is_some_and(|entry| entry.path == path)
                     {
                         Some(index)
                     } else {
-                        self.crate_list
+                        self.crate_for(deck)
                             .entries
                             .iter()
                             .position(|entry| entry.path == path)
                     };
                     if let Some(index) = resolved {
-                        self.crate_list.selected = index;
-                        self.crate_list
-                            .mark_loaded(index, Some(self.deck_durations[0]));
+                        let duration = self.deck_durations[deck];
+                        let list = self.crate_for_mut(deck);
+                        list.selected = index;
+                        list.mark_loaded(index, Some(duration));
                         self.save_crate();
                     }
                 }
@@ -1670,24 +1795,24 @@ impl State {
 
         let block = self.engine.meters();
         for (index, value) in block.bands.into_iter().enumerate() {
-            self.meter_hold[index] = (self.meter_hold[index] * 0.82).max(value);
+            self.meter_hold[index] = decay_meter(self.meter_hold[index], value, 0.82);
             self.live_meters[index].set(self.meter_hold[index] * 200.0);
         }
         for (index, value) in block.bands_b.into_iter().enumerate() {
-            self.meter_hold_b[index] = (self.meter_hold_b[index] * 0.82).max(value);
+            self.meter_hold_b[index] = decay_meter(self.meter_hold_b[index], value, 0.82);
             self.live_meters_b[index].set(self.meter_hold_b[index] * 200.0);
         }
         for (index, value) in block.pads.into_iter().enumerate() {
-            self.pad_meter_hold[index] = (self.pad_meter_hold[index] * 0.85).max(value);
+            self.pad_meter_hold[index] = decay_meter(self.pad_meter_hold[index], value, 0.85);
             self.live_pad_meters[index].set(self.pad_meter_hold[index] * 120.0);
         }
-        self.siren_meter_hold = (self.siren_meter_hold * 0.85).max(block.siren);
+        self.siren_meter_hold = decay_meter(self.siren_meter_hold, block.siren, 0.85);
         self.live_siren.set(self.siren_meter_hold * 180.0);
 
-        self.peak_hold_l = (self.peak_hold_l * 0.82).max(block.peak_l);
-        self.peak_hold_r = (self.peak_hold_r * 0.82).max(block.peak_r);
-        self.rms_hold_l = (self.rms_hold_l * 0.9).max(block.rms_l);
-        self.rms_hold_r = (self.rms_hold_r * 0.9).max(block.rms_r);
+        self.peak_hold_l = decay_meter(self.peak_hold_l, block.peak_l, 0.82);
+        self.peak_hold_r = decay_meter(self.peak_hold_r, block.peak_r, 0.82);
+        self.rms_hold_l = decay_meter(self.rms_hold_l, block.rms_l, 0.9);
+        self.rms_hold_r = decay_meter(self.rms_hold_r, block.rms_r, 0.9);
         self.live_peak_l.set(meter_px(self.peak_hold_l));
         self.live_peak_r.set(meter_px(self.peak_hold_r));
         self.live_rms_l.set(meter_px(self.rms_hold_l));
@@ -1733,17 +1858,32 @@ impl State {
         }
 
         tx.live_only();
-        tx.request_poll();
         false
     }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        if let Err(error) = self.crate_list.save_default() {
+        if let Err(error) = crate_list::save_default_crates(&self.crate_a, &self.crate_b) {
             eprintln!("slktr crate: could not save on exit: {error}");
         }
     }
+}
+
+/// The poll hook samples audio and advances meter decay at 30 Hz. Frames themselves are
+/// re-armed at display cadence, so the meter loop keeps running without input.
+pub(crate) const POLL_HZ: f64 = 30.0;
+
+/// Whether a poll is due at `time`, given the last sampled poll. The first poll always runs.
+/// A small tolerance keeps display-frame spacing (two 1/60 s frames) from drifting just under
+/// the 1/30 s threshold and silently dropping a sample.
+pub(crate) fn poll_due(time: f64, last_poll: f64) -> bool {
+    time - last_poll >= 1.0 / POLL_HZ - 1.0e-6
+}
+
+/// A peak-hold meter: fall by `decay` toward zero, but never below the current sample.
+pub(crate) fn decay_meter(hold: f32, value: f32, decay: f32) -> f32 {
+    (hold * decay).max(value)
 }
 
 pub fn format_time(seconds: f64) -> String {
@@ -1844,9 +1984,11 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match &event.key {
         Key::Tab => {
-            state.toggle_crate();
+            let deck = state.active_crate_deck();
+            state.toggle_crate(deck);
             if state.crate_open {
-                tx.scroll_into_view(format!("crate-row-{}", state.crate_list.selected));
+                let selected = state.crate_for(deck).selected;
+                tx.scroll_into_view(format!("crate-row-{deck}-{selected}"));
             }
             true
         }
@@ -2090,6 +2232,54 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_poll_and_decay_advance_without_pointer_events() {
+        // 120 display frames at 60 Hz = 2 s. Without any pointer/key input, the poll throttle
+        // still samples at 30 Hz, so meter holds decay on their own.
+        let mut last_poll = -1.0;
+        let mut hold = 1.0_f32;
+        let mut polls = 0_u32;
+        let mut decayed = 0_u32;
+        for frame in 0..120 {
+            let now = frame as f64 / 60.0;
+            if !poll_due(now, last_poll) {
+                continue;
+            }
+            last_poll = now;
+            polls += 1;
+            let next = decay_meter(hold, 0.0, 0.82);
+            if next < hold {
+                decayed += 1;
+            }
+            hold = next;
+        }
+        assert!(
+            polls >= 55,
+            "expected a continuous ~30 Hz poll, got {polls} samples"
+        );
+        assert!(decayed >= 55, "meter hold should decay every poll");
+        assert!(hold < 1.0e-4, "meter hold should reach silence: {hold}");
+    }
+
+    #[test]
+    fn poll_is_throttled_to_thirty_hertz_but_never_stops_being_due() {
+        let mut last = -1.0;
+        assert!(poll_due(0.0, last));
+        last = 0.0;
+        assert!(!poll_due(0.010, last));
+        assert!(!poll_due(0.033, last));
+        assert!(poll_due(0.034, last));
+        assert!(poll_due(1.0, last));
+    }
+
+    #[test]
+    fn meter_decay_rises_to_a_new_peak_and_holds_then_falls() {
+        let hold = decay_meter(0.1, 0.8, 0.82);
+        assert!((hold - 0.8).abs() < f32::EPSILON);
+        let fallen = decay_meter(0.8, 0.0, 0.82);
+        assert!((fallen - 0.8 * 0.82).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn time_format_is_stable() {

@@ -1,30 +1,66 @@
-//! DJ crate drawer: track list, selection, loading and crate actions.
+//! DJ crate drawer: per-deck track lists, selection, loading and crate actions.
 
 use super::actions::{choose_crate_files, choose_crate_folder};
 use super::controls::{chip_tx, tiny_button, tiny_button_tx};
 use super::theme::{
-    HARDWARE_RADIUS, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
     panel_col,
 };
 use crate::State;
 use crate::crate_list::CrateEntry;
+use crate::preset::LayoutMode;
 use rune::{Cursor, El, ScrollSpec, col, el, row};
 
-pub(crate) fn crate_toggle(state: &State) -> El {
+pub(crate) fn crate_toggle(state: &State, deck: usize) -> El {
     let p = palette(state.settings.theme);
+    let active = state.crate_open && state.active_crate_deck() == deck;
+    let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     chip_tx(
         p,
-        "crate-toggle",
+        format!("crate-toggle-{deck}"),
         "CRATE",
-        state.crate_open,
-        p.blue,
-        |state, tx| {
-            state.toggle_crate();
-            if state.crate_open {
-                tx.scroll_into_view(format!("crate-row-{}", state.crate_list.selected));
+        active,
+        accent,
+        move |state, tx| {
+            state.toggle_crate(deck);
+            if state.crate_open && state.active_crate_deck() == deck {
+                tx.scroll_into_view(format!(
+                    "crate-row-{deck}-{}",
+                    state.crate_for(deck).selected
+                ));
             }
         },
     )
+}
+
+fn crate_tabs(state: &State, p: &Palette, deck: usize) -> El {
+    let mut tabs = row().w_full().gap(4.0).items_center().child(tiny_button_tx(
+        p,
+        "crate-tab-a",
+        "DECK A",
+        deck == 0,
+        p.deck_a,
+        |state, tx| {
+            state.select_crate_deck(0);
+            let selected = state.crate_for(0).selected;
+            tx.scroll_into_view(format!("crate-row-0-{selected}"));
+        },
+    ));
+    if state.settings.layout != LayoutMode::SingleDeck {
+        tabs = tabs.child(tiny_button_tx(
+            p,
+            "crate-tab-b",
+            "DECK B",
+            deck == 1,
+            p.deck_b,
+            |state, tx| {
+                state.select_crate_deck(1);
+                let selected = state.crate_for(1).selected;
+                tx.scroll_into_view(format!("crate-row-1-{selected}"));
+            },
+        ));
+    }
+    tabs
 }
 
 fn duration_text(entry: &CrateEntry) -> String {
@@ -36,10 +72,11 @@ fn duration_text(entry: &CrateEntry) -> String {
     }
 }
 
-fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
+fn crate_row(state: &State, deck: usize, index: usize, entry: &CrateEntry) -> El {
     let p = palette(state.settings.theme);
-    let selected = state.crate_list.selected == index;
-    let loaded = state.crate_list.loaded == Some(index);
+    let crate_list = state.crate_for(deck);
+    let selected = crate_list.selected == index;
+    let loaded = crate_list.loaded == Some(index);
     let accent = if loaded {
         p.green
     } else if selected {
@@ -55,7 +92,7 @@ fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
         p.panel_hi
     };
 
-    el().key(format!("crate-row-{index}"))
+    el().key(format!("crate-row-{deck}-{index}"))
         .role("button")
         .label(entry.title.clone())
         .focusable(true)
@@ -66,8 +103,14 @@ fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
         .fill(fill)
         .border(1.0, accent)
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.select_crate(index))
-        .on_double_press(move |state: &mut State| state.load_crate_index(index))
+        .on_press(move |state: &mut State| {
+            state.select_crate_deck(deck);
+            state.select_crate(index);
+        })
+        .on_double_press(move |state: &mut State| {
+            state.select_crate_deck(deck);
+            state.load_crate_index(index);
+        })
         .child(
             row()
                 .w_full()
@@ -108,8 +151,12 @@ fn crate_row(state: &State, index: usize, entry: &CrateEntry) -> El {
 
 pub(crate) fn crate_panel(state: &State) -> El {
     let p = palette(state.settings.theme);
-    let entries = &state.crate_list.entries;
+    let deck = state.active_crate_deck();
+    let crate_list = state.active_crate();
+    let entries = &crate_list.entries;
     let count = entries.len();
+    let accent = if deck == 0 { p.deck_a } else { p.deck_b };
+    let title = if deck == 0 { "CRATE A" } else { "CRATE B" };
 
     let list = if entries.is_empty() {
         col()
@@ -135,7 +182,7 @@ pub(crate) fn crate_panel(state: &State) -> El {
                 entries
                     .iter()
                     .enumerate()
-                    .map(|(index, entry)| crate_row(state, index, entry)),
+                    .map(|(index, entry)| crate_row(state, deck, index, entry)),
             )
     };
 
@@ -153,9 +200,10 @@ pub(crate) fn crate_panel(state: &State) -> El {
                     row()
                         .gap(8.0)
                         .items_center()
-                        .child(label("CRATE", TYPE_PANEL_TITLE, 800.0, p.ink))
+                        .child(el().w(3.0).h(16.0).fill(accent))
+                        .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink))
                         .child(mono(format!("{count} TRACKS"), TYPE_META, 600.0, p.muted))
-                        .child(if state.crate_scanning {
+                        .child(if state.crate_scanning_deck(deck) {
                             label("SCANNING…", TYPE_META, 700.0, p.amber)
                         } else {
                             el().size(0.0, 0.0)
@@ -170,6 +218,7 @@ pub(crate) fn crate_panel(state: &State) -> El {
                     |state| state.close_crate(),
                 )),
         )
+        .child(crate_tabs(state, p, deck))
         .child(
             row()
                 .w_full()
@@ -203,7 +252,7 @@ pub(crate) fn crate_panel(state: &State) -> El {
                     p,
                     "crate-auto-next",
                     "AUTO-NEXT",
-                    state.crate_list.auto_next,
+                    crate_list.auto_next,
                     p.green,
                     |state| state.toggle_crate_auto_next(),
                 )),

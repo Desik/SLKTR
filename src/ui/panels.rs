@@ -1,7 +1,8 @@
-//! Rack sections: deck isolators, the post-isolator sends and the five FX modules.
+//! Rack sections: deck isolators, the post-isolator sends and the FX modules.
 
 use super::controls::{
-    band_fader, compact_knob, dropdown_trigger_ghost, momentary_button, stacked_knob, tiny_button,
+    ChevronDirection, band_fader, compact_knob, dropdown_trigger_ghost, inline_knob,
+    momentary_button, preset_step_button, stacked_knob, tiny_button,
 };
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_KNOB, TYPE_META, TYPE_PANEL_TITLE, TYPE_SECTION_TITLE,
@@ -17,7 +18,7 @@ use rune::{Color, El, ScrollSpec, col, el, row};
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
 const FILTER_MODE_KEYS: [&str; 3] = ["filter-mode-lp", "filter-mode-hp", "filter-mode-bp"];
-const SIREN_WAVE_LABELS: [&str; 3] = ["SINE", "SQR", "SAW"];
+const SIREN_WAVE_LABELS: [&str; 4] = ["SINE", "SQR", "SAW", "TRI"];
 
 /// The dual-deck rack gives every card one fixed vertical rhythm: a header band, a reserved
 /// group-label eyebrow, a primary knob row anchored at the same Y, then a secondary group
@@ -29,13 +30,25 @@ const CARD_SECONDARY_H: f32 = 62.0;
 const CARD_GAP: f32 = 3.0;
 const CARD_BOTTOM_PAD: f32 = 2.0;
 const CARD_KNOB: f32 = 26.0;
-const CARD_SIREN_KNOB: f32 = 17.0;
+const CARD_CONTROLS_H: f32 = 177.0;
 
 /// The single-deck rack's primary dial sizes and internal module gap; every module is laid
 /// out on four equal column guides through `grid_cell` and `knob_grid`.
 const RACK_KNOB: f32 = 24.0;
-const RACK_SIREN_KNOB: f32 = 20.0;
+/// The stacked send dial shared by the vertical AUX rows and Dub Siren.
+const RACK_SEND_KNOB: f32 = 20.0;
 const MODULE_GAP: f32 = 2.0;
+
+/// Dub Siren's right-hand action strip mirrors the AUX PUNCH column width; the meter takes a
+/// narrow gutter beyond it.
+const SIREN_ACTION_W: f32 = 56.0;
+const SIREN_ACTION_H: f32 = 24.0;
+const SIREN_METER_W: f32 = 6.0;
+const SIREN_ROW_GAP: f32 = 4.0;
+/// AUX PUNCH separates its two vertical send groups with a label band and the gaps around it,
+/// giving a 67.13 pt row-to-row baseline. SIREN has no group label, so this spacer keeps the
+/// same delta: 51.63 pt knob row + 15.5 pt gap.
+const SIREN_RACK_ROW_GAP: f32 = 15.5;
 
 /// An equal-width cell in a module's column grid, centring its control.
 fn grid_cell(children: impl IntoIterator<Item = El>) -> El {
@@ -52,27 +65,14 @@ fn knob_grid(children: impl IntoIterator<Item = El>) -> El {
     row().w_full().items_start().children(children)
 }
 
-/// The fixed-height header band shared by all five horizontal cards.
+/// The fixed-height header band for cards without a preset selector.
 fn card_header(children: impl IntoIterator<Item = El>) -> El {
     row()
         .w_full()
         .h(CARD_HEADER_H)
         .min_h(CARD_HEADER_H)
-        .items_center()
+        .items_start()
         .children(children)
-}
-
-/// The reserved group-label band; only Aux Punch uses it in the horizontal rack.
-fn card_eyebrow(title: Option<(&str, Color)>) -> El {
-    let band = row()
-        .w_full()
-        .h(CARD_EYEBROW_H)
-        .min_h(CARD_EYEBROW_H)
-        .items_center();
-    match title {
-        Some((text, accent)) => band.child(label(text, TYPE_META, 800.0, accent)),
-        None => band,
-    }
 }
 
 /// The primary row: fixed height, knobs anchored at its top edge.
@@ -140,7 +140,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
         .min_w(0.0)
         .h_full()
         .items_center()
-        .gap(if single { 3.0 } else { 2.0 })
+        .gap(7.0)
         .child(head)
         .child(band_fader(state, deck, index))
         .child(
@@ -177,58 +177,52 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     } else {
         format!("{deck_caption} ISOLATOR")
     };
-    let hint = if single {
-        "SUB · BASS · MIDS · TOPS"
-    } else {
-        "4 BAND"
-    };
-    let strips = row().w_full().grow(1.0).min_h(0.0).children(
+    let strips = row().w_full().grow(1.0).min_h(0.0).py(5.0).children(
         Band::ALL
             .into_iter()
             .map(|band| band_strip(state, deck, band.index())),
     );
-    let knob_size = if single { 34.0 } else { 20.0 };
-    let send_hint = if single {
-        format!("{deck_caption} · ECHO / REVERB")
-    } else {
-        "ECHO · VERB".to_owned()
-    };
-    // Deck B mirrors the strip: sends sit on the inner/left edge, the legend on the outer/right.
-    let mirrored = !single && deck == 1;
-
-    let legend = col().gap(1.0);
-    let legend = if mirrored {
-        legend.items_end()
-    } else {
-        legend.items_start()
-    };
-    let legend = legend
-        .child(label("POST-ISOLATOR", TYPE_META, 800.0, p.muted))
-        .child(label(&send_hint, TYPE_META, 600.0, p.dim));
     let sends = row()
-        .gap(if single { 12.0 } else { 8.0 })
+        .gap(16.0)
         .items_center()
-        .child(stacked_knob(
+        .child(inline_knob(
             state,
             format!("deck-{deck}-echo-send"),
             "ECHO",
             ParamId::DECK_ECHO_SENDS[deck],
             p.green,
-            knob_size,
+            26.0,
         ))
-        .child(stacked_knob(
+        .child(el().w(1.0).h(20.0).fill(p.line))
+        .child(inline_knob(
             state,
             format!("deck-{deck}-reverb-send"),
             "VERB",
             ParamId::DECK_REVERB_SENDS[deck],
             p.violet,
-            knob_size,
+            26.0,
         ));
-    let send_strip = row().w_full().items_center().gap(6.0);
-    let send_strip = if mirrored {
-        send_strip.child(sends).child(el().grow(1.0)).child(legend)
+    let send_strip = if single {
+        col()
+            .items_center()
+            .gap(3.0)
+            .py(5.0)
+            .child(label("POST-ISOLATOR SENDS", TYPE_META, 750.0, p.muted))
+            .child(sends)
     } else {
-        send_strip.child(legend).child(el().grow(1.0)).child(sends)
+        let height = 36.0;
+        row()
+            .h(height)
+            .items_center()
+            .justify_center()
+            .child(sends)
+            .child(
+                row()
+                    .absolute(8.0, 0.0)
+                    .h(height)
+                    .items_center()
+                    .child(label("POST-ISOLATOR", TYPE_META, 750.0, p.muted)),
+            )
     };
 
     let title_group =
@@ -247,37 +241,25 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .padding(if single { 10.0 } else { 4.0 })
-        .gap(if single { 6.0 } else { 3.0 })
+        .padding(10.0)
+        .gap(5.0)
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .items_center()
                 .child(title_group)
-                .child(label(hint, TYPE_META, 600.0, p.dim)),
+                .child(label("4 BAND", TYPE_META, 600.0, p.dim)),
         )
         .child(divider(p))
         .child(strips)
-        .child(divider(p))
         .child(
-            el().w_full()
-                .px(if single { 8.0 } else { 3.0 })
-                .py(if single { 4.0 } else { 2.0 })
+            send_strip
+                .w_full()
                 .fill(p.well)
                 .border(1.0, p.line)
-                .radius(HARDWARE_RADIUS)
-                .child(send_strip),
+                .radius(HARDWARE_RADIUS),
         )
-}
-
-fn preset_step_button(
-    p: &Palette,
-    key: String,
-    caption: &'static str,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    tiny_button(p, key, caption, false, p.muted, on_press)
 }
 
 fn module_preset_cycler(
@@ -288,12 +270,14 @@ fn module_preset_cycler(
     preset_width: f32,
 ) -> El {
     row()
+        .key(format!("{}-preset-controls", module.key()))
         .gap(2.0)
         .items_center()
         .child(preset_step_button(
             p,
             format!("{}-preset-prev", module.key()),
-            "<",
+            ChevronDirection::Left,
+            accent,
             move |state| state.cycle_module_preset(module, false),
         ))
         .child(dropdown_trigger_ghost(
@@ -306,7 +290,8 @@ fn module_preset_cycler(
         .child(preset_step_button(
             p,
             format!("{}-preset-next", module.key()),
-            ">",
+            ChevronDirection::Right,
+            accent,
             move |state| state.cycle_module_preset(module, true),
         ))
 }
@@ -317,15 +302,58 @@ fn module_header(
     title: &str,
     module: ModuleKind,
     accent: Color,
-    preset_width: f32,
+    vertical: bool,
 ) -> El {
-    row()
+    let enabled = match module {
+        ModuleKind::Echo => ParamId::ECHO_ENABLED,
+        ModuleKind::Reverb => ParamId::REVERB_ENABLED,
+        ModuleKind::Filter => ParamId::FILTER_ENABLED,
+        ModuleKind::Siren => ParamId::SIREN_ENABLED,
+    };
+    let heading = module_heading(state, p, title, enabled, accent);
+    let presets = module_preset_cycler(
+        state,
+        p,
+        module,
+        accent,
+        if vertical { 110.0 } else { 114.0 },
+    );
+    if vertical {
+        return row()
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .child(heading)
+            .child(el().grow(1.0))
+            .child(presets);
+    }
+    let height = CARD_HEADER_H + CARD_GAP + CARD_EYEBROW_H;
+    col()
         .w_full()
+        .h(height)
+        .min_h(height)
+        .child(heading)
+        .child(row().w_full().justify_end().child(presets))
+}
+
+fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: Color) -> El {
+    row()
         .items_center()
         .gap(4.0)
+        .child(module_toggle(state, p, title, id, accent))
         .child(label(title, TYPE_PANEL_TITLE, 750.0, p.ink))
-        .child(el().grow(1.0))
-        .child(module_preset_cycler(state, p, module, accent, preset_width))
+}
+
+fn module_toggle(state: &State, p: &Palette, title: &str, id: ParamId, accent: Color) -> El {
+    let enabled = state.params.get_bool(id);
+    let caption = if enabled { "ON" } else { "OFF" };
+    tiny_button(p, id.key(), caption, enabled, accent, move |state| {
+        state.toggle_param(id);
+    })
+    .label(format!("{title}: {caption}"))
+    .w(32.0)
+    .py(2.0)
+    .center()
 }
 
 /// TAPE ECHO: TIME/FB/TONE/RET on the four column guides in the vertical rack, with MOD in
@@ -384,7 +412,7 @@ fn echo_section(state: &State, p: &Palette, vertical: bool) -> El {
                 "TAPE ECHO",
                 ModuleKind::Echo,
                 p.green,
-                180.0,
+                true,
             ))
             .child(knob_grid([
                 grid_cell([compact_knob(
@@ -446,15 +474,7 @@ fn echo_section(state: &State, p: &Palette, vertical: bool) -> El {
     }
 
     card_root([
-        card_header([module_header(
-            state,
-            p,
-            "TAPE ECHO",
-            ModuleKind::Echo,
-            p.green,
-            110.0,
-        )]),
-        card_eyebrow(None),
+        module_header(state, p, "TAPE ECHO", ModuleKind::Echo, p.green, false),
         card_primary([
             grid_cell([compact_knob(
                 state,
@@ -543,7 +563,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
                 "REVERB",
                 ModuleKind::Reverb,
                 p.violet,
-                180.0,
+                true,
             ))
             .child(knob_grid([
                 grid_cell([compact_knob(
@@ -596,15 +616,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
     }
 
     card_root([
-        card_header([module_header(
-            state,
-            p,
-            "REVERB",
-            ModuleKind::Reverb,
-            p.violet,
-            110.0,
-        )]),
-        card_eyebrow(None),
+        module_header(state, p, "REVERB", ModuleKind::Reverb, p.violet, false),
         card_primary([
             grid_cell([compact_knob(
                 state,
@@ -651,7 +663,7 @@ fn reverb_section(state: &State, p: &Palette, vertical: bool) -> El {
 }
 
 /// DUB FILTER: CUT/RES own columns one and two; the mode buttons take column three and the
-/// OFF/MUSIC routing column four, with the cutoff readout under them.
+/// routing column four, with the cutoff readout under them.
 fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
     let cutoff = state.param(ParamId::FILTER_CUTOFF_HZ);
     let cutoff_text = if cutoff >= 1_000.0 {
@@ -661,7 +673,6 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
     };
     let mode = state.params.get_choice(ParamId::FILTER_MODE).min(2);
     let master = state.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
-    let enabled = state.params.get_bool(ParamId::FILTER_ENABLED);
     let knob = if vertical { RACK_KNOB } else { CARD_KNOB };
     let mode_row = row().gap(1.5).items_center().children((0..3).map(|index| {
         tiny_button(
@@ -673,25 +684,14 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
             move |state| state.set_filter_mode(index),
         )
     }));
-    let toggle_row = row()
-        .gap(2.0)
-        .items_center()
-        .child(tiny_button(
-            p,
-            "filter-toggle",
-            if enabled { "ON" } else { "OFF" },
-            enabled,
-            p.amber,
-            |state| state.toggle_filter(),
-        ))
-        .child(tiny_button(
-            p,
-            "filter-routing",
-            if master { "MASTER" } else { "MUSIC" },
-            master,
-            p.amber,
-            |state| state.toggle_filter_routing(),
-        ));
+    let routing_button = tiny_button(
+        p,
+        "filter-routing",
+        if master { "MASTER" } else { "MUSIC" },
+        master,
+        p.amber,
+        |state| state.toggle_filter_routing(),
+    );
     let readout = mono(
         format!(
             "{cutoff_text} · {}",
@@ -713,7 +713,7 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
                 "DUB FILTER",
                 ModuleKind::Filter,
                 p.amber,
-                180.0,
+                true,
             ))
             .child(knob_grid([
                 grid_cell([compact_knob(
@@ -742,21 +742,13 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
                     .child(grid_blank())
                     .child(grid_blank())
                     .child(grid_cell([mode_row]))
-                    .child(grid_cell([toggle_row])),
+                    .child(grid_cell([routing_button])),
             )
             .child(row().w_full().justify_end().child(readout));
     }
 
     card_root([
-        card_header([module_header(
-            state,
-            p,
-            "DUB FILTER",
-            ModuleKind::Filter,
-            p.amber,
-            110.0,
-        )]),
-        card_eyebrow(None),
+        module_header(state, p, "DUB FILTER", ModuleKind::Filter, p.amber, false),
         card_primary([row()
             .w_full()
             .items_start()
@@ -788,7 +780,7 @@ fn filter_section(state: &State, p: &Palette, vertical: bool) -> El {
                     .gap(8.0)
                     .items_center()
                     .child(mode_row)
-                    .child(toggle_row),
+                    .child(routing_button),
             )
             .child(readout)]),
     ])
@@ -810,7 +802,7 @@ fn send_group(
     punch_key: &'static str,
 ) -> El {
     let punch = state.params.get_bool(punch_id);
-    let knob = 20.0;
+    let knob = RACK_SEND_KNOB;
     col()
         .w_full()
         .gap(1.0)
@@ -879,15 +871,11 @@ fn aux_send_row(
 /// AUX PUNCH: both send rows share one centred five-part row — inline ECHO/VERB micro-tag,
 /// SEND/BP/Q on three equal central cells, and a PUNCH button flush right.
 fn aux_section(state: &State, p: &Palette, vertical: bool) -> El {
-    let header = row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .child(label("AUX PUNCH", TYPE_PANEL_TITLE, 750.0, p.ink))
-        .child(label("GLOBAL", TYPE_META, 600.0, p.dim));
+    let header = module_heading(state, p, "AUX PUNCH", ParamId::AUX_PUNCH_ENABLED, p.green);
 
     if vertical {
         return col()
+            .key("aux-punch")
             .w_full()
             .min_w(0.0)
             .gap(MODULE_GAP)
@@ -924,7 +912,7 @@ fn aux_section(state: &State, p: &Palette, vertical: bool) -> El {
 
     card_root([
         card_header([header]),
-        card_eyebrow(None),
+        el().h(CARD_EYEBROW_H).min_h(CARD_EYEBROW_H),
         card_primary([aux_send_row(
             state,
             p,
@@ -955,183 +943,162 @@ fn aux_section(state: &State, p: &Palette, vertical: bool) -> El {
             "aux-reverb-punch",
         )]),
     ])
+    .key("aux-punch")
 }
 
-fn siren_meter(state: &State, p: &Palette) -> El {
-    el().grow(1.0)
-        .h(5.0)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .child(el().h(3.0).w(1.0).fill(p.red).live_width(&state.live_siren))
+/// Dub Siren's two knob rows; the same six params in both layouts.
+const SIREN_TOP_KNOBS: [(&str, &str, ParamId); 3] = [
+    ("siren-pitch", "PITCH", ParamId::SIREN_PITCH_HZ),
+    ("siren-rate", "RATE", ParamId::SIREN_RATE_HZ),
+    ("siren-depth", "DEPTH", ParamId::SIREN_DEPTH),
+];
+const SIREN_BOTTOM_KNOBS: [(&str, &str, ParamId); 3] = [
+    ("siren-dry", "DRY", ParamId::SIREN_DRY),
+    ("siren-echo", "ECHO", ParamId::SIREN_ECHO_SEND),
+    ("siren-reverb", "VERB", ParamId::SIREN_REVERB_SEND),
+];
+
+/// Three equal knob cells on one row, using the same stacked dial as AUX SEND.
+fn siren_knob_row(
+    state: &State,
+    p: &Palette,
+    size: f32,
+    knobs: [(&'static str, &'static str, ParamId); 3],
+) -> El {
+    knob_grid(
+        knobs.into_iter().map(|(key, caption, id)| {
+            grid_cell([stacked_knob(state, key, caption, id, p.red, size)])
+        }),
+    )
 }
 
-/// DUB SIREN: six knobs share the primary row; FIRE/LATCH/SINE and the meter stay together on
-/// the lower baseline.
-fn siren_section(state: &State, p: &Palette, vertical: bool) -> El {
-    let waveform = state.params.get_choice(ParamId::SIREN_WAVEFORM).min(2);
+/// Every action button takes the full PUNCH column width and one shared height.
+fn siren_action_button(button: El) -> El {
+    button
+        .w(SIREN_ACTION_W)
+        .h(SIREN_ACTION_H)
+        .min_h(SIREN_ACTION_H)
+        .center()
+}
+
+/// FIRE / LATCH / waveform, stacked in the AUX PUNCH column so the right edge reads as the
+/// same deliberate affordance in both layouts.
+fn siren_action_column(state: &State, p: &Palette) -> El {
+    let waveform = state.params.get_choice(ParamId::SIREN_WAVEFORM);
     let latch = state.params.get_bool(ParamId::SIREN_LATCH);
     let on = state.params.get_bool(ParamId::SIREN_TRIGGER);
-    let knob = if vertical {
-        RACK_SIREN_KNOB
-    } else {
-        CARD_SIREN_KNOB
-    };
-    let fire_row = row()
-        .w_full()
+    col()
+        .w(SIREN_ACTION_W)
+        .min_w(SIREN_ACTION_W)
         .items_center()
-        .gap(4.0)
-        .child(momentary_button(
+        .justify_between()
+        .child(siren_action_button(momentary_button(
             p,
             "siren-fire",
             "FIRE",
             on,
             p.red,
             |state, active| state.siren_fire(active),
-        ))
-        .child(tiny_button(
+        )))
+        .child(siren_action_button(tiny_button(
             p,
             "siren-latch",
             "LATCH",
             latch,
             p.red,
             |state| state.toggle_siren_latch(),
-        ))
-        .child(tiny_button(
+        )))
+        .child(siren_action_button(tiny_button(
             p,
             "siren-waveform",
             SIREN_WAVE_LABELS[waveform],
             waveform != 0,
             p.red,
             |state| state.cycle_siren_waveform(),
-        ))
-        .child(siren_meter(state, p));
-    let siren_knobs = [
-        stacked_knob(
-            state,
-            "siren-pitch",
-            "PITCH",
-            ParamId::SIREN_PITCH_HZ,
-            p.red,
-            knob,
-        ),
-        stacked_knob(
-            state,
-            "siren-rate",
-            "RATE",
-            ParamId::SIREN_RATE_HZ,
-            p.red,
-            knob,
-        ),
-        stacked_knob(
-            state,
-            "siren-depth",
-            "DEPTH",
-            ParamId::SIREN_DEPTH,
-            p.red,
-            knob,
-        ),
-        stacked_knob(state, "siren-dry", "DRY", ParamId::SIREN_DRY, p.red, knob),
-        stacked_knob(
-            state,
-            "siren-echo",
-            "ECHO",
-            ParamId::SIREN_ECHO_SEND,
-            p.red,
-            knob,
-        ),
-        stacked_knob(
-            state,
-            "siren-reverb",
-            "VERB",
-            ParamId::SIREN_REVERB_SEND,
-            p.red,
-            knob,
-        ),
-    ];
-    let header = module_header(
-        state,
-        p,
-        "DUB SIREN",
-        ModuleKind::Siren,
-        p.red,
-        if vertical { 180.0 } else { 110.0 },
-    );
+        )))
+}
+
+/// The far-right level well: a recessed vertical strip whose bar is anchored to the bottom of
+/// the two stacked knob rows.
+fn siren_meter(state: &State, p: &Palette) -> El {
+    el().w(SIREN_METER_W)
+        .min_w(SIREN_METER_W)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .radius(HARDWARE_RADIUS)
+        .clip_y()
+        .child(
+            el().pin(Some(1.0), None, Some(1.0), Some(1.0))
+                .fill(p.red.alpha(0.78))
+                .live_height(&state.live_siren),
+        )
+}
+
+/// DUB SIREN: a 2×3 knob grid on the AUX PUNCH baselines, a stacked FIRE/LATCH/waveform strip
+/// in the PUNCH column, and a vertical level well on the far right.
+fn siren_section(state: &State, p: &Palette, vertical: bool) -> El {
+    let knob = if vertical { RACK_SEND_KNOB } else { CARD_KNOB };
+    let header = module_header(state, p, "DUB SIREN", ModuleKind::Siren, p.red, vertical);
+    let action = siren_action_column(state, p);
+    let meter = siren_meter(state, p);
 
     if vertical {
         return col()
+            .key("dub-siren")
             .w_full()
             .min_w(0.0)
             .gap(MODULE_GAP)
             .child(header)
-            .child(knob_grid(
-                siren_knobs.into_iter().map(|knob| grid_cell([knob])),
-            ))
-            .child(fire_row);
+            .child(
+                row()
+                    .w_full()
+                    .items_stretch()
+                    .gap(SIREN_ROW_GAP)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(SIREN_RACK_ROW_GAP)
+                            .child(siren_knob_row(state, p, knob, SIREN_TOP_KNOBS))
+                            .child(siren_knob_row(state, p, knob, SIREN_BOTTOM_KNOBS)),
+                    )
+                    .child(action)
+                    .child(meter),
+            );
     }
 
-    // Two symmetrical three-knob rows; row one starts on the shared primary-row Y.
-    let top_row = [
-        grid_cell([compact_knob(
-            state,
-            "siren-pitch",
-            "PITCH",
-            ParamId::SIREN_PITCH_HZ,
-            p.red,
-            knob,
-        )]),
-        grid_cell([compact_knob(
-            state,
-            "siren-rate",
-            "RATE",
-            ParamId::SIREN_RATE_HZ,
-            p.red,
-            knob,
-        )]),
-        grid_cell([compact_knob(
-            state,
-            "siren-depth",
-            "DEPTH",
-            ParamId::SIREN_DEPTH,
-            p.red,
-            knob,
-        )]),
-    ];
-    let bottom_row = [
-        grid_cell([compact_knob(
-            state,
-            "siren-dry",
-            "DRY",
-            ParamId::SIREN_DRY,
-            p.red,
-            knob,
-        )]),
-        grid_cell([compact_knob(
-            state,
-            "siren-echo",
-            "ECHO",
-            ParamId::SIREN_ECHO_SEND,
-            p.red,
-            knob,
-        )]),
-        grid_cell([compact_knob(
-            state,
-            "siren-reverb",
-            "VERB",
-            ParamId::SIREN_REVERB_SEND,
-            p.red,
-            knob,
-        )]),
-    ];
+    // The column stretches to the same 131 pt control bay as AUX PUNCH: card_primary starts on
+    // the shared 62 pt row and card_secondary ends on the shared bottom baseline.
     card_root([
-        card_header([header]),
-        card_eyebrow(None),
-        col()
+        header,
+        row()
             .w_full()
-            .gap(CARD_GAP)
-            .child(knob_grid(top_row))
-            .child(knob_grid(bottom_row)),
-        fire_row,
+            .grow(1.0)
+            .min_h(0.0)
+            .items_stretch()
+            .gap(SIREN_ROW_GAP)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .justify_between()
+                    .child(card_primary([siren_knob_row(
+                        state,
+                        p,
+                        knob,
+                        SIREN_TOP_KNOBS,
+                    )]))
+                    .child(card_secondary([siren_knob_row(
+                        state,
+                        p,
+                        knob,
+                        SIREN_BOTTOM_KNOBS,
+                    )])),
+            )
+            .child(action)
+            .child(meter),
     ])
+    .key("dub-siren")
 }
 
 fn rack_column(children: impl IntoIterator<Item = El>) -> El {
@@ -1149,49 +1116,113 @@ fn rack_rule(p: &Palette) -> El {
     el().w(1.0).h_full().fill(p.line)
 }
 
-/// The single-deck centre rack: five modules stacked in one hardware column, all knobs on the
-/// same four vertical column guides. At 1360×860 the 10 pt typography makes the full stack
-/// taller than the available bay, so the module column scrolls instead of clipping.
+fn insert_section(
+    state: &State,
+    p: &Palette,
+    title: &str,
+    enabled: ParamId,
+    accent: Color,
+    knobs: [(&'static str, ParamId); 2],
+) -> El {
+    col()
+        .key(enabled.key())
+        .w_full()
+        .gap(MODULE_GAP)
+        .child(module_heading(state, p, title, enabled, accent))
+        .child(knob_grid(knobs.into_iter().map(|(caption, id)| {
+            grid_cell([inline_knob(state, id.key(), caption, id, accent, RACK_KNOB)])
+        })))
+}
+
+fn drive_section(state: &State, p: &Palette) -> El {
+    insert_section(
+        state,
+        p,
+        "DUB DRIVE",
+        ParamId::DUB_DRIVE_ENABLED,
+        p.amber,
+        [
+            ("DRIVE", ParamId::DUB_DRIVE_AMOUNT),
+            ("MIX", ParamId::DUB_DRIVE_MIX),
+        ],
+    )
+}
+
+fn tremolo_section(state: &State, p: &Palette) -> El {
+    insert_section(
+        state,
+        p,
+        "TREMOLO",
+        ParamId::TREMOLO_ENABLED,
+        p.violet,
+        [
+            ("RATE", ParamId::TREMOLO_RATE_HZ),
+            ("DEPTH", ParamId::TREMOLO_DEPTH),
+        ],
+    )
+}
+
+/// The single-deck rack keeps processors and performance controls in two columns.
 pub(crate) fn effects_rack_vertical(state: &State) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
-        .w(400.0)
-        .min_w(360.0)
+        .grow(2.0)
+        .min_w(640.0)
         .h_full()
         .min_h(0.0)
-        .padding(8.0)
-        .gap(4.0)
-        .child(section_title(
-            p,
-            "EFFECTS RACK",
-            "POST-ISOLATOR · SERIES · SCROLL",
-        ))
+        .padding(10.0)
+        .gap(6.0)
+        .child(section_title(p, "EFFECTS RACK", "POST-ISOLATOR"))
         .child(divider(p))
         .child(
             col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(4.0)
                 .scroll(ScrollSpec::default())
-                .scroll_edge_fade(20.0)
-                .child(echo_section(state, p, true))
-                .child(divider(p))
-                .child(reverb_section(state, p, true))
-                .child(divider(p))
-                .child(filter_section(state, p, true))
-                .child(divider(p))
-                .child(aux_section(state, p, true))
-                .child(divider(p))
-                .child(siren_section(state, p, true)),
+                .scroll_edge_fade(14.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_stretch()
+                        .gap(9.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .child(echo_section(state, p, true))
+                                .child(divider(p))
+                                .child(reverb_section(state, p, true))
+                                .child(divider(p))
+                                .child(filter_section(state, p, true)),
+                        )
+                        .child(el().w(1.0).fill(p.line))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .child(aux_section(state, p, true))
+                                .child(divider(p))
+                                .child(siren_section(state, p, true))
+                                .child(divider(p))
+                                .child(
+                                    row()
+                                        .gap(10.0)
+                                        .child(drive_section(state, p).grow(1.0).min_w(0.0))
+                                        .child(el().w(1.0).fill(p.line))
+                                        .child(tremolo_section(state, p).grow(1.0).min_w(0.0)),
+                                ),
+                        ),
+                ),
         )
 }
 
-/// The dual-deck full-width five-column FX rack: every card shares one header height, one
-/// primary knob-row Y and one secondary lower baseline.
+/// Keep five main rack columns. The master inserts sit under Aux Punch and Dub Siren.
 pub(crate) fn effects_rack_horizontal(state: &State) -> El {
     let p = palette(state.settings.theme);
-    panel_col(p).w_full().h(196.0).padding(8.0).gap(6.0).child(
+    panel_col(p).w_full().h(246.0).padding(8.0).child(
         row()
             .w_full()
             .grow(1.0)
@@ -1203,8 +1234,16 @@ pub(crate) fn effects_rack_horizontal(state: &State) -> El {
             .child(rack_rule(p))
             .child(rack_column([filter_section(state, p, false)]))
             .child(rack_rule(p))
-            .child(rack_column([aux_section(state, p, false)]))
+            .child(rack_column([
+                aux_section(state, p, false).h(CARD_CONTROLS_H),
+                divider(p),
+                drive_section(state, p),
+            ]))
             .child(rack_rule(p))
-            .child(rack_column([siren_section(state, p, false)])),
+            .child(rack_column([
+                siren_section(state, p, false).h(CARD_CONTROLS_H),
+                divider(p),
+                tremolo_section(state, p),
+            ])),
     )
 }

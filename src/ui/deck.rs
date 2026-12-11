@@ -2,7 +2,8 @@
 
 use super::actions::choose_deck_track;
 use super::controls::{
-    chip, compact_knob, dense_chip, dropdown_trigger, momentary_button, tiny_button, tiny_button_tx,
+    MINUS_ICON, PLUS_ICON, chip, compact_knob, dense_chip, dropdown_trigger, icon_momentary_button,
+    tiny_button, tiny_button_tx,
 };
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_VALUE, label, palette,
@@ -200,18 +201,20 @@ fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
             row()
                 .gap(2.0)
                 .items_center()
-                .child(momentary_button(
+                .child(icon_momentary_button(
                     p,
                     format!("deck-{deck}-nudge-down"),
-                    "-",
+                    "Nudge down",
+                    &MINUS_ICON,
                     nudge < -0.05,
                     accent,
                     move |state, active| state.set_nudge(deck, -1, active),
                 ))
-                .child(momentary_button(
+                .child(icon_momentary_button(
                     p,
                     format!("deck-{deck}-nudge-up"),
-                    "+",
+                    "Nudge up",
+                    &PLUS_ICON,
                     nudge > 0.05,
                     accent,
                     move |state, active| state.set_nudge(deck, 1, active),
@@ -263,6 +266,20 @@ fn load_button(p: &Palette, deck: usize) -> El {
         false,
         if deck == 0 { p.deck_a } else { p.deck_b },
         move |_, tx| choose_deck_track(tx, deck),
+    )
+}
+
+/// Opens the crate drawer on this deck so LOAD pulls from the right crate.
+fn crate_button(state: &State, deck: usize, accent: Color) -> El {
+    let p = palette(state.settings.theme);
+    let open = state.crate_open && state.active_crate_deck() == deck;
+    dense_chip(
+        p,
+        format!("deck-{deck}-crate"),
+        "CRATE",
+        open,
+        accent,
+        move |state| state.toggle_crate(deck),
     )
 }
 
@@ -378,6 +395,7 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
             .min_w(0.0),
         )
         .child(deck_status_badge(p, state, deck, accent))
+        .child(crate_button(state, deck, accent))
         .child(pfl_toggle(p, state, deck, accent))
         .child(source_toggle(p, state, deck, accent))
         .child(load_button(p, deck))
@@ -411,8 +429,8 @@ fn deck_transport(state: &State, deck: usize) -> El {
 fn single_identity(state: &State, accent: Color) -> El {
     let p = palette(state.settings.theme);
     col()
-        .w(190.0)
-        .min_w(172.0)
+        .w(236.0)
+        .min_w(220.0)
         .gap(2.0)
         .justify_center()
         .child(
@@ -436,12 +454,13 @@ fn single_identity(state: &State, accent: Color) -> El {
                 },
             )
             .truncate()
-            .max_w(182.0),
+            .max_w(228.0),
         )
         .child(
             row()
                 .gap(3.0)
                 .items_center()
+                .child(crate_button(state, 0, accent))
                 .child(pfl_toggle(p, state, 0, accent))
                 .child(source_toggle(p, state, 0, accent))
                 .child(load_button(p, 0)),

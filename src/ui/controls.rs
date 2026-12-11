@@ -13,7 +13,119 @@ use crate::audio::Band;
 use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::preset::{ModuleKind, Theme};
 use crate::{DropdownAction, DropdownId, SOUND_PRESET_LABELS, SoundPresetChoice};
-use rune::{Color, Cursor, Drag, El, Live, Phase, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{
+    Color, Cursor, Drag, El, Icon, Live, Phase, ScrollSpec, TextStyle, col, el, icon, row, text,
+};
+
+// One 12 pt grid and a 1.6 pt stroke for every selector chevron, so the preset steppers and
+// dropdown wells share the same optical weight instead of falling back to ASCII glyphs.
+static CHEVRON_LEFT: Icon = Icon {
+    name: "slktr-chevron-left",
+    view: 12.0,
+    body: r#"<path d="M7.5 3L4.5 6L7.5 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static CHEVRON_RIGHT: Icon = Icon {
+    name: "slktr-chevron-right",
+    view: 12.0,
+    body: r#"<path d="M4.5 3L7.5 6L4.5 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static CHEVRON_DOWN: Icon = Icon {
+    name: "slktr-chevron-down",
+    view: 12.0,
+    body: r#"<path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub(crate) static MINUS_ICON: Icon = Icon {
+    name: "slktr-minus",
+    view: 12.0,
+    body: r#"<path d="M3 6H9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+};
+pub(crate) static PLUS_ICON: Icon = Icon {
+    name: "slktr-plus",
+    view: 12.0,
+    body: r#"<path d="M3 6H9M6 3V9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+};
+static MODIFIED_MARKER: Icon = Icon {
+    name: "slktr-modified",
+    view: 12.0,
+    body: r#"<path d="M6 2.5L9.5 6L6 9.5L2.5 6Z" fill="currentColor"/>"#,
+};
+static KNOB_SCALE: Icon = Icon {
+    name: "slktr-knob-scale",
+    view: 32.0,
+    body: r#"<path d="M5.7 26.3 A14.6 14.6 0 1 1 26.3 26.3 M16 0.9V3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>"#,
+};
+static KNOB_FACE: Icon = Icon {
+    name: "slktr-knob-face",
+    view: 32.0,
+    body: r#"<circle cx="16" cy="16" r="11.4" fill="currentColor"/>"#,
+};
+static KNOB_POINTER: Icon = Icon {
+    name: "slktr-knob-pointer",
+    view: 32.0,
+    body: r#"<path d="M16 7.5V15" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="round"/>"#,
+};
+
+/// Which selector chevron a step button or field trigger draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChevronDirection {
+    Left,
+    Right,
+    Down,
+}
+
+impl ChevronDirection {
+    fn icon(self) -> &'static Icon {
+        match self {
+            Self::Left => &CHEVRON_LEFT,
+            Self::Right => &CHEVRON_RIGHT,
+            Self::Down => &CHEVRON_DOWN,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Previous preset",
+            Self::Right => "Next preset",
+            Self::Down => "Open preset menu",
+        }
+    }
+}
+
+fn chevron(direction: ChevronDirection, size: f32, color: Color) -> El {
+    icon(direction.icon(), size).color(color)
+}
+
+const PRESET_CONTROL_H: f32 = 23.0;
+
+/// A compact hardware preset stepper, sized to the same height as the centre select well
+/// so the three controls read as one continuous selector group.
+pub(crate) fn preset_step_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    direction: ChevronDirection,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(direction.label())
+        .focusable(true)
+        .w(21.0)
+        .h(PRESET_CONTROL_H)
+        .min_h(PRESET_CONTROL_H)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(accent)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(chevron(direction, 9.0, p.muted))
+}
 
 fn button_label(p: &Palette, caption: &'static str, active: bool, size: f32) -> El {
     super::theme::label(caption, size, 750.0, if active { p.bg } else { p.muted })
@@ -177,9 +289,53 @@ where
         .child(button_label(p, caption, active, TYPE_BUTTON))
 }
 
+/// A square momentary button whose face is a vector icon rather than a text glyph. Used by the
+/// NUDGE pair, where the old `-`/`+` characters read like terminal text on a hardware face.
+pub(crate) fn icon_momentary_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    label: &'static str,
+    glyph: &'static Icon,
+    active: bool,
+    accent: Color,
+    on_change: F,
+) -> El
+where
+    F: Fn(&mut State, bool) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w(CONTROL_H_SMALL)
+        .min_w(CONTROL_H_SMALL)
+        .h(CONTROL_H_SMALL)
+        .min_h(CONTROL_H_SMALL)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .on_drag(
+            move |state: &mut State, drag: &mut Drag, _| match drag.phase {
+                Phase::Down => on_change(state, true),
+                Phase::Up => on_change(state, false),
+                Phase::Move => {}
+            },
+        )
+        .child(icon(glyph, 10.0).color(if active { p.bg } else { p.muted }))
+}
+
 /// The one vertical gap every knob uses between its ring, silkscreen caption and value
 /// readout. Keeping this in one place makes every knob size share the same rhythm.
 const KNOB_LABEL_GAP: f32 = 3.0;
+
+enum KnobLayout {
+    Stacked(f32),
+    Inline,
+}
 
 fn knob(
     state: &State,
@@ -188,51 +344,60 @@ fn knob(
     id: ParamId,
     accent: Color,
     size: f32,
-    width: f32,
+    layout: KnobLayout,
 ) -> El {
     let p = super::theme::palette(state.settings.theme);
     let spec = id.spec();
     let value = state.param(id);
     let fraction = spec.normalize(value);
-    let angle = -2.356 + fraction * 4.712;
-    let radius = size * 0.5;
-    let pointer_height = radius - 6.0;
-    let dot = (size * 0.09).clamp(2.0, 3.5);
+    let sweep = std::f32::consts::FRAC_PI_4 * 3.0;
+    let angle = (fraction * 2.0 - 1.0) * sweep;
     let learning = state.learn.armed_param() == Some(id);
     let accent = if learning { p.learn } else { accent };
 
-    let pointer = el()
-        .absolute(radius - 1.25, 5.0)
-        .size(2.5, pointer_height.max(4.0))
-        .radius(1.0)
-        .fill(accent)
-        .origin(0.5, 1.0)
-        .rotate(angle);
-
     let dial = el()
         .size(size, size)
-        .radius(radius)
-        .fill(p.panel_hi)
-        .border(
-            if learning { 2.0 } else { 1.0 },
-            if learning { p.learn } else { p.line },
-        )
-        .child(pointer)
+        .shrink_by(0.0)
         .child(
-            el().absolute(radius - dot * 0.5, radius - dot * 0.5)
-                .size(dot, dot)
-                .radius(dot * 0.5)
-                .fill(accent),
+            icon(&KNOB_SCALE, size)
+                .color(if learning {
+                    p.learn
+                } else {
+                    p.muted.alpha(0.6)
+                })
+                .absolute(0.0, 0.0),
+        )
+        .child(icon(&KNOB_FACE, size).color(p.panel_hi).absolute(0.0, 0.0))
+        .child(
+            icon(&KNOB_POINTER, size)
+                .color(accent)
+                .absolute(0.0, 0.0)
+                .origin(0.5, 0.5)
+                .rotate(angle),
         );
 
-    col()
+    let caption_el = super::theme::label(caption, TYPE_KNOB, 700.0, p.muted);
+    let value_el = super::theme::mono(spec.format(value), TYPE_VALUE, 600.0, p.dim);
+    let control = match layout {
+        KnobLayout::Stacked(width) => col()
+            .w(width)
+            .items_center()
+            .gap(KNOB_LABEL_GAP)
+            .child(dial)
+            .child(caption_el.truncate().max_w(width))
+            .child(value_el),
+        KnobLayout::Inline => row()
+            .items_center()
+            .gap(6.0)
+            .child(dial)
+            .child(col().items_start().child(caption_el).child(value_el)),
+    };
+
+    control
         .key(key)
         .role("slider")
         .label(caption)
         .focusable(true)
-        .w(width)
-        .items_center()
-        .gap(KNOB_LABEL_GAP)
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
@@ -244,18 +409,6 @@ fn knob(
         .on_double_press(move |state: &mut State| {
             state.set_param(id, spec.default);
         })
-        .child(dial)
-        .child(
-            super::theme::label(caption, TYPE_KNOB, 700.0, p.muted)
-                .truncate()
-                .max_w(width),
-        )
-        .child(super::theme::mono(
-            spec.format(value),
-            TYPE_VALUE,
-            600.0,
-            p.dim,
-        ))
 }
 
 pub(crate) fn param_knob(
@@ -273,7 +426,7 @@ pub(crate) fn param_knob(
         id,
         accent,
         size,
-        (size + 30.0).max(74.0),
+        KnobLayout::Stacked((size + 30.0).max(74.0)),
     )
 }
 
@@ -293,7 +446,7 @@ pub(crate) fn compact_knob(
         id,
         accent,
         size,
-        (size + 26.0).max(58.0),
+        KnobLayout::Stacked((size + 26.0).max(58.0)),
     )
 }
 
@@ -313,8 +466,19 @@ pub(crate) fn stacked_knob(
         id,
         accent,
         size,
-        (size + 26.0).max(54.0),
+        KnobLayout::Stacked((size + 26.0).max(54.0)),
     )
+}
+
+pub(crate) fn inline_knob(
+    state: &State,
+    key: impl Into<String>,
+    caption: &'static str,
+    id: ParamId,
+    accent: Color,
+    size: f32,
+) -> El {
+    knob(state, key, caption, id, accent, size, KnobLayout::Inline)
 }
 
 /// Fallback drag sensitivity for a band fader. The live meter is published on a 0..200 point
@@ -417,7 +581,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .focusable(true)
         .w(64.0)
         .grow(1.0)
-        .min_h(96.0)
+        .min_h(48.0)
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
@@ -513,7 +677,8 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
     }
 }
 
-/// A recessed selector well: current value on the left, chevron on the right. The root
+/// A hardware selector face: current value on the left, vector chevron on the right. It shares
+/// the preset trigger's raised `panel_hi` surface, hairline, hover face and open accent. The root
 /// overlay anchors its menu to this control's window rect.
 pub(crate) fn dropdown_trigger(
     state: &State,
@@ -525,8 +690,10 @@ pub(crate) fn dropdown_trigger(
     dropdown_trigger_impl(state, p, id, accent, width, true)
 }
 
-/// A transparent preset selector: no well, no border until open, and no chevron.
-/// The menu still opens from the same trigger and anchors at root.
+/// The centre preset selector: a deliberate `panel_hi` surface with a 1 pt hairline in every
+/// state, a lifted hover face, and an accent border while its menu is open. It has no chevron;
+/// the value sits between the flanking step buttons. The menu still opens from the same trigger
+/// and anchors at root.
 pub(crate) fn dropdown_trigger_ghost(
     state: &State,
     p: &Palette,
@@ -552,30 +719,23 @@ fn dropdown_trigger_impl(
         Some(value) => (value.to_owned(), true),
         None => (full_value, false),
     };
+    let height = if field { CONTROL_H } else { PRESET_CONTROL_H };
     let mut trigger = row()
         .key(format!("dropdown-trigger-{}", id.index()))
         .role("button")
         .label(label)
         .focusable(true)
         .w(width)
-        .h(CONTROL_H)
-        .min_h(CONTROL_H)
+        .h(height)
+        .min_h(height)
         .px(if field { 8.0 } else { 4.0 })
         .items_center()
         .gap(6.0)
         .radius(HARDWARE_RADIUS)
-        .fill(if field { p.well } else { Color::TRANSPARENT })
-        .border(
-            if field || open { 1.0 } else { 0.0 },
-            if open {
-                accent
-            } else if field {
-                p.line
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .hover_fill(p.panel_hi)
+        .fill(p.panel_hi)
+        .border(1.0, if open { accent } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if open { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| state.toggle_dropdown(id))
         .on_layout(move |state: &mut State, rect: [f32; 4]| {
@@ -589,9 +749,9 @@ fn dropdown_trigger_impl(
                 .min_w(0.0),
         );
         if tweaked {
-            trigger = trigger.child(super::theme::label("*", TYPE_BUTTON, 750.0, accent));
+            trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
         }
-        trigger.child(super::theme::label("v", TYPE_BUTTON_SMALL, 700.0, p.muted).shrink_by(0.0))
+        trigger.child(chevron(ChevronDirection::Down, 10.0, p.muted).shrink_by(0.0))
     } else {
         trigger = trigger.justify_center().child(
             super::theme::label(&value, TYPE_BUTTON, 650.0, p.ink)
@@ -599,7 +759,7 @@ fn dropdown_trigger_impl(
                 .max_w(width - 8.0),
         );
         if tweaked {
-            trigger = trigger.child(super::theme::label("*", TYPE_BUTTON, 750.0, accent));
+            trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
         }
         trigger
     }
