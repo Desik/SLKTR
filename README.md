@@ -5,22 +5,24 @@ preamp. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ![SLKTR](.github/screenshots/slktr.png)
 
-**Status: 0.2.0 Phase 1 — toggleable 1-deck preamp and 2-deck DJ console.** SLKTR is not a
-finished Amp FreQQ replacement. It is a clean-room exploration of the same idea: one or two decks
-into a sound-system preamp with independent per-deck isolators, per-deck FX sends, a tape echo,
-spring and room reverbs, a resonant filter, a siren and a sampler, all playable from one window.
-The name comes from the selector at a sound system — the person who picks and plays the records.
+**Status: 0.2.0 — 1-deck preamp and 2-deck DJ console with the Option 2 master, per-deck FX,
+37 presets, a folder-tree crate browser and OS drag-and-drop.** SLKTR is not a finished Amp FreQQ
+replacement. It is a clean-room exploration of the same idea: one or two decks into a
+sound-system preamp with independent per-deck isolators, per-deck FX sends, a tape echo, spring and
+room reverbs, a resonant filter, a master Colour Filter and Bus Glue, a five-shape Dub Siren and a
+sampler, all playable from one window. The name comes from the selector at a sound system — the
+person who picks and plays the records.
 
 Amp FreQQ is a commercial product by Slawter Studios Ltd. SLKTR is independent and is not
 affiliated with or endorsed by them. See [Independence and naming](#independence-and-naming).
 
 The architecture audit and staged integration plan live in
-[docs/TECHNICAL-AUDIT.md](docs/TECHNICAL-AUDIT.md). Phase status is recorded in
-[docs/PHASE-0.md](docs/PHASE-0.md), [docs/PHASE-1.md](docs/PHASE-1.md),
-[docs/PHASE-2.md](docs/PHASE-2.md), [docs/PHASE-3.md](docs/PHASE-3.md),
-[docs/PHASE-4.md](docs/PHASE-4.md), [docs/PHASE-5.md](docs/PHASE-5.md),
-[docs/PHASE-6.md](docs/PHASE-6.md), [docs/PHASE-7.md](docs/PHASE-7.md) and
-[docs/PHASE-1-02.md](docs/PHASE-1-02.md) (0.2.0 Phase 1).
+[docs/TECHNICAL-AUDIT.md](docs/TECHNICAL-AUDIT.md). Phase status is recorded in the 0.1.0 reports
+([docs/PHASE-0.md](docs/PHASE-0.md) through [docs/PHASE-7.md](docs/PHASE-7.md)) and the 0.2.0
+reports [docs/PHASE-1-02.md](docs/PHASE-1-02.md), [docs/PHASE-1.5-02.md](docs/PHASE-1.5-02.md),
+[docs/PHASE-2-02.md](docs/PHASE-2-02.md), [docs/PHASE-3-02.md](docs/PHASE-3-02.md) and
+[docs/PHASE-4-PRESETS.md](docs/PHASE-4-PRESETS.md). Release sign-off is tracked in
+[docs/RELEASE-0.2.0.md](docs/RELEASE-0.2.0.md).
 
 ## Why
 
@@ -41,14 +43,16 @@ instrument could become:
 ## What works today
 
 - **Two independent decks, A and B**, each with background loading, play/pause, seek, full-track
-  loop, A/B loop points, cue marker, position display, dB gain and ±12% varispeed. Deck A starts
-  with the generated demo; Deck B starts empty.
-- **Blend/Cut crossfader** from full Deck A to full Deck B, with per-sample gain smoothing and a
-  double-click centre reset.
+  loop, A/B loop points, cue marker, position display, dB gain, ±12% varispeed and a vinyl
+  backspin / pull-up. Deck A starts with the generated demo; Deck B starts empty.
+- **Interactive deck waveforms** built from a 384-bucket peak overview (128 hardware columns),
+  with played shading, a live playhead, cue and A/B loop markers, and click/drag seeking.
+- **Blend/Cut crossfader** from full Deck A to full Deck B, with per-sample gain smoothing, a
+  double-click centre reset and 1.5 s **auto-crossfade** A/B buttons.
 - **Momentary pitch nudge** at ±3.5% on top of varispeed, with a smooth return to the base pitch on
   release.
-- **Headphone cue bus** with per-deck cue toggles, CUE MIX and split-mono monitoring: master on the
-  left ear, cue/master blend on the right, behind a protective ceiling.
+- **Headphone cue bus** with per-deck cue toggles, CUE MIX, split-mono monitoring (master left,
+  cue/master blend right), a dedicated PHONES trim and a protective ceiling.
 - Load and play **WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF** files, decoded on a background
   worker with a visible loading state.
 - **Varispeed deck pitch** at ±12%, with linear fractional-frame interpolation.
@@ -56,7 +60,7 @@ instrument could become:
 - A generated **demo riddim** so the instrument is playable before loading anything.
 - **Independent four-way, phase-coherent Linkwitz-Riley 24 dB/oct isolators** for Deck A and
   Deck B (sub, bass, mids, tops) at 90 Hz / 300 Hz / 3 kHz, each with per-band dB gain from −∞ to
-  +12 dB, latching and momentary kills, and its own post-gain/post-kill peak meters.
+  +12 dB, latching **KILL** and momentary **HOLD** buttons, and its own segmented LED band meters.
 - **Per-deck post-isolator echo and reverb sends**, plus global sends and momentary **punch-in
   bandpasses** that grab a pre-kill frequency slice from the music sum.
 - **Tape echo** with time, feedback, tone, wow/flutter modulation and return, plus tap tempo and
@@ -65,49 +69,76 @@ instrument could become:
 - **Resonant dub filter** with low-pass, high-pass and band-pass modes, smoothed cutoff/resonance
   and music-only/master routing. Echo and reverb returns survive kills and, by default, filter
   sweeps.
-- **Dub siren** with 12 presets, sine/square/sawtooth/triangle waveforms, pitch/rate/depth,
-  a momentary de-clicked FIRE gate, optional latch, dry level and echo/reverb sends.
-- **Dub Drive and Tremolo** on the master bus before the limiter: blend in soft saturation
-  with Drive/Mix or pulse the entire mix with Rate/Depth.
+- **Dub Siren** with 14 presets, sine/square/sawtooth/triangle carriers and five LFO shapes (Sine,
+  Square, Ramp Down, Ramp Up, Chopper) over an exponential ±1.5-octave sweep, a momentary
+  de-clicked FIRE gate, optional latch, dry level and echo/reverb sends. Live LFO shape changes
+  glide rather than step; every trigger still resets phase to the top of the cycle.
+- **Option 2 Master:** deck FX/send flanks and tall segmented meters above a shared
+  VERB A / MASTER / VERB B row in 2-Deck (VERB A / MASTER in 1-Deck), a bordered master-inserts
+  tray and a headphone cue tray. The tray holds the bipolar **Colour Filter** (resonant LP at
+  80 Hz through exact neutral centre to resonant HP at 4 kHz) and **Bus Glue** (stereo-linked 4:1
+  peak compressor with threshold/mix). Legacy **Dub Drive and Tremolo** slots remain in preset
+  files but are inert and have no console controls.
+- **Per-deck FX enable** (`DECK_A_FX_ENABLED` / `DECK_B_FX_ENABLED`). FX OFF keeps the deck
+  audible through its level, isolator, kills, crossfader and cue, removes that deck’s sends and
+  punch taps, and rejoins through a clean dry bypass while echo/reverb tails ring out.
+- **Per-deck FX HOLD paddles** sit centred in the FX→ECHO gap in the master bridge, with the
+  `[FX]` button on the same paddle/ECHO axis. HOLD XORs the stored FX state: FX OFF + HOLD punches
+  that deck wet into Echo, Reverb, Dub Filter and Colour Filter; FX ON + HOLD punches the clean dry
+  bypass. Release closes the deck’s send input while the echo/reverb tails ring out. The paddle is
+  runtime-only (`fx_hold_active`), not a parameter or preset value; its cap drops 1–2 px and shows
+  the deck accent for a wet punch or neutral ink for a dry punch.
 - **ON/OFF on every effects rack module** preserves the controls' settings. Tape Echo and
   Reverb fade out their returns and stop taking input; Aux Punch bypasses its punch buttons
-  and global send trims while leaving individual sends active. Dub Drive and Tremolo start off.
+  and global send trims while leaving individual sends active.
+- **Segmented LED ladders** for master L/R, gain reduction, isolator bands and echo/reverb returns,
+  with green/amber/red zones and held peak caps. Meters repaint continuously while the app runs.
 - **8-pad polyphonic sample player** with targeted per-pad load/clear, per-pad gain and
   echo/reverb sends, click-free retrigger/steal and a `DIRECT` / `THRU KILLS` isolator-routing
   switch.
-- **Live hardware input** through a lock-free SPSC ring, with device selection, a safety-off
-  default, underrun/overrun counters, sample-rate conversion and **THRU / Deck A / Deck B** routing.
-- **Source bus** with independent dB deck gains, per-deck isolators, crossfader law and
-  `INPUT_GAIN`. Thru input bypasses the isolators; deck-routed input passes through the selected
-  deck’s bands and crossfader.
+- **Per-deck FILE / LIVE source** through a lock-free SPSC ring: each deck can play its loaded
+  track or that deck’s capture input, with its own device, underrun/overrun counters and
+  sample-rate conversion. Two decks on the same endpoint share one capture stream.
+- **Named master output** with hot-swap between System Default and a real interface. Switching
+  keeps parameters, FX and playheads; a failed device falls back to System Default with a footer
+  note.
+- **Source bus** with independent dB deck gains, per-deck isolators, crossfader law and cue taps.
+  FILE and LIVE sources feed the same pre-isolator deck strip.
 - **Master-bus recording** to 32-bit float WAV (up to three minutes).
-- **Master bus** with dB gain, a 3 ms lookahead brickwall limiter at −0.3 dBFS, independent L/R
-  peak and RMS meters, gain-reduction readout and a held clip indicator.
+- **Master bus** with the inserts, dB gain, a 3 ms lookahead brickwall limiter at −0.3 dBFS,
+  independent L/R peak and RMS segmented meters, gain-reduction readout and a held clip indicator.
 - **Built-in 8-fader + master map**: faders 1–4 Deck A bands, faders 5–8 Deck B bands, fader 9
   master, plus crossfader, deck sends, effect knobs, kills, sample pads and transport. Any
   controller that sends the same CCs works.
 - **Toggleable 1-deck preamp and 2-deck DJ layouts**, persisted with the active skin in
-  `settings.json`. The 1-deck layout forces the hidden crossfader to full Deck A.
+  `settings.json`. The 1-deck layout hides Deck B and forces the hidden crossfader to full Deck A.
 - **Four matte hardware skins**: Matte charcoal, Pitch Black / Rasta sound-system LEDs, warm
   Vintage Preamp, and aged Vintage Rasta (ROOTS), with sharp 1–2 px silkscreen geometry and
   recessed wells.
 - **MIDI learn and mapping profiles**: click **MIDI LEARN**, click a control, then send a CC or
-  Note. Absolute/relative CC, momentary/toggle Notes, built-in and user JSON profiles.
-- **Sound presets**: factory Default, Heavy Dub and Siren/FX Ready, plus Save/Load in the user
-  config directory and Export/Import through file dialogs.
-- **Per-module effect presets**: code-defined Siren, Tape Echo, Reverb and Dub Filter presets
-  recalled from each panel header without touching the rest of the rack.
-- **DJ crate browser**: Deck A and Deck B each keep an independent crate — track list, folder
-  roots, selection, loaded row and Auto-Next state. Add folders or files, scan large directories
-  off the UI thread, persist both crates in `crate.json`, navigate with wrapping Prev/Next, and
-  load with double-click or Enter. Auto-Next advances the deck's own crate when its loop is off.
+  Note. Absolute/relative CC, momentary/toggle Notes, built-in and user JSON profiles. All ten
+  0.2.0 controls are learnable and persisted by stable key.
+- **Sound presets**: five factory recalls — Default, Heavy Dub, Siren / FX Ready, Sound System and
+  Steppers / Club — plus Save/Load in the user config directory and Export/Import through file
+  dialogs.
+- **Per-module effect presets**: 14 Dub Siren, 6 Tape Echo, 6 Reverb and 6 Dub Filter presets
+  recalled from each panel header without touching the rest of the rack (37 presets in total with
+  the five global recalls).
+- **Folder-tree DJ crate browser**: Deck A and Deck B each keep an independent crate — folder tree,
+  expanded folders, recursive counts, selection, loaded row and Auto-Next state. Add folders or
+  files, scan large directories off the UI thread, persist both crates in a schema-v2 `crate.json`,
+  navigate with wrapping Prev/Next, and load with double-click or Enter. Auto-Next advances the
+  deck's own crate when its loop is off.
+- **OS drag-and-drop** onto either deck, the open crate drawer or a sample pad, including folder
+  drops that queue a recursive scan. Empty and non-audio folders are pruned, and unsupported or
+  empty drops surface a footer message instead of adding an empty root.
 - **Keyboard control**: Space Deck A play/pause, `K` Deck B play/pause, `1`–`4` Deck A latch
-  kills, `5`–`8` Deck B latch kills, `Z`/`X`/`C`/`V` and Shift+`Z`/`X`/`C`/`V` momentary kills,
+  kills, `5`–`8` Deck B latch kills, `Z`/`X`/`C`/`V` and Shift+`Z`/`X`/`C`/`V` momentary HOLD kills,
   `D`/`F` echo/reverb punch, `B` tap tempo, hold `S` for the siren, `L`/`O` deck loops, `A`/`G`
-  and `H`/`J` deck cue set/jump, `[`/`]` and `-`/`=` momentary nudge, `\` toggles 1/2-deck layout,
-  `/` cycles skins, `M` record, `Q W E R T Y U I` sample pads, arrows seek Deck A and Shift+arrows
-  Deck B; `Tab` opens the crate, `Up`/`Down` navigate and `Enter` loads. See
-  [docs/KEYBOARD.md](docs/KEYBOARD.md).
+  and `H`/`J` deck cue set/jump, `[`/`]` and `-`/`=` momentary nudge, `P` / `Shift`+`P` backspin,
+  `\` toggles 1/2-deck layout, `/` cycles skins, `M` record, `Q W E R T Y U I` sample pads, arrows
+  seek Deck A and Shift+arrows Deck B; `Tab` opens the crate, `Up`/`Down` navigate and `Enter`
+  loads. See [docs/KEYBOARD.md](docs/KEYBOARD.md).
 - Headless screenshots and tests (`--snap`), so UI changes can be checked without a display.
 
 ## Quickstart
@@ -115,12 +146,19 @@ instrument could become:
 1. Launch SLKTR. The demo riddim loads on Deck A; Deck B starts empty. Press `\` or use the
    header toggle for the 1-deck preamp layout; `/` cycles Matte, Rasta, Preamp and ROOTS.
 2. Press `Space` or **PLAY** on Deck A, then cut the four bands with `1`–`4` or hold `Z`–`V`
-   (Deck B: `5`–`8`, or Shift+`Z`–`V` for momentary kills).
+   (Deck B: `5`–`8`, or Shift+`Z`–`V` for momentary **HOLD** kills). Use `P` / `Shift`+`P` for
+   backspin.
 3. Load a track with **LOAD** in either deck panel, or press `Tab` to open the **CRATE** and add a
-   folder or files. Use the centre crossfader, `CUE SPLIT` and `CUE MIX` to monitor both decks.
-4. Throw a hit into the echo with `D` (or the aux **PUNCH** button), and tap tempo with `B`.
-5. Click **MIDI LEARN** for mapping, or use **DEF** / **DUB** / **FX** in the top utility bar for
-   the factory sound presets. Try the `<` / `>` preset chips in the effect headers for module tones.
+   folder or files. Drag audio or a folder straight onto a deck, the crate drawer or a sample pad.
+   Expand folders with the chevrons; use the centre crossfader, `CUE SPLIT`, `CUE MIX` and
+   **PHONES** to monitor both decks.
+4. Throw a hit into the echo with `D` (or the aux **PUNCH** button), and tap tempo with `B`. Open
+   the master **COLOR** or **GLUE** insert, or cycle the Dub Siren’s LFO shape, for the 0.2.0
+   master and siren controls. Hold a deck’s **FX HOLD** paddle for a wet punch or a clean dry
+   punch, depending on that deck’s stored FX switch.
+5. Click **MIDI LEARN** for mapping, or use the **PRESET** dropdown in the top utility bar for the
+   five factory sound presets. Try the `<` / `>` preset chips in the effect headers for the 32
+   module presets.
 
 The full keyboard map is in [docs/KEYBOARD.md](docs/KEYBOARD.md). MIDI learn and preset files are
 documented in [docs/MIDI-MAP.md](docs/MIDI-MAP.md).
@@ -184,25 +222,19 @@ be opened, the UI starts with a silent output so controls and headless tooling r
 ## Signal path
 
 ```
-Deck A ─ gain ─┐                         ┌─ Deck A 4-way LR4 isolator ─ band gain/kill ─┬─ A dry
-               ├─ THRU / A / B routing ─┤                                                ├─ A echo send
-Live input ────┘                         └─ Deck B 4-way LR4 isolator ─ band gain/kill ─┴─ A reverb send
-Deck B ─ gain ───────────────────────────────────────────────────────────────────────────  B dry/sends
+Deck A/B source (FILE or LIVE) ─► deck gain ─► 4-way LR4 isolator ─► band gain/kill
+    ├─ per-deck cue tap (post-isolator, pre-crossfader, pre-FX gate)
+    ├─ FX ON  ─► dry + post-isolator echo/reverb sends ─► crossfader ─► music sum
+    └─ FX OFF ─► clean dry bypass (deck stays audible; sends and punch taps are removed)
 
-A dry * xfader_a + B dry * xfader_b + Thru input
-    │
-    ├─ pre-kill punch sum ─► echo/reverb bandpass punches
-    ├─ per-deck echo/reverb sends ─► tape echo / spring-room returns
-    ├─ dub siren ─► dry + sends
-    └─ sample pads ─► direct or through Deck A kills + per-pad sends
-    │
-dry music ─────────────────► dub filter (music-only) ─┐
-                                                      ├─ routing crossfade
-dry music + echo + reverb ─► dub filter (master) ─────┘
-                                                      │
-     Dub Drive ─► Tremolo ─► master gain ─► limiter ─┬─► recorder (stereo master)
-                                                    └─► normal stereo or split-mono monitor
-                                                        (L master, R cue/master blend)
+music sum + punch taps + siren dry + sample pads
+    ─► dub filter (music-only or master) ─► Colour Filter (processed path only)
+    ─► sum with the FX-OFF clean bypass
+    ─► Bus Glue ─► master gain ─► limiter
+    ─┬─► recorder (stereo master)
+     └─► stereo or split-mono monitor (L master, R cue/master blend)
+
+per-deck sends ─► tape echo / spring-room returns ─► back into the music/master sum
 ```
 
 The engine reads parameters from atomics once per render block. The decoded deck tracks and sample
@@ -218,31 +250,64 @@ and fader 9 is master, with crossfader, deck sends and effect controls on the kn
 **RESCAN** drops and reopens the connection.
 
 **MIDI LEARN** in the top utility bar arms MIDI learn. Click a control, then move a controller or
-send a Note On; the next message is bound to that parameter. Backspace/Delete or the learn bar’s **CLEAR** removes the
-armed parameter’s bindings. Mappings auto-save to the platform config directory
+send a Note On; the next message is bound to that parameter or momentary action. Backspace/Delete
+or the learn bar’s **CLEAR** removes the armed target’s bindings. Mappings auto-save to the platform config directory
 (`SLKTR/mapping.json` on Windows, `slktr/mapping.json` under the XDG config directory on
 Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn bar also exposes
 built-in reset, save/load and JSON export/import.
 
-Sound presets live beside it as `preset.json`. The top utility bar has `DEF`, `DUB`, `FX`, `SAV`,
-`LOD`, `EXP` and `IMP` buttons: factory presets, config-directory save/load, and file dialogs for
-export/import. The active skin and 1-/2-deck layout persist in `settings.json`; the crate list
-persists as `crate.json` in the same directory. Output and deck-input device choices also persist,
-except that upgrading a pre-v2 settings file resets the saved output once so that first launch
-starts on System Default.
+### 0.2.0 controls
+
+The ten parameters added in 0.2.0 are ordinary automatable controls and can be learned, saved in
+a mapping profile and exported/imported like any other binding:
+
+| Index | Key | Control |
+| --- | --- | --- |
+| 139 | `color_filter_enabled` | Colour Filter ON/OFF |
+| 140 | `color_filter_sweep` | Colour Filter SWEEP (bipolar LP/HP) |
+| 141 | `color_filter_resonance` | Colour Filter RES |
+| 142 | `bus_glue_enabled` | Bus Glue ON/OFF |
+| 143 | `bus_glue_threshold` | Bus Glue THRESH |
+| 144 | `bus_glue_mix` | Bus Glue MIX |
+| 145 | `deck_a_fx_enabled` | Deck A FX ON/OFF |
+| 146 | `deck_b_fx_enabled` | Deck B FX ON/OFF |
+| 147 | `phones_level` | Headphone PHONES trim |
+| 148 | `siren_lfo_shape` | Dub Siren LFO shape (Sine / Square / Ramp Down / Ramp Up / Chopper) |
+
+The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A FX HOLD and Deck B
+FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
+value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
+profile. They add no `ParamId` entries — `ParamId::COUNT` stays 149 and preset schema v1 is
+unchanged.
+
+Legacy `dub_drive_*` and `tremolo_*` keys still deserialize and round-trip for old presets and
+mapping profiles, but those inserts are inert and are not offered as active learn targets.
+
+Sound presets live beside the mapping as `preset.json`. The top utility bar has a **PRESET**
+dropdown plus `SAV`, `LOD`, `EXP` and `IMP` buttons: factory recalls, config-directory save/load,
+and file dialogs for export/import. The active skin and 1-/2-deck layout persist in
+`settings.json`; the crate list persists as `crate.json` in the same directory. Output and deck-input
+device choices also persist, except that upgrading a pre-v2 settings file resets the saved output
+once so that first launch starts on System Default.
 
 ## Crate
 
-Press **CRATE** on a deck header (or the top utility bar) or `Tab` to open that deck's crate
-drawer; switch crates with the **DECK A** / **DECK B** tabs. **ADD FOLDER** scans recursively
-off the UI thread for WAV, MP3, FLAC, M4A/AAC, OGG, OPUS, AIFF and AIF files; **ADD FILES** adds a
-multi-file selection. Rows show the title, format or cached duration, with a blue selected border
-and a green loaded border. Double-click, `Enter` or **LOAD** loads the highlighted track through
-the background decoder into the drawer's deck. `Up`/`Down`, **PREV**/**NEXT**, and the MIDI crate
-actions wrap through the active list. **AUTO-NEXT** loads and plays that crate's next track when
-its deck ends with Loop and A/B loop off. Both lists, selected/loaded rows, folder roots and
-Auto-Next states are stored in the versioned `crate.json`; an older single-crate file is migrated
-into Deck A automatically.
+Press **CRATE** on a deck header or `Tab` to open that deck's crate drawer; switch crates with the
+**DECK A** / **DECK B** tabs. **ADD FOLDER** scans recursively off the UI thread for WAV, MP3, FLAC,
+M4A/AAC, OGG, OPUS, AIFF and AIF files; **ADD FILES** adds a multi-file selection. Dropping audio
+or a folder straight onto a deck, the open drawer or a sample pad uses the same ingestion path.
+
+Scanned roots appear as expandable folder rows with chevrons, indentation and a recursive track
+count; closed folders cost one row, and opening a track from a closed folder expands its ancestors
+first. Empty and artwork-only subfolders are pruned, so an empty or non-audio drop does not add a
+dead `0 TRK` root; the footer explains why nothing was added. Rows show the title, format or cached
+duration, with a selected border and a green loaded border. Double-click, `Enter` or **LOAD** loads
+the highlighted track through the background decoder into the drawer's deck. `Up`/`Down`,
+**PREV**/**NEXT**, and the MIDI crate actions wrap through the visible rows. **AUTO-NEXT** loads
+and plays that crate's next track when its deck ends with Loop and A/B loop off. Both lists,
+selected/loaded rows, folder roots and Auto-Next states are stored in the schema-v2 `crate.json`;
+an older single-crate file is migrated into Deck A automatically, and folder expansion state is
+runtime-only.
 
 ## Module presets
 
@@ -250,11 +315,14 @@ Each effect panel header carries a compact preset selector: chevron buttons step
 registry, and clicking the name opens the full list. The active name turns accent-coloured;
 turning any knob in that module adds a `*` and dims the name until the next preset is recalled.
 
-- **Dub Siren:** Lickshot (Classic Yard), Slow Wail, Laser Zap, Foghorn, Dub Chirp, Yard Beacon,
-  Submarine, 8-Bit Alarm, Ghost Signal, Space Rattle, High Whistle and Motor Pulse.
-- **Tape Echo:** Classic Dub, Space Slap, Feedback Wash, Fast Skank.
-- **Reverb:** Tubby Spring, Dark Tank, Yard Room, Cavern Wash.
-- **Dub Filter:** Sub Sweep, Radio Skank, High-Pass Build, Bypass.
+- **Dub Siren (14):** Lickshot (Classic Yard), Roots Whoop, Slow Wail, Laser Zap, Two-Tone Claxon,
+  Chopper, Machine Gun, Sub Foghorn, Space UFO, Dub Chirp, Yard Beacon, Submarine Ping, Riser Siren
+  and Ghost Signal.
+- **Tape Echo (6):** Classic Dub, Space Slap, Feedback Wash, Fast Skank, Dark Tape and Long Dub
+  Throw.
+- **Reverb (6):** Tubby Spring, Dark Tank, Yard Room, Cavern Wash, Dub Hall and Tight Splash.
+- **Dub Filter (6):** Sub Sweep, Radio Skank, High-Pass Build, Master Tail LP, Master Wash HP and
+  Bypass.
 
 Module presets write only their own `ParamId` set, so a Siren recall leaves the isolator faders,
 echo timing and reverb decay untouched. They are code-defined, so every value clamps to the
@@ -265,34 +333,36 @@ current `ParamSpec` range.
 | Path | Purpose |
 | --- | --- |
 | `assets/slktr.ico` | Windows executable icon and version resource |
-| `src/main.rs` | App state, transport, MIDI/preset/crate wiring, keyboard, recording, polling |
-| `src/crate_list.rs` | Supported-file filtering, recursive scanning and crate JSON |
+| `src/main.rs` | App state, transport, drag-drop, MIDI/preset/crate wiring, keyboard, recording, polling |
+| `src/crate_list.rs` | Supported-file filtering, recursive scan, folder tree and crate JSON |
+| `src/drop_files.rs` | OS drop targets, path classification and hover routing |
 | `src/view.rs` | Rune control surface entry point; layout lives in `src/ui/` |
-| `src/ui/deck.rs` | Single-deck strip, dual-deck bay, per-deck isolator layout and crossfader |
-| `src/ui/master.rs` | Master strip/centre, stereo meter, clip reset and headphone cue controls |
+| `src/ui/deck.rs` | Single-deck strip, dual-deck bay, waveforms and deck transport |
+| `src/ui/master.rs` | Option 2 master strip/centre, segmented meters, inserts, cue and crossfader |
 | `src/ui/panels.rs` | Per-deck isolators, echo, reverb, dub filter, aux punch and siren racks |
+| `src/ui/controls.rs` | Knobs, faders, chips, dropdowns and segmented LED ladders |
 | `src/ui/theme.rs` | Matte, Rasta, Vintage Preamp and Vintage Rasta palettes |
 | `src/ui/sampler.rs` | Pad grid, selected-pad editor and load/clear |
-| `src/preset.rs` | Sound presets, mapping profiles and persisted `settings.json` |
+| `src/preset.rs` | Sound presets, module banks, mapping profiles and persisted `settings.json` |
 | `src/ui/learn.rs` | MIDI learn status, clear and mapping-profile actions |
-| `src/ui/presets.rs` | Factory preset and preset-file controls |
-| `src/ui/crate_panel.rs` | Scrollable crate drawer, selection and track loading |
-| `src/ui/sources.rs` | Deck gain/pitch, cue/loop controls, input picker and gain |
+| `src/ui/presets.rs` | Factory preset dropdown and preset-file controls |
+| `src/ui/crate_panel.rs` | Folder-tree crate drawer, selection and track loading |
 | `src/midi/mod.rs` | MIDI port connection and event queue |
 | `src/midi/mapping.rs` | Mapping table, built-in 8-fader profile and MIDI learn bindings |
-| `src/preset.rs` | Versioned sound presets, mapping profiles and config-dir files |
-| `src/audio/engine.rs` | Real-time graph, parameters, transport, routing and recorder |
-| `src/audio/deck.rs` | Fractional playhead, varispeed pitch and cue/loop transport support |
-| `src/audio/input.rs` | Live input controller, SPSC ring, resampler and input stats |
+| `src/audio/engine.rs` | Real-time graph, parameters, transport, routing, FX gates and recorder |
+| `src/audio/inserts.rs` | Master Colour Filter and Bus Glue compressor |
+| `src/audio/deck.rs` | Fractional playhead, varispeed pitch, cue/loop and backspin support |
+| `src/audio/input.rs` | Per-deck live input controller, SPSC rings, resampler and stats |
+| `src/audio/meter.rs` | Meter bus, peak/RMS/GR publication and segmented meter frames |
 | `src/audio/biquad.rs` | Biquads, Linkwitz-Riley sections, smoothers |
 | `src/audio/filter.rs` | Dub filter mode/routing and punch send bandpasses |
-| `src/audio/siren.rs` | Band-limited siren waveforms and momentary envelope |
+| `src/audio/siren.rs` | Band-limited carriers, five LFO shapes and momentary envelope |
 | `src/audio/sampler.rs` | Polyphonic sample-pad voices, per-pad sends and async bank |
 | `src/audio/tape_echo.rs` | Fractional delay line, tape echo and tempo divisions |
 | `src/audio/spring_reverb.rs` | Dispersive spring-tank reverb |
 | `src/audio/reverb.rs` | Stereo Freeverb-style room reverb |
 | `src/audio/svf.rs` | TPT state-variable filter |
-| `src/audio/track.rs` | Decode, normalize and resample to stereo 48 kHz |
+| `src/audio/track.rs` | Decode, normalize, resample and 384-bucket peak overview |
 | `src/audio/demo.rs` | Generated demo riddim |
 
 ## Known gaps
@@ -301,14 +371,16 @@ current `ParamSpec` range.
   through split-mono monitoring; a separate cue output device is not implemented yet.
 - No MIDI Out LED feedback, pickup mode or 14-bit CC pairs yet.
 - Crossover frequencies live in `ParamStore` and update the DSP, but have no UI controls yet.
-- No graphic/parametric EQ, compressor, distortion or per-band FX beyond echo/reverb sends.
-- The aux buses have no dedicated meters yet; the band and master meters show the summed output.
+- No graphic/parametric EQ, per-band compressor, distortion or per-band FX beyond echo/reverb
+  sends. The master inserts are the Colour Filter and Bus Glue only.
+- Bus Glue has no make-up gain, so a hot signal with a high mix can lower the settled level. The
+  Colour Filter is master-only and is bypassed by a deck whose FX switch is off.
+- Both decks share the same echo and reverb engines; the per-deck gate only removes a deck’s input,
+  and there are no independent per-deck delay lines or per-deck return meters.
 - The spring reverb is an algorithmic dispersion model, not a sampled impulse response.
 - Sample pads are one-shots: no pitch, reverse, time-stretch or per-pad loop mode.
-- The siren is a single oscillator; there is no dual-tone or harmonic-stack mode.
+- The siren is a single carrier oscillator; there is no dual-tone or harmonic-stack mode.
 - No playlist or key-lock/time-stretch.
-- No waveform peak extraction, segmented LED ladders or draggable folder tree yet; those are the
-  next Phase 3/4 additions.
 - Live input resampling is linear, and clock drift is surfaced through underrun/overrun counters
   rather than a full asynchronous sample-rate converter.
 - Tracks are decoded fully into memory on a worker. Rune's clip limit is about 11 minutes of
