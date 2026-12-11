@@ -1,0 +1,276 @@
+//! Shared drag-and-drop contract: drop targets, hover state and path classification.
+//!
+//! The UI only attaches Rune drop handlers and draws the highlight from [`DropHover`]; the
+//! state layer owns ingestion. Keeping the classification and routing here makes the deck /
+//! crate / pad rules testable without constructing the audio engine.
+
+use crate::crate_list::is_supported_audio;
+use std::path::{Path, PathBuf};
+
+pub const SUPPORTED_AUDIO_LABEL: &str = "WAV, MP3, FLAC, M4A, AAC, OGG, OPUS, AIFF";
+
+/// A place a desktop drag can land. Indices are zero-based and normalized on construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    Deck(usize),
+    /// The open crate drawer; the deck selects which crate receives the paths.
+    Crate(usize),
+    SamplePad(usize),
+}
+
+impl DropTarget {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Deck(deck) => Self::Deck(deck.min(1)),
+            Self::Crate(deck) => Self::Crate(deck.min(1)),
+            Self::SamplePad(pad) => Self::SamplePad(pad.min(7)),
+        }
+    }
+}
+
+/// Human-readable target for footer status text.
+pub fn target_label(target: DropTarget) -> String {
+    match target.normalized() {
+        DropTarget::Deck(0) => "Deck A".to_owned(),
+        DropTarget::Deck(_) => "Deck B".to_owned(),
+        DropTarget::Crate(deck) => {
+            format!("the crate drawer ({})", crate_label(deck))
+        }
+        DropTarget::SamplePad(pad) => format!("sample pad {:02}", pad + 1),
+    }
+}
+
+pub fn crate_label(deck: usize) -> &'static str {
+    if deck == 0 { "CRATE A" } else { "CRATE B" }
+}
+
+/// Which drop targets currently show the accent border. Only the innermost target under the
+/// pointer is true at a time, and every hover/false or drop clears the whole set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DropHover {
+    deck: [bool; 2],
+    crate_drawer: bool,
+    pads: [bool; 8],
+}
+
+impl DropHover {
+    pub fn deck(&self, deck: usize) -> bool {
+        self.deck[deck.min(1)]
+    }
+
+    pub fn crate_drawer(&self) -> bool {
+        self.crate_drawer
+    }
+
+    pub fn pad(&self, pad: usize) -> bool {
+        self.pads[pad.min(7)]
+    }
+
+    pub fn any(&self) -> bool {
+        self.crate_drawer
+            || self.deck.iter().any(|&over| over)
+            || self.pads.iter().any(|&over| over)
+    }
+
+    pub fn set(&mut self, target: DropTarget, over: bool) {
+        match target.normalized() {
+            DropTarget::Deck(deck) => self.deck[deck] = over,
+            DropTarget::Crate(_) => self.crate_drawer = over,
+            DropTarget::SamplePad(pad) => self.pads[pad] = over,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Dropped paths split into the three kinds the ingestion path understands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropBatch {
+    pub audio: Vec<PathBuf>,
+    pub folders: Vec<PathBuf>,
+    pub unsupported: Vec<PathBuf>,
+}
+
+impl DropBatch {
+    pub fn is_empty(&self) -> bool {
+        self.audio.is_empty() && self.folders.is_empty() && self.unsupported.is_empty()
+    }
+}
+
+pub fn classify_drop(paths: &[PathBuf]) -> DropBatch {
+    let mut batch = DropBatch::default();
+    for path in paths {
+        if path.is_dir() {
+            batch.folders.push(path.clone());
+        } else if is_supported_audio(path) {
+            batch.audio.push(path.clone());
+        } else {
+            batch.unsupported.push(path.clone());
+        }
+    }
+    batch
+}
+
+/// The pure routing decision, separated from the state mutations that execute it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropAction {
+    Deck { deck: usize, batch: DropBatch },
+    Crate { deck: usize, batch: DropBatch },
+    Pad { pad: usize, batch: DropBatch },
+}
+
+pub fn plan_drop(target: DropTarget, paths: &[PathBuf]) -> DropAction {
+    let batch = classify_drop(paths);
+    match target.normalized() {
+        DropTarget::Deck(deck) => DropAction::Deck { deck, batch },
+        DropTarget::Crate(deck) => DropAction::Crate { deck, batch },
+        DropTarget::SamplePad(pad) => DropAction::Pad { pad, batch },
+    }
+}
+
+/// Deck and crate drops take folders as well as supported audio files.
+pub fn accepts_folder_or_audio(path: &Path) -> bool {
+    path.is_dir() || is_supported_audio(path)
+}
+
+/// Sample pads take one supported audio file each; a folder is rejected with status text.
+pub fn accepts_audio_file(path: &Path) -> bool {
+    !path.is_dir() && is_supported_audio(path)
+}
+
+/// File names for a status line, capped so a many-file drop stays readable in the footer.
+pub fn summarize_paths(paths: &[PathBuf]) -> String {
+    const MAX_NAMES: usize = 2;
+    let mut names = paths
+        .iter()
+        .take(MAX_NAMES)
+        .map(|path| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    if paths.len() > MAX_NAMES {
+        names.push(format!("+{} more", paths.len() - MAX_NAMES));
+    }
+    names.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "slktr-drop-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"audio").unwrap();
+    }
+
+    #[test]
+    fn classification_separates_audio_folders_and_unsupported_files() {
+        let dir = temp_dir("classify");
+        let folder = dir.join("set");
+        std::fs::create_dir_all(&folder).unwrap();
+        let wav = dir.join("one.WAV");
+        let mp3 = dir.join("two.mp3");
+        let txt = dir.join("notes.txt");
+        touch(&wav);
+        touch(&mp3);
+        touch(&txt);
+
+        let batch = classify_drop(&[wav.clone(), folder.clone(), mp3.clone(), txt.clone()]);
+        assert_eq!(batch.audio, vec![wav, mp3]);
+        assert_eq!(batch.folders, vec![folder]);
+        assert_eq!(batch.unsupported, vec![txt]);
+        assert_eq!(
+            batch.audio.len() + batch.folders.len() + batch.unsupported.len(),
+            4
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_routes_to_each_deck_crate_and_pad() {
+        let dir = temp_dir("plan");
+        let wav = dir.join("tune.wav");
+        touch(&wav);
+        let paths = vec![wav.clone()];
+
+        match plan_drop(DropTarget::Deck(0), &paths) {
+            DropAction::Deck { deck, batch } => {
+                assert_eq!(deck, 0);
+                assert_eq!(batch.audio, paths);
+            }
+            other => panic!("expected Deck A route, got {other:?}"),
+        }
+        match plan_drop(DropTarget::Deck(9), &paths) {
+            DropAction::Deck { deck, .. } => assert_eq!(deck, 1),
+            other => panic!("expected normalized Deck B route, got {other:?}"),
+        }
+        match plan_drop(DropTarget::Crate(1), &paths) {
+            DropAction::Crate { deck, batch } => {
+                assert_eq!(deck, 1);
+                assert_eq!(batch.audio, paths);
+            }
+            other => panic!("expected crate B route, got {other:?}"),
+        }
+        match plan_drop(DropTarget::SamplePad(4), &paths) {
+            DropAction::Pad { pad, batch } => {
+                assert_eq!(pad, 4);
+                assert_eq!(batch.audio, paths);
+            }
+            other => panic!("expected pad 05 route, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hover_tracks_one_target_and_clears_every_slot() {
+        let mut hover = DropHover::default();
+        hover.set(DropTarget::Deck(1), true);
+        assert!(hover.deck(1));
+        assert!(!hover.deck(0));
+        assert!(hover.any());
+        hover.set(DropTarget::Deck(1), false);
+        assert!(!hover.any());
+
+        hover.set(DropTarget::Crate(0), true);
+        hover.set(DropTarget::SamplePad(7), true);
+        assert!(hover.crate_drawer());
+        assert!(hover.pad(7));
+        hover.clear();
+        assert!(!hover.any());
+    }
+
+    #[test]
+    fn acceptance_helpers_take_folders_on_decks_but_not_pads() {
+        let dir = temp_dir("accepts");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let wav = dir.join("tune.flac");
+        let txt = dir.join("notes.txt");
+        touch(&wav);
+        touch(&txt);
+
+        assert!(accepts_folder_or_audio(&folder));
+        assert!(accepts_folder_or_audio(&wav));
+        assert!(!accepts_folder_or_audio(&txt));
+        assert!(!accepts_audio_file(&folder));
+        assert!(accepts_audio_file(&wav));
+        assert!(!accepts_audio_file(&txt));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
