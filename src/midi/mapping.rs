@@ -47,12 +47,24 @@ pub enum MidiAction {
     CrateNext,
     CrateLoadSelected,
     CrateToggle,
+    /// Runtime-only per-deck FX HOLD paddle. Note On / CC >= 64 presses; release lets go.
+    DeckFxHold(usize),
+}
+
+impl MidiAction {
+    /// Actions whose press and release are both meaningful. These dispatch as
+    /// [`Dispatch::ActionHold`] rather than a one-shot [`Dispatch::Action`].
+    pub fn is_momentary(self) -> bool {
+        matches!(self, Self::DeckFxHold(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dispatch {
     Handled,
     Action(MidiAction),
+    /// Momentary action edge: `true` is press/held, `false` is release.
+    ActionHold(MidiAction, bool),
     Unhandled,
 }
 
@@ -149,8 +161,9 @@ impl LearnSession {
     }
 
     /// Arms a control while learn is active. Repeated presses keep the same target armed.
+    /// Inert legacy inserts stay dispatchable from old profiles but are not learn targets.
     pub fn arm(&mut self, id: ParamId) -> bool {
-        if !self.active {
+        if !self.active || !id.is_midi_learnable() {
             return false;
         }
         self.armed = Some(LearnTarget::Param(id));
@@ -327,6 +340,10 @@ impl MappingTable {
                 apply_param(id, law, binding.mode, event, params);
                 Dispatch::Handled
             }
+            Target::Action(action) if action.is_momentary() => match event {
+                MidiEvent::Note { velocity, .. } => Dispatch::ActionHold(action, velocity > 0),
+                MidiEvent::Control { value, .. } => Dispatch::ActionHold(action, value >= 64),
+            },
             Target::Action(action) => match event {
                 MidiEvent::Note { velocity, .. } if velocity > 0 => Dispatch::Action(action),
                 MidiEvent::Control { value, .. } if binding.mode == BindingMode::Relative => {
@@ -630,6 +647,20 @@ fn akai_profile() -> MappingProfile {
 mod tests {
     use super::*;
 
+    /// The ten parameters appended for SLKTR 0.2.0, indices 139–148.
+    const PHASE5_PARAMS: [ParamId; 10] = [
+        ParamId::COLOR_FILTER_ENABLED,
+        ParamId::COLOR_FILTER_SWEEP,
+        ParamId::COLOR_FILTER_RESONANCE,
+        ParamId::BUS_GLUE_ENABLED,
+        ParamId::BUS_GLUE_THRESHOLD_DB,
+        ParamId::BUS_GLUE_MIX,
+        ParamId::DECK_A_FX_ENABLED,
+        ParamId::DECK_B_FX_ENABLED,
+        ParamId::PHONES_LEVEL,
+        ParamId::SIREN_LFO_SHAPE,
+    ];
+
     fn cc(number: u8, value: u8) -> MidiEvent {
         MidiEvent::Control {
             controller: number,
@@ -762,6 +793,267 @@ mod tests {
         assert_eq!(learn.armed(), None);
         learn.exit();
         assert!(!learn.active());
+    }
+
+    #[test]
+    fn phase5_parameters_learn_absolute_cc() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            table.learn_binding(id, cc(70 + offset as u8, 0));
+        }
+
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            let number = 70 + offset as u8;
+            let spec = id.spec();
+            if spec.kind == ParamKind::Boolean {
+                table.dispatch(cc(number, 0), &params);
+                assert!(!params.get_bool(id), "{} CC 0 was not OFF", id.name());
+                table.dispatch(cc(number, 127), &params);
+                assert!(params.get_bool(id), "{} CC 127 was not ON", id.name());
+            } else {
+                table.dispatch(cc(number, 127), &params);
+                assert!(
+                    (params.get(id) - spec.max).abs() < 1.0e-4,
+                    "{} did not reach max: {}",
+                    id.name(),
+                    params.get(id)
+                );
+                table.dispatch(cc(number, 0), &params);
+                assert!(
+                    (params.get(id) - spec.min).abs() < 1.0e-4,
+                    "{} did not reach min: {}",
+                    id.name(),
+                    params.get(id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase5_boolean_and_choice_notes_toggle() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            table.learn_binding(id, note(80 + offset as u8, 127));
+        }
+
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            let number = 80 + offset as u8;
+            if id.spec().kind != ParamKind::Boolean {
+                continue;
+            }
+            params.set_bool(id, false);
+            table.dispatch(note(number, 127), &params);
+            assert!(params.get_bool(id), "{} did not toggle ON", id.name());
+            // Note-off is ignored by a Toggle binding; the next Note-On flips again.
+            table.dispatch(note(number, 0), &params);
+            table.dispatch(note(number, 127), &params);
+            assert!(!params.get_bool(id), "{} did not toggle OFF", id.name());
+        }
+
+        let shape_note = 80
+            + PHASE5_PARAMS
+                .iter()
+                .position(|id| *id == ParamId::SIREN_LFO_SHAPE)
+                .unwrap() as u8;
+        params.set(ParamId::SIREN_LFO_SHAPE, 0.0);
+        table.dispatch(note(shape_note, 127), &params);
+        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 1);
+        table.dispatch(note(shape_note, 127), &params);
+        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 2);
+    }
+
+    #[test]
+    fn phase5_parameters_respond_to_relative_encoders() {
+        let bindings = PHASE5_PARAMS
+            .into_iter()
+            .enumerate()
+            .map(|(offset, id)| BindingSpec {
+                kind: BindingKind::Cc,
+                number: 90 + offset as u8,
+                mode: BindingMode::Relative,
+                param: Some(id.key()),
+                law: Some(ParamLaw::Curve),
+                action: None,
+            })
+            .collect();
+        let profile = MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: "phase5-encoders".to_owned(),
+            bindings,
+        };
+        let table = MappingTable::from_profile(&profile).unwrap();
+        let params = ParamStore::new();
+
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            let number = 90 + offset as u8;
+            let spec = id.spec();
+            if spec.kind == ParamKind::Boolean {
+                params.set_bool(id, false);
+                table.dispatch(cc(number, 1), &params);
+                assert!(params.get_bool(id), "{} encoder up was not ON", id.name());
+                table.dispatch(cc(number, 127), &params);
+                assert!(
+                    !params.get_bool(id),
+                    "{} encoder down was not OFF",
+                    id.name()
+                );
+            } else {
+                params.set(id, spec.denormalize(0.5));
+                let before = params.get(id);
+                let up_delta = if spec.kind == ParamKind::Choice {
+                    10
+                } else {
+                    1
+                };
+                table.dispatch(cc(number, up_delta), &params);
+                let up = params.get(id);
+                assert!(up > before, "{} encoder up did not rise", id.name());
+                let down_delta = if spec.kind == ParamKind::Choice {
+                    118
+                } else {
+                    127
+                };
+                table.dispatch(cc(number, down_delta), &params);
+                assert!(
+                    params.get(id) < up,
+                    "{} encoder down did not fall",
+                    id.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase5_learn_bindings_round_trip_through_schema_v1_json() {
+        let mut table = MappingTable::builtin();
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            table.learn_binding(id, cc(100 + offset as u8, 0));
+        }
+        let profile = table.to_profile("phase5");
+        assert_eq!(profile.schema_version, MAPPING_SCHEMA_VERSION);
+        for id in PHASE5_PARAMS {
+            assert!(
+                profile
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.param.as_deref() == Some(id.key().as_str())),
+                "{} missing from the mapping profile",
+                id.name()
+            );
+        }
+
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.schema_version, MAPPING_SCHEMA_VERSION);
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        let params = ParamStore::new();
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            restored.dispatch(cc(100 + offset as u8, 127), &params);
+            let spec = id.spec();
+            if spec.kind == ParamKind::Boolean {
+                assert!(params.get_bool(id), "{} did not restore ON", id.name());
+            } else {
+                assert!(
+                    (params.get(id) - spec.max).abs() < 1.0e-4,
+                    "{} did not restore max",
+                    id.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deck_fx_hold_actions_are_momentary_and_round_trip() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        table.learn_action_binding(MidiAction::DeckFxHold(0), note(71, 127));
+        assert_eq!(
+            table.dispatch(note(71, 127), &params),
+            Dispatch::ActionHold(MidiAction::DeckFxHold(0), true)
+        );
+        assert_eq!(
+            table.dispatch(note(71, 0), &params),
+            Dispatch::ActionHold(MidiAction::DeckFxHold(0), false)
+        );
+
+        table.learn_action_binding(MidiAction::DeckFxHold(1), cc(101, 127));
+        assert_eq!(
+            table.dispatch(cc(101, 127), &params),
+            Dispatch::ActionHold(MidiAction::DeckFxHold(1), true)
+        );
+        assert_eq!(
+            table.dispatch(cc(101, 0), &params),
+            Dispatch::ActionHold(MidiAction::DeckFxHold(1), false)
+        );
+
+        let profile = table.to_profile("hold-paddles");
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        assert_eq!(
+            restored.dispatch(note(71, 127), &params),
+            Dispatch::ActionHold(MidiAction::DeckFxHold(0), true)
+        );
+        assert_eq!(
+            restored.dispatch(note(71, 0), &params),
+            Dispatch::ActionHold(MidiAction::DeckFxHold(0), false)
+        );
+
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(learn.arm_action(MidiAction::DeckFxHold(1)));
+        assert_eq!(
+            learn.armed(),
+            Some(LearnTarget::Action(MidiAction::DeckFxHold(1)))
+        );
+    }
+
+    #[test]
+    fn inert_legacy_inserts_deserialize_but_are_not_learn_targets() {
+        let profile = MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: "legacy-inserts".to_owned(),
+            bindings: vec![
+                cc_spec(
+                    120,
+                    BindingMode::Absolute,
+                    ParamId::DUB_DRIVE_ENABLED,
+                    ParamLaw::Curve,
+                ),
+                cc_spec(
+                    121,
+                    BindingMode::Absolute,
+                    ParamId::TREMOLO_RATE_HZ,
+                    ParamLaw::Curve,
+                ),
+            ],
+        };
+        let table = MappingTable::from_profile(&profile).unwrap();
+        let params = ParamStore::new();
+        table.dispatch(cc(120, 127), &params);
+        assert!(params.get_bool(ParamId::DUB_DRIVE_ENABLED));
+        table.dispatch(cc(121, 127), &params);
+        assert!((params.get(ParamId::TREMOLO_RATE_HZ) - 18.0).abs() < 1.0e-4);
+
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(!learn.arm(ParamId::DUB_DRIVE_ENABLED));
+        assert!(!learn.arm(ParamId::TREMOLO_DEPTH));
+        assert_eq!(learn.armed(), None);
+        assert!(learn.arm(ParamId::COLOR_FILTER_SWEEP));
+
+        let builtin = MappingTable::builtin();
+        assert!(
+            builtin
+                .bindings()
+                .iter()
+                .all(|binding| match &binding.target {
+                    Target::Param { id, .. } => id.is_midi_learnable(),
+                    Target::Action(_) => true,
+                })
+        );
     }
 
     #[test]

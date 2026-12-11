@@ -651,6 +651,20 @@ impl ParamId {
     pub fn from_key(key: &str) -> Option<Self> {
         Self::all().find(|id| id.key() == key)
     }
+
+    /// Legacy master-insert slots kept addressable for old presets and mapping profiles.
+    ///
+    /// `DUB_DRIVE_*` (133–135) and `TREMOLO_*` (136–138) no longer have DSP behind them:
+    /// Colour Filter and Bus Glue replaced that rack. They stay in the table so a v1 preset
+    /// or mapping still deserializes, but they are not offered as active MIDI Learn targets.
+    pub fn is_inert_legacy(self) -> bool {
+        matches!(self.0, 133..=138)
+    }
+
+    /// Whether a parameter belongs in the active MIDI Learn surface.
+    pub fn is_midi_learnable(self) -> bool {
+        !self.is_inert_legacy()
+    }
 }
 
 fn slug(name: &str) -> String {
@@ -895,6 +909,46 @@ mod tests {
         assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.key(), "bus_glue_threshold");
         assert_eq!(ParamId::DECK_A_FX_ENABLED.key(), "deck_a_fx_enabled");
         assert_eq!(ParamId::PHONES_LEVEL.key(), "phones_level");
+    }
+
+    #[test]
+    fn legacy_insert_slots_are_addressable_but_not_active_learn_targets() {
+        let legacy = [
+            ParamId::DUB_DRIVE_ENABLED,
+            ParamId::DUB_DRIVE_AMOUNT,
+            ParamId::DUB_DRIVE_MIX,
+            ParamId::TREMOLO_ENABLED,
+            ParamId::TREMOLO_RATE_HZ,
+            ParamId::TREMOLO_DEPTH,
+        ];
+        for id in legacy {
+            assert!(id.is_inert_legacy(), "{} should be inert", id.name());
+            assert!(
+                !id.is_midi_learnable(),
+                "{} should not be an active learn target",
+                id.name()
+            );
+            // Old mapping files still address these by stable key.
+            assert_eq!(ParamId::from_key(&id.key()), Some(id));
+        }
+
+        let active = [
+            ParamId::COLOR_FILTER_ENABLED,
+            ParamId::COLOR_FILTER_SWEEP,
+            ParamId::COLOR_FILTER_RESONANCE,
+            ParamId::BUS_GLUE_ENABLED,
+            ParamId::BUS_GLUE_THRESHOLD_DB,
+            ParamId::BUS_GLUE_MIX,
+            ParamId::DECK_A_FX_ENABLED,
+            ParamId::DECK_B_FX_ENABLED,
+            ParamId::PHONES_LEVEL,
+            ParamId::SIREN_LFO_SHAPE,
+        ];
+        for id in active {
+            assert!(!id.is_inert_legacy(), "{} is not legacy", id.name());
+            assert!(id.is_midi_learnable(), "{} must be learnable", id.name());
+            assert_eq!(ParamId::from_key(&id.key()), Some(id));
+        }
     }
 
     #[test]
