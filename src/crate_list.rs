@@ -67,6 +67,9 @@ impl CrateEntry {
 pub struct CrateScanResult {
     pub folder: PathBuf,
     pub entries: Vec<CrateEntry>,
+    /// Every nested directory visited by the scan, including artwork-only folders that
+    /// contribute no tracks. `visible_rows` prunes zero-track nested rows from this list.
+    pub directories: Vec<PathBuf>,
     /// The folder contained more entries than [`MAX_SCAN_ENTRIES`] or was deeper than
     /// [`MAX_SCAN_DEPTH`]; the entries found before the bound are still valid.
     pub truncated: bool,
@@ -156,6 +159,7 @@ fn scan_folder_with_limits(folder: &Path, max_depth: usize, max_entries: usize) 
     CrateScanResult {
         folder: folder.to_path_buf(),
         entries,
+        directories: scan.directories,
         truncated: scan.truncated,
         skipped: scan.skipped,
         root_error: scan.root_error,
@@ -166,6 +170,7 @@ struct ScanState {
     max_depth: usize,
     max_entries: usize,
     visited: usize,
+    directories: Vec<PathBuf>,
     truncated: bool,
     skipped: usize,
     root_error: Option<String>,
@@ -177,6 +182,7 @@ impl ScanState {
             max_depth,
             max_entries,
             visited: 0,
+            directories: Vec::new(),
             truncated: false,
             skipped: 0,
             root_error: None,
@@ -212,6 +218,9 @@ fn scan_into(
             continue;
         };
         if file_type.is_dir() {
+            // Record the directory before walking it. Artwork-only folders contribute no
+            // entries but must still be visible to the tree so it can prune their empty row.
+            scan.directories.push(path.clone());
             // `file_type` does not follow symlinks, so a directory loop cannot recurse.
             match std::fs::read_dir(&path) {
                 Ok(child) => scan_into(child, entries, scan, depth + 1),
@@ -314,6 +323,9 @@ pub struct CrateList {
     /// Runtime folder expansion state. It is intentionally not serialized, so schema v2
     /// `crate.json` files stay byte-compatible with every earlier build.
     pub expanded: HashSet<PathBuf>,
+    /// Nested directories discovered by a scan. Like `expanded`, this is runtime-only; it
+    /// lets `visible_rows` know about zero-track artwork folders and prune their rows.
+    pub directories: HashSet<PathBuf>,
     /// Index into [`CrateList::visible_rows`]. `selected` remains the persisted entry index.
     pub selected_row: usize,
 }
@@ -333,6 +345,7 @@ impl CrateList {
             loaded: None,
             auto_next: false,
             expanded: HashSet::new(),
+            directories: HashSet::new(),
             selected_row: 0,
         }
     }
@@ -384,6 +397,7 @@ impl CrateList {
             loaded,
             auto_next,
             expanded: HashSet::new(),
+            directories: HashSet::new(),
             selected_row: 0,
         };
         list.sync_selection();
@@ -424,15 +438,22 @@ impl CrateList {
         let CrateScanResult {
             folder,
             entries,
+            directories,
             root_error,
             ..
         } = result;
         if root_error.is_some() {
             return 0;
         }
+        // An explicitly dropped folder with no supported audio must not leave a dead
+        // `0 TRK` root in the drawer. The caller reports the empty scan in the footer.
+        if entries.is_empty() {
+            return 0;
+        }
         if !self.folders.iter().any(|root| root == &folder) {
             self.folders.push(folder.clone());
         }
+        self.directories.extend(directories);
         // A folder the user just added is useful only when its first level is open.
         self.expanded.insert(folder);
         self.add_entries(entries)
@@ -476,6 +497,7 @@ impl CrateList {
         self.selected = 0;
         self.loaded = None;
         self.expanded.clear();
+        self.directories.clear();
         self.selected_row = 0;
     }
 
@@ -535,21 +557,20 @@ impl CrateList {
                 loose.push(index);
                 continue;
             };
-            let mut current = root.clone();
-            if let Some(parent) = entry.path.parent()
-                && let Ok(relative) = parent.strip_prefix(root)
-            {
-                for component in relative.components() {
-                    let child = current.join(component);
-                    dirs.entry(current)
-                        .or_default()
-                        .subdirs
-                        .insert(child.clone());
-                    dirs.entry(child.clone()).or_default();
-                    current = child;
-                }
-            }
-            dirs.entry(current).or_default().tracks.push(index);
+            let folder = entry.path.parent().unwrap_or(root);
+            link_dir_chain(&mut dirs, root, folder);
+            dirs.entry(folder.to_path_buf())
+                .or_default()
+                .tracks
+                .push(index);
+        }
+        // Scanned artwork-only folders are linked into the tree too. `push_dir_rows` then
+        // prunes any nested directory whose recursive track count is zero.
+        for directory in &self.directories {
+            let Some(root) = roots.iter().find(|root| directory.starts_with(root)) else {
+                continue;
+            };
+            link_dir_chain(&mut dirs, root, directory);
         }
 
         let mut counts = BTreeMap::new();
@@ -813,6 +834,23 @@ fn folder_label(path: &Path) -> String {
     )
 }
 
+/// Adds `folder` and every intermediate directory between `root` and it to the tree.
+fn link_dir_chain(dirs: &mut BTreeMap<PathBuf, TreeDir>, root: &Path, folder: &Path) {
+    let Ok(relative) = folder.strip_prefix(root) else {
+        return;
+    };
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let child = current.join(component);
+        dirs.entry(current)
+            .or_default()
+            .subdirs
+            .insert(child.clone());
+        dirs.entry(child.clone()).or_default();
+        current = child;
+    }
+}
+
 fn count_tracks(
     dirs: &BTreeMap<PathBuf, TreeDir>,
     dir: &Path,
@@ -855,6 +893,11 @@ fn push_dir_rows(
     let mut subdirs = node.subdirs.iter().collect::<Vec<_>>();
     subdirs.sort_by_key(|path| (folder_label(path).to_ascii_lowercase(), (*path).clone()));
     for subdir in subdirs {
+        // Artwork, cue-sheet and other non-audio subfolders carry no tracks. Keep them out
+        // of the drawer instead of drawing a dead `0 TRK` row.
+        if counts.get(subdir).copied().unwrap_or(0) == 0 {
+            continue;
+        }
         push_dir_rows(rows, list, dirs, counts, subdir, depth + 1);
     }
     for &index in &node.tracks {
@@ -1318,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_folder_scan_adds_zero_count_root_row() {
+    fn empty_folder_scan_is_not_added_as_a_dead_root() {
         let dir = temp_dir("empty-root");
         let scan = scan_folder(&dir);
         assert!(scan.root_error.is_none());
@@ -1327,20 +1370,48 @@ mod tests {
 
         let mut list = CrateList::new();
         assert_eq!(list.add_scan(scan), 0);
-        assert_eq!(list.folders, vec![dir.clone()]);
-        assert!(list.expanded.contains(&dir));
+        assert!(list.folders.is_empty());
+        assert!(list.expanded.is_empty());
+        assert!(list.visible_rows().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_non_audio_folders_are_pruned_from_visible_rows() {
+        let dir = temp_dir("prune-artwork");
+        let artwork = dir.join("artwork");
+        let deep_art = artwork.join("thumbnails");
+        std::fs::create_dir_all(&deep_art).unwrap();
+        write_file(&dir.join("track.wav"));
+        write_file(&artwork.join("cover.png"));
+        write_file(&deep_art.join("thumb.jpg"));
+        write_file(&dir.join("notes.txt"));
+
+        let scan = scan_folder(&dir);
+        assert!(scan.root_error.is_none());
+        assert_eq!(scan.entries.len(), 1);
+        assert!(scan.directories.contains(&artwork));
+        assert!(scan.directories.contains(&deep_art));
+
+        let mut list = CrateList::new();
+        assert_eq!(list.add_scan(scan), 1);
+        assert!(list.directories.contains(&artwork));
+        list.expand_all();
         let rows = list.visible_rows();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.len(),
+            2,
+            "only the root folder and its track: {rows:?}"
+        );
         assert_eq!(rows[0].kind, CrateRowKind::Folder);
         assert_eq!(rows[0].path, dir);
-        assert_eq!(rows[0].depth, 0);
-        assert_eq!(rows[0].track_count, 0);
-        assert!(rows[0].expanded);
-
-        list.collapse_all();
-        let rows = list.visible_rows();
-        assert_eq!(rows.len(), 1);
-        assert!(!rows[0].expanded);
+        assert_eq!(rows[0].track_count, 1);
+        assert_eq!(rows[1].track_index(), Some(0));
+        assert!(
+            rows.iter()
+                .all(|row| row.path != artwork && row.path != deep_art),
+            "artwork directories leaked into the crate tree: {rows:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1635,6 +1706,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["schema_version"].as_u64(), Some(2));
         assert!(value.get("expanded").is_none());
+        assert!(value.get("directories").is_none());
         assert!(value.get("selected_row").is_none());
         assert!(value.get("decks").is_none());
 
@@ -1645,6 +1717,7 @@ mod tests {
         assert_eq!(restored.loaded, Some(0));
         assert!(restored.auto_next);
         assert!(restored.expanded.is_empty());
+        assert!(restored.directories.is_empty());
         assert_eq!(restored.selected_row, 0);
         assert_eq!(restored.entries[0].duration, Some(3.5));
 
@@ -1652,12 +1725,14 @@ mod tests {
         save_crates_to_path(&list, &CrateList::new(), &file).unwrap();
         let raw = std::fs::read_to_string(&file).unwrap();
         assert!(!raw.contains("\"expanded\""));
+        assert!(!raw.contains("\"directories\""));
         assert!(!raw.contains("\"selected_row\""));
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let decks = value["decks"].as_object().unwrap();
         for deck in ["a", "b"] {
             let deck = decks.get(deck).unwrap().as_object().unwrap();
             assert!(deck.get("expanded").is_none());
+            assert!(deck.get("directories").is_none());
             assert!(deck.get("selected_row").is_none());
         }
 
@@ -1669,8 +1744,10 @@ mod tests {
         assert!(restored_a.auto_next);
         assert!(restored_a.expanded.is_empty());
         assert_eq!(restored_a.selected_row, 0);
+        assert!(restored_a.directories.is_empty());
         assert!(restored_b.entries.is_empty());
         assert!(restored_b.expanded.is_empty());
+        assert!(restored_b.directories.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

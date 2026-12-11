@@ -2176,6 +2176,7 @@ impl State {
                     Ok(scan) => {
                         let crate_name = if deck == 0 { "A" } else { "B" };
                         let folder = scan.folder.clone();
+                        let had_tracks = !scan.entries.is_empty();
                         let truncated = scan.truncated;
                         let skipped = scan.skipped;
                         let root_error = scan.root_error.clone();
@@ -2187,9 +2188,17 @@ impl State {
                         } else {
                             let added = self.crate_for_mut(deck).add_scan(scan);
                             self.save_crate();
-                            let mut status =
-                                format!("Crate {crate_name} scan complete: {added} new track(s).");
-                            if truncated {
+                            let mut status = if had_tracks {
+                                format!("Crate {crate_name} scan complete: {added} new track(s).")
+                            } else {
+                                // An explicitly dropped empty folder must not add a dead
+                                // `0 TRK` root; explain why the drawer stayed unchanged.
+                                format!(
+                                    "Crate {crate_name}: no supported audio in {}; nothing added ({SUPPORTED_AUDIO_LABEL}).",
+                                    folder.display()
+                                )
+                            };
+                            if had_tracks && truncated {
                                 status.push_str(" Folder is very large; results were capped.");
                             }
                             if skipped > 0 {
