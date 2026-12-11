@@ -1377,7 +1377,12 @@ impl State {
 
     pub fn apply_factory_preset(&mut self, index: usize) {
         if let Some(preset) = factory_presets().into_iter().nth(index) {
+            // A global recall is a full-console write, but the headphone trim is a monitoring
+            // preference rather than a sound: auditioning factory presets must not jump the cue
+            // level. Serialization still round-trips all 149 parameters through `SoundPreset`.
+            let phones = self.params.get(ParamId::PHONES_LEVEL);
             self.apply_preset(&preset);
+            self.params.set(ParamId::PHONES_LEVEL, phones);
             self.sound_preset_active = Some(SoundPresetChoice::Factory(index));
         }
     }
