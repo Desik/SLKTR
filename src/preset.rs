@@ -903,6 +903,164 @@ mod tests {
         assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
     }
 
+    const PHASE_TWO_PARAMS: [ParamId; 9] = [
+        ParamId::COLOR_FILTER_ENABLED,
+        ParamId::COLOR_FILTER_SWEEP,
+        ParamId::COLOR_FILTER_RESONANCE,
+        ParamId::BUS_GLUE_ENABLED,
+        ParamId::BUS_GLUE_THRESHOLD_DB,
+        ParamId::BUS_GLUE_MIX,
+        ParamId::DECK_A_FX_ENABLED,
+        ParamId::DECK_B_FX_ENABLED,
+        ParamId::PHONES_LEVEL,
+    ];
+
+    #[test]
+    fn legacy_preset_without_phase_two_keys_takes_new_defaults() {
+        // A pre-Phase 2 file: stable 0.1.0 keys only, no colour/glue/deck-FX/phones entries.
+        let json = json!({
+            "schema_version": 1,
+            "name": "Legacy 0.1.0",
+            "parameters": {
+                "echo_feedback": 0.82,
+                "master_gain": -6.0,
+                "deck_a_echo_send": 0.7,
+                "dub_drive_enabled": 1.0,
+                "tremolo_enabled": 1.0,
+                "tremolo_rate": 6.0
+            }
+        })
+        .to_string();
+        let preset = SoundPreset::from_json(&json).unwrap();
+        let store = ParamStore::new();
+        // Dirty every Phase 2 slot so the assertions prove the legacy load reset them.
+        for id in PHASE_TWO_PARAMS {
+            let spec = id.spec();
+            store.set(
+                id,
+                if spec.default == spec.max {
+                    spec.min
+                } else {
+                    spec.max
+                },
+            );
+        }
+
+        preset.apply(&store).unwrap();
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
+        assert_eq!(store.get(ParamId::MASTER_GAIN), -6.0);
+        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.7);
+        // Legacy insert keys remain addressable so old files still reproduce their state.
+        assert!(store.get_bool(ParamId::DUB_DRIVE_ENABLED));
+        assert!(store.get_bool(ParamId::TREMOLO_ENABLED));
+        assert_eq!(store.get(ParamId::TREMOLO_RATE_HZ), 6.0);
+
+        assert!(!store.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.0);
+        assert_eq!(store.get(ParamId::COLOR_FILTER_RESONANCE), 2.0);
+        assert!(!store.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(store.get(ParamId::BUS_GLUE_THRESHOLD_DB), -18.0);
+        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.5);
+        assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
+        assert_eq!(store.get(ParamId::PHONES_LEVEL), 0.8);
+    }
+
+    #[test]
+    fn phase_two_parameters_round_trip_through_preset_json() {
+        let store = ParamStore::new();
+        store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+        store.set(ParamId::COLOR_FILTER_SWEEP, -0.65);
+        store.set(ParamId::COLOR_FILTER_RESONANCE, 5.5);
+        store.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        store.set(ParamId::BUS_GLUE_THRESHOLD_DB, -24.0);
+        store.set(ParamId::BUS_GLUE_MIX, 0.75);
+        store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+        store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+        store.set(ParamId::PHONES_LEVEL, 0.35);
+
+        let preset = SoundPreset::from_store(&store, "Phase 2");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        let json = preset.to_json_pretty().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parameters = value["parameters"].as_object().unwrap();
+        for key in [
+            "color_filter_enabled",
+            "color_filter_sweep",
+            "color_filter_resonance",
+            "bus_glue_enabled",
+            "bus_glue_threshold",
+            "bus_glue_mix",
+            "deck_a_fx_enabled",
+            "deck_b_fx_enabled",
+            "phones_level",
+            // Legacy insert slots still serialize for older builds and mapping profiles.
+            "dub_drive_enabled",
+            "tremolo_enabled",
+        ] {
+            assert!(parameters.contains_key(key), "preset JSON is missing {key}");
+        }
+
+        let parsed = SoundPreset::from_json(&json).unwrap();
+        let target = ParamStore::new();
+        parsed.apply(&target).unwrap();
+        assert!(target.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(target.get(ParamId::COLOR_FILTER_SWEEP), -0.65);
+        assert_eq!(target.get(ParamId::COLOR_FILTER_RESONANCE), 5.5);
+        assert!(target.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(target.get(ParamId::BUS_GLUE_THRESHOLD_DB), -24.0);
+        assert_eq!(target.get(ParamId::BUS_GLUE_MIX), 0.75);
+        assert!(!target.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(!target.get_bool(ParamId::DECK_B_FX_ENABLED));
+        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.35);
+    }
+
+    #[test]
+    fn factory_presets_keep_phase_two_parameters_in_spec() {
+        let presets = factory_presets();
+        for preset in &presets {
+            let store = ParamStore::new();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                store.set(
+                    id,
+                    if spec.default == spec.max {
+                        spec.min
+                    } else {
+                        spec.max
+                    },
+                );
+            }
+            preset.apply(&store).unwrap();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                let value = store.get(id);
+                assert!(
+                    value.is_finite() && value >= spec.min && value <= spec.max,
+                    "factory preset {:?} left {} = {value} outside {}..={}",
+                    preset.name,
+                    id.name(),
+                    spec.min,
+                    spec.max
+                );
+                assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
+            }
+        }
+
+        // The Default preset must leave every new slot at its documented default.
+        let store = ParamStore::new();
+        presets[0].apply(&store).unwrap();
+        for id in PHASE_TWO_PARAMS {
+            assert_eq!(
+                store.get(id),
+                id.spec().default,
+                "{} preset changed {} away from its default",
+                presets[0].name,
+                id.name()
+            );
+        }
+    }
+
     #[test]
     fn unknown_keys_are_ignored_and_missing_keys_use_defaults() {
         let json = json!({
