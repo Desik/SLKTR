@@ -380,4 +380,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn warm_skins_never_expose_blue_or_violet_accents() {
+        for theme in [Theme::Rasta, Theme::Preamp, Theme::VintageRasta] {
+            let p = palette(theme);
+            let accents = [
+                ("green", p.green),
+                ("red", p.red),
+                ("amber", p.amber),
+                ("violet", p.violet),
+                ("blue", p.blue),
+                ("learn", p.learn),
+                ("deck_a", p.deck_a),
+                ("deck_b", p.deck_b),
+                ("band_0", p.band_colors[0]),
+                ("band_1", p.band_colors[1]),
+                ("band_2", p.band_colors[2]),
+                ("band_3", p.band_colors[3]),
+            ];
+            for (name, color) in accents {
+                assert!(
+                    color.b <= color.r.max(color.g) + 1.0e-6,
+                    "{theme:?} {name} must stay warm with zero blue/purple bleed"
+                );
+            }
+        }
+    }
 }
