@@ -24,7 +24,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use rune::AudioInputDevice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const NO_SEEK: u64 = u64::MAX;
 const BAND_COUNT: usize = 4;
@@ -424,18 +424,42 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            match Track::from_file(&path) {
-                Ok(track) => {
+            let started = Instant::now();
+            match Track::from_file_with_info(&path) {
+                Ok(decoded) => {
+                    let elapsed = started.elapsed();
+                    let source_frames = decoded.source_frames;
+                    let source_rate = decoded.source_rate;
+                    let source_channels = decoded.source_channels;
+                    let track = decoded.track;
+                    let name = track.name().to_owned();
+                    let output_frames = track.frames();
+                    let overview_buckets = track.overview_arc().len();
                     Self::publish_track(&shared, deck, track, true);
+                    shared.decks[deck].loading.store(false, ORDER);
+                    eprintln!(
+                        "slktr audio: deck {} loaded '{name}' in {:.1} ms \
+                         ({source_frames} source frames @ {source_rate} Hz x{source_channels} \
+                         -> {output_frames} output frames, {overview_buckets} overview buckets)",
+                        if deck == 0 { "A" } else { "B" },
+                        elapsed.as_secs_f64() * 1_000.0
+                    );
                 }
                 Err(error) => {
+                    let elapsed = started.elapsed();
+                    eprintln!(
+                        "slktr audio: deck {} failed to load '{}' after {:.1} ms: {error}",
+                        if deck == 0 { "A" } else { "B" },
+                        path.display(),
+                        elapsed.as_secs_f64() * 1_000.0
+                    );
                     *shared.decks[deck]
                         .load_error
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                    shared.decks[deck].loading.store(false, ORDER);
                 }
             }
-            shared.decks[deck].loading.store(false, ORDER);
         });
         Ok(())
     }
@@ -875,21 +899,45 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            match Track::from_file(&path) {
-                Ok(track) => {
+            let started = Instant::now();
+            match Track::from_file_with_info(&path) {
+                Ok(decoded) => {
+                    let elapsed = started.elapsed();
+                    let source_frames = decoded.source_frames;
+                    let source_rate = decoded.source_rate;
+                    let source_channels = decoded.source_channels;
+                    let track = decoded.track;
+                    let name = track.name().to_owned();
+                    let output_frames = track.frames();
+                    let overview_buckets = track.overview_arc().len();
                     let mut slots = shared.samples.load().slots.clone();
                     slots[slot] = Some(Arc::new(track));
                     shared.samples.store(Arc::new(SampleBank { slots }));
                     shared.sample_generation.fetch_add(1, ORDER);
+                    shared.sample_loading[slot].store(false, ORDER);
+                    eprintln!(
+                        "slktr audio: pad {} loaded '{name}' in {:.1} ms \
+                         ({source_frames} source frames @ {source_rate} Hz x{source_channels} \
+                         -> {output_frames} output frames, {overview_buckets} overview buckets)",
+                        slot + 1,
+                        elapsed.as_secs_f64() * 1_000.0
+                    );
                 }
                 Err(error) => {
+                    let elapsed = started.elapsed();
+                    eprintln!(
+                        "slktr audio: pad {} failed to load '{}' after {:.1} ms: {error}",
+                        slot + 1,
+                        path.display(),
+                        elapsed.as_secs_f64() * 1_000.0
+                    );
                     *shared
                         .sample_error
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                    shared.sample_loading[slot].store(false, ORDER);
                 }
             }
-            shared.sample_loading[slot].store(false, ORDER);
         });
         Ok(())
     }
