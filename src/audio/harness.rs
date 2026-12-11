@@ -1932,6 +1932,94 @@ mod tests {
     }
 
     #[test]
+    fn color_filter_mid_sweep_is_fully_wet_not_a_dry_blend() {
+        let frequency = 1_000.0f32;
+        let amplitude = 0.2f32;
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+        graph.params.set(ParamId::COLOR_FILTER_SWEEP, -0.5);
+        graph.params.set(ParamId::COLOR_FILTER_RESONANCE, 2.0);
+        graph.set_track(sine_track_amp(frequency, 2.0, amplitude));
+        graph.play();
+        let _ = graph.render_seconds(0.5); // settle the sweep and the wet ramp
+        let output = graph.render_seconds(0.75);
+        let engine_rms = rms(&output);
+
+        let (low_hz, _) = crate::audio::inserts::color_cutoffs(-0.5);
+        let g = crate::audio::svf::svf_g(ENGINE_RATE as f32, low_hz);
+        let k = 0.5; // COLOR_FILTER_RESONANCE = 2.0
+        let mut filter = crate::audio::svf::StateVariableFilter::default();
+        let start = (0.5 * ENGINE_RATE as f32) as usize;
+        let end = ((0.5 + 0.75) * ENGINE_RATE as f32) as usize;
+        let mut wet = Vec::with_capacity(end - start);
+        let mut half_dry = Vec::with_capacity(end - start);
+        for frame in 0..end {
+            let dry = (TAU * frequency * frame as f32 / ENGINE_RATE as f32).sin() * amplitude;
+            let (low, _, _) = filter.process(dry, g, k);
+            if frame >= start {
+                wet.push(low);
+                half_dry.push((dry + low) * 0.5);
+            }
+        }
+        let wet_rms = rms(&wet);
+        let half_dry_rms = rms(&half_dry);
+        assert!(
+            (engine_rms - wet_rms).abs() < wet_rms * 0.03,
+            "mid-sweep should match a 100% wet LP: engine {engine_rms} vs wet {wet_rms}"
+        );
+        assert!(
+            (engine_rms - half_dry_rms).abs() > half_dry_rms * 0.05,
+            "mid-sweep must not be a 50/50 dry blend: engine {engine_rms} vs blend {half_dry_rms}"
+        );
+        assert_finite_bounded(&output, "mid-sweep colour filter");
+    }
+
+    #[test]
+    fn bus_glue_glues_fx_off_decks_and_reports_master_gr() {
+        fn render(fx_enabled: bool, glue: bool) -> (Vec<f32>, MeterFrame) {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph
+                .params
+                .set_bool(ParamId::DECK_A_FX_ENABLED, fx_enabled);
+            graph.set_track(sine_track_amp(220.0, 4.0, 0.3));
+            graph.play();
+            let _ = graph.render_seconds(0.5); // settle the FX gate and deck path
+            if glue {
+                graph.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+                graph.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
+                graph.params.set(ParamId::BUS_GLUE_MIX, 1.0);
+                let _ = graph.render_seconds(1.0); // settle glue ballistics
+            }
+            let _ = graph.meters(); // start a fresh hold window
+            let output = graph.render_seconds(0.5);
+            (output, graph.meters())
+        }
+
+        let (dry, _) = render(false, false);
+        let (glued, meters) = render(false, true);
+        let dry_rms = rms(&dry);
+        let glued_rms = rms(&glued);
+        assert!(
+            glued_rms < dry_rms * 0.75,
+            "Bus Glue must compress an FX-OFF deck: dry {dry_rms} vs glued {glued_rms}"
+        );
+        assert!(
+            meters.glue_gain_reduction_db > 1.0,
+            "expected Bus Glue GR, got {} dB",
+            meters.glue_gain_reduction_db
+        );
+        assert!(
+            meters.gain_reduction_db >= meters.glue_gain_reduction_db - 1.0e-4,
+            "master GR {} must include glue GR {}",
+            meters.gain_reduction_db,
+            meters.glue_gain_reduction_db
+        );
+        assert_finite_bounded(&glued, "bus glue on FX-OFF deck");
+    }
+
+    #[test]
     fn bus_glue_lowers_a_hot_master_and_mix_zero_is_a_clean_bypass() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);

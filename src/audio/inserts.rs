@@ -15,6 +15,12 @@ const COLOR_MIN_HZ: f32 = 80.0;
 const COLOR_LP_MAX_HZ: f32 = 20_000.0;
 const COLOR_HP_MIN_HZ: f32 = 20.0;
 const COLOR_HP_MAX_HZ: f32 = 4_000.0;
+/// The colour filter is exactly dry inside this fraction of centre travel, then reaches 100%
+/// wet within [`COLOR_WET_RAMP`]. Mid-sweep is fully filtered instead of a 50/50 parallel blend
+/// that would comb-filter the dry and filtered signals.
+const COLOR_WET_DEADZONE: f32 = 0.03;
+const COLOR_WET_RAMP: f32 = 0.02;
+const COLOR_WET_EPSILON: f32 = 1.0e-5;
 const GLUE_RATIO: f32 = 4.0;
 const GLUE_ATTACK_SECONDS: f32 = 0.012;
 const GLUE_RELEASE_SECONDS: f32 = 0.16;
@@ -22,6 +28,8 @@ const GLUE_RELEASE_SECONDS: f32 = 0.16;
 pub(super) struct Inserts {
     color_amount: Smoothed,
     color_sweep: Smoothed,
+    color_wet: Smoothed,
+    color_active: bool,
     color_low: [StateVariableFilter; 2],
     color_high: [StateVariableFilter; 2],
     color_low_g: f32,
@@ -44,6 +52,8 @@ impl Inserts {
         Self {
             color_amount: Smoothed::with_coeff(0.0, 0.002),
             color_sweep: Smoothed::with_coeff(sweep, 0.002),
+            color_wet: Smoothed::with_coeff(0.0, 0.01),
+            color_active: false,
             color_low: [StateVariableFilter::default(); 2],
             color_high: [StateVariableFilter::default(); 2],
             color_low_g: svf_g(ENGINE_RATE as f32, low_hz),
@@ -78,37 +88,56 @@ impl Inserts {
         self.glue_threshold_db = params.get(ParamId::BUS_GLUE_THRESHOLD_DB).clamp(-48.0, 0.0);
     }
 
+    /// Applies the colour filter followed by bus glue. Kept for focused DSP tests; the engine
+    /// calls the two stages separately so the FX clean bypass rejoins before the glue.
+    #[cfg(test)]
     #[inline]
-    pub(super) fn process(&mut self, mut frame: [f32; 2]) -> [f32; 2] {
-        frame = self.process_color(frame);
-        self.process_glue(frame)
+    fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let filtered = self.process_color(frame);
+        self.process_glue(filtered).0
     }
 
     #[inline]
-    fn process_color(&mut self, mut frame: [f32; 2]) -> [f32; 2] {
+    pub(super) fn process_color(&mut self, mut frame: [f32; 2]) -> [f32; 2] {
+        let enabled = self.color_amount.next();
         let sweep = self.color_sweep.next();
-        let amount = self.color_amount.next() * sweep.abs();
-        if amount <= 0.000_01 {
+        self.color_wet.set(color_wet_target(sweep) * enabled);
+        let wet = self.color_wet.next();
+        if wet <= COLOR_WET_EPSILON {
+            // Parked at centre or disabled: drain any residual filter energy so a later sweep
+            // cannot burst a stale resonant state back into the mix.
+            if self.color_active {
+                for filter in &mut self.color_low {
+                    filter.reset();
+                }
+                for filter in &mut self.color_high {
+                    filter.reset();
+                }
+                self.color_active = false;
+            }
             return frame;
         }
+        self.color_active = true;
         let (low_left, _, _) = self.color_low[0].process(frame[0], self.color_low_g, self.color_k);
         let (_, high_left, _) =
             self.color_high[0].process(frame[0], self.color_high_g, self.color_k);
         let (low_right, _, _) = self.color_low[1].process(frame[1], self.color_low_g, self.color_k);
         let (_, high_right, _) =
             self.color_high[1].process(frame[1], self.color_high_g, self.color_k);
-        let wet = if sweep < 0.0 {
+        let filtered = if sweep < 0.0 {
             [low_left, low_right]
         } else {
             [high_left, high_right]
         };
-        frame[0] += (wet[0] - frame[0]) * amount;
-        frame[1] += (wet[1] - frame[1]) * amount;
+        frame[0] += (filtered[0] - frame[0]) * wet;
+        frame[1] += (filtered[1] - frame[1]) * wet;
         frame
     }
 
+    /// Runs bus glue and returns the frame plus the applied gain reduction in dB. The engine
+    /// runs this after the per-deck FX clean bypass has rejoined the mix.
     #[inline]
-    fn process_glue(&mut self, frame: [f32; 2]) -> [f32; 2] {
+    pub(super) fn process_glue(&mut self, frame: [f32; 2]) -> ([f32; 2], f32) {
         let mix = self.glue_mix.next();
         // Keep the detector and gain computer tracking even while the blend is closed, so
         // re-engaging the glue never starts from a stale envelope.
@@ -132,14 +161,37 @@ impl Inserts {
         };
         self.glue_gain += gain_coeff * (desired - self.glue_gain);
         if mix <= 0.000_01 {
-            return frame;
+            return (frame, 0.0);
         }
+        let applied_gain = 1.0 + (self.glue_gain - 1.0) * mix;
+        let reduction_db = if applied_gain < 0.999_99 {
+            -20.0 * applied_gain.max(1.0e-6).log10()
+        } else {
+            0.0
+        };
         let compressed = [frame[0] * self.glue_gain, frame[1] * self.glue_gain];
-        [
-            frame[0] + (compressed[0] - frame[0]) * mix,
-            frame[1] + (compressed[1] - frame[1]) * mix,
-        ]
+        (
+            [
+                frame[0] + (compressed[0] - frame[0]) * mix,
+                frame[1] + (compressed[1] - frame[1]) * mix,
+            ],
+            reduction_db,
+        )
     }
+
+    #[cfg(test)]
+    pub(super) fn color_blend(&self) -> f32 {
+        self.color_wet.current()
+    }
+}
+
+/// Narrow, fast wet ramp: exact dry through [`COLOR_WET_DEADZONE`], then 100% wet by
+/// [`COLOR_WET_DEADZONE`] + [`COLOR_WET_RAMP`]. No parallel dry/wet blend survives across the
+/// usable sweep, so mid-sweep cannot comb-filter.
+fn color_wet_target(sweep: f32) -> f32 {
+    let travel = (sweep.abs() - COLOR_WET_DEADZONE) / COLOR_WET_RAMP;
+    let travel = travel.clamp(0.0, 1.0);
+    travel * travel * (3.0 - 2.0 * travel)
 }
 
 /// Maps the bipolar sweep to the low-pass and high-pass corners.
@@ -147,7 +199,7 @@ impl Inserts {
 /// Negative travel sweeps the resonant low-pass exponentially from 20 kHz down to 80 Hz;
 /// positive travel sweeps the resonant high-pass from 20 Hz up to 4 kHz. Centre leaves both
 /// filters parked at their neutral ends, and the wet blend goes to zero.
-fn color_cutoffs(sweep: f32) -> (f32, f32) {
+pub(crate) fn color_cutoffs(sweep: f32) -> (f32, f32) {
     let sweep = sweep.clamp(-1.0, 1.0);
     let low = if sweep < 0.0 {
         COLOR_MIN_HZ * (COLOR_LP_MAX_HZ / COLOR_MIN_HZ).powf(1.0 + sweep)
@@ -215,5 +267,96 @@ mod tests {
         }
         assert!(output[0] < 0.65, "glue should pull a hot DC signal down");
         assert!(output[0] > 0.0);
+    }
+
+    fn settled_blend(sweep: f32) -> f32 {
+        let params = ParamStore::new();
+        params.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+        params.set(ParamId::COLOR_FILTER_SWEEP, sweep);
+        let mut inserts = Inserts::new();
+        inserts.set_targets(&params);
+        for _ in 0..4_800 {
+            let _ = inserts.process_color([0.0, 0.0]);
+        }
+        inserts.color_blend()
+    }
+
+    #[test]
+    fn colour_wet_ramp_is_dry_at_centre_and_full_wet_off_centre() {
+        assert_eq!(settled_blend(0.0), 0.0);
+        assert_eq!(settled_blend(0.03), 0.0, "3% stays inside the deadzone");
+        let edge = settled_blend(0.04);
+        assert!(
+            (0.35..=0.65).contains(&edge),
+            "the ramp should be mid-way at 4% travel, got {edge}"
+        );
+        for sweep in [-0.05, -0.2, -0.5, -1.0, 0.05, 0.5, 1.0] {
+            let blend = settled_blend(sweep);
+            assert!(
+                blend > 0.999,
+                "sweep {sweep} should be fully wet, got {blend}"
+            );
+        }
+    }
+
+    #[test]
+    fn centre_reset_drains_stale_filter_energy_and_thumps_nothing() {
+        let params = ParamStore::new();
+        params.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+        params.set(ParamId::COLOR_FILTER_SWEEP, -0.9);
+        params.set(ParamId::COLOR_FILTER_RESONANCE, 8.0);
+        let mut inserts = Inserts::new();
+        inserts.set_targets(&params);
+        for frame in 0..24_000 {
+            let sample = (std::f32::consts::TAU * 440.0 * frame as f32 / 48_000.0).sin() * 0.5;
+            let _ = inserts.process_color([sample, sample]);
+        }
+        assert!(
+            inserts
+                .color_low
+                .iter()
+                .any(|filter| filter.energy() > 1.0e-3),
+            "the resonant sweep should leave live integrator state"
+        );
+
+        params.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
+        inserts.set_targets(&params);
+        for _ in 0..48_000 {
+            let _ = inserts.process_color([0.0, 0.0]);
+        }
+        assert_eq!(inserts.color_blend(), 0.0);
+        assert!(
+            inserts
+                .color_low
+                .iter()
+                .chain(inserts.color_high.iter())
+                .all(|filter| filter.energy() == 0.0),
+            "both L/R SVFs must be reset when the wet blend settles to zero"
+        );
+
+        // A step after the park must pass exactly dry; no decaying filter tail may escape.
+        for _ in 0..16 {
+            assert_eq!(inserts.process_color([0.3, -0.2]), [0.3, -0.2]);
+            assert_eq!(inserts.process([0.3, -0.2]), [0.3, -0.2]);
+        }
+    }
+
+    #[test]
+    fn bus_glue_reports_applied_gain_reduction() {
+        let params = ParamStore::new();
+        params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
+        params.set(ParamId::BUS_GLUE_MIX, 1.0);
+        let mut inserts = Inserts::new();
+        inserts.set_targets(&params);
+        let mut reduction = 0.0f32;
+        for _ in 0..48_000 {
+            let (_, gr) = inserts.process_glue([0.7, 0.7]);
+            reduction = reduction.max(gr);
+        }
+        assert!(
+            reduction > 1.0,
+            "glue should report real gain reduction, got {reduction} dB"
+        );
     }
 }

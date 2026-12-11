@@ -1,7 +1,8 @@
 //! Lock-free metering shared between the audio graph and the Rune UI.
 //!
-//! The audio thread publishes peaks, RMS and limiter gain reduction once per block. The UI reads
-//! a snapshot and animates ballistics with `Live` bindings, so metering never rebuilds the view.
+//! The audio thread publishes peaks, RMS and master gain reduction (Bus Glue + limiter) once
+//! per block. The UI reads a snapshot and animates ballistics with `Live` bindings, so
+//! metering never rebuilds the view.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -19,7 +20,12 @@ pub struct MeterFrame {
     pub rms_r: f32,
     pub echo_return: f32,
     pub reverb_return: f32,
+    /// Combined master gain reduction, `max(glue, limiter)`, for the header GR readout.
     pub gain_reduction_db: f32,
+    /// Bus Glue's applied gain reduction before/after the limiter.
+    pub glue_gain_reduction_db: f32,
+    /// Brickwall limiter gain reduction.
+    pub limiter_gain_reduction_db: f32,
     pub clipped: bool,
 }
 
@@ -35,6 +41,8 @@ pub struct MeterBus {
     echo_return: AtomicU32,
     reverb_return: AtomicU32,
     gain_reduction_db: AtomicU32,
+    glue_gain_reduction_db: AtomicU32,
+    limiter_gain_reduction_db: AtomicU32,
     clipped: AtomicBool,
 }
 
@@ -52,6 +60,8 @@ impl MeterBus {
             echo_return: AtomicU32::new(0),
             reverb_return: AtomicU32::new(0),
             gain_reduction_db: AtomicU32::new(0),
+            glue_gain_reduction_db: AtomicU32::new(0),
+            limiter_gain_reduction_db: AtomicU32::new(0),
             clipped: AtomicBool::new(false),
         }
     }
@@ -79,6 +89,10 @@ impl MeterBus {
             .fetch_max(frame.reverb_return.max(0.0).to_bits(), ORDER);
         self.gain_reduction_db
             .fetch_max(frame.gain_reduction_db.max(0.0).to_bits(), ORDER);
+        self.glue_gain_reduction_db
+            .fetch_max(frame.glue_gain_reduction_db.max(0.0).to_bits(), ORDER);
+        self.limiter_gain_reduction_db
+            .fetch_max(frame.limiter_gain_reduction_db.max(0.0).to_bits(), ORDER);
         if frame.clipped {
             self.clipped.store(true, ORDER);
         }
@@ -100,6 +114,10 @@ impl MeterBus {
             echo_return: f32::from_bits(self.echo_return.swap(0, ORDER)),
             reverb_return: f32::from_bits(self.reverb_return.swap(0, ORDER)),
             gain_reduction_db: f32::from_bits(self.gain_reduction_db.swap(0, ORDER)),
+            glue_gain_reduction_db: f32::from_bits(self.glue_gain_reduction_db.swap(0, ORDER)),
+            limiter_gain_reduction_db: f32::from_bits(
+                self.limiter_gain_reduction_db.swap(0, ORDER),
+            ),
             clipped: self.clipped.swap(false, ORDER),
         }
     }

@@ -32,6 +32,12 @@ impl StateVariableFilter {
         self.ic1 = 0.0;
         self.ic2 = 0.0;
     }
+
+    /// Sum of the two integrator magnitudes. A settled reset reads exactly `0.0`; tests use
+    /// this to prove no stale resonant energy survives a centre park.
+    pub fn energy(&self) -> f32 {
+        self.ic1.abs() + self.ic2.abs()
+    }
 }
 
 #[inline]

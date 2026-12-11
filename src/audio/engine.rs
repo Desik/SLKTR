@@ -1609,6 +1609,8 @@ impl Dsp {
         let mut sum_sq_l = 0.0f64;
         let mut sum_sq_r = 0.0f64;
         let mut gain_reduction_db = 0.0f32;
+        let mut glue_gain_reduction_db = 0.0f32;
+        let mut limiter_gain_reduction_db = 0.0f32;
         let mut clipped = false;
         let mut ended = [false; DECK_COUNT];
         let mut backspin_landed = [false; DECK_COUNT];
@@ -1750,8 +1752,8 @@ impl Dsp {
                 post_a[0] * xfade[0] * fx_gate[0] + post_b[0] * xfade[1] * fx_gate[1],
                 post_a[1] * xfade[0] * fx_gate[0] + post_b[1] * xfade[1] * fx_gate[1],
             ];
-            // A deck with FX OFF leaves the filtered/insert path entirely; this clean signal is
-            // summed back in immediately before master gain and the limiter.
+            // A deck with FX OFF leaves the filtered colour path entirely; this clean signal is
+            // summed back in immediately before Bus Glue, master gain and the limiter.
             let bypass = [
                 post_a[0] * xfade[0] * (1.0 - fx_gate[0])
                     + post_b[0] * xfade[1] * (1.0 - fx_gate[1]),
@@ -1855,9 +1857,12 @@ impl Dsp {
                 + wet[1]
                 + (filtered_master[1] - filtered_music[1] - wet[1]) * routing;
 
-            let [left, right] = self.inserts.process([left, right]);
+            // Colour is an insert on the processed path only; FX-OFF decks rejoin afterwards so
+            // Bus Glue then compresses the full mix, dry bypass included, before the limiter.
+            let [left, right] = self.inserts.process_color([left, right]);
             let left = left + bypass[0];
             let right = right + bypass[1];
+            let ([left, right], glue_reduction_db) = self.inserts.process_glue([left, right]);
             let master_gain = self.master.next();
             let (master_left, master_right, reduction_db, limited) =
                 self.limiter
@@ -1881,7 +1886,11 @@ impl Dsp {
             peak_r = peak_r.max(right.abs());
             sum_sq_l += f64::from(left) * f64::from(left);
             sum_sq_r += f64::from(right) * f64::from(right);
-            gain_reduction_db = gain_reduction_db.max(reduction_db);
+            glue_gain_reduction_db = glue_gain_reduction_db.max(glue_reduction_db);
+            limiter_gain_reduction_db = limiter_gain_reduction_db.max(reduction_db);
+            gain_reduction_db = gain_reduction_db
+                .max(glue_gain_reduction_db)
+                .max(limiter_gain_reduction_db);
             clipped |= limited;
 
             if let Some(recording) = recorder.as_mut()
@@ -1936,6 +1945,8 @@ impl Dsp {
             echo_return: echo_return_peak,
             reverb_return: reverb_return_peak,
             gain_reduction_db,
+            glue_gain_reduction_db,
+            limiter_gain_reduction_db,
             clipped,
         });
     }
