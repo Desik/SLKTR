@@ -833,6 +833,17 @@ impl Engine {
         self.duration_deck_seconds(0)
     }
 
+    /// Returns the decoded peak overview for a deck without copying its samples.
+    pub fn track_deck_overview(&self, deck: usize) -> Option<Arc<[f32]>> {
+        self.shared.decks.get(deck).and_then(|state| {
+            state
+                .track
+                .load()
+                .as_ref()
+                .map(|track| track.overview_arc())
+        })
+    }
+
     pub fn track_deck_name(&self, deck: usize) -> String {
         self.shared.decks.get(deck).map_or_else(
             || "No track loaded".to_owned(),
@@ -1177,6 +1188,7 @@ pub(crate) struct Dsp {
     band_kill_gains: [[Smoothed; BAND_COUNT]; DECK_COUNT],
     deck_echo_sends: [Smoothed; DECK_COUNT],
     deck_reverb_sends: [Smoothed; DECK_COUNT],
+    deck_fx_gates: [Smoothed; DECK_COUNT],
     echo: TapeEcho,
     echo_gate: Smoothed,
     reverb: Reverb,
@@ -1194,6 +1206,7 @@ pub(crate) struct Dsp {
     echo_punch_bp: SendBandpass,
     reverb_punch_bp: SendBandpass,
     master: Smoothed,
+    phones: Smoothed,
     limiter: LookaheadLimiter,
     siren: Siren,
     siren_dry: Smoothed,
@@ -1240,6 +1253,10 @@ impl Dsp {
                 Smoothed::with_coeff(0.10, 0.002),
                 Smoothed::with_coeff(0.10, 0.002),
             ],
+            deck_fx_gates: [
+                Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
+                Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
+            ],
             echo: TapeEcho::new(ENGINE_RATE as f32),
             echo_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             reverb: Reverb::new(ENGINE_RATE as f32),
@@ -1257,6 +1274,7 @@ impl Dsp {
             echo_punch_bp: SendBandpass::new(ENGINE_RATE as f32),
             reverb_punch_bp: SendBandpass::new(ENGINE_RATE as f32),
             master: Smoothed::with_coeff(1.0, 0.002),
+            phones: Smoothed::with_coeff(0.8, 0.004),
             limiter: LookaheadLimiter::new(ENGINE_RATE),
             siren: Siren::new(ENGINE_RATE as f32),
             siren_dry: Smoothed::with_coeff(1.0, 0.002),
@@ -1331,6 +1349,11 @@ impl Dsp {
             });
             self.deck_echo_sends[deck].set(params.get(ParamId::DECK_ECHO_SENDS[deck]));
             self.deck_reverb_sends[deck].set(params.get(ParamId::DECK_REVERB_SENDS[deck]));
+            self.deck_fx_gates[deck].set(if params.get_bool(ParamId::DECK_FX_ENABLED[deck]) {
+                1.0
+            } else {
+                0.0
+            });
             for band in 0..BAND_COUNT {
                 let gain = db_to_gain(params.get(ParamId::BAND_GAINS[deck][band]));
                 let killed = params.get_bool(ParamId::BAND_KILLS[deck][band])
@@ -1445,6 +1468,8 @@ impl Dsp {
         let siren_reverb_send = params.get(ParamId::SIREN_REVERB_SEND);
         let master = db_to_gain(params.get(ParamId::MASTER_GAIN));
         let limiter_ceiling = db_to_gain(params.get(ParamId::LIMITER_CEILING)).clamp(0.01, 1.0);
+        self.phones
+            .set(params.get(ParamId::PHONES_LEVEL).clamp(0.0, 1.0));
         let sample_bank = shared.samples.load();
         let mut triggers = [0u64; PAD_COUNT];
         for (slot, trigger) in triggers.iter_mut().enumerate() {
@@ -1531,6 +1556,8 @@ impl Dsp {
         let mut siren_peak = 0.0f32;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
+        let mut echo_return_peak = 0.0f32;
+        let mut reverb_return_peak = 0.0f32;
         let mut sum_sq_l = 0.0f64;
         let mut sum_sq_r = 0.0f64;
         let mut gain_reduction_db = 0.0f32;
@@ -1608,6 +1635,9 @@ impl Dsp {
             // dry signal, the per-deck aux sends and the deck-fed punch taps together, so a
             // deck parked fully on the far side cannot leak dry or wet signal into the master.
             let xfade = [self.crossfade[0].next(), self.crossfade[1].next()];
+            // The universal per-deck FX gate gates the sends, punch taps and the deck's dry
+            // path together. The inverse feeds a clean bypass that rejoins after the inserts.
+            let fx_gate = [self.deck_fx_gates[0].next(), self.deck_fx_gates[1].next()];
 
             // Punch sends tap the pre-kill sum of both deck isolators, so a punched slice can
             // still reach the FX while the dry bands are muted. Each deck's tap follows that
@@ -1621,8 +1651,8 @@ impl Dsp {
                 split_b_right.iter().sum::<f32>(),
             ];
             let music_punch = [
-                punch_a[0] * xfade[0] + punch_b[0] * xfade[1],
-                punch_a[1] * xfade[0] + punch_b[1] * xfade[1],
+                punch_a[0] * xfade[0] * fx_gate[0] + punch_b[0] * xfade[1] * fx_gate[1],
+                punch_a[1] * xfade[0] * fx_gate[0] + punch_b[1] * xfade[1] * fx_gate[1],
             ];
 
             let mut post_a = [0.0f32; 2];
@@ -1669,16 +1699,28 @@ impl Dsp {
                 post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1],
             ];
             let mut dry = [
-                post_a[0] * xfade[0] + post_b[0] * xfade[1],
-                post_a[1] * xfade[0] + post_b[1] * xfade[1],
+                post_a[0] * xfade[0] * fx_gate[0] + post_b[0] * xfade[1] * fx_gate[1],
+                post_a[1] * xfade[0] * fx_gate[0] + post_b[1] * xfade[1] * fx_gate[1],
+            ];
+            // A deck with FX OFF leaves the filtered/insert path entirely; this clean signal is
+            // summed back in immediately before master gain and the limiter.
+            let bypass = [
+                post_a[0] * xfade[0] * (1.0 - fx_gate[0])
+                    + post_b[0] * xfade[1] * (1.0 - fx_gate[1]),
+                post_a[1] * xfade[0] * (1.0 - fx_gate[0])
+                    + post_b[1] * xfade[1] * (1.0 - fx_gate[1]),
             ];
             let mut echo_input = [
-                post_a[0] * deck_echo[0] * xfade[0] + post_b[0] * deck_echo[1] * xfade[1],
-                post_a[1] * deck_echo[0] * xfade[0] + post_b[1] * deck_echo[1] * xfade[1],
+                post_a[0] * deck_echo[0] * xfade[0] * fx_gate[0]
+                    + post_b[0] * deck_echo[1] * xfade[1] * fx_gate[1],
+                post_a[1] * deck_echo[0] * xfade[0] * fx_gate[0]
+                    + post_b[1] * deck_echo[1] * xfade[1] * fx_gate[1],
             ];
             let mut reverb_input = [
-                post_a[0] * deck_reverb[0] * xfade[0] + post_b[0] * deck_reverb[1] * xfade[1],
-                post_a[1] * deck_reverb[0] * xfade[0] + post_b[1] * deck_reverb[1] * xfade[1],
+                post_a[0] * deck_reverb[0] * xfade[0] * fx_gate[0]
+                    + post_b[0] * deck_reverb[1] * xfade[1] * fx_gate[1],
+                post_a[1] * deck_reverb[0] * xfade[0] * fx_gate[0]
+                    + post_b[1] * deck_reverb[1] * xfade[1] * fx_gate[1],
             ];
 
             // Direct mode bypasses the isolator; through-kills routes the sample's dry signal
@@ -1741,10 +1783,15 @@ impl Dsp {
             ];
             let echo_return = echo_return * echo_gate;
             let reverb_return = reverb_return * reverb_gate;
-            let wet = [
-                echo[0] * echo_return + reverb[0] * reverb_return,
-                echo[1] * echo_return + reverb[1] * reverb_return,
-            ];
+            let echo_tap = [echo[0] * echo_return, echo[1] * echo_return];
+            let reverb_tap = [reverb[0] * reverb_return, reverb[1] * reverb_return];
+            echo_return_peak = echo_return_peak
+                .max(echo_tap[0].abs())
+                .max(echo_tap[1].abs());
+            reverb_return_peak = reverb_return_peak
+                .max(reverb_tap[0].abs())
+                .max(reverb_tap[1].abs());
+            let wet = [echo_tap[0] + reverb_tap[0], echo_tap[1] + reverb_tap[1]];
 
             // Music-only filters the dry bus and adds the wet returns afterwards. Master filters
             // the full post-FX sum. Both paths run continuously and the output crossfades.
@@ -1761,6 +1808,8 @@ impl Dsp {
                 + (filtered_master[1] - filtered_music[1] - wet[1]) * routing;
 
             let [left, right] = self.inserts.process([left, right]);
+            let left = left + bypass[0];
+            let right = right + bypass[1];
             let master_gain = self.master.next();
             let (master_left, master_right, reduction_db, limited) =
                 self.limiter
@@ -1772,10 +1821,11 @@ impl Dsp {
             // stereo master, before the headphone split.
             let cue_mix = self.cue_mix.next();
             let cue_split = self.cue_split.next();
+            let phones = self.phones.next();
             let master_mono = (master_left + master_right) * 0.5;
             let cue_mono = (cue[0] + cue[1]) * 0.5;
             let cue_blend = cue_mono + (master_mono - cue_mono) * cue_mix;
-            let cue_monitor = protect_cue(cue_blend);
+            let cue_monitor = protect_cue(cue_blend * phones);
             let left = master_left + (master_mono - master_left) * cue_split;
             let right = master_right + (cue_monitor - master_right) * cue_split;
 
@@ -1835,6 +1885,8 @@ impl Dsp {
             peak_r,
             rms_l: (sum_sq_l / frames).sqrt() as f32,
             rms_r: (sum_sq_r / frames).sqrt() as f32,
+            echo_return: echo_return_peak,
+            reverb_return: reverb_return_peak,
             gain_reduction_db,
             clipped,
         });

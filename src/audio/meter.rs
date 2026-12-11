@@ -17,6 +17,8 @@ pub struct MeterFrame {
     pub peak_r: f32,
     pub rms_l: f32,
     pub rms_r: f32,
+    pub echo_return: f32,
+    pub reverb_return: f32,
     pub gain_reduction_db: f32,
     pub clipped: bool,
 }
@@ -30,6 +32,8 @@ pub struct MeterBus {
     peak_r: AtomicU32,
     rms_l: AtomicU32,
     rms_r: AtomicU32,
+    echo_return: AtomicU32,
+    reverb_return: AtomicU32,
     gain_reduction_db: AtomicU32,
     clipped: AtomicBool,
 }
@@ -45,6 +49,8 @@ impl MeterBus {
             peak_r: AtomicU32::new(0),
             rms_l: AtomicU32::new(0),
             rms_r: AtomicU32::new(0),
+            echo_return: AtomicU32::new(0),
+            reverb_return: AtomicU32::new(0),
             gain_reduction_db: AtomicU32::new(0),
             clipped: AtomicBool::new(false),
         }
@@ -67,6 +73,10 @@ impl MeterBus {
             .fetch_max(frame.peak_r.max(0.0).to_bits(), ORDER);
         self.rms_l.store(frame.rms_l.max(0.0).to_bits(), ORDER);
         self.rms_r.store(frame.rms_r.max(0.0).to_bits(), ORDER);
+        self.echo_return
+            .fetch_max(frame.echo_return.max(0.0).to_bits(), ORDER);
+        self.reverb_return
+            .fetch_max(frame.reverb_return.max(0.0).to_bits(), ORDER);
         self.gain_reduction_db
             .fetch_max(frame.gain_reduction_db.max(0.0).to_bits(), ORDER);
         if frame.clipped {
@@ -87,6 +97,8 @@ impl MeterBus {
             peak_r: f32::from_bits(self.peak_r.swap(0, ORDER)),
             rms_l: f32::from_bits(self.rms_l.load(ORDER)),
             rms_r: f32::from_bits(self.rms_r.load(ORDER)),
+            echo_return: f32::from_bits(self.echo_return.swap(0, ORDER)),
+            reverb_return: f32::from_bits(self.reverb_return.swap(0, ORDER)),
             gain_reduction_db: f32::from_bits(self.gain_reduction_db.swap(0, ORDER)),
             clipped: self.clipped.swap(false, ORDER),
         }
