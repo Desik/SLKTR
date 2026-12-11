@@ -175,6 +175,8 @@ impl DeckShared {
 pub struct Shared {
     pub params: Arc<ParamStore>,
     decks: [DeckShared; DECK_COUNT],
+    /// Runtime-only momentary FX paddles. Never serialized and never a `ParamId`.
+    fx_hold: [AtomicBool; DECK_COUNT],
     meters: MeterBus,
     samples: ArcSwap<SampleBank>,
     sample_generation: AtomicU64,
@@ -189,6 +191,7 @@ impl Shared {
         Self {
             params,
             decks: std::array::from_fn(|_| DeckShared::new()),
+            fx_hold: std::array::from_fn(|_| AtomicBool::new(false)),
             meters: MeterBus::new(),
             samples: ArcSwap::from_pointee(SampleBank::empty()),
             sample_generation: AtomicU64::new(0),
@@ -196,6 +199,14 @@ impl Shared {
             sample_error: Mutex::new(None),
             triggers: std::array::from_fn(|_| AtomicU64::new(0)),
             recording: Mutex::new(Recording::new()),
+        }
+    }
+
+    /// Sets one deck's runtime FX-hold paddle. The gate is `FX enabled XOR held`, so holding
+    /// punches wet when FX is off and the clean dry bypass when FX is on.
+    pub(crate) fn set_deck_fx_hold(&self, deck: usize, held: bool) {
+        if let Some(state) = self.fx_hold.get(deck) {
+            state.store(held, ORDER);
         }
     }
 
@@ -641,6 +652,11 @@ impl Engine {
         self.shared
             .params
             .get_bool(ParamId::DECK_SOURCES[deck.min(DECK_COUNT - 1)])
+    }
+
+    /// Runtime-only per-deck FX HOLD paddle. Does not touch `ParamStore` or any preset.
+    pub fn set_deck_fx_hold(&self, deck: usize, held: bool) {
+        self.shared.set_deck_fx_hold(deck, held);
     }
 
     /// Reconciles capture streams after a preset or MIDI mapping writes the source parameters.
@@ -1397,11 +1413,12 @@ impl Dsp {
             });
             self.deck_echo_sends[deck].set(params.get(ParamId::DECK_ECHO_SENDS[deck]));
             self.deck_reverb_sends[deck].set(params.get(ParamId::DECK_REVERB_SENDS[deck]));
-            self.deck_fx_gates[deck].set(if params.get_bool(ParamId::DECK_FX_ENABLED[deck]) {
-                1.0
-            } else {
-                0.0
-            });
+            // Hold inverts the stored FX switch for as long as the paddle is down. The gate's
+            // existing one-pole smoothing de-clicks the punch and release; echo/reverb tails
+            // outlive the gate because only the deck's send inputs are closed.
+            let fx_enabled = params.get_bool(ParamId::DECK_FX_ENABLED[deck]);
+            let fx_held = shared.fx_hold[deck].load(ORDER);
+            self.deck_fx_gates[deck].set(if fx_enabled ^ fx_held { 1.0 } else { 0.0 });
             for band in 0..BAND_COUNT {
                 let gain = db_to_gain(params.get(ParamId::BAND_GAINS[deck][band]));
                 let killed = params.get_bool(ParamId::BAND_KILLS[deck][band])

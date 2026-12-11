@@ -337,6 +337,8 @@ pub struct State {
     pub deck_input_overruns: [u64; 2],
     pub live_input_stats: [LiveText; 2],
     pub deck_backspinning: [bool; 2],
+    /// Runtime-only per-deck FX HOLD paddles. Not a parameter and not serialized.
+    pub fx_hold: [bool; 2],
     source_override: bool,
 
     pub status: String,
@@ -500,6 +502,7 @@ impl State {
             deck_input_overruns: [0; 2],
             live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
             deck_backspinning,
+            fx_hold: [false; 2],
             source_override,
             status,
             recording: false,
@@ -593,6 +596,55 @@ impl State {
         }
         self.sound_preset_active = None;
         self.params.set_bool(id, !self.params.get_bool(id));
+    }
+
+    pub fn fx_hold_active(&self, deck: usize) -> bool {
+        self.fx_hold[deck.min(1)]
+    }
+
+    /// Applies a runtime FX HOLD state. This never touches `ParamStore`, presets or crate files.
+    pub fn set_fx_hold(&mut self, deck: usize, held: bool) {
+        let deck = deck.min(1);
+        if self.fx_hold[deck] == held {
+            self.engine.set_deck_fx_hold(deck, held);
+            return;
+        }
+        self.fx_hold[deck] = held;
+        self.engine.set_deck_fx_hold(deck, held);
+        self.status = if held {
+            format!(
+                "{} FX HOLD: {}.",
+                deck_label(deck),
+                if self.params.get_bool(ParamId::DECK_FX_ENABLED[deck]) {
+                    "clean dry punch"
+                } else {
+                    "wet FX punch"
+                }
+            )
+        } else {
+            format!("{} FX HOLD released.", deck_label(deck))
+        };
+    }
+
+    /// UI paddle entry point: while learn is active, the press arms the momentary action instead
+    /// of holding the FX gate.
+    pub fn hold_fx(&mut self, deck: usize, held: bool) {
+        let deck = deck.min(1);
+        let action = MidiAction::DeckFxHold(deck);
+        if held && self.learn.active() {
+            self.learn.arm_action(action);
+            self.status = format!(
+                "MIDI learn: {} armed. Send a Note On or CC.",
+                action_label(action)
+            );
+            return;
+        }
+        // The release half of the click that armed Learn must not erase the armed status or
+        // write a hold state.
+        if !held && self.learn.active() && self.learn.armed() == Some(LearnTarget::Action(action)) {
+            return;
+        }
+        self.set_fx_hold(deck, held);
     }
 
     pub fn toggle_midi_learn(&mut self) {
@@ -1965,6 +2017,9 @@ impl State {
             MidiAction::CrateNext => self.crate_step(1, tx),
             MidiAction::CrateLoadSelected => self.load_crate_selected(),
             MidiAction::CrateToggle => self.toggle_crate(self.active_crate_deck()),
+            // Momentary actions normally arrive through `Dispatch::ActionHold`; a one-shot
+            // press here still punches the hold on so a legacy/odd controller cannot stick off.
+            MidiAction::DeckFxHold(deck) => self.set_fx_hold(deck, true),
         }
     }
 
@@ -2002,6 +2057,12 @@ impl State {
             Dispatch::Handled => true,
             Dispatch::Action(action) => {
                 self.perform_midi_action(action, tx);
+                true
+            }
+            Dispatch::ActionHold(action, held) => {
+                if let MidiAction::DeckFxHold(deck) = action {
+                    self.set_fx_hold(deck, held);
+                }
                 true
             }
             Dispatch::Unhandled => false,
@@ -2496,6 +2557,8 @@ fn action_label(action: MidiAction) -> &'static str {
         MidiAction::CrateNext => "Crate next",
         MidiAction::CrateLoadSelected => "Load crate selection",
         MidiAction::CrateToggle => "Crate toggle",
+        MidiAction::DeckFxHold(0) => "Deck A FX hold",
+        MidiAction::DeckFxHold(_) => "Deck B FX hold",
     }
 }
 

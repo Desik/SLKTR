@@ -94,6 +94,10 @@ impl OfflineGraph {
         self.shared.set_deck_live(deck, live);
     }
 
+    pub(crate) fn set_deck_fx_hold(&mut self, deck: usize, held: bool) {
+        self.shared.set_deck_fx_hold(deck, held);
+    }
+
     pub(crate) fn set_deck_position(&mut self, deck: usize, frame: u64) {
         self.shared.set_deck_position(deck, frame);
     }
@@ -2543,7 +2547,7 @@ mod tests {
     }
 
     /// Deck A alone through the crossfader with high sends and returns; Deck B carries no signal.
-    fn deck_a_fx_case(fx_a: bool, fx_b: bool) -> Vec<f32> {
+    fn deck_a_fx_graph(fx_a: bool, fx_b: bool, hold_a: bool) -> OfflineGraph {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
         graph.params.set_bool(ParamId::ECHO_ENABLED, true);
@@ -2557,8 +2561,14 @@ mod tests {
         graph.params.set_bool(ParamId::DECK_B_FX_ENABLED, fx_b);
         graph.params.set(ParamId::DECK_ECHO_SENDS[0], 1.0);
         graph.params.set(ParamId::DECK_REVERB_SENDS[0], 1.0);
+        graph.set_deck_fx_hold(0, hold_a);
         graph.set_deck_track(0, sine_track_amp(330.0, 6.0, 0.25));
         graph.play_deck(0);
+        graph
+    }
+
+    fn deck_a_fx_case(fx_a: bool, fx_b: bool) -> Vec<f32> {
+        let mut graph = deck_a_fx_graph(fx_a, fx_b, false);
         let _ = graph.render_seconds(0.8); // settle the gate and prime the returns
         graph.render_seconds(0.5)
     }
@@ -2607,6 +2617,65 @@ mod tests {
             let output = graph.render_frames(512);
             assert_finite_bounded(&output, "deck FX toggle");
         }
+    }
+
+    #[test]
+    fn deck_fx_hold_xor_punches_wet_and_dry_with_tails_after_release() {
+        fn render(fx_on: bool, held: bool) -> Vec<f32> {
+            let mut graph = deck_a_fx_graph(fx_on, true, held);
+            let _ = graph.render_seconds(0.8); // settle the XOR gate and prime the returns
+            graph.render_seconds(0.5)
+        }
+
+        let wet_on = render(true, false);
+        let dry_off = render(false, false);
+        let wet_punch = render(false, true);
+        let dry_punch = render(true, true);
+        assert_finite_bounded(&wet_punch, "FX OFF + HOLD wet punch");
+        assert_finite_bounded(&dry_punch, "FX ON + HOLD dry punch");
+        assert!(
+            rms(&wet_punch) > rms(&dry_off) * 1.1,
+            "FX OFF + HOLD should punch wet energy: hold {} vs dry {}",
+            rms(&wet_punch),
+            rms(&dry_off)
+        );
+        assert!(
+            rms(&dry_punch) < rms(&wet_on) * 0.9,
+            "FX ON + HOLD should punch dry: hold {} vs wet {}",
+            rms(&dry_punch),
+            rms(&wet_on)
+        );
+        assert!(
+            rms(&dry_punch) > 0.05,
+            "FX ON + HOLD must keep the dry deck audible, got {}",
+            rms(&dry_punch)
+        );
+
+        // Deck B's hold is independent: it cannot change Deck A's output.
+        let mut deck_b_hold = deck_a_fx_graph(true, true, false);
+        deck_b_hold.set_deck_fx_hold(1, true);
+        let _ = deck_b_hold.render_seconds(0.8);
+        let b_hold = deck_b_hold.render_seconds(0.5);
+        let diff = b_hold
+            .iter()
+            .zip(&wet_on)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1.0e-6, "Deck B hold changed Deck A by {diff}");
+
+        // Release after a wet punch: pause the dry source and prove the FX returns ring on.
+        let mut graph = deck_a_fx_graph(false, true, true);
+        let _ = graph.render_seconds(0.8);
+        graph.set_deck_fx_hold(0, false);
+        let _ = graph.render_seconds(0.05); // gate closes, deck dry input stops below
+        graph.pause_deck(0);
+        let tail = graph.render_seconds(0.3);
+        assert_finite_bounded(&tail, "FX hold release tail");
+        assert!(
+            rms(&tail) > 0.005,
+            "echo/reverb tails should outlive the release, got {}",
+            rms(&tail)
+        );
     }
 
     #[test]
