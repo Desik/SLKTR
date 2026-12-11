@@ -150,8 +150,10 @@ impl OfflineGraph {
 mod tests {
     use super::*;
     use crate::AutoCrossfade;
+    use crate::audio::siren::{Siren, SirenLfoShape, SirenWaveform};
     use crate::audio::track::TRACK_OVERVIEW_BUCKETS;
     use crate::params::ParamId;
+    use crate::preset::SoundPreset;
     use crate::preset::{ModuleKind, factory_presets};
     use std::f32::consts::TAU;
 
@@ -354,6 +356,48 @@ mod tests {
         preset.apply(&graph.params);
         graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
         graph.render_seconds(0.4)
+    }
+
+    /// Drives a bare siren at full depth and reports the pitch extremes it reached.
+    fn siren_pitch_range(
+        shape: SirenLfoShape,
+        waveform: SirenWaveform,
+        base_hz: f32,
+        rate_hz: f32,
+        seconds: f32,
+    ) -> (f32, f32) {
+        let mut siren = Siren::new(ENGINE_RATE as f32);
+        siren.set_waveform(waveform);
+        siren.set_lfo_shape(shape);
+        let frames = (seconds * ENGINE_RATE as f32) as usize;
+        let mut low = f32::INFINITY;
+        let mut high = 0.0f32;
+        for _ in 0..frames {
+            let _ = siren.process(true, base_hz, rate_hz, 1.0);
+            let pitch = siren.last_pitch_hz();
+            low = low.min(pitch);
+            high = high.max(pitch);
+        }
+        (low, high)
+    }
+
+    /// Renders one short, repeatable fire/release/fire siren gesture through the graph.
+    fn render_siren_trigger_sequence() -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set(ParamId::SIREN_WAVEFORM, 2.0);
+        graph.params.set(ParamId::SIREN_LFO_SHAPE, 2.0);
+        graph.params.set(ParamId::SIREN_PITCH_HZ, 330.0);
+        graph.params.set(ParamId::SIREN_RATE_HZ, 3.0);
+        graph.params.set(ParamId::SIREN_DEPTH, 1.0);
+        graph.params.set(ParamId::SIREN_DRY, 1.0);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+        let mut output = graph.render_seconds(0.12);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, false);
+        output.extend(graph.render_seconds(0.08));
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+        output.extend(graph.render_seconds(0.2));
+        output
     }
 
     #[test]
@@ -1731,6 +1775,396 @@ mod tests {
                 preset.name
             );
         }
+    }
+
+    #[test]
+    fn siren_sine_lfo_sweeps_plus_or_minus_one_and_a_half_octaves() {
+        let base = 330.0f32;
+        let (low, high) =
+            siren_pitch_range(SirenLfoShape::Sine, SirenWaveform::Sine, base, 2.0, 2.0);
+        assert!(
+            high / base > 2.5 && base / low > 2.5,
+            "sine LFO must exceed the old ±8% cap: {low:.1}..{high:.1} Hz around {base}"
+        );
+        let expected_high = base * 2.0f32.powf(1.5);
+        let expected_low = base / 2.0f32.powf(1.5);
+        assert!(
+            (high - expected_high).abs() < expected_high * 0.05,
+            "sine LFO top should be about {expected_high:.1} Hz, got {high:.1}"
+        );
+        assert!(
+            (low - expected_low).abs() < expected_low * 0.05,
+            "sine LFO bottom should be about {expected_low:.1} Hz, got {low:.1}"
+        );
+        assert!(
+            low >= 25.0 && high <= 14_000.0,
+            "sine LFO escaped the 25..=14000 Hz clamp: {low}..{high}"
+        );
+    }
+
+    #[test]
+    fn siren_square_lfo_is_a_smoothed_two_tone() {
+        let base = 330.0f32;
+        let mut siren = Siren::new(ENGINE_RATE as f32);
+        siren.set_waveform(SirenWaveform::Sine);
+        siren.set_lfo_shape(SirenLfoShape::Square);
+        let frames = (2.0 * ENGINE_RATE as f32) as usize;
+        let mut low = f32::INFINITY;
+        let mut high = 0.0f32;
+        let mut peak_ratio = 1.0f32;
+        let mut previous: Option<f32> = None;
+        for _ in 0..frames {
+            let _ = siren.process(true, base, 2.0, 1.0);
+            let pitch = siren.last_pitch_hz();
+            low = low.min(pitch);
+            high = high.max(pitch);
+            if let Some(previous) = previous {
+                let ratio = (pitch / previous).max(previous / pitch);
+                peak_ratio = peak_ratio.max(ratio);
+            }
+            previous = Some(pitch);
+        }
+        let expected_high = base * 2.0f32.powf(1.5);
+        let expected_low = base / 2.0f32.powf(1.5);
+        assert!(
+            (high - expected_high).abs() < expected_high * 0.02,
+            "square LFO high plateau should be about {expected_high:.1} Hz, got {high:.1}"
+        );
+        assert!(
+            (low - expected_low).abs() < expected_low * 0.02,
+            "square LFO low plateau should be about {expected_low:.1} Hz, got {low:.1}"
+        );
+        assert!(
+            peak_ratio < 1.3,
+            "square edge jumped {peak_ratio:.2}x in one sample; the 1.5 ms slew should smooth it"
+        );
+    }
+
+    #[test]
+    fn siren_ramp_down_attacks_high_then_falls() {
+        let base = 330.0f32;
+        let mut siren = Siren::new(ENGINE_RATE as f32);
+        siren.set_waveform(SirenWaveform::Triangle);
+        siren.set_lfo_shape(SirenLfoShape::RampDown);
+        let expected_attack = base * 2.0f32.powf(1.5);
+        let _ = siren.process(true, base, 1.0, 1.0);
+        let attack = siren.last_pitch_hz();
+        assert!(
+            (attack - expected_attack).abs() < 1.0,
+            "ramp down should attack high at about {expected_attack:.1} Hz, got {attack:.1}"
+        );
+
+        let mut previous = attack;
+        for _ in 0..(0.4 * ENGINE_RATE as f32) as usize {
+            let _ = siren.process(true, base, 1.0, 1.0);
+            let pitch = siren.last_pitch_hz();
+            assert!(
+                pitch <= previous + 1.0e-3,
+                "ramp down should fall across the cycle: {previous:.2} -> {pitch:.2}"
+            );
+            previous = pitch;
+        }
+        assert!(
+            previous < attack * 0.5,
+            "ramp down should be well below its attack after 40% of a cycle: {attack:.1} -> {previous:.1}"
+        );
+    }
+
+    #[test]
+    fn siren_ramp_up_attacks_low_then_rises() {
+        let base = 330.0f32;
+        let mut siren = Siren::new(ENGINE_RATE as f32);
+        siren.set_waveform(SirenWaveform::Triangle);
+        siren.set_lfo_shape(SirenLfoShape::RampUp);
+        let expected_attack = base / 2.0f32.powf(1.5);
+        let _ = siren.process(true, base, 1.0, 1.0);
+        let attack = siren.last_pitch_hz();
+        assert!(
+            (attack - expected_attack).abs() < 1.0,
+            "ramp up should attack low at about {expected_attack:.1} Hz, got {attack:.1}"
+        );
+
+        let mut previous = attack;
+        for _ in 0..(0.4 * ENGINE_RATE as f32) as usize {
+            let _ = siren.process(true, base, 1.0, 1.0);
+            let pitch = siren.last_pitch_hz();
+            assert!(
+                pitch >= previous - 1.0e-3,
+                "ramp up should rise across the cycle: {previous:.2} -> {pitch:.2}"
+            );
+            previous = pitch;
+        }
+        assert!(
+            previous > attack * 2.0,
+            "ramp up should be well above its attack after 40% of a cycle: {attack:.1} -> {previous:.1}"
+        );
+    }
+
+    #[test]
+    fn siren_chopper_gates_amplitude_without_moving_pitch() {
+        let base = 330.0f32;
+        let rate = 4.0f32;
+        let mut siren = Siren::new(ENGINE_RATE as f32);
+        siren.set_waveform(SirenWaveform::Sine);
+        siren.set_lfo_shape(SirenLfoShape::Chopper);
+        let frames = (1.0 * ENGINE_RATE as f32) as usize;
+        let cycle = (ENGINE_RATE as f32 / rate) as usize;
+        let mut high_energy = 0.0f64;
+        let mut high_frames = 0usize;
+        let mut low_energy = 0.0f64;
+        let mut low_frames = 0usize;
+        for frame in 0..frames {
+            let output = siren.process(true, base, rate, 1.0);
+            assert!(
+                (siren.last_pitch_hz() - base).abs() < 1.0e-4,
+                "chopper should hold pitch at {base} Hz, got {}",
+                siren.last_pitch_hz()
+            );
+            assert!(output.is_finite() && output.abs() <= 1.0);
+            let phase = frame % cycle;
+            // Measure the settled middle of each half, away from the 2 ms chop slew.
+            if (cycle / 10..cycle * 4 / 10).contains(&phase) {
+                high_energy += f64::from(output * output);
+                high_frames += 1;
+            } else if (cycle * 6 / 10..cycle * 9 / 10).contains(&phase) {
+                low_energy += f64::from(output * output);
+                low_frames += 1;
+            }
+        }
+        let high_rms = (high_energy / high_frames as f64).sqrt();
+        let low_rms = (low_energy / low_frames as f64).sqrt();
+        assert!(
+            high_rms > 0.05,
+            "chopper high half should stay audible, RMS {high_rms:.4}"
+        );
+        assert!(
+            low_rms < high_rms * 0.1,
+            "chopper should gate the low half: high {high_rms:.4} vs low {low_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn siren_trigger_resets_lfo_phase_and_starts_at_shape_phase_zero() {
+        let base = 330.0f32;
+        let cases = [
+            (SirenLfoShape::Sine, 1.0f32),
+            (SirenLfoShape::Square, 2.0f32.powf(1.5)),
+            (SirenLfoShape::RampDown, 2.0f32.powf(1.5)),
+            (SirenLfoShape::RampUp, 2.0f32.powf(-1.5)),
+            (SirenLfoShape::Chopper, 1.0),
+        ];
+        for (shape, factor) in cases {
+            let mut siren = Siren::new(ENGINE_RATE as f32);
+            siren.set_waveform(SirenWaveform::Square);
+            siren.set_lfo_shape(shape);
+            for _ in 0..(0.3 * ENGINE_RATE as f32) as usize {
+                let _ = siren.process(true, base, 6.0, 1.0);
+            }
+            for _ in 0..(0.1 * ENGINE_RATE as f32) as usize {
+                let _ = siren.process(false, base, 6.0, 1.0);
+            }
+            let _ = siren.process(true, base, 6.0, 1.0);
+            assert!(
+                siren.lfo_phase() < 0.001,
+                "{shape:?} did not reset its LFO phase on the rising edge: {}",
+                siren.lfo_phase()
+            );
+            let expected = base * factor;
+            assert!(
+                (siren.last_pitch_hz() - expected).abs() < 0.5,
+                "{shape:?} should start at its phase-0 pitch: {} vs {expected:.2}",
+                siren.last_pitch_hz()
+            );
+        }
+    }
+
+    #[test]
+    fn siren_trigger_sequences_are_bit_identical() {
+        let first = render_siren_trigger_sequence();
+        let second = render_siren_trigger_sequence();
+        assert_eq!(first.len(), second.len());
+        assert!(
+            first
+                .iter()
+                .zip(&second)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "two identical trigger sequences rendered different audio"
+        );
+    }
+
+    #[test]
+    fn every_siren_lfo_shape_renders_bounded_through_the_graph() {
+        for choice in 0..5 {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.params.set(ParamId::SIREN_WAVEFORM, 2.0);
+            graph.params.set(ParamId::SIREN_LFO_SHAPE, choice as f32);
+            graph.params.set(ParamId::SIREN_PITCH_HZ, 330.0);
+            graph.params.set(ParamId::SIREN_RATE_HZ, 4.0);
+            graph.params.set(ParamId::SIREN_DEPTH, 1.0);
+            graph.params.set(ParamId::SIREN_DRY, 1.0);
+            graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+            let output = graph.render_seconds(0.5);
+            assert!(
+                output
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+                "LFO shape {choice} produced a non-finite or limiter-breaking sample"
+            );
+            assert!(
+                output.iter().any(|sample| sample.abs() > 1.0e-4),
+                "LFO shape {choice} rendered silence"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_presets_survive_a_two_second_siren_render() {
+        let presets = factory_presets();
+        assert_eq!(presets.len(), 5, "expected five global factory presets");
+        for preset in &presets {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.load_demo().unwrap();
+            graph.play();
+            preset.apply(&graph.params).unwrap();
+            graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+            let output = graph.render_seconds(2.0);
+            assert!(
+                output
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+                "factory preset {:?} produced a non-finite or limiter-breaking sample",
+                preset.name
+            );
+            assert!(
+                output.iter().any(|sample| sample.abs() > 1.0e-5),
+                "factory preset {:?} produced silence",
+                preset.name
+            );
+            let frame = graph.meters();
+            assert!(
+                !frame.gain_reduction_db.is_nan(),
+                "factory preset {:?} published a NaN gain reduction",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_module_preset_stays_finite_and_limiter_bounded() {
+        assert_eq!(
+            ModuleKind::Siren.presets().len(),
+            14,
+            "the Dub Siren bank should have fourteen presets"
+        );
+        assert_eq!(
+            ModuleKind::Echo.presets().len(),
+            6,
+            "the Tape Echo bank should have six presets"
+        );
+        assert_eq!(
+            ModuleKind::Reverb.presets().len(),
+            6,
+            "the Reverb bank should have six presets"
+        );
+        assert_eq!(
+            ModuleKind::Filter.presets().len(),
+            6,
+            "the Dub Filter bank should have six presets"
+        );
+
+        const MODULES: [ModuleKind; 4] = [
+            ModuleKind::Siren,
+            ModuleKind::Echo,
+            ModuleKind::Reverb,
+            ModuleKind::Filter,
+        ];
+        for module in MODULES {
+            for preset in module.presets() {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.load_demo().unwrap();
+                graph.play();
+                preset.apply(&graph.params);
+                // Fire the siren for every bank: the whole console must stay safe after a recall.
+                graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+                let output = graph.render_seconds(2.0);
+                assert!(
+                    output
+                        .iter()
+                        .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+                    "{} preset {:?} produced a non-finite or limiter-breaking sample",
+                    module.key(),
+                    preset.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_schema_one_preset_without_siren_lfo_shape_loads_as_sine() {
+        // A pre-Phase-4 file: stable keys only, no `siren_lfo_shape` entry.
+        let json = r#"{
+            "schema_version": 1,
+            "name": "Legacy 0.2.0 pre-Phase-4",
+            "parameters": {
+                "echo_feedback": 0.82,
+                "master_gain": -6.0,
+                "siren_pitch": 440.0,
+                "siren_waveform": 1.0
+            }
+        }"#;
+        let preset = SoundPreset::from_json(json).unwrap();
+        let store = ParamStore::new();
+        store.set(ParamId::SIREN_LFO_SHAPE, 4.0);
+        store.set(ParamId::ECHO_FEEDBACK, 0.1);
+        store.set(ParamId::MASTER_GAIN, 6.0);
+
+        preset.apply(&store).unwrap();
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
+        assert_eq!(store.get(ParamId::MASTER_GAIN), -6.0);
+        assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), 440.0);
+        assert_eq!(store.get_choice(ParamId::SIREN_WAVEFORM), 1);
+        assert_eq!(
+            store.get_choice(ParamId::SIREN_LFO_SHAPE),
+            0,
+            "legacy presets must load the historical Sine shape"
+        );
+        assert_eq!(store.get(ParamId::SIREN_LFO_SHAPE), 0.0);
+    }
+
+    #[test]
+    fn phase_four_preset_round_trips_all_149_parameters() {
+        let store = ParamStore::new();
+        for id in ParamId::all() {
+            let spec = id.spec();
+            let fraction = 0.37f32;
+            store.set(id, spec.min + (spec.max - spec.min) * fraction);
+        }
+        store.set(ParamId::SIREN_LFO_SHAPE, 4.0);
+
+        let preset = SoundPreset::from_store(&store, "Phase 4");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        assert_eq!(preset.parameters.len(), 149);
+        let json = preset.to_json_pretty().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value["parameters"]
+                .as_object()
+                .unwrap()
+                .contains_key("siren_lfo_shape"),
+            "preset JSON is missing siren_lfo_shape"
+        );
+
+        let parsed = SoundPreset::from_json(&json).unwrap();
+        let target = ParamStore::new();
+        parsed.apply(&target).unwrap();
+        assert_eq!(
+            target.snapshot(),
+            store.snapshot(),
+            "all 149 parameters must round-trip through preset JSON"
+        );
     }
 
     #[test]
