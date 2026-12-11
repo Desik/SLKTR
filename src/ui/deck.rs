@@ -13,6 +13,9 @@ use crate::params::ParamId;
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, TextStyle, col, el, row, text};
 
+/// Hardware waveform columns drawn from the 384-bucket engine overview (three buckets each).
+const WAVE_COLUMNS: usize = 128;
+
 fn deck_accent(p: &Palette, deck: usize) -> Color {
     if deck == 0 { p.deck_a } else { p.deck_b }
 }
@@ -49,7 +52,51 @@ fn deck_status_badge(p: &Palette, state: &State, deck: usize, accent: Color) -> 
 
 fn progress_bar(state: &State, deck: usize, accent: Color, height: f32) -> El {
     let p = palette(state.settings.theme);
-    el().key(format!("deck-{deck}-progress"))
+    let duration = state.deck_durations[deck];
+    let overview = state.deck_overview(deck);
+    let inner_height = (height - 4.0).max(2.0);
+
+    // The 384-bucket overview is grouped by max into 128 hardware columns. Played shading and
+    // the playhead are live-width overlays, so scrubbing and playback never rebuild the view.
+    let mut wave = row()
+        .key(format!("deck-{deck}-wave"))
+        .w_full()
+        .h_full()
+        .items_center()
+        .gap(0.5);
+    for column in 0..WAVE_COLUMNS {
+        let value = overview
+            .as_ref()
+            .map(|buckets| {
+                let count = buckets.len();
+                let start = column * count / WAVE_COLUMNS;
+                let end = ((column + 1) * count / WAVE_COLUMNS).max(start + 1);
+                buckets[start.min(count.saturating_sub(1))..end.min(count)]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max)
+            })
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        wave = wave.child(
+            col()
+                .key(format!("deck-{deck}-wave-col-{column}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .justify_center()
+                .child(el().w_full().h((value * inner_height).max(1.0)).fill(
+                    if overview.is_some() {
+                        accent.alpha(0.52)
+                    } else {
+                        p.line
+                    },
+                )),
+        );
+    }
+
+    let mut well = el()
+        .key(format!("deck-{deck}-progress"))
         .role("slider")
         .label(format!(
             "Deck {} position",
@@ -62,19 +109,69 @@ fn progress_bar(state: &State, deck: usize, accent: Color, height: f32) -> El {
         .radius(HARDWARE_RADIUS)
         .fill(p.well)
         .border(1.0, p.line)
+        .clip_y()
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.w > 0.0 {
-                state.seek_fraction(deck, (drag.x / drag.w).clamp(0.0, 1.0));
+                state.scrub_deck(deck, (drag.x / drag.w).clamp(0.0, 1.0));
             }
         })
+        .child(wave)
         .child(
-            el().h_full()
-                .w_full()
-                .fill(accent)
-                .origin(0.0, 0.5)
-                .live_w_frac(&state.live_progress[deck]),
-        )
+            el().key(format!("deck-{deck}-wave-center"))
+                .pin(Some(1.0), Some((height * 0.5).floor()), Some(1.0), None)
+                .h(1.0)
+                .fill(p.line.alpha(0.8)),
+        );
+
+    if duration > 0.0 {
+        let loop_start = f64::from(state.param(ParamId::DECK_LOOP_STARTS[deck]));
+        let loop_end = f64::from(state.param(ParamId::DECK_LOOP_ENDS[deck]));
+        if loop_end > loop_start + 0.05 {
+            let start = (loop_start / duration).clamp(0.0, 1.0) as f32;
+            let end = (loop_end / duration).clamp(0.0, 1.0) as f32;
+            let span = (end - start).max(0.004);
+            let tail = (1.0 - (start + span)).max(0.0);
+            well = well.child(
+                row()
+                    .key(format!("deck-{deck}-wave-loop"))
+                    .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                    .items_center()
+                    .child(el().grow(start.max(0.0001)))
+                    .child(
+                        el().h_full()
+                            .grow(span)
+                            .min_w(1.0)
+                            .fill(accent.alpha(0.10))
+                            .border_sides([0.0, 1.0, 0.0, 1.0], accent.alpha(0.55)),
+                    )
+                    .child(el().grow(tail.max(0.0001))),
+            );
+        }
+
+        let cue = f64::from(state.param(ParamId::DECK_CUE_POINTS[deck]));
+        if cue > 0.05 {
+            let position = (cue / duration).clamp(0.0, 1.0) as f32;
+            well = well.child(
+                row()
+                    .key(format!("deck-{deck}-wave-cue"))
+                    .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                    .items_center()
+                    .child(el().grow(position.max(0.0001)))
+                    .child(el().w(2.0).h_full().fill(p.amber))
+                    .child(el().grow((1.0 - position).max(0.0001))),
+            );
+        }
+    }
+
+    well.child(
+        el().key(format!("deck-{deck}-wave-played"))
+            .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+            .fill(accent.alpha(0.22))
+            .origin(0.0, 0.5)
+            .live_w_frac(&state.live_progress[deck])
+            .border_sides([0.0, 1.0, 0.0, 0.0], p.ink.alpha(0.85)),
+    )
 }
 
 fn time_readout(p: &Palette, value: &rune::LiveText, width: f32, color: Color) -> El {
@@ -96,6 +193,21 @@ fn progress_row(state: &State, deck: usize, accent: Color, compact: bool) -> El 
     let p = palette(state.settings.theme);
     let width = if compact { 42.0 } else { 48.0 };
     let remaining_width = if compact { 52.0 } else { 58.0 };
+    let warning = state.deck_time_warning[deck];
+    let mut remaining = time_readout(
+        p,
+        &state.live_remaining[deck],
+        remaining_width,
+        if warning { p.red } else { p.muted },
+    );
+    if warning {
+        // The readout turns amber/red at the threshold and pulses via a live opacity binding,
+        // so the warning animates without a view rebuild.
+        remaining = remaining
+            .fill(p.amber.alpha(0.10))
+            .border(1.0, p.amber)
+            .live_opacity(&state.live_time_warning[deck]);
+    }
     row()
         .w_full()
         .items_center()
@@ -105,14 +217,9 @@ fn progress_row(state: &State, deck: usize, accent: Color, compact: bool) -> El 
             state,
             deck,
             accent,
-            if compact { 16.0 } else { 20.0 },
+            if compact { 40.0 } else { 36.0 },
         ))
-        .child(time_readout(
-            p,
-            &state.live_remaining[deck],
-            remaining_width,
-            p.muted,
-        ))
+        .child(remaining)
 }
 
 fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
