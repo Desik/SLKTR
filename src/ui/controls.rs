@@ -8,14 +8,13 @@ use super::theme::{
     CONTROL_H, CONTROL_H_SMALL, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS,
     Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_VALUE,
 };
+use crate::SegmentMeter;
 use crate::State;
 use crate::audio::Band;
 use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::preset::{ModuleKind, Theme};
 use crate::{DropdownAction, DropdownId, SOUND_PRESET_LABELS, SoundPresetChoice};
-use rune::{
-    Color, Cursor, Drag, El, Icon, Live, Phase, ScrollSpec, TextStyle, col, el, icon, row, text,
-};
+use rune::{Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, TextStyle, col, el, icon, row, text};
 
 // One 12 pt grid and a 1.6 pt stroke for every selector chevron, so the preset steppers and
 // dropdown wells share the same optical weight instead of falling back to ASCII glyphs.
@@ -485,6 +484,157 @@ pub(crate) fn inline_knob(
 /// scale, so the LED ladder is bottom-anchored in its well.
 pub(crate) const BAND_FADER_TRAVEL: f32 = 200.0;
 
+/// The three ballistics zones shared by every segmented ladder: the bottom half is the normal
+/// zone, the middle 28% is warning, and the top 22% is hot.
+const SEGMENT_ZONES: [f32; 3] = [0.50, 0.28, 0.22];
+/// One dark seam per LED cell inside each zone. Counts follow the zone height so the pitch stays
+/// close to the hardware ladder's discrete segments without needing a live per-cell value.
+const SEGMENT_CELLS: [usize; 3] = [9, 5, 4];
+
+fn segment_accent(p: &Palette, zone: usize) -> Color {
+    match zone {
+        0 => p.green,
+        1 => p.amber,
+        _ => p.red,
+    }
+}
+
+fn zone_block<F>(p: &Palette, weight: f32, accent: Color, cells: usize, live: F) -> El
+where
+    F: FnOnce(El) -> El,
+{
+    let fill = live(el().w_full().h_full().fill(accent).origin(0.5, 1.0));
+    let seams = col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .children((0..cells).map(|_| {
+            el().w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.well)
+        }));
+    col()
+        .w_full()
+        .grow(weight)
+        .min_h(0.0)
+        .justify_end()
+        .fill(p.panel_hi)
+        .child(fill)
+        .child(seams)
+}
+
+/// One vertical three-zone segmented LED ladder in a recessed well: green low, amber mid and red
+/// hot blocks separated by crisp 1 px gaps, with a bright peak-hold cap bound straight to the
+/// live peak. `height` may be overridden by the caller (`h_full`) when the ladder stretches.
+pub(crate) fn segmented_vertical(p: &Palette, meter: &SegmentMeter, width: f32, height: f32) -> El {
+    let mut segments = col().w_full().h_full().padding(1.0).gap(1.0);
+    // Hardware order, bottom to top: green low, amber mid, red hot. The reversed iteration
+    // paints hot first while every block still grows upward from its own bottom edge.
+    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate().rev() {
+        let accent = segment_accent(p, zone);
+        let live = match zone {
+            0 => &meter.low,
+            1 => &meter.mid,
+            _ => &meter.hot,
+        };
+        segments = segments.child(zone_block(p, weight, accent, SEGMENT_CELLS[zone], |fill| {
+            fill.live_h_frac(live)
+        }));
+    }
+    el().w(width)
+        .h(height)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .radius(HARDWARE_RADIUS)
+        .clip_y()
+        .child(segments)
+        .child(
+            // The childless bordered box is itself live-scaled, so its top hairline is the cap.
+            col()
+                .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                .justify_end()
+                .child(
+                    el().w_full()
+                        .h_full()
+                        .origin(0.5, 1.0)
+                        .live_h_frac(&meter.peak)
+                        .border_sides([2.0, 0.0, 0.0, 0.0], p.ink),
+                ),
+        )
+}
+
+fn zone_row<F>(p: &Palette, weight: f32, accent: Color, cells: usize, live: F) -> El
+where
+    F: FnOnce(El) -> El,
+{
+    let fill = live(el().h_full().w_full().fill(accent).origin(0.0, 0.5));
+    let seams = row()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .children((0..cells).map(|_| {
+            el().h_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .border_sides([0.0, 1.0, 0.0, 0.0], p.well)
+        }));
+    row()
+        .h_full()
+        .grow(weight)
+        .min_w(0.0)
+        .justify_start()
+        .fill(p.panel_hi)
+        .child(fill)
+        .child(seams)
+}
+
+/// The horizontal twin of [`segmented_vertical`], for the compact GR ladder and inline returns.
+/// Bar-sized ladders (under 14 pt) drop the recessed frame so all three zones still read.
+pub(crate) fn segmented_horizontal(
+    p: &Palette,
+    meter: &SegmentMeter,
+    width: f32,
+    height: f32,
+) -> El {
+    let framed = height >= 14.0;
+    let pad = if framed { 1.0 } else { 0.0 };
+    let mut segments = row().w_full().h_full().gap(1.0);
+    if framed {
+        segments = segments.padding(1.0);
+    }
+    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate() {
+        let accent = segment_accent(p, zone);
+        let live = match zone {
+            0 => &meter.low,
+            1 => &meter.mid,
+            _ => &meter.hot,
+        };
+        segments = segments.child(zone_row(p, weight, accent, SEGMENT_CELLS[zone], |fill| {
+            fill.live_w_frac(live)
+        }));
+    }
+    let mut well = el()
+        .w(width)
+        .h(height)
+        .fill(p.well)
+        .clip_x()
+        .child(segments)
+        .child(
+            // Left-anchored childless box: its own right hairline is the live peak cap.
+            row()
+                .pin(Some(pad), Some(pad), Some(pad), Some(pad))
+                .justify_start()
+                .child(
+                    el().h_full()
+                        .w_full()
+                        .origin(0.0, 0.5)
+                        .live_w_frac(&meter.peak)
+                        .border_sides([0.0, 2.0, 0.0, 0.0], p.ink),
+                ),
+        );
+    if framed {
+        well = well.border(1.0, p.line).radius(HARDWARE_RADIUS);
+    }
+    well
+}
+
 pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let p = super::theme::palette(state.settings.theme);
     let id = ParamId::BAND_GAINS[deck][index];
@@ -496,12 +646,6 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     } else {
         p.band_colors[index]
     };
-    let meter: Live<f32> = if deck == 0 {
-        state.live_meters[index].clone()
-    } else {
-        state.live_meters_b[index].clone()
-    };
-
     let track = el()
         .absolute(14.0, 0.0)
         .w(10.0)
@@ -557,19 +701,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
                 ),
         );
 
-    let meter_well = el()
-        .absolute(54.0, 0.0)
-        .w(6.0)
-        .h_full()
-        .fill(p.well)
-        .border(1.0, p.line)
-        .clip_y();
-
-    let meter_bar = el()
-        .pin(None, None, Some(5.0), Some(1.0))
-        .w(4.0)
-        .fill(accent.alpha(0.78))
-        .live_height(&meter);
+    let meter = segmented_vertical(p, &state.live_band_segments[deck][index], 6.0, 48.0).h_full();
 
     el().key(format!("fader-{deck}-{index}"))
         .role("slider")
@@ -602,8 +734,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .child(fill)
         .child(unity_mark)
         .child(unity_label)
-        .child(meter_well)
-        .child(meter_bar)
+        .child(meter.absolute(54.0, 0.0))
 }
 
 /// A floating hardware menu. The root overlay positions `el` at the trigger anchor; the
