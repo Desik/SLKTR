@@ -1,8 +1,8 @@
-//! Rack sections: deck isolators, the post-isolator sends and the FX modules.
+//! Rack sections: deck isolators and the FX modules.
 
 use super::controls::{
-    ChevronDirection, band_fader, compact_knob, dropdown_trigger_ghost, inline_knob,
-    momentary_button, preset_step_button, stacked_knob, tiny_button,
+    ChevronDirection, band_fader, compact_knob, dropdown_trigger_ghost, momentary_button,
+    preset_step_button, segmented_horizontal, stacked_knob, tiny_button,
 };
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_KNOB, TYPE_META, TYPE_PANEL_TITLE, TYPE_SECTION_TITLE,
@@ -155,7 +155,8 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
         )
 }
 
-/// One deck's four-way isolator with its post-isolator echo/reverb sends.
+/// One deck's four-way isolator. The per-deck sends live in the master Zone 1, so the whole
+/// lower height flows directly into the four band faders.
 pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     let p = palette(state.settings.theme);
     let single = state.settings.layout == LayoutMode::SingleDeck;
@@ -171,48 +172,6 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
             .into_iter()
             .map(|band| band_strip(state, deck, band.index())),
     );
-    let sends = row()
-        .gap(16.0)
-        .items_center()
-        .child(inline_knob(
-            state,
-            format!("deck-{deck}-echo-send"),
-            "ECHO",
-            ParamId::DECK_ECHO_SENDS[deck],
-            p.green,
-            26.0,
-        ))
-        .child(el().w(1.0).h(20.0).fill(p.line))
-        .child(inline_knob(
-            state,
-            format!("deck-{deck}-reverb-send"),
-            "VERB",
-            ParamId::DECK_REVERB_SENDS[deck],
-            p.violet,
-            26.0,
-        ));
-    let send_strip = if single {
-        col()
-            .items_center()
-            .gap(3.0)
-            .py(5.0)
-            .child(label("POST-ISOLATOR SENDS", TYPE_META, 750.0, p.muted))
-            .child(sends)
-    } else {
-        let height = 36.0;
-        row()
-            .h(height)
-            .items_center()
-            .justify_center()
-            .child(sends)
-            .child(
-                row()
-                    .absolute(8.0, 0.0)
-                    .h(height)
-                    .items_center()
-                    .child(label("POST-ISOLATOR", TYPE_META, 750.0, p.muted)),
-            )
-    };
 
     let title_group =
         row()
@@ -242,13 +201,6 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         )
         .child(divider(p))
         .child(strips)
-        .child(
-            send_strip
-                .w_full()
-                .fill(p.well)
-                .border(1.0, p.line)
-                .radius(HARDWARE_RADIUS),
-        )
 }
 
 fn module_preset_cycler(
@@ -293,6 +245,35 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
         ModuleKind::Siren => ParamId::SIREN_ENABLED,
     };
     let heading = module_heading(state, p, title, enabled, accent);
+    // Echo and Reverb carry the compact post-FX return ladder in the header rather than a
+    // second body row: a 56 pt three-zone strip under the title, still within the 28 pt band.
+    let heading = match module {
+        ModuleKind::Echo | ModuleKind::Reverb => {
+            let (meter, key, caption, color) = if module == ModuleKind::Echo {
+                (
+                    &state.live_echo_return_segment,
+                    "echo-return-meter",
+                    "RET",
+                    p.green,
+                )
+            } else {
+                (
+                    &state.live_reverb_return_segment,
+                    "reverb-return-meter",
+                    "RET",
+                    p.violet,
+                )
+            };
+            col().items_start().gap(1.0).child(heading).child(
+                row()
+                    .items_center()
+                    .gap(3.0)
+                    .child(label(caption, TYPE_META, 700.0, color))
+                    .child(segmented_horizontal(p, meter, 56.0, 8.0).key(key)),
+            )
+        }
+        _ => heading,
+    };
     let presets = module_preset_cycler(state, p, module, accent, CARD_PRESET_W);
     // One fixed header row shared by every card: title group left, compact preset cycler
     // right. Keeping it a single row aligns all five modules' first knob row.
