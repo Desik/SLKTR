@@ -3087,6 +3087,42 @@ mod tests {
     }
 
     #[test]
+    fn sustained_mapped_midi_allows_fades_but_a_fader_write_takes_over() {
+        let params = ParamStore::new();
+        let mapping = MappingTable::builtin();
+        let mut ramp = AutoCrossfade::default();
+        params.set(ParamId::CROSSFADER, -1.0);
+        ramp.start(1.0);
+        for value in 0..46 {
+            let before = params.get(ParamId::CROSSFADER);
+            let event = MidiEvent::Control {
+                channel: 1,
+                controller: 19,
+                value,
+            };
+            assert!(matches!(
+                mapping.dispatch(event, &params),
+                Dispatch::Handled
+            ));
+            ramp.after_midi(&params, before, 1.0 / 30.0);
+        }
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+        ramp.start(-1.0);
+        mapping.dispatch(
+            MidiEvent::Control {
+                channel: 1,
+                controller: 1,
+                value: 32,
+            },
+            &params,
+        );
+        let manual = params.get(ParamId::CROSSFADER);
+        assert!(!ramp.after_midi(&params, 1.0, 1.0 / 30.0));
+        assert_eq!(ramp.target(), None);
+        assert_eq!(params.get(ParamId::CROSSFADER), manual);
+    }
+
+    #[test]
     fn auto_crossfade_ramp_reaches_both_ends_and_cancels_on_manual_takeover() {
         let mut ramp = AutoCrossfade::default();
         ramp.start(1.0);

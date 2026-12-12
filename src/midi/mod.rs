@@ -11,8 +11,24 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MidiEvent {
-    Control { controller: u8, value: u8 },
-    Note { note: u8, velocity: u8 },
+    Control {
+        channel: u8,
+        controller: u8,
+        value: u8,
+    },
+    Note {
+        channel: u8,
+        note: u8,
+        velocity: u8,
+    },
+}
+
+impl MidiEvent {
+    pub fn channel(self) -> u8 {
+        match self {
+            Self::Control { channel, .. } | Self::Note { channel, .. } => channel,
+        }
+    }
 }
 
 fn parse_message(message: &[u8]) -> Option<MidiEvent> {
@@ -20,16 +36,20 @@ fn parse_message(message: &[u8]) -> Option<MidiEvent> {
     if message.len() < 3 {
         return None;
     }
+    let channel = (status & 0x0f) + 1;
     match status & 0xF0 {
         0xB0 => Some(MidiEvent::Control {
+            channel,
             controller: message[1],
             value: message[2],
         }),
         0x90 => Some(MidiEvent::Note {
+            channel,
             note: message[1],
             velocity: message[2],
         }),
         0x80 => Some(MidiEvent::Note {
+            channel,
             note: message[1],
             velocity: 0,
         }),
@@ -199,6 +219,7 @@ mod tests {
         assert_eq!(
             parse_message(&[0xB0, 19, 127]),
             Some(MidiEvent::Control {
+                channel: 1,
                 controller: 19,
                 value: 127
             })
@@ -206,6 +227,7 @@ mod tests {
         assert_eq!(
             parse_message(&[0x90, 13, 100]),
             Some(MidiEvent::Note {
+                channel: 1,
                 note: 13,
                 velocity: 100
             })
@@ -217,6 +239,7 @@ mod tests {
         assert_eq!(
             parse_message(&[0x80, 13, 0]),
             Some(MidiEvent::Note {
+                channel: 1,
                 note: 13,
                 velocity: 0
             })
@@ -224,6 +247,7 @@ mod tests {
         assert_eq!(
             parse_message(&[0x90, 13, 0]),
             Some(MidiEvent::Note {
+                channel: 1,
                 note: 13,
                 velocity: 0
             })

@@ -4,7 +4,7 @@ use crate::midi::MidiEvent;
 use crate::params::{ParamId, ParamKind, ParamStore, gain_db_from_fader, gain_db_to_fader};
 use serde::{Deserialize, Serialize};
 
-pub const MAPPING_SCHEMA_VERSION: u32 = 1;
+pub const MAPPING_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +76,7 @@ enum Target {
 
 #[derive(Clone, Debug)]
 pub struct Binding {
+    pub channel: Option<u8>,
     pub kind: BindingKind,
     pub number: u8,
     pub mode: BindingMode,
@@ -84,6 +85,9 @@ pub struct Binding {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BindingSpec {
+    /// MIDI channels are numbered 1–16. Legacy and built-in mappings listen on all channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
     pub kind: BindingKind,
     pub number: u8,
     pub mode: BindingMode,
@@ -121,10 +125,19 @@ pub enum LearnTarget {
     Action(MidiAction),
 }
 
+impl From<ParamId> for LearnTarget {
+    fn from(id: ParamId) -> Self { Self::Param(id) }
+}
+
+impl From<MidiAction> for LearnTarget {
+    fn from(action: MidiAction) -> Self { Self::Action(action) }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LearnSession {
     active: bool,
     armed: Option<LearnTarget>,
+    mapped: Option<(LearnTarget, MidiEvent, bool)>,
 }
 
 impl LearnSession {
@@ -140,6 +153,11 @@ impl LearnSession {
         self.armed
     }
 
+    pub fn selected(&self) -> Option<LearnTarget> {
+        self.armed.or_else(|| self.mapped.map(|m| m.0))
+    }
+
+    /// The armed parameter, if any. Retained for callers that only need a parameter target.
     pub fn armed_param(&self) -> Option<ParamId> {
         match self.armed {
             Some(LearnTarget::Param(id)) => Some(id),
@@ -147,17 +165,31 @@ impl LearnSession {
         }
     }
 
+    pub fn is_selected(&self, target: impl Into<LearnTarget>) -> bool {
+        self.selected() == Some(target.into())
+    }
+
+    pub fn confirmation(&self) -> Option<(MidiEvent, bool)> {
+        self.mapped.map(|(_, event, saved)| (event, saved))
+    }
+
+    pub fn confirm(&mut self, event: MidiEvent, saved: bool) {
+        if let Some(target) = self.armed.take() {
+            self.mapped = Some((target, event, saved));
+        }
+    }
+
     pub fn toggle(&mut self) -> bool {
         self.active = !self.active;
         if !self.active {
-            self.armed = None;
+            self.clear_armed();
         }
         self.active
     }
 
     pub fn exit(&mut self) {
         self.active = false;
-        self.armed = None;
+        self.clear_armed();
     }
 
     /// Arms a control while learn is active. Repeated presses keep the same target armed.
@@ -166,6 +198,7 @@ impl LearnSession {
         if !self.active || !id.is_midi_learnable() {
             return false;
         }
+        self.mapped = None;
         self.armed = Some(LearnTarget::Param(id));
         true
     }
@@ -175,11 +208,13 @@ impl LearnSession {
         if !self.active {
             return false;
         }
+        self.mapped = None;
         self.armed = Some(LearnTarget::Action(action));
         true
     }
 
     pub fn clear_armed(&mut self) {
+        self.mapped = None;
         self.armed = None;
     }
 }
@@ -201,6 +236,11 @@ impl MappingTable {
 
         let mut bindings = Vec::new();
         for spec in &profile.bindings {
+            if let Some(channel) = spec.channel
+                && !(1..=16).contains(&channel)
+            {
+                return Err(format!("invalid MIDI channel {channel}"));
+            }
             if !mode_is_valid(spec.kind, spec.mode) {
                 continue;
             }
@@ -219,9 +259,12 @@ impl MappingTable {
             };
             // One message maps to one target. A later profile entry replaces an earlier one.
             bindings.retain(|binding: &Binding| {
-                binding.kind != spec.kind || binding.number != spec.number
+                binding.kind != spec.kind
+                    || binding.number != spec.number
+                    || binding.channel != spec.channel
             });
             bindings.push(Binding {
+                channel: spec.channel,
                 kind: spec.kind,
                 number: spec.number,
                 mode: spec.mode,
@@ -244,6 +287,7 @@ impl MappingTable {
                         Target::Action(action) => (None, None, Some(action)),
                     };
                     BindingSpec {
+                        channel: binding.channel,
                         kind: binding.kind,
                         number: binding.number,
                         mode: binding.mode,
@@ -281,9 +325,8 @@ impl MappingTable {
                 ParamLaw::Curve,
             ),
         };
-        self.bindings
-            .retain(|binding| binding.kind != kind || binding.number != number);
-        self.bindings.push(Binding {
+        self.learn_source(Binding {
+            channel: Some(event.channel()),
             kind,
             number,
             mode,
@@ -306,9 +349,8 @@ impl MappingTable {
             }
             MidiEvent::Note { note, .. } => (BindingKind::Note, note, BindingMode::Toggle),
         };
-        self.bindings
-            .retain(|binding| binding.kind != kind || binding.number != number);
-        self.bindings.push(Binding {
+        self.learn_source(Binding {
+            channel: Some(event.channel()),
             kind,
             number,
             mode,
@@ -322,6 +364,16 @@ impl MappingTable {
         );
     }
 
+    fn learn_source(&mut self, learned: Binding) {
+        // Replace a conflicting omni default, but keep the opposite deck's explicit binding.
+        self.bindings.retain(|b| {
+            b.kind != learned.kind
+                || b.number != learned.number
+                || (b.channel.is_some() && b.channel != learned.channel)
+        });
+        self.bindings.push(learned);
+    }
+
     pub fn dispatch(&self, event: MidiEvent, params: &ParamStore) -> Dispatch {
         let (kind, number) = match event {
             MidiEvent::Control { controller, .. } => (BindingKind::Cc, controller),
@@ -330,7 +382,12 @@ impl MappingTable {
         let Some(binding) = self
             .bindings
             .iter()
-            .find(|binding| binding.kind == kind && binding.number == number)
+            .filter(|b| {
+                b.kind == kind
+                    && b.number == number
+                    && b.channel.is_none_or(|c| c == event.channel())
+            })
+            .max_by_key(|b| b.channel.is_some())
         else {
             return Dispatch::Unhandled;
         };
@@ -521,6 +578,7 @@ fn relative_delta(value: u8) -> f32 {
 
 fn cc_spec(number: u8, mode: BindingMode, param: ParamId, law: ParamLaw) -> BindingSpec {
     BindingSpec {
+        channel: None,
         kind: BindingKind::Cc,
         number,
         mode,
@@ -532,6 +590,7 @@ fn cc_spec(number: u8, mode: BindingMode, param: ParamId, law: ParamLaw) -> Bind
 
 fn note_spec(number: u8, mode: BindingMode, param: ParamId) -> BindingSpec {
     BindingSpec {
+        channel: None,
         kind: BindingKind::Note,
         number,
         mode,
@@ -543,6 +602,7 @@ fn note_spec(number: u8, mode: BindingMode, param: ParamId) -> BindingSpec {
 
 fn action_spec(number: u8, action: MidiAction) -> BindingSpec {
     BindingSpec {
+        channel: None,
         kind: BindingKind::Note,
         number,
         mode: BindingMode::Toggle,
@@ -663,6 +723,7 @@ mod tests {
 
     fn cc(number: u8, value: u8) -> MidiEvent {
         MidiEvent::Control {
+            channel: 1,
             controller: number,
             value,
         }
@@ -670,6 +731,7 @@ mod tests {
 
     fn note(number: u8, velocity: u8) -> MidiEvent {
         MidiEvent::Note {
+            channel: 1,
             note: number,
             velocity,
         }
@@ -788,9 +850,25 @@ mod tests {
             learn.armed(),
             Some(LearnTarget::Param(ParamId::MASTER_GAIN))
         );
-        assert_eq!(learn.armed_param(), Some(ParamId::MASTER_GAIN));
+        assert!(learn.is_selected(ParamId::MASTER_GAIN));
+        learn.confirm(cc(21, 127), true);
+        assert_eq!(learn.armed(), None);
+        assert!(learn.is_selected(ParamId::MASTER_GAIN));
+        assert_eq!(
+            learn.confirmation(),
+            Some((
+                MidiEvent::Control {
+                    channel: 1,
+                    controller: 21,
+                    value: 127
+                },
+                true
+            ))
+        );
         learn.clear_armed();
         assert_eq!(learn.armed(), None);
+        assert_eq!(learn.confirmation(), None);
+        assert!(!learn.is_selected(ParamId::MASTER_GAIN));
         learn.exit();
         assert!(!learn.active());
     }
@@ -870,6 +948,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(offset, id)| BindingSpec {
+                channel: None,
                 kind: BindingKind::Cc,
                 number: 90 + offset as u8,
                 mode: BindingMode::Relative,
@@ -926,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn phase5_learn_bindings_round_trip_through_schema_v1_json() {
+    fn phase5_learn_bindings_round_trip_through_json() {
         let mut table = MappingTable::builtin();
         for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
             table.learn_binding(id, cc(100 + offset as u8, 0));
@@ -1071,6 +1150,7 @@ mod tests {
 
         let mut with_unknown = profile.clone();
         with_unknown.bindings.push(BindingSpec {
+            channel: None,
             kind: BindingKind::Cc,
             number: 100,
             mode: BindingMode::Absolute,
@@ -1179,6 +1259,7 @@ mod tests {
             schema_version: MAPPING_SCHEMA_VERSION,
             name: "encoder".to_owned(),
             bindings: vec![BindingSpec {
+                channel: None,
                 kind: BindingKind::Cc,
                 number: 99,
                 mode: BindingMode::Relative,
@@ -1239,9 +1320,72 @@ mod tests {
     }
 
     #[test]
+    fn party_mix_routes_shared_numbers_by_channel() {
+        let profile: MappingProfile =
+            serde_json::from_str(include_str!("../../mappings/numark-party-mix.json")).unwrap();
+        let table = MappingTable::from_profile(&profile).unwrap();
+        assert_eq!(table.bindings().len(), profile.bindings.len());
+        let params = ParamStore::new();
+        let send =
+            |bytes: [u8; 3]| table.dispatch(super::super::parse_message(&bytes).unwrap(), &params);
+        for (status, action) in [
+            (0x90, MidiAction::DeckPlayPause(0)),
+            (0x91, MidiAction::DeckPlayPause(1)),
+            (0x9f, MidiAction::CrateToggle),
+        ] {
+            assert_eq!(send([status, 0, 127]), Dispatch::Action(action));
+            assert_eq!(send([status - 16, 0, 64]), Dispatch::Handled);
+        }
+        assert_eq!(
+            send([0x94, 20, 127]),
+            Dispatch::Action(MidiAction::TriggerPad(0))
+        );
+        assert_eq!(
+            send([0x95, 20, 127]),
+            Dispatch::Action(MidiAction::TriggerPad(4))
+        );
+        send([0xb0, 28, 0]);
+        send([0xb1, 28, 127]);
+        assert_eq!(params.get(ParamId::DECK_GAIN), -60.0);
+        assert_eq!(params.get(ParamId::DECK_B_GAIN), 12.0);
+        send([0x91, 27, 127]);
+        assert!(params.get_bool(ParamId::DECK_B_CUE));
+        assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
+    }
+
+    #[test]
+    fn learning_two_decks_survives_save_and_replaces_legacy_omni() {
+        let legacy: MappingProfile = serde_json::from_str(
+            r#"{"schema_version":1,"name":"legacy",
+            "bindings":[{"kind":"note","number":1,"mode":"toggle","action":"play_pause"}]}"#,
+        )
+        .unwrap();
+        let mut table = MappingTable::from_profile(&legacy).unwrap();
+        let params = ParamStore::new();
+        let cue = |status| super::super::parse_message(&[status, 1, 127]).unwrap();
+        assert_eq!(
+            table.dispatch(cue(0x91), &params),
+            Dispatch::Action(MidiAction::PlayPause)
+        );
+        table.learn_action_binding(MidiAction::DeckCue(0), cue(0x90));
+        table.learn_action_binding(MidiAction::DeckCue(1), cue(0x91));
+        let json = serde_json::to_string(&table.to_profile("dual")).unwrap();
+        let restored = MappingTable::from_profile(&serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(
+            restored.dispatch(cue(0x90), &params),
+            Dispatch::Action(MidiAction::DeckCue(0))
+        );
+        assert_eq!(
+            restored.dispatch(cue(0x91), &params),
+            Dispatch::Action(MidiAction::DeckCue(1))
+        );
+        assert_eq!(restored.dispatch(cue(0x92), &params), Dispatch::Unhandled);
+    }
+
+    #[test]
     fn schema_version_is_validated() {
         let mut profile = akai_profile();
-        profile.schema_version = 2;
+        profile.schema_version = MAPPING_SCHEMA_VERSION + 1;
         assert!(MappingTable::from_profile(&profile).is_err());
         profile.schema_version = 0;
         assert!(MappingTable::from_profile(&profile).is_err());

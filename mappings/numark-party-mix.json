@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "name": "Numark Party Mix",
+  "bindings": [
+    { "channel": 16, "kind": "cc", "number": 8, "mode": "absolute", "param": "crossfader" },
+    { "channel": 16, "kind": "cc", "number": 10, "mode": "absolute", "param": "master_gain", "law": "fader" },
+    { "channel": 16, "kind": "cc", "number": 12, "mode": "absolute", "param": "phones_level" },
+    { "channel": 16, "kind": "cc", "number": 13, "mode": "absolute", "param": "cue_mix" },
+    { "channel": 16, "kind": "note", "number": 0, "mode": "toggle", "action": "crate_toggle" },
+    { "channel": 1, "kind": "note", "number": 0, "mode": "toggle", "action": { "deck_play_pause": 0 } },
+    { "channel": 2, "kind": "note", "number": 0, "mode": "toggle", "action": { "deck_play_pause": 1 } },
+    { "channel": 1, "kind": "note", "number": 1, "mode": "toggle", "action": { "deck_cue": 0 } },
+    { "channel": 2, "kind": "note", "number": 1, "mode": "toggle", "action": { "deck_cue": 1 } },
+    { "channel": 1, "kind": "note", "number": 27, "mode": "toggle", "param": "deck_a_cue" },
+    { "channel": 2, "kind": "note", "number": 27, "mode": "toggle", "param": "deck_b_cue" },
+    { "channel": 1, "kind": "cc", "number": 9, "mode": "absolute", "param": "deck_pitch" },
+    { "channel": 2, "kind": "cc", "number": 9, "mode": "absolute", "param": "deck_b_pitch" },
+    { "channel": 1, "kind": "cc", "number": 28, "mode": "absolute", "param": "deck_gain", "law": "fader" },
+    { "channel": 2, "kind": "cc", "number": 28, "mode": "absolute", "param": "deck_b_gain", "law": "fader" },
+    { "channel": 1, "kind": "cc", "number": 24, "mode": "absolute", "param": "tops_gain", "law": "fader" },
+    { "channel": 2, "kind": "cc", "number": 24, "mode": "absolute", "param": "deck_b_tops_gain", "law": "fader" },
+    { "channel": 1, "kind": "cc", "number": 25, "mode": "absolute", "param": "deck_a_echo_send" },
+    { "channel": 2, "kind": "cc", "number": 25, "mode": "absolute", "param": "deck_b_echo_send" },
+    { "channel": 5, "kind": "note", "number": 20, "mode": "toggle", "action": { "trigger_pad": 0 } },
+    { "channel": 5, "kind": "note", "number": 21, "mode": "toggle", "action": { "trigger_pad": 1 } },
+    { "channel": 5, "kind": "note", "number": 22, "mode": "toggle", "action": { "trigger_pad": 2 } },
+    { "channel": 5, "kind": "note", "number": 23, "mode": "toggle", "action": { "trigger_pad": 3 } },
+    { "channel": 6, "kind": "note", "number": 20, "mode": "toggle", "action": { "trigger_pad": 4 } },
+    { "channel": 6, "kind": "note", "number": 21, "mode": "toggle", "action": { "trigger_pad": 5 } },
+    { "channel": 6, "kind": "note", "number": 22, "mode": "toggle", "action": { "trigger_pad": 6 } },
+    { "channel": 6, "kind": "note", "number": 23, "mode": "toggle", "action": { "trigger_pad": 7 } }
+  ]
+}
