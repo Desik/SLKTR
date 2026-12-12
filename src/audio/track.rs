@@ -121,6 +121,10 @@ impl Track {
         self.overview.clone()
     }
 
+    pub(super) fn pcm_handle(&self) -> Arc<[f32]> {
+        self.samples.clone()
+    }
+
     /// Reads one normalized stereo frame.
     #[inline]
     pub fn frame(&self, index: u64) -> [f32; 2] {

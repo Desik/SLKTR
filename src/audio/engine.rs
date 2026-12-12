@@ -25,18 +25,68 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use rtrb::Producer;
 use rune::AudioInputDevice;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const NO_SEEK: u64 = u64::MAX;
 const BAND_COUNT: usize = 4;
 pub const DECK_COUNT: usize = 2;
-const RECORD_MAX_SECONDS: usize = 180;
+pub(crate) const RECORD_MAX_SECONDS: usize = 180;
 const KILL_SMOOTH_COEFF: f32 = 0.035; // ~4 ms to 99.9% at 48 kHz
 const PUNCH_SMOOTH_COEFF: f32 = 0.02; // ~4 ms de-click ramp at 48 kHz
 /// Headphone monitor ceiling, 0.5 dB below full scale.
 pub(crate) const CUE_PROTECT_CEILING: f32 = 0.944;
 const ORDER: Ordering = Ordering::Relaxed;
+
+// Transfer a retirement reference *before* publication, while the producer is
+// still a loader/control thread. Even a last voice released mid-block can then
+// only decrement a count. No send, allocation or queue-full path in render.
+const PCM_SLOTS: usize = 64;
+
+struct PcmRetirement {
+    sender: SyncSender<Arc<[f32]>>,
+    consumer: Mutex<PcmConsumer>,
+}
+
+struct PcmConsumer {
+    incoming: Receiver<Arc<[f32]>>,
+    pinned: Vec<Arc<[f32]>>,
+}
+
+impl PcmRetirement {
+    fn new() -> Self {
+        let (sender, incoming) = mpsc::sync_channel(PCM_SLOTS);
+        Self {
+            sender,
+            consumer: Mutex::new(PcmConsumer {
+                incoming,
+                pinned: Vec::with_capacity(PCM_SLOTS),
+            }),
+        }
+    }
+
+    fn protect(&self, track: &Track) -> Result<(), String> {
+        self.sender
+            .try_send(track.pcm_handle())
+            .map_err(|_| "audio retirement queue full; retry loading".to_owned())
+    }
+
+    fn drain(&self) {
+        let mut consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
+        let PcmConsumer { incoming, pinned } = &mut *consumer;
+        // Only release an exclusive handle. A still-live voice or bank may
+        // outlast any number of deck swaps and sampler edits.
+        pinned.retain_mut(|pcm| Arc::get_mut(pcm).is_none());
+        while pinned.len() < PCM_SLOTS {
+            let Ok(pcm) = incoming.try_recv() else { break };
+            // Track is Clone; multiple publications can share the same PCM.
+            if !pinned.iter().any(|live| Arc::ptr_eq(live, &pcm)) {
+                pinned.push(pcm);
+            }
+        }
+    }
+}
 
 /// Cue transport selected by the output controller.
 pub(crate) const CUE_ROUTE_OFF: u8 = 0;
@@ -131,19 +181,171 @@ pub(crate) fn protect_cue(sample: f32) -> f32 {
     sample.signum() * (knee + (ceiling - knee) * soft)
 }
 
-struct Recording {
-    active: bool,
-    overflow: bool,
-    samples: Vec<f32>,
+type SaveResult = Result<std::path::PathBuf, String>;
+
+// push, frames and full run in render, so they must be bounded and allocation
+// free. Only the export worker or shutdown path may touch the filesystem.
+trait CaptureStore: Send + Sync + 'static {
+    fn push(&mut self, stereo: [f32; 2]);
+    fn frames(&self) -> usize;
+    fn full(&self) -> bool;
+    fn export(&self, path: &std::path::Path) -> Result<(), String>;
 }
 
-impl Recording {
+struct RamTake {
+    samples: Vec<f32>,
+    limit: usize,
+}
+
+impl RamTake {
+    fn reserve(frames: usize) -> Result<Self, String> {
+        let limit = frames.checked_mul(2).ok_or("recording too large")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(limit)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { samples, limit })
+    }
+}
+
+impl CaptureStore for RamTake {
+    fn push(&mut self, stereo: [f32; 2]) {
+        if !self.full() {
+            self.samples.extend_from_slice(&stereo);
+        }
+    }
+
+    fn frames(&self) -> usize {
+        self.samples.len() / 2
+    }
+
+    fn full(&self) -> bool {
+        self.samples.len() == self.limit
+    }
+
+    fn export(&self, path: &std::path::Path) -> Result<(), String> {
+        Engine::save_recording(path, &self.samples)
+    }
+}
+
+enum TakeState<S> {
+    Idle,
+    Capturing(S),
+    PendingSave(S),
+    Writing(Arc<S>, std::thread::JoinHandle<SaveResult>),
+}
+
+pub(crate) struct TakeInfo {
+    pub id: u64,
+    pub seconds: f64,
+    pub full: bool,
+}
+
+struct Recording<S = RamTake> {
+    id: u64,
+    state: TakeState<S>,
+}
+
+impl<S: CaptureStore> Recording<S> {
     fn new() -> Self {
         Self {
-            active: false,
-            overflow: false,
-            samples: Vec::new(),
+            id: 0,
+            state: TakeState::Idle,
         }
+    }
+
+    fn start(&mut self, store: S) -> Result<(), String> {
+        if !matches!(self.state, TakeState::Idle) {
+            return Err("previous recording is still pending".into());
+        }
+        self.id += 1;
+        self.state = TakeState::Capturing(store);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Option<TakeInfo> {
+        self.state = match std::mem::replace(&mut self.state, TakeState::Idle) {
+            TakeState::Capturing(store) if store.frames() == 0 => TakeState::Idle,
+            TakeState::Capturing(store) => TakeState::PendingSave(store),
+            other => other,
+        };
+        let TakeState::PendingSave(store) = &self.state else {
+            return None;
+        };
+        Some(TakeInfo {
+            id: self.id,
+            seconds: store.frames() as f64 / f64::from(ENGINE_RATE),
+            full: store.full(),
+        })
+    }
+
+    fn discard(&mut self, id: u64) -> bool {
+        if id != self.id || !matches!(self.state, TakeState::PendingSave(_)) {
+            return false;
+        }
+        self.state = TakeState::Idle;
+        true
+    }
+
+    fn write(&mut self, id: u64, path: std::path::PathBuf) -> Result<(), String> {
+        if id != self.id || !matches!(self.state, TakeState::PendingSave(_)) {
+            return Err("recording is no longer pending".into());
+        }
+        let TakeState::PendingSave(store) = std::mem::replace(&mut self.state, TakeState::Idle)
+        else {
+            unreachable!()
+        };
+        let take = Arc::new(store);
+        let worker = take.clone();
+        match std::thread::Builder::new()
+            .name("wav-export".into())
+            .spawn(move || {
+                worker.export(&path)?;
+                Ok(path)
+            }) {
+            Ok(job) => {
+                self.state = TakeState::Writing(take, job);
+                Ok(())
+            }
+            Err(error) => {
+                self.state =
+                    TakeState::PendingSave(Arc::into_inner(take).expect("worker did not start"));
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn finish_write(&mut self, wait: bool) -> Option<SaveResult> {
+        let TakeState::Writing(_, job) = &self.state else {
+            return None;
+        };
+        if !wait && !job.is_finished() {
+            return None;
+        }
+        let TakeState::Writing(take, job) = std::mem::replace(&mut self.state, TakeState::Idle)
+        else {
+            unreachable!()
+        };
+        let result = job
+            .join()
+            .unwrap_or_else(|_| Err("WAV writer stopped unexpectedly".into()));
+        if result.is_err() {
+            self.state = TakeState::PendingSave(Arc::into_inner(take).expect("writer joined"));
+        }
+        Some(result)
+    }
+
+    fn recover(&mut self, dir: &std::path::Path) -> Option<SaveResult> {
+        self.finish_write(true);
+        self.stop()?;
+        let TakeState::PendingSave(store) = &self.state else {
+            return None;
+        };
+        let result = write_recovery_wav(store, dir);
+        if result.is_ok() {
+            self.state = TakeState::Idle;
+        }
+        Some(result)
     }
 }
 
@@ -186,11 +388,15 @@ pub struct Shared {
     fx_hold: [AtomicBool; DECK_COUNT],
     meters: MeterBus,
     samples: ArcSwap<SampleBank>,
+    pcm: PcmRetirement,
     sample_generation: AtomicU64,
     sample_loading: [AtomicBool; PAD_COUNT],
-    sample_error: Mutex<Option<String>>,
+    sample_results: Mutex<Vec<SampleResult>>,
+    sample_request: AtomicU64,
     triggers: [AtomicU64; PAD_COUNT],
     recording: Mutex<Recording>,
+    // Read progress without taking the callback's recording lock.
+    recorded_frames: AtomicU64,
 }
 
 impl Shared {
@@ -201,11 +407,14 @@ impl Shared {
             fx_hold: std::array::from_fn(|_| AtomicBool::new(false)),
             meters: MeterBus::new(),
             samples: ArcSwap::from_pointee(SampleBank::empty()),
+            pcm: PcmRetirement::new(),
             sample_generation: AtomicU64::new(0),
             sample_loading: std::array::from_fn(|_| AtomicBool::new(false)),
-            sample_error: Mutex::new(None),
+            sample_results: Mutex::new(Vec::new()),
+            sample_request: AtomicU64::new(0),
             triggers: std::array::from_fn(|_| AtomicU64::new(0)),
             recording: Mutex::new(Recording::new()),
+            recorded_frames: AtomicU64::new(0),
         }
     }
 
@@ -259,10 +468,40 @@ impl Shared {
         if slot >= PAD_COUNT {
             return;
         }
-        let mut slots = self.samples.load().slots.clone();
-        slots[slot] = Some(Arc::new(track));
-        self.samples.store(Arc::new(SampleBank { slots }));
-        self.sample_generation.fetch_add(1, ORDER);
+        self.replace_sample(slot, Some(track)).unwrap();
+    }
+
+    fn replace_sample(&self, slot: usize, track: Option<Track>) -> Result<(), String> {
+        if let Some(track) = &track {
+            self.pcm.protect(track)?;
+        }
+        let replacement = track.map(Arc::new);
+        // Loaders and clears can commit concurrently. Only the copy/edit
+        // operation may retry; publish completion exactly once afterwards.
+        self.samples.rcu(|bank| {
+            let mut slots = bank.slots.clone();
+            slots[slot] = replacement.clone();
+            Arc::new(SampleBank { slots })
+        });
+        self.sample_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn finish_sample(&self, slot: usize, request: u64, result: Result<Track, String>) {
+        let result = result.and_then(|track| {
+            let name = track.name().to_owned();
+            self.replace_sample(slot, Some(track))?;
+            Ok(name)
+        });
+        self.sample_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(SampleResult {
+                slot,
+                request,
+                result,
+            });
+        self.sample_loading[slot].store(false, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -335,6 +574,12 @@ pub struct TrackSummary {
     pub duration: f64,
 }
 
+pub(crate) struct SampleResult {
+    pub slot: usize,
+    pub request: u64,
+    pub result: Result<String, String>,
+}
+
 pub struct OutputSelection {
     pub device: Option<String>,
     pub phones_output: PhonesOutput,
@@ -344,7 +589,7 @@ pub struct OutputSelection {
 
 pub struct Engine {
     shared: Arc<Shared>,
-    dsp: Arc<Mutex<Dsp>>,
+    writing: AtomicBool,
     output: Mutex<OutputController>,
     input: Arc<Mutex<LiveInputController>>,
 }
@@ -366,14 +611,14 @@ impl Engine {
         ])));
         let output = Mutex::new(OutputController::open(
             shared.clone(),
-            dsp.clone(),
+            dsp,
             None,
             PhonesOutput::Off,
         ));
 
         let engine = Self {
             shared,
-            dsp,
+            writing: AtomicBool::new(false),
             output,
             input,
         };
@@ -389,7 +634,13 @@ impl Engine {
             .note()
     }
 
-    fn publish_track(shared: &Shared, deck: usize, track: Track, autoplay: bool) -> TrackSummary {
+    fn publish_track(
+        shared: &Shared,
+        deck: usize,
+        track: Track,
+        autoplay: bool,
+    ) -> Result<TrackSummary, String> {
+        shared.pcm.protect(&track)?;
         let summary = TrackSummary {
             name: track.name().to_owned(),
             duration: track.duration(),
@@ -404,7 +655,7 @@ impl Engine {
         state.backspin_requested.store(false, ORDER);
         state.backspin_cancel.store(false, ORDER);
         state.backspinning.store(false, ORDER);
-        summary
+        Ok(summary)
     }
 
     pub fn load_demo(&self) -> Result<TrackSummary, String> {
@@ -416,7 +667,7 @@ impl Engine {
             return Err(format!("deck {deck} is out of range"));
         }
         let track = demo::make()?;
-        Ok(Self::publish_track(&self.shared, deck, track, false))
+        Self::publish_track(&self.shared, deck, track, false)
     }
 
     pub fn load_track(&self, path: impl AsRef<std::path::Path>) -> Result<TrackSummary, String> {
@@ -432,7 +683,7 @@ impl Engine {
             return Err(format!("deck {deck} is out of range"));
         }
         let track = Track::from_file(path)?;
-        Ok(Self::publish_track(&self.shared, deck, track, true))
+        Self::publish_track(&self.shared, deck, track, true)
     }
 
     /// Decodes a file on a worker thread and publishes it into the selected deck.
@@ -460,7 +711,14 @@ impl Engine {
                     let name = track.name().to_owned();
                     let output_frames = track.frames();
                     let overview_buckets = track.overview_arc().len();
-                    Self::publish_track(&shared, deck, track, true);
+                    if let Err(error) = Self::publish_track(&shared, deck, track, true) {
+                        *shared.decks[deck]
+                            .load_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(error);
+                        shared.decks[deck].loading.store(false, ORDER);
+                        return;
+                    }
                     shared.decks[deck].loading.store(false, ORDER);
                     eprintln!(
                         "slktr audio: deck {} loaded '{name}' in {:.1} ms \
@@ -629,11 +887,8 @@ impl Engine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let phones = output.phones_output();
-        output.stop();
-        let next = OutputController::open(self.shared.clone(), self.dsp.clone(), device, phones);
-        let selection = Self::output_selection(&next);
-        *output = next;
-        selection
+        output.reopen(self.shared.clone(), device, phones);
+        Self::output_selection(&output)
     }
 
     /// Selects the dedicated headphone route.
@@ -661,14 +916,10 @@ impl Engine {
             output.phones_output() == PhonesOutput::MainCh34 || phones == PhonesOutput::MainCh34;
         if rebuild_main {
             let device = output.selected().map(str::to_owned);
-            output.stop();
-            let next =
-                OutputController::open(self.shared.clone(), self.dsp.clone(), device, phones);
-            let selection = Self::output_selection(&next);
-            *output = next;
-            return selection;
+            output.reopen(self.shared.clone(), device, phones);
+        } else {
+            output.set_phones(phones);
         }
-        let _ = output.set_phones(self.shared.clone(), self.dsp.clone(), phones);
         Self::output_selection(&output)
     }
 
@@ -996,77 +1247,36 @@ impl Engine {
     }
 
     /// Decodes a sample on a worker thread and publishes it into the target pad.
-    pub fn load_sample_async(&self, slot: usize, path: std::path::PathBuf) -> Result<(), String> {
+    pub fn load_sample_async(&self, slot: usize, path: std::path::PathBuf) -> Result<u64, String> {
         if slot >= PAD_COUNT {
             return Err("sample slot out of range".into());
         }
-        if self.shared.sample_loading[slot].swap(true, ORDER) {
+        if self.shared.sample_loading[slot].swap(true, Ordering::Acquire) {
             return Err("this pad is already loading".into());
         }
-        *self
-            .shared
-            .sample_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let request = self.shared.sample_request.fetch_add(1, ORDER);
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            match Track::from_file_with_info(&path) {
-                Ok(decoded) => {
-                    let elapsed = started.elapsed();
-                    let source_frames = decoded.source_frames;
-                    let source_rate = decoded.source_rate;
-                    let source_channels = decoded.source_channels;
-                    let track = decoded.track;
-                    let name = track.name().to_owned();
-                    let output_frames = track.frames();
-                    let overview_buckets = track.overview_arc().len();
-                    let mut slots = shared.samples.load().slots.clone();
-                    slots[slot] = Some(Arc::new(track));
-                    shared.samples.store(Arc::new(SampleBank { slots }));
-                    shared.sample_generation.fetch_add(1, ORDER);
-                    shared.sample_loading[slot].store(false, ORDER);
-                    eprintln!(
-                        "slktr audio: pad {} loaded '{name}' in {:.1} ms \
-                         ({source_frames} source frames @ {source_rate} Hz x{source_channels} \
-                         -> {output_frames} output frames, {overview_buckets} overview buckets)",
-                        slot + 1,
-                        elapsed.as_secs_f64() * 1_000.0
-                    );
-                }
-                Err(error) => {
-                    let elapsed = started.elapsed();
-                    eprintln!(
-                        "slktr audio: pad {} failed to load '{}' after {:.1} ms: {error}",
-                        slot + 1,
-                        path.display(),
-                        elapsed.as_secs_f64() * 1_000.0
-                    );
-                    *shared
-                        .sample_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
-                    shared.sample_loading[slot].store(false, ORDER);
-                }
-            }
-        });
-        Ok(())
+        std::thread::Builder::new()
+            .spawn(move || {
+                shared.finish_sample(slot, request, Track::from_file(path));
+            })
+            .map_err(|error| {
+                self.shared.sample_loading[slot].store(false, Ordering::Release);
+                error.to_string()
+            })?;
+        Ok(request)
     }
 
     pub fn clear_sample(&self, slot: usize) -> Result<(), String> {
         if slot >= PAD_COUNT {
             return Err("sample slot out of range".into());
         }
-        if self.shared.sample_loading[slot].load(ORDER) {
+        if self.shared.sample_loading[slot].swap(true, Ordering::Acquire) {
             return Err("wait for the pad to finish loading".into());
         }
-        let mut slots = self.shared.samples.load().slots.clone();
-        if slots[slot].take().is_none() {
-            return Ok(());
-        }
-        self.shared.samples.store(Arc::new(SampleBank { slots }));
-        self.shared.sample_generation.fetch_add(1, ORDER);
-        Ok(())
+        let result = self.shared.replace_sample(slot, None);
+        self.shared.sample_loading[slot].store(false, Ordering::Release);
+        result
     }
 
     pub fn sample_names(&self) -> [String; PAD_COUNT] {
@@ -1083,15 +1293,21 @@ impl Engine {
     }
 
     pub fn sample_generation(&self) -> u64 {
-        self.shared.sample_generation.load(ORDER)
+        self.shared.sample_generation.load(Ordering::Acquire)
     }
 
-    pub fn take_sample_error(&self) -> Option<String> {
-        self.shared
-            .sample_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+    pub(crate) fn take_sample_results(&self) -> Vec<SampleResult> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .sample_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    pub(crate) fn drain_retired_pcm(&self) {
+        self.shared.pcm.drain();
     }
 
     pub fn trigger_sample(&self, slot: usize) {
@@ -1101,45 +1317,55 @@ impl Engine {
     }
 
     pub fn start_recording(&self) -> Result<(), String> {
+        let take = RamTake::reserve(RECORD_MAX_SECONDS * ENGINE_RATE as usize)?;
         let mut recording = self
             .shared
             .recording
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        recording.samples.clear();
-        recording
-            .samples
-            .reserve(RECORD_MAX_SECONDS * ENGINE_RATE as usize * 2);
-        recording.active = true;
-        recording.overflow = false;
+            .unwrap_or_else(|e| e.into_inner());
+        recording.start(take)?;
+        self.shared.recorded_frames.store(0, ORDER);
         Ok(())
     }
 
-    pub fn stop_recording(&self) -> (Vec<f32>, bool) {
-        let mut recording = self
-            .shared
-            .recording
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        recording.active = false;
-        (std::mem::take(&mut recording.samples), recording.overflow)
+    pub(crate) fn recorded_seconds(&self) -> usize {
+        self.shared.recorded_frames.load(ORDER) as usize / ENGINE_RATE as usize
     }
 
-    pub fn recording_seconds(&self) -> f64 {
-        let recording = self
-            .shared
-            .recording
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        recording.samples.len() as f64 / 2.0 / f64::from(ENGINE_RATE)
-    }
-
-    pub fn is_recording(&self) -> bool {
+    pub(crate) fn discard_recording(&self, id: u64) -> bool {
         self.shared
             .recording
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .active
+            .unwrap_or_else(|e| e.into_inner())
+            .discard(id)
+    }
+
+    pub(crate) fn stop_recording(&self) -> Option<TakeInfo> {
+        self.shared
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop()
+    }
+
+    pub(crate) fn write_recording(&self, id: u64, path: std::path::PathBuf) -> Result<(), String> {
+        self.shared
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(id, path)?;
+        self.writing.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn poll_recording_write(&self) -> Option<SaveResult> {
+        // Do not contend with the callback's try_lock while capturing.
+        if !self.writing.load(Ordering::Acquire) {
+            return None;
+        }
+        let result = self.shared.recording.try_lock().ok()?.finish_write(false)?;
+        self.writing.store(false, Ordering::Release);
+        Some(result)
     }
 
     pub fn save_recording(
@@ -1152,28 +1378,48 @@ impl Engine {
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         };
-        let mut writer =
-            hound::WavWriter::create(path, spec).map_err(|error| format!("{error}"))?;
-        for sample in samples {
-            writer
-                .write_sample(*sample)
-                .map_err(|error| format!("{error}"))?;
+        let path = path.as_ref();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = path.with_file_name(format!(".slktr-{}-{stamp}.tmp", std::process::id()));
+        let file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        let result = (move || -> Result<(), hound::Error> {
+            let mut writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec)?;
+            for sample in samples {
+                writer.write_sample(*sample)?;
+            }
+            writer.finalize()
+        })()
+        .map_err(|e| e.to_string())
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
         }
-        writer.finalize().map_err(|error| format!("{error}"))
+        result
     }
 
     pub fn output_status(&self) -> String {
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
+    }
+
+    pub(crate) fn poll_output(&self) -> Option<(super::output::OutputFailure, OutputSelection)> {
         let mut output = self
             .output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let health = output.health();
-        if health.lost {
+        let failure = output.poll_failure()?;
+        if failure.pauses_transport() {
             for state in &self.shared.decks {
                 state.playing.store(false, ORDER);
             }
         }
-        health.note
+        output.recover(self.shared.clone(), &failure);
+        Some((failure, Self::output_selection(&output)))
     }
 
     pub fn meters(&self) -> MeterFrame {
@@ -1198,32 +1444,19 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .disable_all();
 
-        let samples = {
-            let mut recording = self
-                .shared
-                .recording
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if recording.active {
-                recording.active = false;
-                Some(std::mem::take(&mut recording.samples))
-            } else {
-                None
-            }
-        };
-        if let Some(samples) = samples
-            && !samples.is_empty()
+        self.output.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        if let Some(result) = self
+            .shared
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recover(&crate::preset::config_dir())
         {
-            let dir = crate::preset::config_dir();
-            match write_recovery_wav(&samples, &dir) {
+            match result {
                 Ok(path) => eprintln!("slktr audio: recovered recording to {}", path.display()),
                 Err(error) => eprintln!("slktr audio: could not recover recording: {error}"),
             }
         }
-        self.output
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop();
     }
 }
 
@@ -1234,16 +1467,16 @@ impl Drop for Engine {
 }
 
 fn write_recovery_wav(
-    samples: &[f32],
+    take: &impl CaptureStore,
     dir: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+        .map_or(0, |duration| duration.as_nanos());
     let path = dir.join(format!("recovery-{stamp}-{}.wav", std::process::id()));
-    Engine::save_recording(&path, samples)?;
+    take.export(&path)?;
     Ok(path)
 }
 
@@ -1658,6 +1891,13 @@ impl Dsp {
             *trigger = shared.triggers[slot].load(ORDER);
         }
         let mut recorder = shared.recording.try_lock().ok();
+        let mut capturing =
+            recorder
+                .as_deref_mut()
+                .and_then(|recording| match &mut recording.state {
+                    TakeState::Capturing(store) => Some(store),
+                    _ => None,
+                });
         self.sampler.begin_block(&sample_bank, &triggers);
 
         self.echo_gate
@@ -2051,16 +2291,8 @@ impl Dsp {
                 .max(limiter_gain_reduction_db);
             clipped |= limited;
 
-            if let Some(recording) = recorder.as_mut()
-                && recording.active
-            {
-                if recording.samples.len() + 2 <= RECORD_MAX_SECONDS * ENGINE_RATE as usize * 2 {
-                    recording.samples.push(master_left);
-                    recording.samples.push(master_right);
-                } else {
-                    recording.active = false;
-                    recording.overflow = true;
-                }
+            if let Some(store) = capturing.as_deref_mut() {
+                store.push([master_left, master_right]);
             }
 
             if dedicated_cue {
@@ -2113,6 +2345,14 @@ impl Dsp {
             }
         }
 
+        if let Some(store) = capturing {
+            shared.recorded_frames.store(store.frames() as u64, ORDER);
+            if store.full()
+                && let Some(recording) = recorder.as_mut()
+            {
+                recording.stop();
+            }
+        }
         for (deck, ended) in ended.iter().enumerate() {
             if *ended {
                 shared.decks[deck].playing.store(false, ORDER);
@@ -2353,6 +2593,163 @@ mod tests {
     }
 
     #[test]
+    fn pcm_retirement_preserves_outstanding_guards_and_rejects_overload() {
+        let shared = test_shared();
+        let make = || Track::from_pcm("pin", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
+        Engine::publish_track(&shared, 0, make(), false).unwrap();
+        let guard = shared.decks[0].track.load_full().unwrap();
+        for _ in 1..PCM_SLOTS {
+            Engine::publish_track(&shared, 0, make(), false).unwrap();
+        }
+        let active = shared.decks[0].track.load_full().unwrap();
+        assert!(Engine::publish_track(&shared, 0, make(), false).is_err());
+        assert!(Arc::ptr_eq(
+            &shared.decks[0].track.load_full().unwrap(),
+            &active
+        ));
+        shared.pcm.drain();
+        shared.pcm.drain();
+        let pins = || shared.pcm.consumer.lock().unwrap().pinned.len();
+        assert_eq!(pins(), 2);
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+        assert_eq!(pins(), 2, "retiring the render guard must not free PCM");
+        shared.pcm.drain();
+        assert_eq!(pins(), 1);
+        Engine::publish_track(&shared, 0, make(), false).unwrap();
+    }
+
+    #[test]
+    fn cleared_pad_keeps_pcm_until_the_last_voice_finishes() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        let sample = Track::from_pcm("voice", ENGINE_RATE, 2, &[0.5; 1024]).unwrap();
+        shared.set_sample(0, sample);
+        shared.trigger_sample_now(0);
+        dsp.render(&shared, &mut [0.0; 128], 2);
+        shared.replace_sample(0, None).unwrap();
+        shared.pcm.drain();
+        shared.pcm.drain();
+        assert_eq!(shared.pcm.consumer.lock().unwrap().pinned.len(), 1);
+        dsp.render(&shared, &mut [0.0; 8192], 2);
+        let pins = shared.pcm.consumer.lock().unwrap();
+        assert_eq!(Arc::strong_count(&pins.pinned[0]), 1);
+        drop(pins);
+        shared.pcm.drain();
+        assert!(shared.pcm.consumer.lock().unwrap().pinned.is_empty());
+    }
+
+    #[test]
+    fn concurrent_pad_commits_merge_and_preserve_individual_failures() {
+        let shared = test_shared();
+        let make = |name| Track::from_pcm(name, ENGINE_RATE, 2, &[0.1, -0.1]).unwrap();
+        shared.set_sample(0, make("clear"));
+        shared.set_sample(7, make("keep"));
+        let previous = shared.samples.load_full();
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for (slot, result) in [
+                (1, Ok(make("a"))),
+                (2, Ok(make("b"))),
+                (3, Err("decode".into())),
+            ] {
+                let shared = &shared;
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    shared.finish_sample(slot, slot as u64, result);
+                });
+            }
+            gate.wait();
+            shared.replace_sample(0, None).unwrap();
+        });
+        let bank = shared.samples.load();
+        assert_eq!(previous.name(0), Some("clear"));
+        assert_eq!(bank.name(0), None);
+        assert_eq!(bank.name(1), Some("a"));
+        assert_eq!(bank.name(2), Some("b"));
+        assert!(Arc::ptr_eq(
+            previous.slots[7].as_ref().unwrap(),
+            bank.slots[7].as_ref().unwrap()
+        ));
+        let mut results = shared.sample_results.lock().unwrap();
+        results.sort_by_key(|event| event.request);
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[2].slot, 3);
+        assert_eq!(results[2].result.as_deref(), Err(&"decode".to_owned()));
+    }
+
+    #[test]
+    fn recording_limit_retains_exact_stereo_prefix_and_recovers_after_write_error() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        let dir = std::env::temp_dir().join(format!("slktr-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for frames in [31, 32, 33] {
+            shared
+                .recording
+                .lock()
+                .unwrap()
+                .start(RamTake::reserve(32).unwrap())
+                .unwrap();
+            dsp.render(&shared, &mut vec![0.0; frames * 2], 2);
+            assert_eq!(shared.recorded_frames.load(ORDER), frames.min(32) as u64);
+            let mut recording = shared.recording.lock().unwrap();
+            let info = recording.stop().unwrap();
+            assert_eq!(info.full, frames >= 32);
+            assert!(recording.start(RamTake::reserve(32).unwrap()).is_err());
+            assert!(recording.write(info.id - 1, dir.join("stale.wav")).is_err());
+            // The destination is a directory: final rename fails after WAV encoding.
+            recording.write(info.id, dir.clone()).unwrap();
+            assert!(!recording.discard(info.id));
+            assert!(recording.finish_write(true).unwrap().is_err());
+            assert_eq!(recording.stop().unwrap().id, info.id);
+            let path = recording.recover(&dir).unwrap().unwrap();
+            let reader = hound::WavReader::open(path).unwrap();
+            assert_eq!(reader.duration() as usize, frames.min(32));
+            assert_eq!(reader.spec().channels, 2);
+            assert!(recording.recover(&dir).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discard_requires_the_current_pending_take() {
+        let mut recording = Recording::new();
+        for id in 1..=2 {
+            let mut store = RamTake::reserve(2).unwrap();
+            store.push([0.5, -0.5]);
+            recording.start(store).unwrap();
+            assert!(!recording.discard(id));
+            assert_eq!(recording.stop().unwrap().id, id);
+            assert!(!recording.discard(id - 1));
+            assert!(recording.discard(id));
+            assert!(recording.stop().is_none());
+        }
+    }
+
+    #[test]
+    fn closing_while_writing_does_not_duplicate_a_successful_take() {
+        let mut recording = Recording::new();
+        let mut take = RamTake::reserve(2).unwrap();
+        take.push([0.25, -0.5]);
+        recording.start(take).unwrap();
+        let info = recording.stop().unwrap();
+        let dir = std::env::temp_dir().join(format!("slktr-writing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.wav");
+        recording.write(info.id, path.clone()).unwrap();
+        assert!(recording.recover(&dir).is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let samples = hound::WavReader::open(path)
+            .unwrap()
+            .into_samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(samples, [0.25, -0.5]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn recording_writes_a_valid_wav() {
         let shared = test_shared();
         let track = demo::make().unwrap();
@@ -2360,22 +2757,23 @@ mod tests {
         shared.set_playing(true);
         {
             let mut recording = shared.recording.lock().unwrap();
-            recording.active = true;
+            recording.start(RamTake::reserve(1024).unwrap()).unwrap();
         }
 
         let mut dsp = test_dsp();
         let mut output = vec![0.0f32; 1024 * 2];
         dsp.render(&shared, &mut output, 2);
 
-        let samples = {
-            let mut recording = shared.recording.lock().unwrap();
-            recording.active = false;
-            std::mem::take(&mut recording.samples)
-        };
-        assert_eq!(samples.len(), 1024 * 2);
-
         let path = std::env::temp_dir().join("slktr-recording-test.wav");
-        Engine::save_recording(&path, &samples).unwrap();
+        {
+            let mut recording = shared.recording.lock().unwrap();
+            assert!(matches!(recording.state, TakeState::PendingSave(_)));
+            let take = recording.stop().unwrap();
+            assert!(take.full);
+            recording.write(take.id, path.clone()).unwrap();
+            assert_eq!(recording.finish_write(true).unwrap().unwrap(), path);
+            assert!(recording.stop().is_none());
+        }
         let clip = rune::AudioClip::from_file(&path).unwrap();
         assert_eq!(clip.channels(), 2);
         assert_eq!(clip.sample_rate(), ENGINE_RATE);
@@ -2392,8 +2790,13 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos())
         ));
-        let samples = vec![0.25f32; 2_400 * 2];
-        let path = write_recovery_wav(&samples, &dir).unwrap();
+        let mut recording = Recording::new();
+        let mut take = RamTake::reserve(2_401).unwrap();
+        for _ in 0..2_400 {
+            take.push([0.25, 0.25]);
+        }
+        recording.start(take).unwrap();
+        let path = recording.recover(&dir).unwrap().unwrap();
         let clip = rune::AudioClip::from_file(&path).unwrap();
         assert_eq!(clip.channels(), 2);
         assert_eq!(clip.sample_rate(), ENGINE_RATE);
@@ -2416,7 +2819,7 @@ mod tests {
             selection.note
         );
         std::thread::sleep(Duration::from_millis(150));
-        assert!(!engine.output_status().starts_with("Audio device lost"));
+        assert!(engine.poll_output().is_none());
         engine.shutdown();
     }
 
