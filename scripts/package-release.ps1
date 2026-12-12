@@ -77,9 +77,10 @@ try {
         Copy-Item -LiteralPath $source -Destination (Join-Path $stageDir $name)
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'assets/fonts/OpenMono-OFL.txt') -Destination $stageDir
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'assets/icons/OpenMono-Nerd-Icons-LICENSE.txt') -Destination $stageDir
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'slktr.exe')
 
-    $stagedNames = @('slktr.exe', 'OpenMono-OFL.txt') + $requiredFiles
+    $stagedNames = @('slktr.exe', 'OpenMono-OFL.txt', 'OpenMono-Nerd-Icons-LICENSE.txt') + $requiredFiles
     foreach ($name in $stagedNames) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageDir $name) -PathType Leaf)) {
             throw "Staging failed; missing $name in $stageDir"
@@ -145,7 +146,8 @@ try {
         "$stageName/README.md",
         "$stageName/CHANGELOG.md",
         "$stageName/LICENSE",
-        "$stageName/OpenMono-OFL.txt"
+        "$stageName/OpenMono-OFL.txt",
+        "$stageName/OpenMono-Nerd-Icons-LICENSE.txt"
     )
     foreach ($entry in $expectedEntries) {
         if ($entryNames -notcontains $entry) {

@@ -5,7 +5,7 @@ preamp. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ![SLKTR](.github/screenshots/slktr.png)
 
-**Status: 0.1.0 — initial release: a 1-deck preamp and 2-deck DJ console with the Option 2 master,
+**Status: 0.1.1 — a 1-deck preamp and 2-deck DJ console with the Option 2 master,
 per-deck FX, 37 presets, a folder-tree crate browser and OS drag-and-drop.** SLKTR is not a
 finished Amp FreQQ replacement. It is a clean-room exploration of the same idea: one or two decks
 into a sound-system preamp with independent per-deck isolators, per-deck FX sends, a tape echo,
@@ -267,7 +267,21 @@ send a Note On; the next message is bound to that parameter or momentary action.
 or the learn bar’s **CLEAR** removes the armed target’s bindings. Mappings auto-save to the platform config directory
 (`SLKTR/mapping.json` on Windows, `slktr/mapping.json` under the XDG config directory on
 Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn bar also exposes
-built-in reset, save/load and JSON export/import.
+built-in reset, save/load and JSON export/import. While Learn is on, the selected control stays
+highlighted and the footer shows **WAITING** until a CC or Note On arrives, then **MAPPED** with
+its channel and message number. Click the control again to remap it, or click away to clear the
+selection.
+
+Learned bindings include the MIDI channel (1–16) in mapping schema 2. Older profiles still
+load; entries without a channel match every channel. Relearn both sides of a dual-deck
+controller if an older mapping combined them.
+
+For the original **Numark Party Mix**, import [this starter profile](mappings/numark-party-mix.json)
+using **MIDI LEARN → IMP**. Export your current profile first. Play, cue, headphone cue,
+pitch, volume and treble are separate per deck. Bass knobs control each deck’s echo send.
+The pads trigger samples 1–4 and 5–8; pressing Browse toggles the crate. Master, crossfader,
+phones and cue mix use channel 16. Jog, browse rotation, load, gain trim, sync and pad modes
+are unassigned. MIDI addresses follow the [Mixxx Party Mix mapping](https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Numark-Party-Mix.midi.xml).
 
 ### 0.1.0 controls
 
@@ -403,7 +417,7 @@ current `ParamSpec` range.
 - Recording is capped at three minutes and uses a `try_lock` tap; a ring buffer is the right fix.
 - Rune is pre-release. The app is pinned to a `dev` revision and must be checked against new Rune
   bundles before upgrading.
-- No installers, code signing or auto-update yet. The 0.1.0 Windows distribution is a portable x64
+- No installers, code signing or auto-update yet. The Windows distribution is a portable x64
   zip built by `scripts/package-release.ps1`; other platforms build from source.
 - Tested on Windows 11 only. Rune supports macOS and Linux, but the audio and MIDI paths need a
   pass on each platform.

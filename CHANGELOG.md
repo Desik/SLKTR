@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- MIDI Learn keeps the selected control highlighted until it is remapped or the user clicks
+  away, with a persistent WAITING / MAPPED footer readout instead of a transient status line.
+- MIDI mappings in schema 2 remember the incoming channel, so controls that share a CC or note
+  number on different channels (such as the Numark Party Mix) no longer overwrite each other.
+  Schema 1 profiles still load and match every channel.
+- Added a Numark Party Mix starter mapping under `mappings/`.
+
+## 0.1.1 — 2026-12-12
+
+- Windows release builds now open SLKTR without a separate terminal window.
+- Updated both console layouts with centred CLIP indicators, matched KILL/HOLD
+  buttons, clearer meters and empty waveform hints, and a wider dual-deck crossfader.
+- Added a persistent sampler toggle and a temporary drawer for short windows down to 1360 × 720.
+- Added elapsed recording time, a limit countdown, and separate SAVE and discard controls.
+- Improved output recovery and moved retired audio buffer cleanup off the audio thread.
+
 ## 0.1.0 — 2026-12-11
 
 Initial SLKTR release: a native, MIT-licensed dub station built in Rust with Rune and a custom
