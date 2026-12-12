@@ -12,8 +12,8 @@ use super::theme::{
 };
 use crate::SegmentMeter;
 use crate::State;
-use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::midi::mapping::MidiAction;
+use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::preset::LayoutMode;
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 
@@ -268,15 +268,17 @@ fn deck_fx(state: &State, p: &Palette, deck: usize, knob: f32, echo_gap: f32) ->
                     800.0,
                     accent,
                 )))
-                .child(tiny_button(
-                    p,
-                    format!("deck-{deck}-fx"),
-                    "FX",
-                    enabled,
-                    accent,
-                    move |state| state.toggle_param(ParamId::DECK_FX_ENABLED[deck]),
+                .child(
+                    tiny_button(
+                        p,
+                        format!("deck-{deck}-fx"),
+                        "FX",
+                        enabled,
+                        accent,
+                        move |state| state.toggle_param(ParamId::DECK_FX_ENABLED[deck]),
+                    )
+                    .learn_press(state, ParamId::DECK_FX_ENABLED[deck]),
                 )
-                .learn_press(state, ParamId::DECK_FX_ENABLED[deck]))
                 .child(col().grow(1.0).items_start().child(label(
                     if enabled { "ON" } else { "OFF" },
                     TYPE_META,
@@ -596,27 +598,19 @@ fn cue_buttons(state: &State, p: &Palette) -> El {
         .justify_center()
         .gap(4.0)
         .items_center()
-        .child(cue_chip(
-            p,
-            "cue-deck-a",
-            "A",
-            cue_a,
-            p.deck_a,
-            true,
-            |state| state.toggle_headphone_cue(0),
+        .child(
+            cue_chip(p, "cue-deck-a", "A", cue_a, p.deck_a, true, |state| {
+                state.toggle_headphone_cue(0)
+            })
+            .learn_press(state, ParamId::DECK_MONITOR_CUES[0]),
         )
-        .learn_press(state, ParamId::DECK_MONITOR_CUES[0]))
         .child(split_button)
-        .child(cue_chip(
-            p,
-            "cue-deck-b",
-            "B",
-            cue_b,
-            p.deck_b,
-            true,
-            |state| state.toggle_headphone_cue(1),
+        .child(
+            cue_chip(p, "cue-deck-b", "B", cue_b, p.deck_b, true, |state| {
+                state.toggle_headphone_cue(1)
+            })
+            .learn_press(state, ParamId::DECK_MONITOR_CUES[1]),
         )
-        .learn_press(state, ParamId::DECK_MONITOR_CUES[1]))
 }
 
 /// Align A CUE, CUE SPLIT and CUE MIX with FX, HOLD and ECHO respectively.
@@ -1012,15 +1006,17 @@ fn crossfader(p: &Palette, state: &State, bridge_extra_width: f32) -> El {
                     p.deck_a,
                     |state| state.start_auto_crossfade(-1.0),
                 ))
-                .child(dense_chip(
-                    p,
-                    "crossfader-curve",
-                    if cut { "CUT" } else { "BLEND" },
-                    cut,
-                    p.amber,
-                    |state| state.toggle_crossfader_curve(),
+                .child(
+                    dense_chip(
+                        p,
+                        "crossfader-curve",
+                        if cut { "CUT" } else { "BLEND" },
+                        cut,
+                        p.amber,
+                        |state| state.toggle_crossfader_curve(),
+                    )
+                    .learn_press(state, ParamId::CROSSFADER_CURVE),
                 )
-                .learn_press(state, ParamId::CROSSFADER_CURVE))
                 .child(letter_button(
                     p,
                     "crossfader-b",

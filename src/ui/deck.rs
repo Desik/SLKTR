@@ -360,16 +360,17 @@ fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
             accent,
             move |state| state.set_loop_b(deck),
         ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-loop-ab"),
-            "A/B",
-            ab,
-            accent,
-            move |state| state.toggle_loop_ab(deck),
-        )
-        .learn_press(state, ParamId::DECK_LOOP_ABS[deck]),
-    );
+        .child(
+            dense_chip(
+                p,
+                format!("deck-{deck}-loop-ab"),
+                "A/B",
+                ab,
+                accent,
+                move |state| state.toggle_loop_ab(deck),
+            )
+            .learn_press(state, ParamId::DECK_LOOP_ABS[deck]),
+        );
     // Keep the loop switch and its markers together when the deck is narrow.
     row()
         .w_full()

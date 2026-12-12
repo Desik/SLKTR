@@ -5,7 +5,7 @@ preamp. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ![SLKTR](docs/screenshots/slktr.png)
 
-**Status: 0.1.1 — a 1-deck preamp and 2-deck DJ console with the Option 2 master,
+**Status: 0.1.2 — a 1-deck preamp and 2-deck DJ console with the Option 2 master,
 per-deck FX, 37 presets, a folder-tree crate browser and OS drag-and-drop.** SLKTR is not a
 finished Amp FreQQ replacement. It is a clean-room exploration of the same idea: one or two decks
 into a sound-system preamp with independent per-deck isolators, per-deck FX sends, a tape echo,

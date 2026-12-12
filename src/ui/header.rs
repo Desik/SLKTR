@@ -9,8 +9,8 @@ use super::learn::LearnControl;
 use super::theme::{
     HARDWARE_RADIUS, HEADER_H, Palette, TYPE_BRAND, TYPE_META, label, palette, panel_col,
 };
-use crate::preset::LayoutMode;
 use crate::midi::mapping::MidiAction;
+use crate::preset::LayoutMode;
 use crate::{DropdownId, RecordingUi, State};
 use rune::{El, Family, Icon, TextStyle, el, icon, row, text};
 

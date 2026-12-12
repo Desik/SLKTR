@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 - 2026-12-12
 
 - MIDI Learn keeps the selected control highlighted until it is remapped or the user clicks
   away, with a persistent WAITING / MAPPED footer readout instead of a transient status line.
@@ -8,6 +8,7 @@
   number on different channels (such as the Numark Party Mix) no longer overwrite each other.
   Schema 1 profiles still load and match every channel.
 - Added a Numark Party Mix starter mapping under `mappings/`.
+- Refreshed the README screenshot and removed archived layout and exploration images.
 
 ## 0.1.1 — 2026-12-12
 

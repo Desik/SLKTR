@@ -81,7 +81,7 @@ pub(crate) fn footer(state: &State, show_sampler: bool, short: bool) -> El {
                 .child(label(&progress, TYPE_META, 700.0, colour)),
         );
     }
-    bar.child(learn::feedback(state, short).unwrap_or_else(||
+    bar.child(learn::feedback(state, short).unwrap_or_else(|| {
         text(state.status.as_str())
             .key("status")
             .font(TextStyle::new(TYPE_FOOTER, 500.0))
@@ -89,7 +89,7 @@ pub(crate) fn footer(state: &State, show_sampler: bool, short: bool) -> El {
             .truncate()
             .grow(1.0)
             .min_w(0.0)
-    ))
+    }))
     .child(if state.learn.active() {
         learn::learn_bar(state)
     } else {

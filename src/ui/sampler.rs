@@ -47,7 +47,10 @@ fn sample_pad(state: &State, index: usize) -> El {
                 p.line
             },
         )
-        .learn_area(super::learn::selection(state, MidiAction::TriggerPad(index)))
+        .learn_area(super::learn::selection(
+            state,
+            MidiAction::TriggerPad(index),
+        ))
         .accepts_drag(|_: &State, paths: &[PathBuf]| {
             paths.iter().any(|path| accepts_audio_file(path))
         })

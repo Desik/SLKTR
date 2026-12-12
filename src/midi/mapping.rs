@@ -126,11 +126,15 @@ pub enum LearnTarget {
 }
 
 impl From<ParamId> for LearnTarget {
-    fn from(id: ParamId) -> Self { Self::Param(id) }
+    fn from(id: ParamId) -> Self {
+        Self::Param(id)
+    }
 }
 
 impl From<MidiAction> for LearnTarget {
-    fn from(action: MidiAction) -> Self { Self::Action(action) }
+    fn from(action: MidiAction) -> Self {
+        Self::Action(action)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

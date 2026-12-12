@@ -129,7 +129,12 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
             800.0,
             accent,
         ))
-        .child(mono(gain_text, TYPE_VALUE, 600.0, learned.unwrap_or(p.muted)));
+        .child(mono(
+            gain_text,
+            TYPE_VALUE,
+            600.0,
+            learned.unwrap_or(p.muted),
+        ));
 
     col()
         .key(format!("band-{deck}-{index}"))
@@ -312,15 +317,10 @@ fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: 
         .h(CARD_TITLE_H)
         .items_center()
         .gap(4.0)
-        .child(power_button(
-            p,
-            id.key(),
-            title,
-            id,
-            state.params.get_bool(id),
-            accent,
+        .child(
+            power_button(p, id.key(), title, id, state.params.get_bool(id), accent)
+                .learn_press(state, id),
         )
-        .learn_press(state, id))
         .child(label(title, TYPE_PANEL_TITLE, 750.0, p.ink))
 }
 
@@ -338,28 +338,29 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     let tap_row = row()
         .gap(3.0)
         .items_center()
-        .child(tiny_button(p, "echo-tap", "TAP", false, p.green, |state| {
-            state.tap_tempo()
-        })
-        .learn_press(state, MidiAction::TapTempo))
-        .child(tiny_button(
-            p,
-            "echo-sync",
-            "SYNC",
-            sync,
-            p.green,
-            |state| state.toggle_echo_sync(),
+        .child(
+            tiny_button(p, "echo-tap", "TAP", false, p.green, |state| {
+                state.tap_tempo()
+            })
+            .learn_press(state, MidiAction::TapTempo),
         )
-        .learn_press(state, ParamId::ECHO_SYNC))
-        .child(tiny_button(
-            p,
-            "echo-division",
-            ECHO_DIVISION_LABELS[division.min(2)],
-            sync,
-            p.green,
-            |state| state.cycle_echo_division(),
+        .child(
+            tiny_button(p, "echo-sync", "SYNC", sync, p.green, |state| {
+                state.toggle_echo_sync()
+            })
+            .learn_press(state, ParamId::ECHO_SYNC),
         )
-        .learn_press(state, ParamId::ECHO_DIVISION));
+        .child(
+            tiny_button(
+                p,
+                "echo-division",
+                ECHO_DIVISION_LABELS[division.min(2)],
+                sync,
+                p.green,
+                |state| state.cycle_echo_division(),
+            )
+            .learn_press(state, ParamId::ECHO_DIVISION),
+        );
     let readout = mono(
         format!(
             "{display_ms:.0} ms · {} · {bpm:.1} BPM",
@@ -667,16 +668,20 @@ fn aux_send_row(
         .child(grid_cell([stacked_knob(
             state, q_key, "Q", q_id, accent, dial,
         )]))
-        .child(col().w(56.0).items_end().child(momentary_button(
-            p,
-            punch_key,
-            "PUNCH",
-            punch,
-            accent,
-            TYPE_BUTTON,
-            move |state, active| state.set_punch(punch_id, active),
+        .child(
+            col().w(56.0).items_end().child(
+                momentary_button(
+                    p,
+                    punch_key,
+                    "PUNCH",
+                    punch,
+                    accent,
+                    TYPE_BUTTON,
+                    move |state, active| state.set_punch(punch_id, active),
+                )
+                .learn_press(state, punch_id),
+            ),
         )
-        .learn_press(state, punch_id)))
 }
 
 /// AUX PUNCH: both send rows share one centred five-part row — inline ECHO/VERB micro-tag,
@@ -778,34 +783,40 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
         .items_center()
         .justify_center()
         .gap(SIREN_ACTION_GAP)
-        .child(siren_action_button(momentary_button(
-            p,
-            "siren-fire",
-            "FIRE",
-            on,
-            p.red,
-            TYPE_BUTTON,
-            |state, active| state.siren_fire(active),
-        ))
-        .learn_press(state, ParamId::SIREN_TRIGGER))
-        .child(siren_action_button(tiny_button(
-            p,
-            "siren-latch",
-            "LATCH",
-            latch,
-            p.red,
-            |state| state.toggle_siren_latch(),
-        ))
-        .learn_press(state, ParamId::SIREN_LATCH))
-        .child(siren_action_button(tiny_button(
-            p,
-            "siren-waveform",
-            SIREN_WAVE_LABELS[waveform],
-            waveform != 0,
-            p.red,
-            |state| state.cycle_siren_waveform(),
-        ))
-        .learn_press(state, ParamId::SIREN_WAVEFORM))
+        .child(
+            siren_action_button(momentary_button(
+                p,
+                "siren-fire",
+                "FIRE",
+                on,
+                p.red,
+                TYPE_BUTTON,
+                |state, active| state.siren_fire(active),
+            ))
+            .learn_press(state, ParamId::SIREN_TRIGGER),
+        )
+        .child(
+            siren_action_button(tiny_button(
+                p,
+                "siren-latch",
+                "LATCH",
+                latch,
+                p.red,
+                |state| state.toggle_siren_latch(),
+            ))
+            .learn_press(state, ParamId::SIREN_LATCH),
+        )
+        .child(
+            siren_action_button(tiny_button(
+                p,
+                "siren-waveform",
+                SIREN_WAVE_LABELS[waveform],
+                waveform != 0,
+                p.red,
+                |state| state.cycle_siren_waveform(),
+            ))
+            .learn_press(state, ParamId::SIREN_WAVEFORM),
+        )
         .child(
             col()
                 .items_center()
