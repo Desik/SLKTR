@@ -7,6 +7,7 @@ mod crate_panel;
 mod deck;
 mod footer;
 mod header;
+mod icons;
 mod learn;
 mod master;
 mod panels;
@@ -14,8 +15,8 @@ mod presets;
 mod sampler;
 mod theme;
 
-use crate::State;
 use crate::preset::LayoutMode;
+use crate::{MIN_WINDOW_SIZE, State};
 use rune::{Color, Cx, El, col, el, row};
 
 fn with_crate(state: &State, area: El) -> El {
@@ -71,8 +72,23 @@ fn dropdown_overlay(state: &State) -> Option<El> {
     )
 }
 
-pub fn view(state: &State, _: &mut Cx<State>) -> El {
+pub(crate) const INLINE_SAMPLER_HEIGHT: f32 = 860.0;
+
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
+    let (width, height) = cx.window_size();
+    let short = height < INLINE_SAMPLER_HEIGHT;
+    let show_sampler = !short && !state.settings.sampler_hidden;
+    let drawer = short && state.sampler_drawer;
+    let extra_height = (height - INLINE_SAMPLER_HEIGHT).max(0.0);
+    let gap = if short { 4.0 } else { 8.0 };
+    // Toolbars keep their intrinsic heights. The sampler takes 10% of the extra height,
+    // and in dual-deck mode the FX rack takes another 22%; the main bay fills the rest.
+    let sampler_extra = if show_sampler {
+        extra_height * 0.10
+    } else {
+        0.0
+    };
     let body = match state.settings.layout {
         LayoutMode::SingleDeck => {
             // One balanced console row: tall isolator, a 3-row effects rack, and the master
@@ -95,7 +111,7 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
                         .min_h(0.0),
                 )
                 .child(
-                    master::master_strip(state)
+                    master::master_strip(state, extra_height - sampler_extra)
                         .grow(22.0)
                         .min_w(280.0)
                         .min_h(0.0),
@@ -104,31 +120,59 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(8.0)
+                .gap(gap)
                 .child(deck::single_deck_strip(state))
                 .child(with_crate(state, main))
         }
         LayoutMode::DualDeck => {
+            let rack_extra = extra_height * 0.22;
+            let bay_extra = extra_height - sampler_extra - rack_extra;
+            let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
             let main = col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(8.0)
-                .child(deck::dual_console_bay(state))
-                .child(panels::effects_rack_horizontal(state));
+                .gap(gap)
+                .child(deck::dual_console_bay(state, extra_width, bay_extra))
+                .child(panels::effects_rack_horizontal(
+                    state,
+                    extra_width,
+                    rack_extra,
+                ));
             with_crate(state, main)
         }
     };
 
-    let content = col()
+    // Overlay the lower rack without taking space from the faders or changing
+    // the saved inline preference. Block presses through gaps between pads.
+    let body = if drawer {
+        body.child(
+            el().key("sampler-scrim")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(184.0)
+                .fill(Color::p3a(0.0, 0.0, 0.0, 0.55))
+                .on_press(|_: &mut State| {}),
+        )
+        .child(
+            sampler::sampler_panel(state, 0.0)
+                .key("sampler-drawer")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0)),
+        )
+    } else {
+        body
+    };
+    let mut content = col()
         .w_full()
         .h_full()
-        .padding(10.0)
-        .gap(8.0)
+        .px(10.0)
+        .py(if short { 4.0 } else { 10.0 })
+        .gap(gap)
         .child(header::header(state))
-        .child(body)
-        .child(sampler::sampler_panel(state))
-        .child(footer::footer(state));
+        .child(body);
+    if show_sampler {
+        content = content.child(sampler::sampler_panel(state, sampler_extra).key("sampler-panel"));
+    }
+    let content = content.child(footer::footer(state, show_sampler || drawer, short));
 
     let mut root = col()
         .w_full()
@@ -136,6 +180,12 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
         .fill(p.bg)
         .on_layout(|state: &mut State, rect: [f32; 4]| state.set_window_rect(rect))
         .child(content);
+    if state.learn.selected().is_some() {
+        root = root.on_background_press(|state: &mut State| {
+            state.learn.clear_armed();
+            state.status = "MIDI learn: click a control.".into();
+        });
+    }
     if let Some(overlay) = dropdown_overlay(state) {
         root = root.child(overlay);
     }

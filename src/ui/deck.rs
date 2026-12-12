@@ -2,21 +2,33 @@
 
 use super::actions::choose_deck_track;
 use super::controls::{
-    MINUS_ICON, PLUS_ICON, chip, compact_knob, dense_chip, dropdown_trigger, icon_momentary_button,
-    tiny_button, tiny_button_tx,
+    MINUS_ICON, PLUS_ICON, dense_chip, dropdown_trigger, icon_momentary_button, inline_knob,
+    labeled_icon_button, labeled_icon_button_with_order, tiny_button, tiny_button_tx,
 };
+use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, SET_CUE};
+use super::learn::LearnControl;
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_VALUE, label, palette,
-    panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_TRACK,
+    TYPE_VALUE, label, palette, panel_col,
 };
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
+use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::{DropdownId, State};
-use rune::{Color, Cursor, Drag, El, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, LoopSpec, TextStyle, col, el, icon, row, text};
 use std::path::PathBuf;
 
 /// Hardware waveform columns drawn from the 384-bucket engine overview (three buckets each).
 const WAVE_COLUMNS: usize = 128;
+const WAVE_HEIGHT: f32 = 64.0;
+const WAVE_INDICATOR_BAND: f32 = 18.0;
+const DECK_ROW_GAP: f32 = 4.0;
+const DECK_HEADER_BUTTON_W: f32 = 38.0;
+const DECK_HEADER_BUTTON_GAP: f32 = 3.0;
+const DECK_DIAL_SIZE: f32 = 24.0;
+const DECK_SIDE_GAP: f32 = 8.0;
+// The waveform and transport end halfway between LIVE and CRATE.
+const DECK_SIDE_W: f32 = 2.0 * DECK_HEADER_BUTTON_W + 1.5 * DECK_HEADER_BUTTON_GAP - DECK_SIDE_GAP;
 
 fn deck_accent(p: &Palette, deck: usize) -> Color {
     if deck == 0 { p.deck_a } else { p.deck_b }
@@ -40,30 +52,38 @@ fn badge(caption: &'static str, fill: Color, color: Color) -> El {
         .child(label(caption, TYPE_META, 800.0, color))
 }
 
-fn deck_status_badge(p: &Palette, state: &State, deck: usize, accent: Color) -> El {
-    if state.deck_loading[deck] {
-        badge("LOADING", p.panel_hi, p.amber)
-    } else if state.deck_is_demo[deck] {
-        badge("DEMO", p.panel_hi, p.muted)
-    } else if state.params.get_bool(ParamId::DECK_MONITOR_CUES[deck]) {
-        badge("PFL", accent, p.bg)
-    } else {
-        el().size(0.0, 0.0)
-    }
+fn deck_record(state: &State, deck: usize, accent: Color) -> El {
+    let p = palette(state.settings.theme);
+    let playing = state.deck_playing[deck] && !state.deck_source_live(deck);
+    el().key(format!("deck-{deck}-record-marker"))
+        .size(16.0, 16.0)
+        .shrink_by(0.0)
+        .radius(8.0)
+        .fill(accent)
+        .child(
+            icon(&DECK_RECORD_MARK, 16.0)
+                .color(p.bg)
+                .looping(LoopSpec::rotation(1.8))
+                .time_scale(if playing { 1.0 } else { 0.0 }),
+        )
 }
 
-fn progress_bar(state: &State, deck: usize, accent: Color, height: f32) -> El {
+fn progress_bar(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let duration = state.deck_durations[deck];
     let overview = state.deck_overview(deck);
-    let inner_height = (height - 4.0).max(2.0);
+    let inner_height = wave_height - 2.0 * WAVE_INDICATOR_BAND;
 
     // The 384-bucket overview is grouped by max into 128 hardware columns. Played shading and
     // the playhead are live-width overlays, so scrubbing and playback never rebuild the view.
     let mut wave = row()
         .key(format!("deck-{deck}-wave"))
-        .w_full()
-        .h_full()
+        .pin(
+            Some(1.0),
+            Some(WAVE_INDICATOR_BAND),
+            Some(1.0),
+            Some(WAVE_INDICATOR_BAND),
+        )
         .items_center()
         .gap(0.5);
     for column in 0..WAVE_COLUMNS {
@@ -105,9 +125,8 @@ fn progress_bar(state: &State, deck: usize, accent: Color, height: f32) -> El {
             if deck == 0 { "A" } else { "B" }
         ))
         .focusable(true)
-        .grow(1.0)
-        .min_w(60.0)
-        .h(height)
+        .w_full()
+        .h(wave_height)
         .radius(HARDWARE_RADIUS)
         .fill(p.well)
         .border(1.0, p.line)
@@ -121,11 +140,24 @@ fn progress_bar(state: &State, deck: usize, accent: Color, height: f32) -> El {
         .child(wave)
         .child(
             el().key(format!("deck-{deck}-wave-center"))
-                .pin(Some(1.0), Some((height * 0.5).floor()), Some(1.0), None)
+                .pin(Some(1.0), Some(wave_height * 0.5), Some(1.0), None)
                 .h(1.0)
                 .fill(p.line.alpha(0.8)),
         );
 
+    if duration <= 0.0 && !state.deck_loading[deck] {
+        return well.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .inert()
+                .child(el().px(10.0).py(3.0).fill(p.well).child(label(
+                    "DROP AUDIO HERE",
+                    TYPE_META,
+                    650.0,
+                    p.dim,
+                ))),
+        );
+    }
     if duration > 0.0 {
         let loop_start = f64::from(state.param(ParamId::DECK_LOOP_STARTS[deck]));
         let loop_end = f64::from(state.param(ParamId::DECK_LOOP_ENDS[deck]));
@@ -191,15 +223,13 @@ fn time_readout(p: &Palette, value: &rune::LiveText, width: f32, color: Color) -
         )
 }
 
-fn progress_row(state: &State, deck: usize, accent: Color, compact: bool) -> El {
+fn progress_row(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
-    let width = if compact { 42.0 } else { 48.0 };
-    let remaining_width = if compact { 52.0 } else { 58.0 };
     let warning = state.deck_time_warning[deck];
     let mut remaining = time_readout(
         p,
         &state.live_remaining[deck],
-        remaining_width,
+        52.0,
         if warning { p.red } else { p.muted },
     );
     if warning {
@@ -210,18 +240,19 @@ fn progress_row(state: &State, deck: usize, accent: Color, compact: bool) -> El 
             .border(1.0, p.amber)
             .live_opacity(&state.live_time_warning[deck]);
     }
-    row()
-        .w_full()
-        .items_center()
-        .gap(if compact { 4.0 } else { 6.0 })
-        .child(time_readout(p, &state.live_elapsed[deck], width, p.ink))
-        .child(progress_bar(
-            state,
-            deck,
-            accent,
-            if compact { 40.0 } else { 36.0 },
-        ))
-        .child(remaining)
+    progress_bar(state, deck, accent, wave_height)
+        .child(
+            time_readout(p, &state.live_elapsed[deck], 42.0, p.ink)
+                .key(format!("deck-{deck}-elapsed"))
+                .pin(Some(4.0), None, None, Some(3.0))
+                .inert(),
+        )
+        .child(
+            remaining
+                .key(format!("deck-{deck}-remaining"))
+                .pin(None, None, Some(4.0), Some(3.0))
+                .inert(),
+        )
 }
 
 fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
@@ -230,49 +261,89 @@ fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
     let looping = state.params.get_bool(ParamId::DECK_LOOPS[deck]);
     let ab = state.params.get_bool(ParamId::DECK_LOOP_ABS[deck]);
 
-    row()
+    let playback = row()
         .gap(2.0)
         .items_center()
-        .child(chip(
-            p,
-            format!("deck-{deck}-play"),
-            if playing { "PAUSE" } else { "PLAY" },
-            playing,
-            accent,
-            move |state| state.toggle_play(deck),
-        ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-cue-jump"),
-            "CUE",
-            false,
-            p.amber,
-            move |state| state.jump_to_cue(deck),
-        ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-cue-set"),
-            "SET CUE",
-            false,
-            p.amber,
-            move |state| state.set_cue(deck),
-        ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-rwd"),
-            "RWD",
-            state.deck_backspinning[deck],
-            accent,
-            move |state| state.trigger_backspin(deck),
-        ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-loop"),
-            "LOOP",
-            looping,
-            accent,
-            move |state| state.toggle_deck_loop(deck),
-        ))
+        .shrink_by(0.0)
+        .child(
+            labeled_icon_button(
+                p,
+                format!("deck-{deck}-play"),
+                if playing { "PAUSE" } else { "PLAY" },
+                if playing { &PAUSE } else { &PLAY },
+                playing,
+                accent,
+            )
+            .min_w(66.0)
+            .border(1.0, if playing { accent } else { accent.alpha(0.55) })
+            .on_press(move |state: &mut State| state.toggle_play(deck))
+            .learn_press(state, MidiAction::DeckPlayPause(deck)),
+        )
+        .child(
+            labeled_icon_button(
+                p,
+                format!("deck-{deck}-cue-jump"),
+                "CUE",
+                &CUE,
+                false,
+                p.amber,
+            )
+            .on_press(move |state: &mut State| state.jump_to_cue(deck))
+            .learn_press(state, MidiAction::DeckCue(deck)),
+        )
+        .child(
+            labeled_icon_button(
+                p,
+                format!("deck-{deck}-cue-set"),
+                "SET",
+                &SET_CUE,
+                false,
+                p.amber,
+            )
+            .label("Set cue point")
+            .on_press(move |state: &mut State| state.set_cue(deck)),
+        )
+        .child(
+            labeled_icon_button(
+                p,
+                format!("deck-{deck}-previous"),
+                "PRV",
+                &PREVIOUS_TRACK,
+                false,
+                accent,
+            )
+            .label("Play previous crate track")
+            .on_press(move |state: &mut State| state.step_crate_playback(deck, -1)),
+        )
+        .child(
+            labeled_icon_button_with_order(
+                p,
+                format!("deck-{deck}-next"),
+                "NXT",
+                &NEXT_TRACK,
+                false,
+                accent,
+                true,
+            )
+            .label("Play next crate track")
+            .on_press(move |state: &mut State| state.step_crate_playback(deck, 1)),
+        );
+    let loop_controls = row()
+        .gap(2.0)
+        .items_center()
+        .shrink_by(0.0)
+        .child(
+            labeled_icon_button(
+                p,
+                format!("deck-{deck}-loop"),
+                "LOOP",
+                &LOOP,
+                looping,
+                accent,
+            )
+            .on_press(move |state: &mut State| state.toggle_deck_loop(deck))
+            .learn_press(state, ParamId::DECK_LOOPS[deck]),
+        )
         .child(dense_chip(
             p,
             format!("deck-{deck}-loop-a"),
@@ -296,126 +367,166 @@ fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
             ab,
             accent,
             move |state| state.toggle_loop_ab(deck),
-        ))
+        )
+        .learn_press(state, ParamId::DECK_LOOP_ABS[deck]),
+    );
+    // Keep the loop switch and its markers together when the deck is narrow.
+    row()
+        .w_full()
+        .gap(5.0)
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .child(playback)
+        .child(loop_controls)
 }
 
 fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
     let nudge = state.param(ParamId::DECK_NUDGES[deck]);
-    // Buttons first, caption below: the +/- pair lands on the dial band while the caption
-    // falls where the knobs print their value lines.
-    col()
-        .gap(1.0)
+    let mut group = row()
+        .h(CONTROL_H_SMALL)
+        .w(DECK_SIDE_W)
+        .gap(3.0)
         .items_center()
-        .child(
-            row()
-                .gap(2.0)
-                .items_center()
-                .child(icon_momentary_button(
-                    p,
-                    format!("deck-{deck}-nudge-down"),
-                    "Nudge down",
-                    &MINUS_ICON,
-                    nudge < -0.05,
-                    accent,
-                    move |state, active| state.set_nudge(deck, -1, active),
-                ))
-                .child(icon_momentary_button(
-                    p,
-                    format!("deck-{deck}-nudge-up"),
-                    "Nudge up",
-                    &PLUS_ICON,
-                    nudge > 0.05,
-                    accent,
-                    move |state, active| state.set_nudge(deck, 1, active),
-                )),
-        )
-        .child(label("NUDGE", TYPE_META, 750.0, p.dim))
+        .justify_center();
+    for (suffix, title, glyph, direction, active) in [
+        ("down", "Nudge down", &MINUS_ICON, -1, nudge < -0.05),
+        ("up", "Nudge up", &PLUS_ICON, 1, nudge > 0.05),
+    ] {
+        group = group.child(
+            icon_momentary_button(
+                p,
+                format!("deck-{deck}-nudge-{suffix}"),
+                title,
+                glyph,
+                active,
+                accent,
+                move |state, active| state.set_nudge(deck, direction, active),
+            )
+            .hover_delays(
+                std::time::Duration::from_millis(450),
+                std::time::Duration::ZERO,
+            )
+            .on_hover_change(move |state: &mut State, inside, _| {
+                if inside {
+                    state.nudge_tip = Some((deck, title));
+                } else if state.nudge_tip == Some((deck, title)) {
+                    state.nudge_tip = None;
+                }
+            }),
+        );
+    }
+    if let Some((owner, title)) = state.nudge_tip
+        && owner == deck
+    {
+        group = group.child(
+            el().key(format!("nudge-tip-{deck}"))
+                .absolute(0.0, -22.0)
+                .size(DECK_SIDE_W, 20.0)
+                .inert()
+                .fill(p.panel_hi)
+                .border(1.0, p.line)
+                .center()
+                .child(label(title, TYPE_META, 600.0, p.ink)),
+        );
+    }
+    group
 }
 
-fn knob_group(state: &State, deck: usize, accent: Color, size: f32) -> El {
+fn deck_side_controls(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
-    row()
+    col()
+        .w(DECK_SIDE_W)
+        .h_full()
+        .shrink_by(0.0)
         .items_start()
-        .gap(4.0)
-        .child(compact_knob(
-            state,
-            format!("deck-{deck}-gain"),
-            "GAIN",
-            ParamId::DECK_GAINS[deck],
-            accent,
-            size,
-        ))
-        .child(compact_knob(
-            state,
-            format!("deck-{deck}-pitch"),
-            "PITCH",
-            ParamId::DECK_PITCHES[deck],
-            p.amber,
-            size,
-        ))
+        .gap(DECK_ROW_GAP)
+        .child(
+            col()
+                .h(wave_height)
+                .items_start()
+                .justify_around()
+                .child(
+                    inline_knob(
+                        state,
+                        format!("deck-{deck}-gain"),
+                        "GAIN",
+                        ParamId::DECK_GAINS[deck],
+                        accent,
+                        DECK_DIAL_SIZE,
+                    )
+                    .h(CONTROL_H_SMALL),
+                )
+                .child(
+                    inline_knob(
+                        state,
+                        format!("deck-{deck}-pitch"),
+                        "PITCH",
+                        ParamId::DECK_PITCHES[deck],
+                        p.amber,
+                        DECK_DIAL_SIZE,
+                    )
+                    .h(CONTROL_H_SMALL),
+                ),
+        )
         .child(nudge_group(state, deck, accent))
 }
 
-fn pfl_toggle(p: &Palette, state: &State, deck: usize, accent: Color) -> El {
-    let cue = state.params.get_bool(ParamId::DECK_MONITOR_CUES[deck]);
-    tiny_button(
-        p,
-        format!("deck-{deck}-pfl"),
-        "PFL",
-        cue,
-        accent,
-        move |state| state.toggle_headphone_cue(deck),
-    )
+fn deck_header_button(button: El) -> El {
+    button
+        .size(DECK_HEADER_BUTTON_W, 20.0)
+        .px(0.0)
+        .py(0.0)
+        .center()
 }
 
-fn load_button(p: &Palette, deck: usize) -> El {
-    tiny_button_tx(
-        p,
-        format!("deck-{deck}-load"),
-        "LOAD",
-        false,
-        if deck == 0 { p.deck_a } else { p.deck_b },
-        move |_, tx| choose_deck_track(tx, deck),
-    )
-}
-
-/// Opens the crate drawer on this deck so LOAD pulls from the right crate.
-fn crate_button(state: &State, deck: usize, accent: Color) -> El {
-    let p = palette(state.settings.theme);
-    let open = state.crate_open && state.active_crate_deck() == deck;
-    dense_chip(
-        p,
-        format!("deck-{deck}-crate"),
-        "CRATE",
-        open,
-        accent,
-        move |state| state.toggle_crate(deck),
-    )
-}
-
-/// A crisp FILE | LIVE segmented toggle. The active side uses the deck LED.
-fn source_toggle(p: &Palette, state: &State, deck: usize, accent: Color) -> El {
+/// Four matching source and loading controls. FILE and LIVE reflect the input source.
+fn deck_header_controls(p: &Palette, state: &State, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
+    let open = state.crate_open && state.active_crate_deck() == deck;
     row()
-        .gap(1.0)
+        .gap(DECK_HEADER_BUTTON_GAP)
         .items_center()
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-source-file"),
-            "FILE",
-            !live,
-            accent,
-            move |state| state.set_deck_source(deck, false),
-        ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-source-live"),
-            "LIVE",
-            live,
-            accent,
-            move |state| state.set_deck_source(deck, true),
-        ))
+        .shrink_by(0.0)
+        .children(
+            [
+                tiny_button(
+                    p,
+                    format!("deck-{deck}-source-file"),
+                    "FILE",
+                    !live,
+                    accent,
+                    move |state| state.set_deck_source(deck, false),
+                ),
+                tiny_button(
+                    p,
+                    format!("deck-{deck}-source-live"),
+                    "LIVE",
+                    live,
+                    accent,
+                    move |state| state.set_deck_source(deck, true),
+                ),
+                tiny_button(
+                    p,
+                    format!("deck-{deck}-crate"),
+                    "CRATE",
+                    open,
+                    accent,
+                    move |state| state.toggle_crate(deck),
+                )
+                .learn_press(state, MidiAction::CrateToggle),
+                tiny_button_tx(
+                    p,
+                    format!("deck-{deck}-load"),
+                    "LOAD",
+                    false,
+                    accent,
+                    move |_, tx| choose_deck_track(tx, deck),
+                ),
+            ]
+            .map(deck_header_button),
+        )
 }
 
 /// A compact UR/OR counter in a recessed well, matching the file time readouts.
@@ -442,11 +553,17 @@ fn live_stats_readout(state: &State, deck: usize, width: f32, color: Color) -> E
 }
 
 /// The live source readout that replaces the file seek/progress row on a deck.
-fn live_input_row(state: &State, deck: usize, accent: Color, compact: bool) -> El {
+fn live_input_row(
+    state: &State,
+    deck: usize,
+    accent: Color,
+    compact: bool,
+    wave_height: f32,
+) -> El {
     let p = palette(state.settings.theme);
     row()
         .w_full()
-        .h(28.0)
+        .h(wave_height)
         .items_center()
         .gap(if compact { 4.0 } else { 7.0 })
         .child(label("IN", TYPE_META, 800.0, p.dim))
@@ -483,105 +600,76 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
         .w_full()
         .items_center()
         .gap(5.0)
-        .child(el().w(3.0).h(16.0).fill(accent))
-        .child(label(
-            if deck == 0 { "DECK A" } else { "DECK B" },
-            TYPE_DECK,
-            850.0,
-            accent,
-        ))
+        .child(deck_record(state, deck, accent))
         .child(
-            label(
-                deck_name(state, deck),
-                TYPE_VALUE,
-                600.0,
-                if state.deck_names[deck].is_empty() {
-                    p.dim
-                } else {
-                    p.ink
-                },
-            )
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_baseline()
+                .gap(5.0)
+                .child(label(
+                    if deck == 0 { "DECK A" } else { "DECK B" },
+                    TYPE_DECK,
+                    850.0,
+                    accent,
+                ))
+                .child(
+                    label(
+                        deck_name(state, deck),
+                        TYPE_TRACK,
+                        600.0,
+                        if state.deck_names[deck].is_empty() {
+                            p.dim
+                        } else {
+                            p.ink
+                        },
+                    )
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
         )
-        .child(deck_status_badge(p, state, deck, accent))
-        .child(crate_button(state, deck, accent))
-        .child(pfl_toggle(p, state, deck, accent))
-        .child(source_toggle(p, state, deck, accent))
-        .child(load_button(p, deck))
+        .children(
+            state.deck_loading[deck]
+                .then(|| badge("LOADING", p.panel_hi, p.amber).key(format!("deck-{deck}-loading"))),
+        )
+        .child(deck_header_controls(p, state, deck, accent))
 }
 
-fn deck_transport(state: &State, deck: usize) -> El {
+fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let accent = deck_accent(p, deck);
     let readout = if state.deck_source_live(deck) {
-        live_input_row(state, deck, accent, true)
+        live_input_row(state, deck, accent, compact, wave_height)
     } else {
-        progress_row(state, deck, accent, true)
+        progress_row(state, deck, accent, wave_height)
     };
     panel_col(p)
         .w_full()
         .padding(6.0)
-        .gap(3.0)
+        .gap(DECK_ROW_GAP)
         .child(deck_identity(state, deck, accent))
-        .child(readout)
         .child(
             row()
                 .w_full()
+                .h(wave_height + DECK_ROW_GAP + CONTROL_H_SMALL)
                 .items_start()
-                .gap(6.0)
-                .pt(2.0)
-                .child(transport_buttons(state, deck, accent))
-                .child(el().grow(1.0))
-                .child(knob_group(state, deck, accent, 28.0)),
-        )
-}
-
-fn single_identity(state: &State, accent: Color) -> El {
-    let p = palette(state.settings.theme);
-    col()
-        .w(236.0)
-        .min_w(220.0)
-        .gap(2.0)
-        .justify_center()
-        .child(
-            row()
-                .gap(5.0)
-                .items_center()
-                .child(el().w(3.0).h(16.0).fill(accent))
-                .child(label("DECK A", TYPE_DECK, 850.0, accent))
-                .child(label("TRANSPORT", TYPE_META, 750.0, p.dim))
-                .child(deck_status_badge(p, state, 0, accent)),
-        )
-        .child(
-            label(
-                deck_name(state, 0),
-                TYPE_VALUE,
-                600.0,
-                if state.deck_names[0].is_empty() {
-                    p.dim
-                } else {
-                    p.ink
-                },
-            )
-            .truncate()
-            .max_w(228.0),
-        )
-        .child(
-            row()
-                .gap(3.0)
-                .items_center()
-                .child(crate_button(state, 0, accent))
-                .child(pfl_toggle(p, state, 0, accent))
-                .child(source_toggle(p, state, 0, accent))
-                .child(load_button(p, 0)),
+                .gap(DECK_SIDE_GAP)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(DECK_ROW_GAP)
+                        .child(readout)
+                        .child(transport_buttons(state, deck, accent)),
+                )
+                .child(deck_side_controls(state, deck, accent, wave_height)),
         )
 }
 
 /// One deck's whole column is the drop target, so a drag anywhere over the transport or its
 /// isolator lands on that deck. A 2 pt accent ring marks the target while a drag is over it.
-fn deck_column(state: &State, deck: usize) -> El {
+fn deck_column(state: &State, deck: usize, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let accent = deck_accent(p, deck);
     let drop_hover = state.drag_hover_target(DropTarget::Deck(deck));
@@ -617,7 +705,7 @@ fn deck_column(state: &State, deck: usize) -> El {
         .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
             state.set_drag_hover(DropTarget::Deck(deck), over);
         })
-        .child(deck_transport(state, deck))
+        .child(deck_transport(state, deck, true, wave_height))
         .child(super::panels::deck_isolator(state, deck))
 }
 
@@ -627,16 +715,7 @@ pub(crate) fn single_deck_strip(state: &State) -> El {
     let p = palette(state.settings.theme);
     let accent = p.deck_a;
     let drop_hover = state.drag_hover_target(DropTarget::Deck(0));
-    let readout = if state.deck_source_live(0) {
-        live_input_row(state, 0, accent, false)
-    } else {
-        progress_row(state, 0, accent, false)
-    };
-    panel_col(p)
-        .w_full()
-        .h(86.0)
-        .padding(7.0)
-        .gap(8.0)
+    deck_transport(state, 0, false, WAVE_HEIGHT)
         .fill(if drop_hover { p.control_hover } else { p.panel })
         .border(
             if drop_hover { 2.0 } else { 1.0 },
@@ -658,36 +737,22 @@ pub(crate) fn single_deck_strip(state: &State) -> El {
         .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
             state.set_drag_hover(DropTarget::Deck(0), over);
         })
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .items_center()
-                .gap(8.0)
-                .child(single_identity(state, accent))
-                .child(el().w(1.0).h(48.0).fill(p.line))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(5.0)
-                        .justify_center()
-                        .child(readout)
-                        .child(transport_buttons(state, 0, accent)),
-                )
-                .child(el().w(1.0).h(48.0).fill(p.line))
-                .child(knob_group(state, 0, accent, 38.0)),
-        )
 }
 
 /// The entire 2-Deck main bay: Deck A, the centre master/cue/crossfader bridge and Deck B.
-pub(crate) fn dual_console_bay(state: &State) -> El {
+pub(crate) fn dual_console_bay(state: &State, extra_width: f32, extra_height: f32) -> El {
+    // Share the added height between the waveform and the isolator underneath it.
+    let wave_height = WAVE_HEIGHT + extra_height * 0.34;
     row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(deck_column(state, 0))
-        .child(super::master::console_center(state))
-        .child(deck_column(state, 1))
+        .child(deck_column(state, 0, wave_height))
+        .child(super::master::console_center(
+            state,
+            extra_width,
+            extra_height,
+        ))
+        .child(deck_column(state, 1, wave_height))
 }

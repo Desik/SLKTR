@@ -1,6 +1,7 @@
 //! Factory presets and preset-file actions for the top bar.
 
-use super::controls::{dropdown_trigger, tiny_button, tiny_button_tx};
+use super::controls::{tiny_button, tiny_button_tx};
+use super::header::{header_button, header_selector};
 use super::theme::palette;
 use crate::{DropdownId, State};
 use rune::{El, row};
@@ -8,45 +9,30 @@ use rune::{El, row};
 pub(crate) fn preset_strip(state: &State) -> El {
     let p = palette(state.settings.theme);
     row()
-        .gap(3.0)
+        .gap(4.0)
         .items_center()
-        .child(dropdown_trigger(
+        .child(header_selector(
             state,
             p,
             DropdownId::SoundPreset,
             p.green,
-            128.0,
+            96.0,
         ))
-        .child(tiny_button(
-            p,
-            "preset-save",
-            "SAV",
-            false,
-            p.blue,
-            |state| state.save_preset_to_config(),
-        ))
-        .child(tiny_button(
-            p,
-            "preset-load",
-            "LOD",
-            false,
-            p.blue,
-            |state| state.load_preset_from_config(),
-        ))
-        .child(tiny_button_tx(
-            p,
-            "preset-export",
-            "EXP",
-            false,
-            p.blue,
-            |_, tx| super::actions::export_preset(tx),
-        ))
-        .child(tiny_button_tx(
-            p,
-            "preset-import",
-            "IMP",
-            false,
-            p.blue,
-            |_, tx| super::actions::import_preset(tx),
-        ))
+        .children(
+            [
+                tiny_button(p, "preset-save", "SAVE", false, p.blue, |state| {
+                    state.save_preset_to_config()
+                }),
+                tiny_button(p, "preset-load", "LOAD", false, p.blue, |state| {
+                    state.load_preset_from_config()
+                }),
+                tiny_button_tx(p, "preset-import", "IMPORT", false, p.blue, |_, tx| {
+                    super::actions::import_preset(tx)
+                }),
+                tiny_button_tx(p, "preset-export", "EXPORT", false, p.blue, |_, tx| {
+                    super::actions::export_preset(tx)
+                }),
+            ]
+            .map(|button| header_button(button, 49.0)),
+        )
 }

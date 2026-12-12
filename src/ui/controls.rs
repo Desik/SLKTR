@@ -4,6 +4,8 @@
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
 
+use super::icons::{POWER_OFF, POWER_ON};
+use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H, CONTROL_H_SMALL, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS,
     Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_VALUE,
@@ -130,6 +132,85 @@ fn button_label(p: &Palette, caption: &'static str, active: bool, size: f32) -> 
     super::theme::label(caption, size, 750.0, if active { p.bg } else { p.muted })
 }
 
+fn button_face(
+    p: &Palette,
+    key: impl Into<String>,
+    label: &str,
+    active: bool,
+    accent: Color,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .cursor(Cursor::Pointer)
+}
+
+/// A dense transport or utility control with a symbol alongside its visible label.
+pub(super) fn labeled_icon_button(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: &'static Icon,
+    active: bool,
+    accent: Color,
+) -> El {
+    labeled_icon_button_with_order(p, key, caption, glyph, active, accent, false)
+}
+
+pub(super) fn labeled_icon_button_with_order(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: &'static Icon,
+    active: bool,
+    accent: Color,
+    icon_after_label: bool,
+) -> El {
+    let symbol = icon(glyph, 10.0)
+        .color(if active { p.bg } else { p.muted })
+        .shrink_by(0.0);
+    let label = button_label(p, caption, active, TYPE_BUTTON);
+    let content = if icon_after_label {
+        [label, symbol]
+    } else {
+        [symbol, label]
+    };
+    button_face(p, key, caption, active, accent)
+        .px(7.0)
+        .min_h(CONTROL_H_SMALL)
+        .center()
+        .child(row().items_center().gap(4.0).children(content))
+}
+
+/// Square enable switch used beside rack and master insert titles.
+pub(super) fn power_button(
+    p: &Palette,
+    key: impl Into<String>,
+    title: &str,
+    id: ParamId,
+    enabled: bool,
+    accent: Color,
+) -> El {
+    button_face(p, key, title, enabled, accent)
+        .role("switch")
+        .checked(enabled)
+        .size(18.0, 18.0)
+        .min_w(18.0)
+        .center()
+        .on_press(move |state: &mut State| state.toggle_param(id))
+        .child(
+            icon(if enabled { &POWER_ON } else { &POWER_OFF }, 11.0).color(if enabled {
+                p.bg
+            } else {
+                p.muted
+            }),
+        )
+}
+
 pub(crate) fn chip<F>(
     p: &Palette,
     key: impl Into<String>,
@@ -141,16 +222,9 @@ pub(crate) fn chip<F>(
 where
     F: Fn(&mut State) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
+    button_face(p, key, caption, active, accent)
         .px(9.0)
         .py(5.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| on_press(state))
         .child(button_label(p, caption, active, TYPE_BUTTON))
 }
@@ -263,6 +337,7 @@ pub(crate) fn momentary_button<F>(
     caption: &'static str,
     active: bool,
     accent: Color,
+    font_size: f32,
     on_change: F,
 ) -> El
 where
@@ -285,7 +360,7 @@ where
                 Phase::Move => {}
             },
         )
-        .child(button_label(p, caption, active, TYPE_BUTTON))
+        .child(button_label(p, caption, active, font_size))
 }
 
 /// A square momentary button whose face is a vector icon rather than a text glyph. Used by the
@@ -302,21 +377,12 @@ pub(crate) fn icon_momentary_button<F>(
 where
     F: Fn(&mut State, bool) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .w(CONTROL_H_SMALL)
-        .min_w(CONTROL_H_SMALL)
-        .h(CONTROL_H_SMALL)
-        .min_h(CONTROL_H_SMALL)
+    button_face(p, key, label, active, accent)
+        .size(CONTROL_H_SMALL, CONTROL_H_SMALL)
+        .shrink_by(0.0)
         .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
         .hover_fill(p.control_hover)
         .hover_border(p.control_hover_line)
-        .cursor(Cursor::Pointer)
         .on_drag(
             move |state: &mut State, drag: &mut Drag, _| match drag.phase {
                 Phase::Down => on_change(state, true),
@@ -324,19 +390,20 @@ where
                 Phase::Move => {}
             },
         )
-        .child(icon(glyph, 10.0).color(if active { p.bg } else { p.muted }))
+        .child(icon(glyph, 14.0).color(if active { p.bg } else { p.muted }))
 }
 
 /// The one vertical gap every knob uses between its ring, silkscreen caption and value
 /// readout. Keeping this in one place makes every knob size share the same rhythm.
 const KNOB_LABEL_GAP: f32 = 3.0;
 
-enum KnobLayout {
+pub(super) enum KnobLayout {
     Stacked(f32),
     Inline,
+    SideLabel { dial_slot: f32, dial_on_right: bool },
 }
 
-fn knob(
+pub(super) fn knob(
     state: &State,
     key: impl Into<String>,
     caption: &'static str,
@@ -351,7 +418,7 @@ fn knob(
     let fraction = spec.normalize(value);
     let sweep = std::f32::consts::FRAC_PI_4 * 3.0;
     let angle = (fraction * 2.0 - 1.0) * sweep;
-    let learning = state.learn.armed_param() == Some(id);
+    let learning = state.learn.is_selected(id);
     let accent = if learning { p.learn } else { accent };
 
     let dial = el()
@@ -376,7 +443,12 @@ fn knob(
         );
 
     let caption_el = super::theme::label(caption, TYPE_KNOB, 700.0, p.muted);
-    let value_el = super::theme::mono(spec.format(value), TYPE_VALUE, 600.0, p.dim);
+    let value_size = if matches!(layout, KnobLayout::SideLabel { .. }) {
+        9.0
+    } else {
+        TYPE_VALUE
+    };
+    let value_el = super::theme::mono(spec.format(value), value_size, 600.0, p.dim);
     let control = match layout {
         KnobLayout::Stacked(width) => col()
             .w(width)
@@ -390,9 +462,27 @@ fn knob(
             .gap(6.0)
             .child(dial)
             .child(col().items_start().child(caption_el).child(value_el)),
+        KnobLayout::SideLabel {
+            dial_slot,
+            dial_on_right,
+        } => {
+            let labels = col().grow(1.0).min_w(0.0).child(caption_el).child(value_el);
+            let dial = el()
+                .size(dial_slot, size)
+                .shrink_by(0.0)
+                .center()
+                .child(dial);
+            let content = if dial_on_right {
+                [labels.items_end(), dial]
+            } else {
+                [dial, labels.items_start()]
+            };
+            row().w_full().items_center().gap(3.0).children(content)
+        }
     };
 
     control
+        .learn_area(super::learn::selection(state, id))
         .key(key)
         .role("slider")
         .label(caption)
@@ -429,6 +519,10 @@ pub(crate) fn param_knob(
     )
 }
 
+pub(super) fn compact_knob_width(size: f32) -> f32 {
+    (size + 26.0).max(58.0)
+}
+
 /// A tighter knob for dense rack rows. Still draggable and double-click resettable.
 pub(crate) fn compact_knob(
     state: &State,
@@ -445,7 +539,7 @@ pub(crate) fn compact_knob(
         id,
         accent,
         size,
-        KnobLayout::Stacked((size + 26.0).max(58.0)),
+        KnobLayout::Stacked(compact_knob_width(size)),
     )
 }
 
@@ -640,7 +734,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let id = ParamId::BAND_GAINS[deck][index];
     let value = state.param(id);
     let fraction = gain_db_to_fader(value);
-    let learning = state.learn.armed_param() == Some(id);
+    let learning = state.learn.is_selected(id);
     let accent = if learning {
         p.learn
     } else {

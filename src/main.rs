@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
 mod crate_list;
@@ -93,6 +94,24 @@ pub(crate) struct AutoCrossfade {
 }
 
 impl AutoCrossfade {
+    // MIDI may change unrelated controls every tick. Only a write to the
+    // crossfader itself takes over from the ramp.
+    fn after_midi(&mut self, params: &ParamStore, before: f32, elapsed: f32) -> bool {
+        if self.target.is_none() {
+            return false;
+        }
+        let current = params.get(ParamId::CROSSFADER);
+        if (current - before).abs() > AUTO_CROSSFADE_WRITE_EPSILON {
+            self.cancel();
+            return false;
+        }
+        if let Some(next) = self.update(current, elapsed) {
+            params.set(ParamId::CROSSFADER, next);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn target(&self) -> Option<f32> {
         self.target
     }
@@ -322,6 +341,15 @@ impl SegmentMeter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordingUi {
+    Idle,
+    Capturing(usize),
+    Pending(u64),
+    ChoosingPath(u64),
+    Writing(u64),
+}
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
@@ -331,11 +359,11 @@ pub struct State {
     pub sound_preset_active: Option<SoundPresetChoice>,
     pub deck_playing: [bool; 2],
     pub deck_loading: [bool; 2],
+    nudge_tip: Option<(usize, &'static str)>,
     pub deck_names: [String; 2],
     pub deck_durations: [f64; 2],
     pub deck_generations: [u64; 2],
     pub deck_positions: [f64; 2],
-    pub deck_is_demo: [bool; 2],
 
     pub output_status: String,
     pub output_devices: Vec<OutputDevice>,
@@ -344,6 +372,7 @@ pub struct State {
     pub crate_a: CrateList,
     pub crate_b: CrateList,
     pub crate_open: bool,
+    sampler_drawer: bool,
     /// The deck whose crate is active in the drawer and targeted by crate shortcuts.
     pub crate_deck: usize,
     pub crate_scanning: [bool; 2],
@@ -364,11 +393,11 @@ pub struct State {
     source_override: bool,
 
     pub status: String,
-    pub recording: bool,
+    recording: RecordingUi,
     pub sample_names: [String; 8],
     pub sample_generation: u64,
     pub sample_loading: [bool; 8],
-    pending_sample_load: Option<usize>,
+    pending_sample_load: [Option<u64>; 8],
     pub selected_pad: usize,
     pub midi: MidiHub,
     pub mapping: MappingTable,
@@ -506,11 +535,11 @@ impl State {
             sound_preset_active: None,
             deck_playing,
             deck_loading,
+            nudge_tip: None,
             deck_names,
             deck_durations,
             deck_generations,
             deck_positions,
-            deck_is_demo: [true, false],
             output_status,
             output_devices,
             phones_output_devices,
@@ -518,6 +547,7 @@ impl State {
             crate_a,
             crate_b,
             crate_open: false,
+            sampler_drawer: false,
             crate_deck: 0,
             crate_scanning: [false; 2],
             crate_scan: [None, None],
@@ -533,11 +563,11 @@ impl State {
             fx_hold: [false; 2],
             source_override,
             status,
-            recording: false,
+            recording: RecordingUi::Idle,
             sample_names,
             sample_generation,
             sample_loading,
-            pending_sample_load: None,
+            pending_sample_load: [None; 8],
             selected_pad: 0,
             midi: MidiHub::new(),
             mapping,
@@ -588,6 +618,7 @@ impl State {
             state.deck_playing[0] = true;
         }
         apply_crate_stage_env(&mut state);
+        apply_learn_stage_env(&mut state);
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back so the next launch does not repeat the same failed open.
         let _ = preset::save_settings(&state.settings);
@@ -688,7 +719,7 @@ impl State {
     }
 
     pub fn clear_armed_mapping(&mut self) {
-        let Some(target) = self.learn.armed() else {
+        let Some(target) = self.learn.selected() else {
             self.status = "MIDI learn: no control is armed.".into();
             return;
         };
@@ -1109,6 +1140,9 @@ impl State {
     }
 
     pub fn set_window_rect(&mut self, rect: [f32; 4]) {
+        if rect[3] >= ui::INLINE_SAMPLER_HEIGHT {
+            self.sampler_drawer = false;
+        }
         self.dropdowns.set_window(rect);
     }
 
@@ -1393,9 +1427,9 @@ impl State {
 
     pub fn load_sample_async(&mut self, slot: usize, path: std::path::PathBuf) {
         match self.engine.load_sample_async(slot, path) {
-            Ok(()) => {
+            Ok(request) => {
                 self.sample_loading[slot] = true;
-                self.pending_sample_load = Some(slot.min(7));
+                self.pending_sample_load[slot] = Some(request);
                 self.status = format!("Loading sample {:02}…", slot + 1);
             }
             Err(error) => self.status = format!("Could not load sample: {error}"),
@@ -1406,6 +1440,7 @@ impl State {
         match self.engine.clear_sample(slot) {
             Ok(()) => {
                 self.sample_names[slot].clear();
+                self.pending_sample_load[slot] = None;
                 self.sample_loading[slot] = false;
                 self.status = format!("Sample {:02} cleared.", slot + 1);
             }
@@ -1563,6 +1598,7 @@ impl State {
     }
 
     pub fn reset_mapping_to_builtin(&mut self) {
+        self.learn.clear_armed();
         self.mapping = MappingTable::builtin();
         match preset::save_default_mapping(&self.mapping) {
             Ok(()) => self.status = "Built-in Akai mapping restored.".into(),
@@ -1573,6 +1609,7 @@ impl State {
     }
 
     pub fn save_mapping_to_config(&mut self) {
+        self.learn.clear_armed();
         match preset::save_default_mapping(&self.mapping) {
             Ok(()) => {
                 self.status = format!("Mapping saved to {}", preset::mapping_path().display())
@@ -1582,6 +1619,7 @@ impl State {
     }
 
     pub fn load_mapping_from_config(&mut self) {
+        self.learn.clear_armed();
         match preset::load_default_mapping() {
             Ok(Some(mapping)) => {
                 self.mapping = mapping;
@@ -1593,6 +1631,7 @@ impl State {
     }
 
     pub fn export_mapping_to(&mut self, path: &std::path::Path) {
+        self.learn.clear_armed();
         match preset::export_mapping(path, &self.mapping) {
             Ok(()) => self.status = format!("Mapping exported to {}", path.display()),
             Err(error) => self.status = format!("Could not export mapping: {error}"),
@@ -1600,6 +1639,7 @@ impl State {
     }
 
     pub fn import_mapping_from(&mut self, path: &std::path::Path) {
+        self.learn.clear_armed();
         match preset::import_mapping(path) {
             Ok(mapping) => {
                 self.mapping = mapping;
@@ -1764,6 +1804,36 @@ impl State {
             }
             None => false,
         }
+    }
+
+    /// Step from the loaded crate track, wrapping at either end. With no track loaded from
+    /// the crate, start playback from its selection.
+    pub fn step_crate_playback(&mut self, deck: usize, delta: i8) {
+        if self.deck_source_live(deck) {
+            self.status = format!(
+                "{} is in LIVE mode; track stepping is a FILE action.",
+                deck_label(deck)
+            );
+            return;
+        }
+        if self.deck_loading[deck] {
+            self.status = format!("{} is already loading.", deck_label(deck));
+            return;
+        }
+        let crate_list = self.crate_for(deck);
+        let len = crate_list.entries.len();
+        if len == 0 {
+            self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
+            return;
+        }
+        let target = crate_list.loaded.map_or(crate_list.selected, |loaded| {
+            if delta < 0 {
+                (loaded + len - 1) % len
+            } else {
+                (loaded + 1) % len
+            }
+        });
+        self.load_crate_index_for(deck, target);
     }
 
     /// Loads a flat entry index. Kept for direct entry loads (auto-next, tests and the
@@ -2107,11 +2177,9 @@ impl State {
     fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
         if self.learn.active() {
             let Some(target) = self.learn.armed() else {
-                self.status = "MIDI learn: click a control first.".into();
-                return true;
+                return false;
             };
             if matches!(event, MidiEvent::Note { velocity: 0, .. }) {
-                self.status = "MIDI learn: send a Note On or a CC.".into();
                 return true;
             }
             let name = match target {
@@ -2124,8 +2192,8 @@ impl State {
                     action_label(action).to_owned()
                 }
             };
-            self.learn.clear_armed();
             let saved = preset::save_default_mapping(&self.mapping);
+            self.learn.confirm(event, saved.is_ok());
             self.status = match saved {
                 Ok(()) => format!("MIDI bound to {name}."),
                 Err(error) => format!("MIDI bound to {name}; could not save mapping: {error}"),
@@ -2150,24 +2218,47 @@ impl State {
     }
 
     pub fn toggle_recording(&mut self, tx: &mut Tx) {
-        if !self.recording {
-            if let Err(error) = self.engine.start_recording() {
-                self.status = format!("Could not start recording: {error}");
-                return;
+        match self.recording {
+            RecordingUi::Idle => match self.engine.start_recording() {
+                Ok(()) => {
+                    self.recording = RecordingUi::Capturing(0);
+                    self.status = "Recording the master bus to WAV…".into();
+                }
+                Err(error) => self.status = format!("Could not start recording: {error}"),
+            },
+            RecordingUi::Capturing(_) => self.finish_capture(),
+            RecordingUi::Pending(id) => self.save_take(id, tx),
+            RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {}
+        }
+    }
+
+    fn discard_take(&mut self, id: u64) {
+        if self.recording == RecordingUi::Pending(id) && self.engine.discard_recording(id) {
+            self.recording = RecordingUi::Idle;
+            self.status = "Recording discarded.".into();
+        }
+    }
+
+    fn finish_capture(&mut self) {
+        match self.engine.stop_recording() {
+            Some(take) => {
+                self.recording = RecordingUi::Pending(take.id);
+                let reason = if take.full {
+                    "Recording limit reached"
+                } else {
+                    "Recording stopped"
+                };
+                self.status = format!("{reason} ({:.1}s) — SAVE or × to discard.", take.seconds);
             }
-            self.recording = true;
-            self.status = "Recording the master bus to WAV…".into();
-            return;
+            None => {
+                self.recording = RecordingUi::Idle;
+                self.status = "Recording stopped: no audio was captured.".into();
+            }
         }
+    }
 
-        let (samples, overflow) = self.engine.stop_recording();
-        self.recording = false;
-        if samples.is_empty() {
-            self.status = "Recording stopped: no audio was captured.".into();
-            return;
-        }
-
-        let seconds = samples.len() as f64 / 2.0 / 48_000.0;
+    fn save_take(&mut self, id: u64, tx: &mut Tx) {
+        self.recording = RecordingUi::ChoosingPath(id);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
@@ -2177,21 +2268,25 @@ impl State {
             filters: vec![("WAV audio".into(), vec!["wav".into()])],
             ..Default::default()
         };
-        self.status = format!(
-            "Recording stopped ({seconds:.1}s{}) — choose where to save.",
-            if overflow {
-                ", hit the 3 minute limit"
-            } else {
-                ""
+        tx.save_file(options, move |state: &mut State, result, _| {
+            if state.recording != RecordingUi::ChoosingPath(id) {
+                return;
             }
-        );
-        tx.save_file(options, move |state: &mut State, result, _| match result {
-            Ok(Some(path)) => match Engine::save_recording(&path, &samples) {
-                Ok(()) => state.status = format!("Saved {}", path.display()),
-                Err(error) => state.status = format!("Could not save recording: {error}"),
-            },
-            Ok(None) => state.status = "Recording discarded.".into(),
-            Err(error) => state.status = format!("Save dialog error: {error}"),
+            let outcome = match result {
+                Ok(Some(path)) => state.engine.write_recording(id, path),
+                Ok(None) => Err("Save cancelled".into()),
+                Err(error) => Err(format!("Save dialog error: {error}")),
+            };
+            match outcome {
+                Ok(()) => {
+                    state.recording = RecordingUi::Writing(id);
+                    state.status = "Saving recording…".into();
+                }
+                Err(error) => {
+                    state.recording = RecordingUi::Pending(id);
+                    state.status = format!("{error}. Recording retained; press SAVE to retry.");
+                }
+            }
         });
     }
 
@@ -2217,26 +2312,35 @@ impl State {
         for event in self.midi.drain() {
             midi_changed |= self.handle_midi(event, tx);
         }
-        // A MIDI crossfader write is a manual takeover, even though it bypasses `set_param`.
-        if self.auto_crossfade.target().is_some()
-            && (self.params.get(ParamId::CROSSFADER) - crossfader_before_midi).abs()
-                > AUTO_CROSSFADE_WRITE_EPSILON
-        {
-            self.auto_crossfade.cancel();
-        }
-        if midi_changed {
-            return true;
-        }
-
-        let mut changed = midi_health_changed;
-
-        // Advance the UI-thread auto-crossfade smoothly at the poll rate.
-        if self.auto_crossfade.target().is_some() {
-            let current = self.params.get(ParamId::CROSSFADER);
-            if let Some(next) = self.auto_crossfade.update(current, elapsed) {
-                self.params.set(ParamId::CROSSFADER, next);
+        // A handled CC requests a redraw, but must not consume the housekeeping tick.
+        let mut changed = midi_health_changed || midi_changed;
+        changed |= self
+            .auto_crossfade
+            .after_midi(&self.params, crossfader_before_midi, elapsed);
+        if let RecordingUi::Capturing(previous) = self.recording {
+            let seconds = self.engine.recorded_seconds();
+            if seconds >= audio::engine::RECORD_MAX_SECONDS {
+                self.finish_capture();
+                changed = true;
+            } else if seconds != previous {
+                self.recording = RecordingUi::Capturing(seconds);
                 changed = true;
             }
+        }
+        if let RecordingUi::Writing(id) = self.recording
+            && let Some(result) = self.engine.poll_recording_write()
+        {
+            self.status = match result {
+                Ok(path) => {
+                    self.recording = RecordingUi::Idle;
+                    format!("Saved {}", path.display())
+                }
+                Err(error) => {
+                    self.recording = RecordingUi::Pending(id);
+                    format!("Could not save recording: {error}. Press SAVE to retry.")
+                }
+            };
+            changed = true;
         }
 
         for deck in 0..2 {
@@ -2362,7 +2466,6 @@ impl State {
                 self.deck_names[deck] = self.engine.track_deck_name(deck);
                 self.deck_durations[deck] = self.engine.duration_deck_seconds(deck);
                 self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
-                self.deck_is_demo[deck] = false;
                 if let Some((index, path)) = self.pending_crate_load[deck].take() {
                     let resolved = if self
                         .crate_for(deck)
@@ -2398,6 +2501,7 @@ impl State {
             }
         }
 
+        self.engine.drain_retired_pcm();
         let sample_generation = self.engine.sample_generation();
         if sample_generation != self.sample_generation {
             self.sample_generation = sample_generation;
@@ -2406,12 +2510,6 @@ impl State {
             self.selected_pad = self
                 .selected_pad
                 .min(self.sample_names.len().saturating_sub(1));
-            if let Some(slot) = self.pending_sample_load.take() {
-                let name = self.sample_names.get(slot).cloned().unwrap_or_default();
-                if !name.is_empty() {
-                    self.status = format!("Sample {:02} loaded: {name}", slot + 1);
-                }
-            }
             changed = true;
         }
         let sample_loading = self.engine.sample_loading_slots();
@@ -2419,42 +2517,44 @@ impl State {
             self.sample_loading = sample_loading;
             changed = true;
         }
-        if let Some(error) = self.engine.take_sample_error() {
-            self.pending_sample_load = None;
-            self.status = format!("Could not load sample: {error}");
+        let mut sample_messages = Vec::new();
+        for completion in self.engine.take_sample_results() {
+            let slot = completion.slot;
+            if self.pending_sample_load[slot] != Some(completion.request) {
+                continue;
+            }
+            self.pending_sample_load[slot] = None;
+            sample_messages.push(match completion.result {
+                Ok(name) => format!("Sample {:02} loaded: {name}", slot + 1),
+                Err(error) => format!("Could not load sample {:02}: {error}", slot + 1),
+            });
+        }
+        if !sample_messages.is_empty() {
+            self.status = sample_messages.join("; ");
             changed = true;
         }
 
-        let output_status = self.engine.output_status();
-        let phones_output = self.engine.phones_output();
-        let phones_changed = phones_output != self.settings.phones_output;
-        if phones_changed {
-            self.settings.phones_output = phones_output;
+        if let Some((failure, selection)) = self.engine.poll_output() {
+            self.settings.output_device = selection.device;
+            self.settings.phones_output = selection.phones_output;
+            if failure.pauses_transport() {
+                self.output_devices = self.engine.output_devices();
+            }
             self.phones_output_devices = self.engine.phones_output_devices();
             self.main_ch34_available = self.engine.main_supports_ch34();
-            changed = true;
-        }
-        if output_status != self.output_status {
-            if output_status.starts_with("Audio device lost") {
-                let selection = self.engine.switch_output_device(None);
-                self.settings.output_device = selection.device;
-                self.settings.phones_output = selection.phones_output.clone();
-                self.output_devices = self.engine.output_devices();
-                self.phones_output_devices = self.engine.phones_output_devices();
-                self.main_ch34_available = self.engine.main_supports_ch34();
-                self.output_status = selection.note;
-                self.status = format!("{output_status}; switched to System Default.");
-                let _ = preset::save_settings(&self.settings);
-            } else {
-                self.output_status = output_status.clone();
-                if phones_changed {
-                    self.status = output_status;
-                }
+            self.output_status = selection.note;
+            self.status = failure.message();
+            if failure.pauses_transport() {
+                self.status
+                    .insert_str(0, "OUTPUT LOST / Playback paused — ");
+                self.status.push_str("; ");
+                self.status.push_str(&self.output_status);
+            }
+            if let Err(error) = preset::save_settings(&self.settings) {
+                self.status
+                    .push_str(&format!("; could not save settings: {error}"));
             }
             changed = true;
-        }
-        if phones_changed {
-            let _ = preset::save_settings(&self.settings);
         }
 
         let lost_inputs = if self.source_override {
@@ -2724,6 +2824,31 @@ fn settings_from_env(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
+/// Snapshot / verification hook: `SLKTR_LEARN_STAGE=mapped` opens Learn with Deck B play
+/// pause selected and a successful channel-2 Note confirmation. Headless runs only.
+fn apply_learn_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_LEARN_STAGE") else {
+        return;
+    };
+    if !state.learn.active() {
+        state.learn.toggle();
+    }
+    if stage.eq_ignore_ascii_case("mapped") {
+        state.learn.arm_action(MidiAction::DeckPlayPause(1));
+        state.learn.confirm(
+            MidiEvent::Note {
+                channel: 2,
+                note: 0,
+                velocity: 127,
+            },
+            true,
+        );
+    }
+}
+
 /// Snapshot / verification hook: `SLKTR_CRATE_ROOT` scans a folder synchronously and opens
 /// the drawer with the whole tree expanded. `SLKTR_CRATE_DECK` chooses `a` (default) or
 /// `b`. Headless runs only, so a normal window never touches the user's crate on launch.
@@ -2787,6 +2912,10 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 let selected = state.crate_for(deck).selected_row;
                 tx.scroll_into_view(format!("crate-row-{deck}-{selected}"));
             }
+            true
+        }
+        Key::Escape if state.sampler_drawer => {
+            state.sampler_drawer = false;
             true
         }
         Key::Escape if state.crate_open => {
@@ -3001,6 +3130,8 @@ fn on_key_up(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
+const MIN_WINDOW_SIZE: (f32, f32) = (1360.0, 720.0);
+
 fn main() {
     #[cfg(windows)]
     rune::set_app_icon_resource(1); // winres's application icon in build.rs
@@ -3020,7 +3151,7 @@ fn main() {
         })],
         poll: Some(State::poll),
         on_key: Some(on_key),
-        min_size: Some((1_360.0, 860.0)),
+        min_size: Some(MIN_WINDOW_SIZE),
         ..AppSpec::new("SLKTR", (1_600.0, 960.0), State::new, view::view)
     };
     rune::App::new(spec)

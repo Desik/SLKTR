@@ -1,53 +1,116 @@
 //! Thin status footer.
 
-use super::controls::tiny_button;
+use super::controls::{labeled_icon_button, tiny_button_tx};
+use super::icons::RESCAN;
 use super::learn;
 use super::theme::{FOOTER_H, TYPE_FOOTER, TYPE_META, label, palette};
-use crate::State;
-use rune::{El, TextStyle, row, text};
+use crate::audio::engine::RECORD_MAX_SECONDS;
+use crate::{RecordingUi, State, preset};
+use rune::{El, Icon, TextStyle, el, icon, row, text};
 
-pub(crate) fn footer(state: &State) -> El {
+static SAMPLER_ARROW: Icon = Icon {
+    name: "slktr-sampler-arrow",
+    view: 10.0,
+    body: r#"<path d="M0 2.5H10L5 7.5Z" fill="currentColor"/>"#,
+};
+
+pub(crate) fn footer(state: &State, show_sampler: bool, short: bool) -> El {
     let p = palette(state.settings.theme);
-    row()
+    let toggle = tiny_button_tx(
+        p,
+        "sampler-toggle",
+        if show_sampler {
+            "HIDE SAMPLER"
+        } else {
+            "SHOW SAMPLER"
+        },
+        false,
+        p.deck_a,
+        move |state, _| {
+            if short {
+                state.sampler_drawer = !show_sampler;
+                return;
+            }
+            state.settings.sampler_hidden = show_sampler;
+            if let Err(error) = preset::save_settings(&state.settings) {
+                state.status = format!("Could not save sampler preference: {error}");
+            }
+        },
+    )
+    .size(116.0, 24.0)
+    .pl(18.0)
+    .child(
+        icon(&SAMPLER_ARROW, 10.0)
+            .color(p.deck_a)
+            .rotate(if show_sampler {
+                0.0
+            } else {
+                std::f32::consts::PI
+            })
+            .absolute(8.0, 7.0)
+            .inert(),
+    )
+    .center();
+    let mut bar = row()
         .w_full()
-        .h(FOOTER_H)
+        .h(if short { 24.0 } else { FOOTER_H })
         .items_center()
         .justify_between()
         .gap(10.0)
-        .child(
-            text(state.status.as_str())
-                .key("status")
-                .font(TextStyle::new(TYPE_FOOTER, 500.0))
-                .color(p.muted)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(if state.learn.active() {
-            learn::learn_bar(state)
-        } else {
-            row()
-                .gap(7.0)
-                .items_center()
-                .child(
-                    text(state.midi.status())
-                        .font(TextStyle::new(TYPE_META, 500.0))
-                        .color(p.dim)
-                        .truncate()
-                        .max_w(230.0),
-                )
-                .child(tiny_button(
-                    p,
-                    "midi-rescan",
-                    "RESCAN",
-                    false,
-                    p.blue,
-                    |state| state.rescan_midi(),
-                ))
-                .child(
-                    label(&state.output_status, TYPE_META, 500.0, p.dim)
-                        .truncate()
-                        .max_w(430.0),
-                )
-        })
+        .child(toggle);
+    if let RecordingUi::Capturing(seconds) = state.recording {
+        let remaining = RECORD_MAX_SECONDS.saturating_sub(seconds);
+        let colour = if remaining <= 15 { p.amber } else { p.red };
+        let mut progress = format!(
+            "REC   {:02}:{:02} / {:02}:{:02}",
+            seconds / 60,
+            seconds % 60,
+            RECORD_MAX_SECONDS / 60,
+            RECORD_MAX_SECONDS % 60
+        );
+        if remaining <= 15 {
+            progress.push_str(&format!("   ·   {remaining}s LEFT"));
+        }
+        bar = bar.child(
+            el().key("record-progress")
+                .px(7.0)
+                .h(24.0)
+                .center()
+                .fill(colour.alpha(0.12))
+                .border(1.0, colour.alpha(0.4))
+                .child(label(&progress, TYPE_META, 700.0, colour)),
+        );
+    }
+    bar.child(learn::feedback(state, short).unwrap_or_else(||
+        text(state.status.as_str())
+            .key("status")
+            .font(TextStyle::new(TYPE_FOOTER, 500.0))
+            .color(p.muted)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0)
+    ))
+    .child(if state.learn.active() {
+        learn::learn_bar(state)
+    } else {
+        row()
+            .gap(7.0)
+            .items_center()
+            .child(
+                text(state.midi.status())
+                    .font(TextStyle::new(TYPE_META, 500.0))
+                    .color(p.dim)
+                    .truncate()
+                    .max_w(230.0),
+            )
+            .child(
+                labeled_icon_button(p, "midi-rescan", "RESCAN", &RESCAN, false, p.blue)
+                    .on_press(|state: &mut State| state.rescan_midi()),
+            )
+            .child(
+                label(&state.output_status, TYPE_META, 500.0, p.dim)
+                    .truncate()
+                    .max_w(430.0),
+            )
+    })
 }

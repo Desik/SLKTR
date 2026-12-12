@@ -2,15 +2,18 @@
 //! limiter status and the crossfader.
 
 use super::controls::{
-    dense_chip, param_knob, segmented_horizontal, segmented_vertical, stacked_knob, tiny_button,
+    KnobLayout, dense_chip, knob, param_knob, power_button, segmented_horizontal,
+    segmented_vertical, stacked_knob, tiny_button,
 };
+use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
     TYPE_VALUE, divider, label, mono, palette, panel_col,
 };
 use crate::SegmentMeter;
 use crate::State;
-use crate::params::ParamId;
+use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
+use crate::midi::mapping::MidiAction;
 use crate::preset::LayoutMode;
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 
@@ -35,11 +38,8 @@ const METER_CAPTION_H: f32 = 12.5;
 const CORE_ROW_GAP: f32 = 1.0;
 /// Keep a visible breath between FX and ECHO even if a future layout shrinks the ladder.
 const ECHO_MIN_GAP: f32 = 8.0;
-/// FX HOLD paddle well.
-const PADDLE_W: f32 = 32.0;
-const PADDLE_H: f32 = 18.0;
-/// Minimum air above and below the paddle inside the FX→ECHO gap.
-const PADDLE_EDGE_MIN: f32 = 3.0;
+/// Space between the inward-facing insert and headphone knobs.
+const INSERT_COLUMN_GUTTER: f32 = 9.0;
 
 #[derive(Clone, Copy)]
 struct MasterSizes {
@@ -49,40 +49,26 @@ struct MasterSizes {
     send_knob: f32,
     insert_knob: f32,
     cue_knob: f32,
-    tray_pad: f32,
-    cue_pad: f32,
-    /// The taller strip has room for the headphone-cue header and divider; the bridge does not.
-    cue_header: bool,
 }
 
-/// 2-Deck bridge at the 860 pt minimum. The view has no reliable viewport height at build time,
-/// so the console always uses this single set; taller windows let `justify_between` distribute
-/// the spare space rather than growing the ladder (which would overflow the 860 pt minimum).
-/// The 97 pt ladder is the old 72 pt well plus the reclaimed cue padding, so it reads as a
-/// full-height hardware meter between the FX toggles and the three-knob bottom row.
+/// The bridge's minimum sizes.
 const CONSOLE: MasterSizes = MasterSizes {
     center_width: 76.0,
     meter_height: 97.0,
     master_knob: 32.0,
     send_knob: 20.0,
-    insert_knob: 14.0,
-    cue_knob: 14.0,
-    tray_pad: 2.0,
-    cue_pad: 2.0,
-    cue_header: false,
+    insert_knob: 24.0,
+    cue_knob: 32.0,
 };
 
-/// 1-Deck strip: the tallest meters, a 44 pt master dial and roomy inserts.
+/// 1-Deck strip: leave room for the taller transport and the limiter at minimum height.
 const STRIP: MasterSizes = MasterSizes {
     center_width: 86.0,
     meter_height: 150.0,
-    master_knob: 44.0,
-    send_knob: 26.0,
-    insert_knob: 24.0,
-    cue_knob: 22.0,
-    tray_pad: 5.0,
-    cue_pad: 1.5,
-    cue_header: true,
+    master_knob: 55.0,
+    send_knob: 35.0,
+    insert_knob: 37.0,
+    cue_knob: 35.0,
 };
 
 fn db_scale(p: &Palette, height: f32) -> El {
@@ -107,7 +93,7 @@ fn db_scale(p: &Palette, height: f32) -> El {
                 .child(
                     text(caption)
                         .font(TextStyle::new(TYPE_META, 600.0).lh(line))
-                        .color(p.dim),
+                        .color(p.ink),
                 ),
         );
     }
@@ -169,64 +155,63 @@ fn gr_ladder(state: &State) -> El {
 }
 
 fn clip_button(p: &Palette, state: &State) -> El {
-    dense_chip(p, "clip-reset", "CLIP", state.clip_hold, p.red, |state| {
+    tiny_button(p, "clip-reset", "CLIP", state.clip_hold, p.red, |state| {
         state.reset_clip()
     })
+    .size(32.0, 19.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
 }
 
 fn master_header(state: &State, p: &Palette) -> El {
+    // Equal side slots keep CLIP on the stereo meter axis at every bridge width.
     row()
         .w_full()
-        .justify_between()
+        .min_h(CONTROL_H_SMALL)
         .items_center()
         .gap(4.0)
-        .child(label("MASTER", TYPE_PANEL_TITLE, 750.0, p.ink))
         .child(
             row()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(label("MASTER", TYPE_PANEL_TITLE, 750.0, p.ink)),
+        )
+        .child(clip_button(p, state))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_end()
                 .items_center()
                 .gap(4.0)
-                .child(clip_button(p, state))
                 .child(gr_readout(p, state))
                 .child(gr_ladder(state)),
         )
 }
 
-/// A flat momentary FX HOLD paddle: a 32x18 recessed well with a 30x16 lever cap. The cap sits at
-/// y=1 idle and drops to y=2 while held. A wet punch (stored FX off) lights the deck accent; a dry
-/// punch (stored FX on) uses neutral ink; idle stays on the line/dim silkscreen tones.
-fn fx_hold_paddle(state: &State, p: &Palette, deck: usize) -> El {
+/// The lamp follows the momentary press, independent of the stored FX bypass state.
+fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, growth: f32) -> El {
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
-    let enabled = state.params.get_bool(ParamId::DECK_FX_ENABLED[deck]);
     let held = state.fx_hold_active(deck);
-    let indicator = match (held, enabled) {
-        (true, false) => accent,
-        (true, true) => p.ink,
-        (false, _) => p.dim,
-    };
-    let border = if held { indicator } else { p.line };
-    let ridge = if held { indicator } else { p.line };
-    let cap_y = if held { 2.0 } else { 1.0 };
-
-    let mut cap = el()
-        .absolute(1.0, cap_y)
-        .size(PADDLE_W - 2.0, PADDLE_H - 2.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, if held { indicator } else { p.line });
-    for y in [2.0, 4.0, 6.0] {
-        cap = cap.child(el().absolute(5.0, y).w(20.0).h(1.0).fill(ridge));
-    }
-    cap = cap.child(
-        el().absolute(0.0, 7.4)
-            .w(PADDLE_W - 2.0)
-            .h(7.6)
-            .center()
-            .child(
-                text("HOLD")
-                    .font(TextStyle::new(7.5, 700.0).lh(7.5))
-                    .color(indicator),
-            ),
-    );
+    let width = 32.0 + 8.0 * growth;
+    let height = 18.0 + 5.0 * growth;
+    let font = 8.0 + 2.0 * growth;
+    let travel = if held { 1.0 } else { 0.0 };
+    let lamp = el()
+        .absolute(9.0 + 2.0 * growth, 2.0 + growth + travel)
+        .size(14.0 + 4.0 * growth, 4.0 + growth)
+        .fill(if held { accent } else { p.dim.alpha(0.35) })
+        .border(1.0, p.well);
+    let caption = el()
+        .absolute(0.0, 7.0 + 2.0 * growth + travel)
+        .size(width, font)
+        .center()
+        .child(
+            text("HOLD")
+                .font(TextStyle::new(font, 700.0).lh(font))
+                .color(if held { p.ink } else { p.muted }),
+        );
 
     el().key(format!("deck-{deck}-fx-hold"))
         .role("button")
@@ -236,12 +221,10 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize) -> El {
             "Deck B FX HOLD (momentary)"
         })
         .focusable(true)
-        .w(PADDLE_W)
-        .h(PADDLE_H)
-        .min_w(PADDLE_W)
-        .min_h(PADDLE_H)
-        .fill(p.well)
-        .border(1.0, border)
+        .size(width, height)
+        .shrink_by(0.0)
+        .fill(if held { p.panel_hi } else { p.control_hover })
+        .border(1.0, p.control_hover_line)
         .radius(HARDWARE_RADIUS)
         .cursor(Cursor::Pointer)
         .on_drag(
@@ -251,7 +234,9 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize) -> El {
                 Phase::Move => {}
             },
         )
-        .child(cap)
+        .child(lamp)
+        .child(caption)
+        .learn_face(super::learn::selection(state, MidiAction::DeckFxHold(deck)))
 }
 
 /// One deck's FX bypass, HOLD paddle and echo send: the top flank of the stereo ladder.
@@ -260,9 +245,12 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize) -> El {
 fn deck_fx(state: &State, p: &Palette, deck: usize, knob: f32, echo_gap: f32) -> El {
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let enabled = state.params.get_bool(ParamId::DECK_FX_ENABLED[deck]);
-    // Centre the paddle in the old FX→ECHO gap without moving the dial: the well and its equal
-    // air above/below always add back up to `echo_gap`.
-    let paddle_gap = ((echo_gap - PADDLE_H) * 0.5).max(PADDLE_EDGE_MIN);
+    // Both layouts gain 12 points of send dial diameter at the large reference size.
+    let base = match state.settings.layout {
+        LayoutMode::SingleDeck => STRIP.send_knob,
+        LayoutMode::DualDeck => CONSOLE.send_knob,
+    };
+    let growth = ((knob - base) / 12.0).clamp(0.0, 1.0);
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -287,7 +275,8 @@ fn deck_fx(state: &State, p: &Palette, deck: usize, knob: f32, echo_gap: f32) ->
                     enabled,
                     accent,
                     move |state| state.toggle_param(ParamId::DECK_FX_ENABLED[deck]),
-                ))
+                )
+                .learn_press(state, ParamId::DECK_FX_ENABLED[deck]))
                 .child(col().grow(1.0).items_start().child(label(
                     if enabled { "ON" } else { "OFF" },
                     TYPE_META,
@@ -295,19 +284,20 @@ fn deck_fx(state: &State, p: &Palette, deck: usize, knob: f32, echo_gap: f32) ->
                     if enabled { accent } else { p.dim },
                 ))),
         )
-        .child(el().h(paddle_gap))
-        .child(fx_hold_paddle(state, p, deck))
         .child(
-            stacked_knob(
-                state,
-                format!("deck-{deck}-echo-send"),
-                "ECHO",
-                ParamId::DECK_ECHO_SENDS[deck],
-                p.green,
-                knob,
-            )
-            .pt(paddle_gap),
+            el().h(echo_gap)
+                .w_full()
+                .center()
+                .child(fx_hold_paddle(state, p, deck, growth)),
         )
+        .child(stacked_knob(
+            state,
+            format!("deck-{deck}-echo-send"),
+            "ECHO",
+            ParamId::DECK_ECHO_SENDS[deck],
+            p.green,
+            knob,
+        ))
 }
 
 /// One deck's post-isolator reverb send. `pt` lifts the smaller dial so every knob centre in the
@@ -324,9 +314,7 @@ fn verb_send(state: &State, p: &Palette, deck: usize, knob: f32, pt: f32) -> El 
     .pt(pt)
 }
 
-/// Zone 1: the deck FX flanks and tall stereo ladders on top, with VERB A | MASTER | VERB B on
-/// one shared knob centreline underneath. The 1-Deck strip hides the Deck B flank completely and
-/// mirrors the empty right slot so the ladders stay on the panel's centre axis.
+/// The right flank mirrors Deck A with either Deck B or single-deck monitoring.
 fn master_core(state: &State, p: &Palette, sizes: MasterSizes) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
     // Equalise the two visual gaps around the ECHO dial: FX button bottom → dial top must match
@@ -349,7 +337,7 @@ fn master_core(state: &State, p: &Palette, sizes: MasterSizes) -> El {
         .child(deck_fx(state, p, 0, sizes.send_knob, echo_gap))
         .child(center)
         .child(if single {
-            el().grow(1.0).min_w(0.0)
+            cue_cluster(state, p, sizes.cue_knob, echo_gap)
         } else {
             deck_fx(state, p, 1, sizes.send_knob, echo_gap)
         });
@@ -363,16 +351,19 @@ fn master_core(state: &State, p: &Palette, sizes: MasterSizes) -> El {
         p.green,
         sizes.master_knob,
     );
-    // One grid in both layouts: VERB A under the Deck A flank, MASTER fixed on the meter axis.
-    // The 1-Deck strip fills the right flank with an empty mirror spacer so the fader central
-    // axis never drifts; the deck B column is absent, not merely dimmed.
+    // Keep the bottom knobs on one centreline with MASTER on the meter axis.
     let right = if single {
-        el().grow(1.0).min_w(0.0)
+        stacked_knob(
+            state,
+            "phones-level",
+            "PHONES",
+            ParamId::PHONES_LEVEL,
+            p.green,
+            sizes.cue_knob,
+        )
+        .pt(verb_lift)
     } else {
-        col()
-            .grow(1.0)
-            .items_center()
-            .child(verb_send(state, p, 1, sizes.send_knob, verb_lift))
+        verb_send(state, p, 1, sizes.send_knob, verb_lift)
     };
     let bottom = row()
         .w_full()
@@ -386,7 +377,7 @@ fn master_core(state: &State, p: &Palette, sizes: MasterSizes) -> El {
                 .items_center()
                 .child(master),
         )
-        .child(right);
+        .child(col().grow(1.0).items_center().child(right));
 
     col()
         .w_full()
@@ -404,6 +395,31 @@ struct InsertSpec {
     key: &'static str,
 }
 
+fn insert_specs(p: &Palette) -> [InsertSpec; 2] {
+    [
+        InsertSpec {
+            title: "COLOR",
+            enabled: ParamId::COLOR_FILTER_ENABLED,
+            knobs: [
+                ("color-sweep", "SWEEP", ParamId::COLOR_FILTER_SWEEP),
+                ("color-res", "RES", ParamId::COLOR_FILTER_RESONANCE),
+            ],
+            accent: p.amber,
+            key: "color-filter",
+        },
+        InsertSpec {
+            title: "GLUE",
+            enabled: ParamId::BUS_GLUE_ENABLED,
+            knobs: [
+                ("glue-thresh", "THRESH", ParamId::BUS_GLUE_THRESHOLD_DB),
+                ("glue-mix", "MIX", ParamId::BUS_GLUE_MIX),
+            ],
+            accent: p.green,
+            key: "bus-glue",
+        },
+    ]
+}
+
 fn insert_block(state: &State, p: &Palette, insert: InsertSpec, knob: f32) -> El {
     let InsertSpec {
         title,
@@ -416,28 +432,33 @@ fn insert_block(state: &State, p: &Palette, insert: InsertSpec, knob: f32) -> El
     col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .h_full()
         .child(
             row()
+                .w_full()
                 .items_center()
                 .gap(3.0)
-                .child(tiny_button(
+                .child(power_button(
                     p,
                     format!("{key}-toggle"),
-                    if on { "ON" } else { "OFF" },
+                    title,
+                    enabled,
                     on,
                     accent,
-                    move |state| state.toggle_param(enabled),
                 ))
                 .child(label(title, TYPE_META, 800.0, accent)),
         )
         .child(
             row()
                 .w_full()
-                .justify_center()
-                .gap(2.0)
+                .grow(1.0)
+                .items_center()
                 .children(knobs.into_iter().map(|(knob_key, caption, id)| {
-                    stacked_knob(state, knob_key, caption, id, accent, knob)
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .child(stacked_knob(state, knob_key, caption, id, accent, knob))
                 })),
         )
 }
@@ -445,10 +466,13 @@ fn insert_block(state: &State, p: &Palette, insert: InsertSpec, knob: f32) -> El
 /// Zone 2: a bordered 50/50 master-inserts tray. COLOR is amber; GLUE uses the green bus LED.
 /// The tray uses the same skin panel face as the FX modules so it blends with every palette.
 fn inserts_tray(state: &State, p: &Palette, sizes: MasterSizes) -> El {
+    let [color, glue] = insert_specs(p);
     col()
         .w_full()
-        .padding(sizes.tray_pad)
-        .gap(2.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(6.0)
+        .gap(6.0)
         .fill(p.panel)
         .border(1.0, p.line)
         .radius(HARDWARE_RADIUS)
@@ -462,39 +486,12 @@ fn inserts_tray(state: &State, p: &Palette, sizes: MasterSizes) -> El {
         .child(
             row()
                 .w_full()
+                .grow(1.0)
                 .items_stretch()
-                .gap(4.0)
-                .child(insert_block(
-                    state,
-                    p,
-                    InsertSpec {
-                        title: "COLOR",
-                        enabled: ParamId::COLOR_FILTER_ENABLED,
-                        knobs: [
-                            ("color-sweep", "SWEEP", ParamId::COLOR_FILTER_SWEEP),
-                            ("color-res", "RES", ParamId::COLOR_FILTER_RESONANCE),
-                        ],
-                        accent: p.amber,
-                        key: "color-filter",
-                    },
-                    sizes.insert_knob,
-                ))
+                .gap(6.0)
+                .child(insert_block(state, p, color, sizes.insert_knob))
                 .child(el().w(1.0).h_full().fill(p.line))
-                .child(insert_block(
-                    state,
-                    p,
-                    InsertSpec {
-                        title: "GLUE",
-                        enabled: ParamId::BUS_GLUE_ENABLED,
-                        knobs: [
-                            ("glue-thresh", "THRESH", ParamId::BUS_GLUE_THRESHOLD_DB),
-                            ("glue-mix", "MIX", ParamId::BUS_GLUE_MIX),
-                        ],
-                        accent: p.green,
-                        key: "bus-glue",
-                    },
-                    sizes.insert_knob,
-                )),
+                .child(insert_block(state, p, glue, sizes.insert_knob)),
         )
 }
 
@@ -541,18 +538,22 @@ fn cue_chip<F>(
     letter: &'static str,
     active: bool,
     accent: Color,
+    compact: bool,
     on_press: F,
 ) -> El
 where
     F: Fn(&mut State) + 'static,
 {
+    let size = if compact { TYPE_META } else { TYPE_BUTTON };
     el().key(key)
         .role("button")
         .label(format!("{letter} CUE"))
+        .checked(active)
         .focusable(true)
-        .px(7.0)
-        .py(4.0)
-        .min_h(CONTROL_H_SMALL)
+        .px(if compact { 4.0 } else { 7.0 })
+        .py(if compact { 2.0 } else { 4.0 })
+        .min_h(if compact { 18.0 } else { CONTROL_H_SMALL })
+        .center()
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
@@ -564,93 +565,317 @@ where
                 .gap(3.0)
                 .child(
                     text(letter)
-                        .font(TextStyle::new(TYPE_BUTTON, 800.0))
+                        .font(TextStyle::new(size, 800.0))
                         .color(if active { p.bg } else { accent }),
                 )
                 .child(label(
                     "CUE",
-                    TYPE_BUTTON,
+                    size,
                     750.0,
                     if active { p.bg } else { p.muted },
                 )),
         )
 }
 
-/// Zone 3: A/CUE SPLIT/B over the side-by-side CUE MIX and PHONES trims, framed in the same
-/// recessed `panel` tray as MASTER INSERTS. `pad` is deliberately tiny: any reclaimed height
-/// belongs to the meters and the crossfader, not to dead space above or below the buttons.
-fn cue_cluster(state: &State, p: &Palette, knob: f32, pad: f32, header: bool) -> El {
+fn cue_buttons(state: &State, p: &Palette) -> El {
     let split = state.params.get_bool(ParamId::CUE_SPLIT_MONO);
     let cue_a = state.params.get_bool(ParamId::DECK_MONITOR_CUES[0]);
     let cue_b = state.params.get_bool(ParamId::DECK_MONITOR_CUES[1]);
-    let buttons = row()
+    let split_button = tiny_button(p, "cue-split", "|", split, p.blue, |state| {
+        state.toggle_cue_split()
+    })
+    .label("Split headphone cue")
+    .checked(split)
+    .size(24.0, 18.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .learn_press(state, ParamId::CUE_SPLIT_MONO);
+    row()
         .w_full()
         .justify_center()
-        .gap(6.0)
+        .gap(4.0)
         .items_center()
-        .child(cue_chip(p, "cue-deck-a", "A", cue_a, p.deck_a, |state| {
-            state.toggle_headphone_cue(0)
-        }))
-        .child(dense_chip(
+        .child(cue_chip(
             p,
-            "cue-split",
-            "CUE SPLIT",
-            split,
-            p.blue,
-            |state| state.toggle_cue_split(),
-        ))
-        .child(cue_chip(p, "cue-deck-b", "B", cue_b, p.deck_b, |state| {
-            state.toggle_headphone_cue(1)
-        }));
+            "cue-deck-a",
+            "A",
+            cue_a,
+            p.deck_a,
+            true,
+            |state| state.toggle_headphone_cue(0),
+        )
+        .learn_press(state, ParamId::DECK_MONITOR_CUES[0]))
+        .child(split_button)
+        .child(cue_chip(
+            p,
+            "cue-deck-b",
+            "B",
+            cue_b,
+            p.deck_b,
+            true,
+            |state| state.toggle_headphone_cue(1),
+        )
+        .learn_press(state, ParamId::DECK_MONITOR_CUES[1]))
+}
 
-    let mut tray = col()
+/// Align A CUE, CUE SPLIT and CUE MIX with FX, HOLD and ECHO respectively.
+fn cue_cluster(state: &State, p: &Palette, knob: f32, echo_gap: f32) -> El {
+    let split = state.params.get_bool(ParamId::CUE_SPLIT_MONO);
+    let cue = state.params.get_bool(ParamId::DECK_MONITOR_CUES[0]);
+    let gap = (echo_gap - CONTROL_H_SMALL) * 0.5;
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .items_center()
+        .child(
+            cue_chip(p, "cue-deck-a", "A", cue, p.deck_a, false, |state| {
+                state.toggle_headphone_cue(0)
+            })
+            .w(74.0)
+            .learn_press(state, ParamId::DECK_MONITOR_CUES[0]),
+        )
+        .child(el().h(gap + FX_ROW_H - CONTROL_H_SMALL))
+        .child(
+            dense_chip(p, "cue-split", "CUE SPLIT", split, p.blue, |state| {
+                state.toggle_cue_split()
+            })
+            .checked(split)
+            .size(74.0, CONTROL_H_SMALL)
+            .padding(0.0)
+            .center()
+            .learn_press(state, ParamId::CUE_SPLIT_MONO),
+        )
+        .child(stacked_knob(state, "cue-mix", "CUE MIX", ParamId::CUE_MIX, p.blue, knob).pt(gap))
+}
+
+/// Deck-volume faders use the same gain law and parameter as the deck's Gain knob and MIDI.
+fn deck_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
+    const W: f32 = 42.0;
+    const CAP_H: f32 = 14.0;
+    let id = ParamId::DECK_GAINS[deck];
+    let value = state.param(id);
+    let fraction = gain_db_to_fader(value);
+    let accent = if state.learn.is_selected(id) {
+        p.learn
+    } else if deck == 0 {
+        p.deck_a
+    } else {
+        p.deck_b
+    };
+    let (title, accessible_name, tick_x) = if deck == 0 {
+        ("A VOL", "Deck A volume", 30.0)
+    } else {
+        ("B VOL", "Deck B volume", 8.0)
+    };
+    let slider = el()
+        .key(format!("deck-{deck}-volume"))
+        .role("slider")
+        .label(accessible_name)
+        .focusable(true)
         .w_full()
-        .padding(pad)
-        .gap(2.0)
-        .fill(p.panel)
-        .border(1.0, p.line)
-        .radius(HARDWARE_RADIUS);
-    if header {
-        tray = tray
-            .child(
-                row()
-                    .w_full()
-                    .justify_center()
-                    .items_center()
-                    .gap(8.0)
-                    .child(label("HEADPHONE CUE", TYPE_META, 750.0, p.ink))
-                    .child(label(
-                        if split { "SPLIT MONO" } else { "STEREO" },
-                        TYPE_META,
-                        700.0,
-                        if split { p.blue } else { p.dim },
-                    )),
+        .grow(1.0)
+        .min_h(CAP_H + 8.0)
+        .cursor(Cursor::Pointer)
+        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
+            if drag.phase == Phase::Down {
+                drag.data = gain_db_to_fader(state.param(id));
+            }
+            let travel = (drag.h - CAP_H).max(1.0);
+            let position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
+            state.set_param(id, gain_db_from_fader(position));
+        })
+        .on_double_press(move |state: &mut State| {
+            state.set_param(id, id.spec().default);
+        })
+        .child(
+            el().pin(Some(16.0), None, None, Some(0.0))
+                .w(10.0)
+                .h_full()
+                .radius(1.0)
+                .fill(p.well)
+                .border(1.0, p.line),
+        )
+        .children([0.2, 0.4, 0.6, GAIN_UNITY_FADER, 0.9].map(|tick| {
+            col()
+                .pin(Some(tick_x), Some(CAP_H / 2.0), None, Some(CAP_H / 2.0))
+                .w(4.0)
+                .justify_end()
+                .child(el().h_frac(tick).child(el().w_full().h(1.0).fill(
+                    if tick == GAIN_UNITY_FADER {
+                        p.muted
+                    } else {
+                        p.dim
+                    },
+                )))
+        }))
+        .child(
+            col()
+                .pin(Some(20.0), Some(CAP_H / 2.0), None, Some(CAP_H / 2.0))
+                .w(2.0)
+                .justify_end()
+                .child(
+                    el().w_full()
+                        .h_frac(fraction.max(0.001))
+                        .fill(accent)
+                        .child(
+                            el().absolute(-12.0, -CAP_H / 2.0)
+                                .size(26.0, CAP_H)
+                                .center()
+                                .radius(HARDWARE_RADIUS)
+                                .fill(p.panel_hi)
+                                .border(1.0, p.muted)
+                                .child(el().size(16.0, 2.0).fill(accent)),
+                        ),
+                ),
+        );
+    col()
+        .learn_area(super::learn::selection(state, id))
+        .w(W)
+        .shrink_by(0.0)
+        .py(4.0)
+        .gap(4.0)
+        .items_center()
+        .child(label(title, TYPE_META, 800.0, accent))
+        .child(slider)
+        .child(mono(id.spec().format(value), 9.0, 600.0, p.muted))
+}
+
+fn console_insert_column(
+    state: &State,
+    p: &Palette,
+    insert: InsertSpec,
+    size: f32,
+    dial_slot: f32,
+    dial_on_right: bool,
+) -> El {
+    let title = label(insert.title, TYPE_META, 800.0, insert.accent);
+    let power = el().w(dial_slot).h(18.0).center().child(power_button(
+        p,
+        format!("{}-toggle", insert.key),
+        insert.title,
+        insert.enabled,
+        state.params.get_bool(insert.enabled),
+        insert.accent,
+    ));
+    let title = col().grow(1.0).min_w(0.0).child(title);
+    let heading = if dial_on_right {
+        [title.items_end(), power]
+    } else {
+        [power, title.items_start()]
+    };
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .justify_evenly()
+        .child(row().w_full().items_center().gap(3.0).children(heading))
+        .children(insert.knobs.into_iter().map(|(key, caption, id)| {
+            knob(
+                state,
+                key,
+                caption,
+                id,
+                insert.accent,
+                size,
+                KnobLayout::SideLabel {
+                    dial_slot,
+                    dial_on_right,
+                },
             )
-            .child(divider(p));
-    }
-    tray.child(buttons).child(
-        row()
-            .w_full()
-            .justify_center()
-            .items_start()
-            .gap(if knob < 20.0 { 8.0 } else { 20.0 })
-            .child(stacked_knob(
-                state,
-                "cue-mix",
-                "CUE MIX",
-                ParamId::CUE_MIX,
-                p.blue,
-                knob,
-            ))
-            .child(stacked_knob(
-                state,
-                "phones-level",
-                "PHONES",
-                ParamId::PHONES_LEVEL,
-                p.green,
-                knob,
-            )),
-    )
+        }))
+}
+
+fn console_deck_controls(state: &State, p: &Palette, insert_size: f32, cue_size: f32) -> El {
+    let [color, glue] = insert_specs(p);
+    let controls = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .px(2.0)
+        .py(4.0)
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_stretch()
+                .child(console_insert_column(
+                    state,
+                    p,
+                    color,
+                    insert_size,
+                    cue_size,
+                    true,
+                ))
+                .child(
+                    row()
+                        .w(INSERT_COLUMN_GUTTER)
+                        .h_full()
+                        .justify_center()
+                        .child(el().w(1.0).h_full().fill(p.line)),
+                )
+                .child(console_insert_column(
+                    state,
+                    p,
+                    glue,
+                    insert_size,
+                    cue_size,
+                    false,
+                )),
+        )
+        .child(divider(p))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    knob(
+                        state,
+                        "cue-mix",
+                        "CUE MIX",
+                        ParamId::CUE_MIX,
+                        p.blue,
+                        cue_size,
+                        KnobLayout::SideLabel {
+                            dial_slot: cue_size,
+                            dial_on_right: true,
+                        },
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(el().w(INSERT_COLUMN_GUTTER))
+                .child(
+                    knob(
+                        state,
+                        "phones-level",
+                        "PHONES",
+                        ParamId::PHONES_LEVEL,
+                        p.green,
+                        cue_size,
+                        KnobLayout::SideLabel {
+                            dial_slot: cue_size,
+                            dial_on_right: false,
+                        },
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
+        )
+        .child(cue_buttons(state, p));
+    row()
+        .key("master-deck-controls")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_stretch()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+        .child(deck_volume_fader(state, p, 0))
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(controls)
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(deck_volume_fader(state, p, 1))
 }
 
 /// Zone 4 (1-Deck): the master bus limiter anchor, keeping ceiling and stereo status.
@@ -683,15 +908,16 @@ fn limiter_block(p: &Palette, state: &State) -> El {
         )
 }
 
-fn crossfader(p: &Palette, state: &State) -> El {
+fn crossfader(p: &Palette, state: &State, bridge_extra_width: f32) -> El {
     let value = state.param(ParamId::CROSSFADER).clamp(-1.0, 1.0);
     let fraction = (value + 1.0) * 0.5;
-    let travel = 238.0f32;
+    // The slot and auto-fade buttons share the same endpoints.
+    let travel = (238.0 + bridge_extra_width * 0.8).min(326.0);
     let slider_h = 20.0f32;
     let track_h = 6.0f32;
     let track_y = (slider_h - track_h) * 0.5;
-    let handle_w = 22.0f32;
-    let handle_h = 16.0f32;
+    let handle_w = 26.0f32;
+    let handle_h = 18.0f32;
     let handle_left = fraction * (travel - handle_w);
     let handle_y = (slider_h - handle_h) * 0.5;
     let cut = state.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
@@ -711,6 +937,7 @@ fn crossfader(p: &Palette, state: &State) -> El {
     };
 
     let mut slider = el()
+        .learn_area(super::learn::selection(state, ParamId::CROSSFADER))
         .key("crossfader")
         .role("slider")
         .label("Crossfader, minus one Deck A to plus one Deck B")
@@ -733,16 +960,16 @@ fn crossfader(p: &Palette, state: &State) -> El {
         );
     // Sparse calibration ticks sit just above the slot; the centre detent is twice as wide and
     // runs the full slot height so it stays readable as the cap travels away from centre.
-    for step in 0..=4 {
-        let x = 8.0 + (travel - 16.0) * step as f32 / 4.0;
-        let centre = step == 2;
+    for step in 0..=6 {
+        let x = handle_w * 0.5 + (travel - handle_w) * step as f32 / 6.0;
+        let centre = step == 3;
         slider = slider.child(
             el().absolute(x - if centre { 1.0 } else { 0.5 }, track_y - 4.0)
                 .size(
                     if centre { 2.0 } else { 1.0 },
                     if centre { 12.0 } else { 4.0 },
                 )
-                .fill(if centre { p.muted } else { p.dim }),
+                .fill(if centre { p.ink } else { p.muted }),
         );
     }
     slider = slider.child(
@@ -752,38 +979,30 @@ fn crossfader(p: &Palette, state: &State) -> El {
             .radius(HARDWARE_RADIUS)
             .fill(p.panel_hi)
             .border(1.0, p.muted)
-            .child(el().size(2.0, 10.0).fill(p.ink)),
+            .child(el().size(2.0, 12.0).fill(p.ink)),
     );
 
     col()
         .key("crossfader-bridge")
         .w_full()
-        .gap(1.0)
+        .h(66.0)
+        .shrink_by(0.0)
+        .py(2.0)
+        .justify_between()
         .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .child(
-            row()
-                .justify_center()
-                .items_center()
-                .gap(10.0)
-                .child(label("CROSSFADER", TYPE_META, 800.0, p.muted))
-                .child(
-                    text(readout)
-                        .key("crossfader-value")
-                        .font(
-                            TextStyle::new(TYPE_VALUE, 650.0)
-                                .mono()
-                                .features("'tnum' 1"),
-                        )
-                        .color(accent),
-                ),
+            text(readout)
+                .key("crossfader-value")
+                .font(TextStyle::new(9.0, 650.0).mono().features("'tnum' 1"))
+                .color(accent),
         )
         .child(slider)
         .child(
             row()
-                .w_full()
+                .w(travel)
                 .items_center()
-                .justify_center()
-                .gap(7.0)
+                .justify_between()
                 .child(letter_button(
                     p,
                     "crossfader-a",
@@ -800,7 +1019,8 @@ fn crossfader(p: &Palette, state: &State) -> El {
                     cut,
                     p.amber,
                     |state| state.toggle_crossfader_curve(),
-                ))
+                )
+                .learn_press(state, ParamId::CROSSFADER_CURVE))
                 .child(letter_button(
                     p,
                     "crossfader-b",
@@ -813,57 +1033,63 @@ fn crossfader(p: &Palette, state: &State) -> El {
         )
 }
 
-/// The 1-Deck master strip: header, stereo core, inserts, framed cue bus and limiter anchor.
-/// Content is packed from the top; the old `justify_between` spread is deliberately gone so the
-/// reclaimed height stays in the taller meters instead of opening dead gaps around Cue.
-pub(crate) fn master_strip(state: &State) -> El {
+/// Share extra height between the stereo core and the two equal-width insert modules.
+pub(crate) fn master_strip(state: &State, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
+    let growth = (extra_height * 0.075).min(12.0);
+    let sizes = MasterSizes {
+        meter_height: STRIP.meter_height + extra_height * 0.39,
+        master_knob: STRIP.master_knob + growth,
+        send_knob: STRIP.send_knob + growth,
+        cue_knob: STRIP.cue_knob + growth,
+        insert_knob: STRIP.insert_knob + (extra_height * 0.12).min(19.0),
+        ..STRIP
+    };
     panel_col(p)
         .w_full()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
         .padding(8.0)
-        .gap(4.0)
+        .gap(9.0)
         .justify_start()
         .child(master_header(state, p))
-        .child(master_core(state, p, STRIP))
-        .child(inserts_tray(state, p, STRIP))
-        .child(cue_cluster(
-            state,
-            p,
-            STRIP.cue_knob,
-            STRIP.cue_pad,
-            STRIP.cue_header,
-        ))
-        .child(el().grow(1.0).min_h(0.0))
+        .child(master_core(state, p, sizes))
+        .child(inserts_tray(state, p, sizes))
         .child(limiter_block(p, state))
 }
 
-/// The 2-Deck centre bridge: one strict vertical axis for core, inserts, framed cue and fader.
-/// The two framed trays carry their own hairlines, so the standalone dividers are gone; the
-/// height they used is returned to the 97 pt ladders and the hardware crossfader.
-pub(crate) fn console_center(state: &State) -> El {
+/// In the 2-Deck bay, the bridge takes 20% of added width; both decks share the rest.
+pub(crate) fn console_center(state: &State, extra_width: f32, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
-    let sizes = CONSOLE;
+    let bridge_extra_width = extra_width * 0.20;
+    let core_dial_growth = (extra_height * 0.10).min(12.0 + bridge_extra_width * 0.15);
+    let master_knob = CONSOLE.master_knob + core_dial_growth;
+    let sizes = MasterSizes {
+        center_width: CONSOLE.center_width.max(master_knob + 12.0),
+        meter_height: CONSOLE.meter_height + extra_height * 0.38,
+        master_knob,
+        send_knob: CONSOLE.send_knob + core_dial_growth,
+        // Each column reserves most of its added width for the label and value.
+        cue_knob: CONSOLE.cue_knob + (extra_height * 0.14).min(bridge_extra_width * 0.25),
+        insert_knob: CONSOLE.insert_knob + (extra_height * 0.12).min(bridge_extra_width * 0.22),
+    };
     panel_col(p)
         .key("master-bridge")
-        .w(270.0)
-        .min_w(258.0)
+        .w(270.0 + bridge_extra_width)
+        .min_w(270.0)
+        .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
         .padding(4.0)
         .gap(1.0)
-        .justify_between()
         .child(master_header(state, p))
         .child(master_core(state, p, sizes))
-        .child(inserts_tray(state, p, sizes))
-        .child(cue_cluster(
+        .child(console_deck_controls(
             state,
             p,
+            sizes.insert_knob,
             sizes.cue_knob,
-            sizes.cue_pad,
-            sizes.cue_header,
         ))
-        .child(crossfader(p, state))
+        .child(crossfader(p, state, bridge_extra_width))
 }

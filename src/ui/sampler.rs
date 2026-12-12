@@ -2,11 +2,13 @@
 
 use super::actions::choose_sample;
 use super::controls::{chip, chip_tx, inline_knob, tiny_button};
+use super::learn::LearnControl;
 use super::theme::{
     HARDWARE_RADIUS, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette, panel_col,
 };
 use crate::State;
 use crate::drop_files::{DropTarget, accepts_audio_file};
+use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use rune::{Cursor, El, Live, col, el, row};
 use std::path::PathBuf;
@@ -24,7 +26,8 @@ fn sample_pad(state: &State, index: usize) -> El {
     el().key(format!("sample-{index}"))
         .grow(1.0)
         .min_w(0.0)
-        .h(54.0)
+        .h_full()
+        .min_h(54.0)
         .radius(HARDWARE_RADIUS)
         .padding(6.0)
         .fill(if drop_hover {
@@ -44,6 +47,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                 p.line
             },
         )
+        .learn_area(super::learn::selection(state, MidiAction::TriggerPad(index)))
         .accepts_drag(|_: &State, paths: &[PathBuf]| {
             paths.iter().any(|path| accepts_audio_file(path))
         })
@@ -62,9 +66,11 @@ fn sample_pad(state: &State, index: usize) -> El {
         })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| state.select_and_trigger_sample(index))
+        .learn_arm(state, MidiAction::TriggerPad(index))
         .child(
             col()
                 .w_full()
+                .h_full()
                 .gap(2.0)
                 .child(
                     row()
@@ -72,9 +78,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                         .justify_between()
                         .items_center()
                         .child(mono(format!("{:02}", index + 1), TYPE_VALUE, 700.0, accent))
-                        .child(if loading {
-                            label("LOAD", TYPE_META, 750.0, p.amber)
-                        } else if selected {
+                        .child(if selected {
                             label("EDIT", TYPE_META, 750.0, accent)
                         } else {
                             el().size(0.0, 0.0)
@@ -83,29 +87,38 @@ fn sample_pad(state: &State, index: usize) -> El {
                 .child(
                     label(
                         if loading {
-                            "loading…"
+                            "LOADING…"
                         } else if loaded {
                             name
                         } else {
-                            "empty"
+                            "+  DROP SAMPLE"
                         },
                         TYPE_META,
                         550.0,
-                        if loaded || loading { p.ink } else { p.dim },
+                        if loading {
+                            p.amber
+                        } else if loaded {
+                            p.ink
+                        } else {
+                            p.muted
+                        },
                     )
                     .truncate()
-                    .max_w(140.0),
+                    .w_full(),
                 )
-                .child(
+                .child(el().grow(1.0).min_h(0.0))
+                .child(if loaded && !loading {
                     el().w_full()
                         .h(4.0)
-                        .fill(p.well)
-                        .child(el().h(4.0).w(1.0).fill(accent).live_width(&meter)),
-                ),
+                        .fill(p.panel_hi)
+                        .child(el().h(4.0).w(1.0).fill(accent).live_width(&meter))
+                } else {
+                    el().h(4.0)
+                }),
         )
 }
 
-pub(crate) fn sampler_panel(state: &State) -> El {
+pub(crate) fn sampler_panel(state: &State, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
     let pads = row()
         .w_full()
@@ -125,7 +138,8 @@ pub(crate) fn sampler_panel(state: &State) -> El {
 
     panel_col(p)
         .w_full()
-        .h(104.0)
+        .h(104.0 + extra_height)
+        .min_h(104.0)
         .padding(8.0)
         .gap(6.0)
         .child(

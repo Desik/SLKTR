@@ -193,6 +193,8 @@ pub struct AppSettings {
     pub schema_version: u32,
     pub theme: Theme,
     pub layout: LayoutMode,
+    #[serde(default)]
+    pub sampler_hidden: bool,
     /// `None` selects the system default output.
     #[serde(default)]
     pub output_device: Option<String>,
@@ -211,6 +213,7 @@ impl Default for AppSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme: Theme::default(),
             layout: LayoutMode::default(),
+            sampler_hidden: false,
             output_device: None,
             deck_a_input_device: None,
             deck_b_input_device: None,
@@ -1326,6 +1329,7 @@ mod tests {
         let table = MappingTable::builtin();
         let mut profile = table.to_profile("Test");
         profile.bindings.push(BindingSpec {
+            channel: None,
             kind: BindingKind::Cc,
             number: 100,
             mode: BindingMode::Absolute,
@@ -1340,6 +1344,7 @@ mod tests {
         assert_eq!(
             restored.dispatch(
                 crate::midi::MidiEvent::Control {
+                    channel: 1,
                     controller: 100,
                     value: 127
                 },
@@ -1456,6 +1461,7 @@ mod tests {
         assert_eq!(
             loaded_table.dispatch(
                 crate::midi::MidiEvent::Note {
+                    channel: 1,
                     note: 3,
                     velocity: 127
                 },

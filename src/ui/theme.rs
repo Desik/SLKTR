@@ -30,6 +30,8 @@ pub(crate) const TYPE_META: f32 = 10.0;
 pub(crate) const TYPE_BRAND: f32 = 18.0;
 /// Deck identity line.
 pub(crate) const TYPE_DECK: f32 = 14.5;
+/// Track name beside or below the deck identity.
+pub(crate) const TYPE_TRACK: f32 = 12.5;
 /// Transport time readouts.
 pub(crate) const TYPE_TIME: f32 = 11.0;
 /// Footer hints and utility text.
