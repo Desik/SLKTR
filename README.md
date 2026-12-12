@@ -3,7 +3,7 @@
 An open-source, native dub station for playing finished tracks through a sound-system-style
 preamp. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
-![SLKTR](.github/screenshots/slktr.png)
+![SLKTR](docs/screenshots/slktr.png)
 
 **Status: 0.1.1 — a 1-deck preamp and 2-deck DJ console with the Option 2 master,
 per-deck FX, 37 presets, a folder-tree crate browser and OS drag-and-drop.** SLKTR is not a

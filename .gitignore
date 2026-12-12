@@ -1,6 +1,7 @@
 /target
-/docs/
-/dist/
+/docs/*
+!/docs/screenshots/
+/dist
 /AGENTS.md
 /EXPLORATION.md
 *.log
