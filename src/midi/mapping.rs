@@ -695,6 +695,15 @@ fn akai_profile() -> MappingProfile {
         action_spec(40, MidiAction::DeckCue(1)),
         action_spec(41, MidiAction::DeckARewind),
         action_spec(42, MidiAction::DeckBRewind),
+        // Pads 9-16 use the unused note numbers above the rewind buttons.
+        action_spec(43, MidiAction::TriggerPad(8)),
+        action_spec(44, MidiAction::TriggerPad(9)),
+        action_spec(45, MidiAction::TriggerPad(10)),
+        action_spec(46, MidiAction::TriggerPad(11)),
+        action_spec(47, MidiAction::TriggerPad(12)),
+        action_spec(48, MidiAction::TriggerPad(13)),
+        action_spec(49, MidiAction::TriggerPad(14)),
+        action_spec(50, MidiAction::TriggerPad(15)),
     ];
 
     // Keep the table deterministic for JSON round-trips and tests.
@@ -1321,6 +1330,31 @@ mod tests {
             learn.armed(),
             Some(LearnTarget::Action(MidiAction::DeckBRewind))
         );
+    }
+
+    #[test]
+    fn second_pad_row_parameters_and_notes_are_mapped() {
+        let start = ParamId::SAMPLE_START[15].key();
+        assert_eq!(start, "pad_16_start");
+        assert_eq!(ParamId::from_key(&start), Some(ParamId::SAMPLE_START[15]));
+        assert_eq!(
+            ParamId::from_key("pad_16_play_mode"),
+            Some(ParamId::SAMPLE_PLAY_MODE[15])
+        );
+
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        assert_eq!(
+            table.dispatch(note(50, 127), &params),
+            Dispatch::Action(MidiAction::TriggerPad(15))
+        );
+        for (note_number, pad) in (43..=50).zip(8..=15) {
+            assert_eq!(
+                table.dispatch(note(note_number, 127), &params),
+                Dispatch::Action(MidiAction::TriggerPad(pad)),
+                "note {note_number}"
+            );
+        }
     }
 
     #[test]

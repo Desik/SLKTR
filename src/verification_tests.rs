@@ -340,7 +340,8 @@ fn drop_routing_normalizes_targets_and_separates_batches() {
     for (target, expected_pad) in [
         (DropTarget::SamplePad(0), 0),
         (DropTarget::SamplePad(4), 4),
-        (DropTarget::SamplePad(9), 7),
+        (DropTarget::SamplePad(9), 9),
+        (DropTarget::SamplePad(20), 15),
     ] {
         match plan_drop(target, &paths) {
             DropAction::Pad { pad, batch } => {
@@ -384,7 +385,8 @@ fn drop_routing_normalizes_targets_and_separates_batches() {
         "the crate drawer (CRATE B)"
     );
     assert_eq!(target_label(DropTarget::SamplePad(0)), "sample pad 01");
-    assert_eq!(target_label(DropTarget::SamplePad(9)), "sample pad 08");
+    assert_eq!(target_label(DropTarget::SamplePad(9)), "sample pad 10");
+    assert_eq!(target_label(DropTarget::SamplePad(16)), "sample pad 16");
 
     let mut hover = DropHover::default();
     assert!(!hover.any());
@@ -408,17 +410,17 @@ fn drop_routing_normalizes_targets_and_separates_batches() {
     assert!(hover.any());
     hover.set(DropTarget::SamplePad(2), true);
     assert!(hover.pad(2));
-    hover.set(DropTarget::SamplePad(9), true);
-    assert!(hover.pad(7), "out-of-range pad hover normalizes to pad 08");
+    hover.set(DropTarget::SamplePad(16), true);
+    assert!(hover.pad(15), "out-of-range pad hover normalizes to pad 16");
     hover.set(DropTarget::SamplePad(2), false);
     assert!(!hover.pad(2));
-    assert!(hover.pad(7));
+    assert!(hover.pad(15));
 
     hover.clear();
     assert!(!hover.any());
     assert!(!hover.crate_drawer());
     assert!(!hover.deck(1));
-    assert!(!hover.pad(7));
+    assert!(!hover.pad(15));
 }
 
 #[test]

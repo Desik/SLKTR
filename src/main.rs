@@ -2044,7 +2044,7 @@ impl State {
     }
 
     fn drop_batch_on_pad(&mut self, pad: usize, batch: DropBatch) {
-        let pad = pad.min(7);
+        let pad = pad.min(PAD_COUNT - 1);
         let mut notes = Vec::new();
         if let Some(first) = batch.audio.first().cloned() {
             self.load_sample_async(pad, first);
@@ -2167,7 +2167,8 @@ impl State {
             MidiAction::DeckBRewind => self.trigger_backspin(1),
             MidiAction::ToggleRecord => self.toggle_recording(tx),
             MidiAction::TapTempo => self.tap_tempo(),
-            MidiAction::TriggerPad(slot) => self.trigger_sample(slot.min(7)),
+            MidiAction::TriggerPad(slot) if slot < PAD_COUNT => self.trigger_sample(slot),
+            MidiAction::TriggerPad(_) => {}
             MidiAction::CycleFilterMode => self.toggle_filter_mode(),
             MidiAction::CratePrev => self.crate_step(-1, tx),
             MidiAction::CrateNext => self.crate_step(1, tx),

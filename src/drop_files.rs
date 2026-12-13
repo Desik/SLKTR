@@ -4,6 +4,7 @@
 //! state layer owns ingestion. Keeping the classification and routing here makes the deck /
 //! crate / pad rules testable without constructing the audio engine.
 
+use crate::audio::sampler::PAD_COUNT;
 use crate::crate_list::is_supported_audio;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,7 @@ impl DropTarget {
         match self {
             Self::Deck(deck) => Self::Deck(deck.min(1)),
             Self::Crate(deck) => Self::Crate(deck.min(1)),
-            Self::SamplePad(pad) => Self::SamplePad(pad.min(7)),
+            Self::SamplePad(pad) => Self::SamplePad(pad.min(PAD_COUNT - 1)),
         }
     }
 }
@@ -50,7 +51,7 @@ pub fn crate_label(deck: usize) -> &'static str {
 pub struct DropHover {
     deck: [bool; 2],
     crate_drawer: bool,
-    pads: [bool; 8],
+    pads: [bool; PAD_COUNT],
 }
 
 impl DropHover {
@@ -63,7 +64,7 @@ impl DropHover {
     }
 
     pub fn pad(&self, pad: usize) -> bool {
-        self.pads[pad.min(7)]
+        self.pads[pad.min(PAD_COUNT - 1)]
     }
 
     pub fn any(&self) -> bool {
