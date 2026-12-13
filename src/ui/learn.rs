@@ -1,7 +1,7 @@
 //! MIDI learn toggle, arm status and mapping-profile actions.
 
 use super::controls::{tiny_button, tiny_button_tx};
-use super::theme::{FOOTER_H, GREEN, LEARN, TYPE_META, label, mono, palette};
+use super::theme::{FOOTER_H, TYPE_META, label, mono, palette};
 use crate::State;
 use crate::midi::MidiEvent;
 use crate::midi::mapping::{LearnTarget, MidiAction};
@@ -16,13 +16,14 @@ fn learn_target_name(target: LearnTarget) -> String {
 }
 
 pub(super) fn selection(state: &State, target: impl Into<LearnTarget>) -> Option<Color> {
+    let p = palette(state.settings.theme);
     state
         .learn
         .is_selected(target)
         .then_some(if state.learn.confirmation().is_some() {
-            GREEN
+            p.green
         } else {
-            LEARN
+            p.learn
         })
 }
 
@@ -114,7 +115,7 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
     let (badge, color, detail) = match state.learn.confirmation() {
         None => (
             "WAITING",
-            LEARN,
+            p.learn,
             "Move a knob or fader, or press a button".to_string(),
         ),
         Some((event, saved)) => {
@@ -129,7 +130,7 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
             };
             (
                 "MAPPED",
-                GREEN,
+                p.green,
                 format!("CH {}   {source}   ·   {result}", event.channel()),
             )
         }
@@ -150,7 +151,7 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
                 .radius(2.)
                 .center()
                 .fill(color)
-                .child(label(badge, 12., 800., super::theme::BG)),
+                .child(label(badge, 12., 800., p.bg)),
         )
         .child(
             label(&learn_target_name(target), 13., 750., p.ink)

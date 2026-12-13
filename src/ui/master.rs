@@ -761,7 +761,9 @@ fn console_insert_column(
     col()
         .grow(1.0)
         .min_w(0.0)
-        .justify_evenly()
+        .min_h(0.0)
+        .gap(2.0)
+        .justify_center()
         .child(row().w_full().items_center().gap(3.0).children(heading))
         .children(insert.knobs.into_iter().map(|(key, caption, id)| {
             knob(
