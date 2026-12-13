@@ -28,22 +28,24 @@ jobs:
       - name: Headless UI snapshots (debug)
         shell: pwsh
         run: |
+          cargo build --locked
+          $exe = 'target/debug/slktr.exe'
           $env:SLKTR_LAYOUT='1deck'; $env:SLKTR_THEME='matte'
-          cargo run --locked -- --snap target/phase1-1deck.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-1deck.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='1deck'; $env:SLKTR_THEME='rasta'
-          cargo run --locked -- --snap target/phase1-1deck-rasta.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-1deck-rasta.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='1deck'; $env:SLKTR_THEME='preamp'
-          cargo run --locked -- --snap target/phase1-1deck-preamp.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-1deck-preamp.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='1deck'; $env:SLKTR_THEME='vintage_rasta'
-          cargo run --locked -- --snap target/phase1-1deck-vintage-rasta.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-1deck-vintage-rasta.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='2deck'; $env:SLKTR_THEME='matte'
-          cargo run --locked -- --snap target/phase1-2deck-matte.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-2deck-matte.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='2deck'; $env:SLKTR_THEME='rasta'
-          cargo run --locked -- --snap target/phase1-2deck-rasta.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-2deck-rasta.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='2deck'; $env:SLKTR_THEME='preamp'
-          cargo run --locked -- --snap target/phase1-2deck-preamp.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-2deck-preamp.png --size 1600x960 --scale 1
           $env:SLKTR_LAYOUT='2deck'; $env:SLKTR_THEME='vintage_rasta'
-          cargo run --locked -- --snap target/phase1-2deck-vintage-rasta.png --size 1600x960 --scale 1
+          & $exe --snap target/phase1-2deck-vintage-rasta.png --size 1600x960 --scale 1
 
       - name: Release build
         run: cargo build --release --locked
