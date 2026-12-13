@@ -401,12 +401,21 @@ pub struct State {
     pub status: String,
     recording: RecordingUi,
     pub sample_names: [String; PAD_COUNT],
+    sample_paths: [Option<PathBuf>; PAD_COUNT],
     sample_kit: Option<usize>,
+    pub custom_sample_kit_name: Option<String>,
     pending_kit: Option<sample_kit::PendingKit>,
     pub sample_generation: u64,
     pub sample_loading: [bool; PAD_COUNT],
     pending_sample_load: [Option<u64>; PAD_COUNT],
     pub selected_pad: usize,
+    pub pad_edit_mode: bool,
+    pub shift_held: bool,
+    pub last_hit_pad: Option<usize>,
+    pub pad_cue_active: Option<usize>,
+    pub pad_loop_mask: u16,
+    pub live_pad_playhead: Live<f32>,
+    pub pad_playhead_visible: bool,
     pub midi: MidiHub,
     pub mapping: MappingTable,
     pub learn: LearnSession,
@@ -573,12 +582,21 @@ impl State {
             status,
             recording: RecordingUi::Idle,
             sample_names,
+            sample_paths: std::array::from_fn(|_| None),
             sample_generation,
             sample_loading,
             pending_sample_load: [None; PAD_COUNT],
             sample_kit: None,
+            custom_sample_kit_name: None,
             pending_kit: None,
             selected_pad: 0,
+            pad_edit_mode: false,
+            shift_held: false,
+            last_hit_pad: None,
+            pad_cue_active: None,
+            pad_loop_mask: 0,
+            live_pad_playhead: Live::new(0.0),
+            pad_playhead_visible: false,
             midi: MidiHub::new(),
             mapping,
             learn: LearnSession::new(),
@@ -1456,8 +1474,10 @@ impl State {
             self.status = "Wait for the sample preset to finish loading.".into();
             return;
         }
+        let path_copy = path.clone();
         match self.engine.load_sample_async(slot, path) {
             Ok(request) => {
+                self.sample_paths[slot] = Some(path_copy);
                 self.sample_loading[slot] = true;
                 self.pending_sample_load[slot] = Some(request);
                 self.status = format!("Loading sample {:02}…", slot + 1);
@@ -1475,6 +1495,7 @@ impl State {
             Ok(()) => {
                 self.sample_kit = None;
                 self.sample_names[slot].clear();
+                self.sample_paths[slot] = None;
                 self.pending_sample_load[slot] = None;
                 self.sample_loading[slot] = false;
                 self.status = format!("Sample {:02} cleared.", slot + 1);
@@ -1490,12 +1511,70 @@ impl State {
     }
 
     pub fn select_pad(&mut self, slot: usize) {
-        self.selected_pad = slot.min(self.sample_names.len().saturating_sub(1));
+        let next = slot.min(self.sample_names.len().saturating_sub(1));
+        if self.selected_pad != next && self.pad_cue_active.is_some() {
+            self.engine.stop_cue_sample();
+        }
+        self.selected_pad = next;
+        self.engine.set_selected_pad_hint(next);
     }
 
     /// Selection without triggering the pad (pointer focus, keyboard navigation).
     pub fn select_pad_only(&mut self, slot: usize) {
         self.select_pad(slot);
+    }
+
+    pub fn toggle_pad_edit_mode(&mut self) {
+        self.pad_edit_mode = !self.pad_edit_mode;
+        self.status = if self.pad_edit_mode {
+            "Pad edit armed — touch any pad to select silently.".into()
+        } else {
+            "Pad edit off — pads ready to play.".into()
+        };
+    }
+
+    pub fn stop_all_samples(&mut self) {
+        self.engine.stop_all_samples();
+        self.status = "Stopped all sample pads.".into();
+    }
+
+    pub fn toggle_pad_cue(&mut self, slot: usize) {
+        let slot = slot.min(PAD_COUNT - 1);
+        if self.sample_names[slot].is_empty() {
+            self.status = format!("Pad {:02} is empty. Load a sound to cue.", slot + 1);
+            return;
+        }
+        let started = self.engine.toggle_cue_sample(slot);
+        self.status = if started {
+            format!(
+                "Headphone CUE pad {:02}: {} (headphones only)",
+                slot + 1,
+                self.sample_names[slot]
+            )
+        } else {
+            format!("Stopped headphone CUE pad {:02}.", slot + 1)
+        };
+    }
+
+    pub fn pad_loop_active(&self, slot: usize) -> bool {
+        slot < PAD_COUNT && (self.pad_loop_mask & (1u16 << slot)) != 0
+    }
+
+    /// Handles a direct pad click:
+    /// - When `EDIT PAD` is armed or `Shift` is held: selects the pad silently into the inspector.
+    /// - When `EDIT PAD` is off and the pad is empty: opens the sample picker for that pad.
+    /// - When `EDIT PAD` is off and loaded: fires the sample and highlights the hit pad.
+    pub fn pad_pressed(&mut self, slot: usize, tx: &mut Tx) {
+        let slot = slot.min(PAD_COUNT - 1);
+        if self.pad_edit_mode || self.shift_held {
+            self.select_pad(slot);
+            self.status = format!("Editing pad {:02}.", slot + 1);
+        } else if self.sample_names[slot].is_empty() {
+            self.select_pad(slot);
+            ui::actions::choose_sample(tx, slot);
+        } else {
+            self.trigger_sample(slot);
+        }
     }
 
     pub fn select_and_trigger_sample(&mut self, slot: usize) {
@@ -1535,14 +1614,184 @@ impl State {
         self.engine.sample_overview(slot.min(PAD_COUNT - 1))
     }
 
+    pub fn suggested_sample_kit_filename(&self) -> String {
+        let base = if let Some(index) = self.sample_kit {
+            sample_kit::KITS[index].0
+        } else {
+            self.custom_sample_kit_name
+                .as_deref()
+                .unwrap_or("sample-kit")
+        };
+        let mut slug = String::with_capacity(base.len() + 5);
+        let mut dash = false;
+        for ch in base.chars() {
+            if ch.is_ascii_alphanumeric() {
+                if dash && !slug.is_empty() {
+                    slug.push('-');
+                }
+                slug.push(ch.to_ascii_lowercase());
+                dash = false;
+            } else {
+                dash = true;
+            }
+        }
+        if slug.is_empty() {
+            slug.push_str("sample-kit");
+        }
+        slug.push_str(".json");
+        slug
+    }
+
+    fn reset_pad_params_to_defaults(&mut self) {
+        for slot in 0..PAD_COUNT {
+            for id in [
+                ParamId::SAMPLE_GAIN[slot],
+                ParamId::SAMPLE_START[slot],
+                ParamId::SAMPLE_ECHO_SEND[slot],
+                ParamId::SAMPLE_REVERB_SEND[slot],
+                ParamId::SAMPLE_PLAY_MODE[slot],
+            ] {
+                self.params.set(id, id.spec().default);
+            }
+        }
+    }
+
+    fn snapshot_sample_kit(&self, name: String) -> sample_kit::SampleKitFile {
+        let pads = (0..PAD_COUNT)
+            .map(|slot| sample_kit::SamplePadEntry {
+                slot,
+                name: self.sample_names[slot].clone(),
+                path: self.sample_paths[slot].clone(),
+                gain: self.params.get(ParamId::SAMPLE_GAIN[slot]),
+                start: self.params.get(ParamId::SAMPLE_START[slot]),
+                echo_send: self.params.get(ParamId::SAMPLE_ECHO_SEND[slot]),
+                reverb_send: self.params.get(ParamId::SAMPLE_REVERB_SEND[slot]),
+                loop_mode: self.pad_play_mode(slot) == PadPlayMode::Loop,
+            })
+            .collect();
+        sample_kit::SampleKitFile {
+            schema_version: sample_kit::KIT_SCHEMA_VERSION,
+            name,
+            pads,
+        }
+    }
+
+    pub fn create_new_sample_kit_at(&mut self, path: &std::path::Path) {
+        if self.pending_kit.is_some() {
+            self.status = "Wait for the current sample preset to finish loading.".into();
+            return;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("NEW KIT")
+            .to_uppercase();
+        self.engine.stop_all_samples();
+        if let Err(error) = self
+            .engine
+            .install_sample_bank(audio::sampler::SampleBank::empty())
+        {
+            self.status = format!("Could not clear pads: {error}");
+            return;
+        }
+        self.sample_kit = None;
+        self.custom_sample_kit_name = Some(name.clone());
+        self.sample_names = std::array::from_fn(|_| String::new());
+        self.sample_paths = std::array::from_fn(|_| None);
+        self.sample_generation = self.engine.sample_generation();
+        self.selected_pad = 0;
+        self.last_hit_pad = None;
+        self.reset_pad_params_to_defaults();
+        let kit_file = self.snapshot_sample_kit(name.clone());
+        self.status = match sample_kit::save_file(path, &kit_file) {
+            Ok(()) => format!(
+                "Created blank sample preset \"{name}\" at {}",
+                path.display()
+            ),
+            Err(error) => format!("Blank kit active; could not save: {error}"),
+        };
+    }
+
+    pub fn save_sample_kit_to(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("CUSTOM KIT")
+            .to_uppercase();
+        let kit_file = self.snapshot_sample_kit(name.clone());
+        match sample_kit::save_file(path, &kit_file) {
+            Ok(()) => {
+                self.sample_kit = None;
+                self.custom_sample_kit_name = Some(name.clone());
+                self.status = format!("Sample preset \"{name}\" saved to {}", path.display());
+            }
+            Err(error) => self.status = format!("Could not save sample preset: {error}"),
+        }
+    }
+
+    pub fn load_sample_kit_from(&mut self, path: PathBuf) {
+        if self.pending_kit.is_some() || self.sample_loading.iter().any(|&busy| busy) {
+            self.status = "Wait for current sample loads to finish.".into();
+            return;
+        }
+        match sample_kit::load_file(path) {
+            Ok(kit) => {
+                self.pending_kit = Some(kit);
+                self.status = "Loading sample preset…".into();
+            }
+            Err(error) => self.status = format!("Could not load sample preset: {error}"),
+        }
+    }
+
+    pub fn reset_sample_kit(&mut self) {
+        if self.pending_kit.is_some() {
+            self.status = "Wait for the current sample preset to finish loading.".into();
+            return;
+        }
+        self.engine.stop_all_samples();
+        self.reset_pad_params_to_defaults();
+        if let Some(index) = self.sample_kit {
+            match sample_kit::load(index) {
+                Ok(kit) => {
+                    self.pending_kit = Some(kit);
+                    self.status = format!("Resetting {}…", sample_kit::KITS[index].0);
+                }
+                Err(error) => self.status = error,
+            }
+        } else {
+            let _ = self
+                .engine
+                .install_sample_bank(audio::sampler::SampleBank::empty());
+            self.custom_sample_kit_name = None;
+            self.sample_names = std::array::from_fn(|_| String::new());
+            self.sample_paths = std::array::from_fn(|_| None);
+            self.sample_generation = self.engine.sample_generation();
+            self.selected_pad = 0;
+            self.last_hit_pad = None;
+            self.status = "Sample preset reset to empty defaults.".into();
+        }
+    }
+
     pub fn trigger_sample(&mut self, slot: usize) {
         let slot = slot.min(PAD_COUNT - 1);
+        let was_looping = self.pad_loop_active(slot);
         self.engine.trigger_sample(slot);
         let name = &self.sample_names[slot];
+        if !name.is_empty() {
+            self.last_hit_pad = Some(slot);
+        }
         self.status = if name.is_empty() {
             format!("Sample {:02} is empty. Load a sound first.", slot + 1)
         } else if self.pad_play_mode(slot) == PadPlayMode::Loop {
-            format!("Looping sample {:02}: {name}", slot + 1)
+            if was_looping {
+                format!("Stopped loop {:02}: {name}", slot + 1)
+            } else {
+                format!("Looping sample {:02}: {name}", slot + 1)
+            }
         } else {
             format!("Fired sample {:02}: {name}", slot + 1)
         };
@@ -2582,22 +2831,50 @@ impl State {
             .pending_kit
             .as_ref()
             .is_some_and(|kit| kit.worker.is_finished())
+            && let Some(kit) = self.pending_kit.take()
         {
-            let kit = self.pending_kit.take().unwrap();
-            let result = kit
+            let loaded = kit
                 .worker
                 .join()
-                .unwrap_or_else(|_| Err("Sample preset worker stopped".into()))
-                .and_then(|bank| self.engine.install_sample_bank(bank));
-            self.status = match result {
-                Ok(()) => {
-                    self.sample_kit = Some(kit.index);
-                    self.selected_pad = 0;
-                    format!(
-                        "Loaded {} · {PAD_COUNT} pads",
-                        sample_kit::KITS[kit.index].0
-                    )
-                }
+                .unwrap_or_else(|_| Err("Sample preset worker stopped".into()));
+            self.status = match loaded {
+                Ok(loaded_kit) => match self.engine.install_sample_bank(loaded_kit.bank) {
+                    Ok(()) => {
+                        self.sample_kit = loaded_kit.bundled_index;
+                        self.custom_sample_kit_name = if loaded_kit.bundled_index.is_some() {
+                            None
+                        } else {
+                            Some(loaded_kit.name.clone())
+                        };
+                        self.sample_paths = loaded_kit.paths;
+                        if let Some(entries) = loaded_kit.pad_params {
+                            self.reset_pad_params_to_defaults();
+                            for entry in entries {
+                                if entry.slot < PAD_COUNT {
+                                    self.params
+                                        .set(ParamId::SAMPLE_GAIN[entry.slot], entry.gain);
+                                    self.params
+                                        .set(ParamId::SAMPLE_START[entry.slot], entry.start);
+                                    self.params.set(
+                                        ParamId::SAMPLE_ECHO_SEND[entry.slot],
+                                        entry.echo_send,
+                                    );
+                                    self.params.set(
+                                        ParamId::SAMPLE_REVERB_SEND[entry.slot],
+                                        entry.reverb_send,
+                                    );
+                                    self.params.set(
+                                        ParamId::SAMPLE_PLAY_MODE[entry.slot],
+                                        if entry.loop_mode { 1.0 } else { 0.0 },
+                                    );
+                                }
+                            }
+                        }
+                        self.selected_pad = 0;
+                        format!("Loaded {} · {PAD_COUNT} pads", loaded_kit.name)
+                    }
+                    Err(error) => format!("Could not load sample preset: {error}"),
+                },
                 Err(error) => format!("Could not load sample preset: {error}"),
             };
             changed = true;
@@ -2707,7 +2984,27 @@ impl State {
         }
         for (index, value) in block.pads.into_iter().enumerate() {
             self.pad_meter_hold[index] = decay_meter(self.pad_meter_hold[index], value, 0.85);
-            self.live_pad_meters[index].set(self.pad_meter_hold[index] * 120.0);
+            self.live_pad_meters[index].set(self.pad_meter_hold[index].clamp(0.0, 1.0));
+        }
+        let cue_active = self.engine.sampler_cue_active();
+        if cue_active != self.pad_cue_active {
+            self.pad_cue_active = cue_active;
+            changed = true;
+        }
+        let loop_mask = self.engine.sampler_loop_mask();
+        if loop_mask != self.pad_loop_mask {
+            self.pad_loop_mask = loop_mask;
+            changed = true;
+        }
+        if let Some(playhead) = self.engine.sampler_playhead() {
+            self.live_pad_playhead.set(playhead);
+            if !self.pad_playhead_visible {
+                self.pad_playhead_visible = true;
+                changed = true;
+            }
+        } else if self.pad_playhead_visible {
+            self.pad_playhead_visible = false;
+            changed = true;
         }
         self.siren_meter_hold = decay_meter(self.siren_meter_hold, block.siren, 0.85);
         self.live_siren.set(self.siren_meter_hold * 180.0);
@@ -3007,10 +3304,12 @@ fn apply_sample_stage_env(state: &mut State) {
         .and_then(|value| value.trim().parse::<usize>().ok())
         && let Some(&(label, slug)) = sample_kit::KITS.get(index)
     {
-        match sample_kit::decode(&sample_kit::bundled_root(), slug) {
-            Ok(bank) => match state.engine.install_sample_bank(bank) {
+        match sample_kit::decode_with_paths(&sample_kit::bundled_root(), slug) {
+            Ok((bank, paths)) => match state.engine.install_sample_bank(bank) {
                 Ok(()) => {
                     state.sample_kit = Some(index);
+                    state.custom_sample_kit_name = None;
+                    state.sample_paths = paths;
                     state.sample_generation = state.engine.sample_generation();
                     state.sample_names = state.engine.sample_names();
                     state.selected_pad = 0;
@@ -3089,6 +3388,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape => {
             if state.learn.active() {
                 state.toggle_midi_learn();
+                true
+            } else if state.pad_edit_mode {
+                state.toggle_pad_edit_mode();
                 true
             } else {
                 false
@@ -3297,10 +3599,15 @@ fn main() {
         min_size: Some(MIN_WINDOW_SIZE),
         ..AppSpec::new("SLKTR", (1_600.0, 960.0), State::new, view::view)
     };
-    rune::App::new(spec)
+    let app = rune::App::new(spec)
         .on_key_capture(on_key_capture)
         .on_key_up_capture(on_key_up)
-        .run();
+        .on_modifiers(|state: &mut State, mods: rune::Mods, _| {
+            state.shift_held = mods.shift;
+        });
+    #[cfg(debug_assertions)]
+    let app = app.dev_state(State::save_dev_state, State::restore_dev_state);
+    app.run();
 }
 
 #[cfg(test)]

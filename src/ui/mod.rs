@@ -1,7 +1,7 @@
 //! SLKTR's Rune UI. `view` chooses the single-deck preamp or dual-deck DJ console and composes
 //! the global header, deck bay, FX rack, master strip, sampler and footer.
 
-mod actions;
+pub(crate) mod actions;
 mod controls;
 mod crate_panel;
 mod deck;
@@ -80,7 +80,7 @@ pub(crate) fn edit_bay_width(layout: LayoutMode, window_width: f32) -> f32 {
     match layout {
         LayoutMode::DualDeck => {
             let column = (window_width - 20.0 - 12.0 - 8.0 * 4.0 - 4.0) / 5.0;
-            (column + 48.0).clamp(300.0, 430.0)
+            (column + 124.0).clamp(384.0, 430.0)
         }
         LayoutMode::SingleDeck => 420.0,
     }

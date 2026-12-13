@@ -105,11 +105,41 @@ pub(crate) fn choose_deck_track(tx: &mut Tx, deck: usize) {
     });
 }
 
+pub(crate) fn new_sample_kit(tx: &mut Tx) {
+    let options = json_options("New SLKTR sample preset", "new-kit.json");
+    tx.save_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.create_new_sample_kit_at(&path),
+        Ok(None) => state.status = "New sample preset cancelled.".into(),
+        Err(error) => state.status = format!("New sample preset error: {error}"),
+    });
+}
+
+pub(crate) fn load_sample_kit(tx: &mut Tx) {
+    let options = json_options("Load SLKTR sample preset", "sample-kit.json");
+    tx.open_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.load_sample_kit_from(path),
+        Ok(None) => state.status = "Sample preset load cancelled.".into(),
+        Err(error) => state.status = format!("Sample preset load error: {error}"),
+    });
+}
+
+pub(crate) fn save_sample_kit_as(state: &State, tx: &mut Tx) {
+    let suggested = state.suggested_sample_kit_filename();
+    let options = json_options("Save SLKTR sample preset as", &suggested);
+    tx.save_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.save_sample_kit_to(&path),
+        Ok(None) => state.status = "Sample preset save cancelled.".into(),
+        Err(error) => state.status = format!("Sample preset save error: {error}"),
+    });
+}
+
 pub(crate) fn choose_sample(tx: &mut Tx, slot: usize) {
     let options = FileDialogOptions::new()
         .filter(
             "Audio",
-            &["wav", "mp3", "flac", "m4a", "ogg", "opus", "aiff", "aif"],
+            &[
+                "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
+            ],
         )
         .filter_label("Audio");
     tx.open_file(options, move |state: &mut State, result, _| match result {

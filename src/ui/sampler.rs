@@ -1,4 +1,5 @@
-//! Sample pad banks, the selected-pad edit bay and the mini-waveform start scrubber.
+//! Sample pad banks, the centered Pad Inspector (with DJ headphone CUE audition and
+//! EDIT PAD mode), and the droppable waveform start scrubber.
 
 use super::actions::choose_sample;
 use super::controls::{KnobLayout, dropdown_trigger, knob_with_format};
@@ -20,48 +21,21 @@ pub(crate) const SAMPLER_HEIGHT: f32 = 156.0;
 const HEADER_H: f32 = 24.0;
 const BODY_GAP: f32 = 8.0;
 const BANK_GAP: f32 = 4.0;
-const BAY_PAD: f32 = 6.0;
-const BAY_KNOB_W: f32 = 56.0;
-const KNOB_SIZE: f32 = 24.0;
-const ACTION_H: f32 = 20.0;
-/// One compact row: a 1 pt gap inside each group and a small spacer between groups.
-const ACTION_GAP: f32 = 1.0;
-const ACTION_GROUP_GAP: f32 = 2.0;
-const ACTION_FONT: f32 = 8.5;
-const ACTION_FONT_WIDE: f32 = 9.0;
-const ACTION_PAD_X: f32 = 0.75;
+const BAY_PAD: f32 = 8.0;
+const KNOB_SIZE: f32 = 26.0;
+const ACTION_H: f32 = 22.0;
 const WAVE_BARS: usize = 64;
 const PAD_COLUMNS: usize = 4;
 const PAD_ROWS: usize = 2;
 const PAD_BANK: usize = PAD_ROWS * PAD_COLUMNS;
 
+const PAD_KEYCAPS: [&str; PAD_COUNT] = [
+    "Q", "W", "E", "R", "T", "Y", "U", "I", "⇧Q", "⇧W", "⇧E", "⇧R", "⇧T", "⇧Y", "⇧U", "⇧I",
+];
+
 /// Four pads per category share one band colour, exactly like the sample kits.
 fn sample_accent(p: &Palette, index: usize) -> Color {
     p.band_colors[(index / 4) % p.band_colors.len()]
-}
-
-/// A 24 pt edit-bay dial with its caption and readout stacked in the narrow side column.
-fn bay_knob<F>(
-    state: &State,
-    key: impl Into<String>,
-    caption: &'static str,
-    id: ParamId,
-    accent: Color,
-    format: F,
-) -> El
-where
-    F: Fn(f32) -> String + 'static,
-{
-    knob_with_format(
-        state,
-        key,
-        caption,
-        id,
-        accent,
-        KNOB_SIZE,
-        KnobLayout::Stacked(BAY_KNOB_W),
-        format,
-    )
 }
 
 /// `0:01.42 s` style start time, and a bare `0:00` at the very beginning of a sample.
@@ -75,72 +49,119 @@ fn start_readout(duration: f32, ratio: f32) -> String {
     format!("{minutes}:{rest:05.2} s")
 }
 
-/// One 20 pt bay action. The compact face uses a slightly smaller silkscreen so all six
-/// controls fit a single row inside the narrowest Dub Filter column.
-fn bay_button<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    compact: bool,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    bay_button_face(p, key, caption, active, accent, compact)
-        .on_press(move |state: &mut State| on_press(state))
-}
-
-/// [`bay_button`] for actions that open a native dialog through the transaction.
-fn bay_button_tx<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    compact: bool,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State, &mut rune::Tx) + 'static,
-{
-    bay_button_face(p, key, caption, active, accent, compact)
-        .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
-}
-
 fn bay_button_face(
     p: &Palette,
     key: impl Into<String>,
     caption: &'static str,
     active: bool,
     accent: Color,
-    compact: bool,
+    tinted: bool,
 ) -> El {
+    let fill = if active {
+        accent
+    } else if tinted {
+        accent.alpha(0.12)
+    } else {
+        p.panel_hi
+    };
+    let border = if active {
+        accent
+    } else if tinted {
+        accent.alpha(0.48)
+    } else {
+        p.line
+    };
+    let text_color = if active {
+        p.bg
+    } else if tinted {
+        accent
+    } else {
+        p.muted
+    };
     el().key(key)
         .role("button")
         .label(caption)
         .focusable(true)
         .h(ACTION_H)
         .min_h(ACTION_H)
-        .px(ACTION_PAD_X)
+        .px(6.0)
         .py(0.0)
         .center()
         .shrink_by(0.0)
         .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(p.control_hover)
-        .hover_border(if active { accent } else { p.control_hover_line })
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active || tinted {
+            accent
+        } else {
+            p.control_hover_line
+        })
         .cursor(Cursor::Pointer)
+        .child(label(caption, 9.5, 750.0, text_color))
+}
+
+fn bay_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    tinted: bool,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    bay_button_face(p, key, caption, active, accent, tinted)
+        .on_press(move |state: &mut State| on_press(state))
+}
+
+fn bay_button_tx<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    tinted: bool,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut rune::Tx) + 'static,
+{
+    bay_button_face(p, key, caption, active, accent, tinted)
+        .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
+}
+
+fn seg_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .h(20.0)
+        .min_h(20.0)
+        .px(6.0)
+        .py(0.0)
+        .center()
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { Color::TRANSPARENT })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
         .child(label(
             caption,
-            if compact {
-                ACTION_FONT
-            } else {
-                ACTION_FONT_WIDE
-            },
+            9.5,
             750.0,
             if active { p.bg } else { p.muted },
         ))
@@ -152,82 +173,93 @@ fn sample_pad(state: &State, index: usize) -> El {
     let loaded = !name.is_empty();
     let loading = state.sample_loading[index];
     let selected = state.selected_pad == index;
-    let looping = state.pad_play_mode(index) == PadPlayMode::Loop;
+    let editing = state.pad_edit_mode;
+    let highlighted = if editing {
+        selected
+    } else {
+        state.last_hit_pad.unwrap_or(state.selected_pad) == index
+    };
+    let looping_mode = state.pad_play_mode(index) == PadPlayMode::Loop;
+    let loop_running = state.pad_loop_active(index);
     let accent = sample_accent(p, index);
     let meter: Live<f32> = state.live_pad_meters[index].clone();
     let drop_hover = state.drag_hover_target(DropTarget::SamplePad(index));
+    let highlight_color = if editing && selected { p.amber } else { accent };
 
     let top = row()
         .w_full()
         .items_center()
         .justify_between()
-        .gap(4.0)
+        .gap(3.0)
         .child(
             row()
                 .items_center()
-                .gap(3.0)
-                .child(mono(format!("{:02}", index + 1), TYPE_VALUE, 700.0, accent))
-                .children(looping.then(|| {
+                .gap(4.0)
+                .child(mono(format!("{:02}", index + 1), TYPE_VALUE, 750.0, accent))
+                .children(looping_mode.then(|| {
                     el().px(4.0)
                         .py(1.0)
                         .radius(HARDWARE_RADIUS)
-                        .fill(accent.alpha(0.12))
-                        .border(1.0, accent.alpha(0.36))
-                        .child(label("LOOP", 8.0, 800.0, accent))
+                        .fill(if loop_running {
+                            accent
+                        } else {
+                            accent.alpha(0.12)
+                        })
+                        .border(1.0, accent.alpha(if loop_running { 1.0 } else { 0.40 }))
+                        .child(label(
+                            if loop_running { "LOOP ●" } else { "LOOP" },
+                            8.5,
+                            800.0,
+                            if loop_running { p.bg } else { accent },
+                        ))
                 })),
         )
         .child(
-            // Pad focus only: selecting a pad never fires its sample.
-            el().key(format!("sample-{index}-edit"))
-                .role("button")
-                .label(format!("Edit pad {:02}", index + 1))
-                .focusable(true)
-                .h(16.0)
-                .min_h(16.0)
-                .min_w(34.0)
-                .px(4.0)
-                .py(0.0)
-                .center()
+            el().px(3.0)
+                .py(0.5)
                 .radius(HARDWARE_RADIUS)
-                .fill(if selected {
-                    accent.alpha(0.20)
-                } else {
-                    p.panel_hi
-                })
-                .border(1.0, if selected { accent } else { p.line })
-                .cursor(Cursor::Pointer)
-                .on_press(move |state: &mut State| state.select_pad_only(index))
-                .child(label(
-                    "EDIT",
-                    8.0,
-                    800.0,
-                    if selected { accent } else { p.dim },
-                )),
+                .fill(p.panel_hi)
+                .border(1.0, p.line)
+                .child(label(PAD_KEYCAPS[index], 8.5, 700.0, p.dim)),
         );
 
     el().key(format!("sample-{index}"))
+        .role("button")
+        .label(if loaded {
+            format!("Pad {:02}: {name}", index + 1)
+        } else {
+            format!("Pad {:02}: empty", index + 1)
+        })
+        .focusable(true)
         .w(0.0)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
         .radius(HARDWARE_RADIUS)
-        .padding(6.0)
+        .padding(5.0)
         .fill(if drop_hover {
             accent.alpha(0.22)
-        } else if selected {
-            accent.alpha(0.13)
+        } else if highlighted {
+            highlight_color.alpha(0.13)
         } else {
             p.well
         })
         .border(
-            if drop_hover { 2.0 } else { 1.0 },
-            if drop_hover || selected {
+            if drop_hover || highlighted { 1.5 } else { 1.0 },
+            if drop_hover {
                 accent
+            } else if highlighted {
+                highlight_color
             } else {
                 p.line
             },
         )
+        .hover_border(if drop_hover || highlighted {
+            highlight_color
+        } else {
+            p.control_hover_line
+        })
         .learn_area(super::learn::selection(
             state,
             MidiAction::TriggerPad(index),
@@ -249,7 +281,13 @@ fn sample_pad(state: &State, index: usize) -> El {
             state.set_drag_hover(DropTarget::SamplePad(index), over);
         })
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.trigger_sample(index))
+        .on_press(move |state: &mut State, tx: &mut rune::Tx| state.pad_pressed(index, tx))
+        .on_secondary_press(
+            move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
+                state.select_pad(index);
+                state.status = format!("Editing pad {:02}.", index + 1);
+            },
+        )
         .learn_arm(state, MidiAction::TriggerPad(index))
         .child(
             col()
@@ -265,7 +303,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                         } else if loaded {
                             name
                         } else {
-                            "+  DROP SAMPLE"
+                            "+ LOAD"
                         },
                         TYPE_META,
                         550.0,
@@ -274,7 +312,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                         } else if loaded {
                             p.ink
                         } else {
-                            p.muted
+                            p.dim
                         },
                     )
                     .truncate()
@@ -284,8 +322,9 @@ fn sample_pad(state: &State, index: usize) -> El {
                 .child(if loaded && !loading {
                     el().w_full()
                         .h(4.0)
+                        .clip_x()
                         .fill(p.panel_hi)
-                        .child(el().h(4.0).w(1.0).fill(accent).live_width(&meter))
+                        .child(el().h(4.0).w_full().fill(accent).live_w_frac(&meter))
                 } else {
                     el().h(4.0)
                 }),
@@ -312,131 +351,85 @@ fn pad_bank(state: &State, first: usize) -> El {
         }))
 }
 
-fn edit_header(state: &State, p: &Palette, selected: usize) -> El {
+fn inspector_header(state: &State, p: &Palette, selected: usize) -> El {
+    let accent = sample_accent(p, selected);
     let name = state.sample_names[selected].as_str();
     let loading = state.sample_loading[selected];
+    let cueing = state.pad_cue_active == Some(selected);
     let (caption, color) = if loading {
         ("LOADING…", p.amber)
     } else if name.is_empty() {
         ("empty", p.dim)
     } else {
-        (name, p.muted)
+        (name, p.ink)
     };
     row()
         .w_full()
+        .h(ACTION_H)
+        .min_h(ACTION_H)
         .items_center()
-        .gap(4.0)
-        .child(label(
-            &format!("PAD {:02} EDIT", selected + 1),
-            9.5,
-            750.0,
-            p.green,
-        ))
-        .child(label("·", 9.5, 600.0, p.dim))
+        .justify_between()
+        .gap(6.0)
         .child(
-            label(caption, 9.5, 550.0, color)
-                .truncate()
+            row()
                 .grow(1.0)
-                .min_w(0.0),
-        )
-}
-
-/// One tight horizontal action strip: play mode, routing and load/clear in a single row.
-fn action_row(state: &State, p: &Palette, selected: usize, compact: bool) -> El {
-    let looping = state.pad_play_mode(selected) == PadPlayMode::Loop;
-    let through = state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS);
-    let play_mode = ParamId::SAMPLE_PLAY_MODE[selected];
-    let group_gap = if compact {
-        ACTION_GROUP_GAP
-    } else {
-        ACTION_GROUP_GAP + 1.0
-    };
-    row()
-        .w_full()
-        .items_center()
-        .justify_center()
-        .gap(ACTION_GAP)
-        .child(
-            bay_button(
-                p,
-                "pad-play-one-shot",
-                "1-SHOT",
-                !looping,
-                p.green,
-                compact,
-                move |state| state.set_pad_play_mode(selected, PadPlayMode::OneShot),
-            )
-            .learn_press(state, play_mode),
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().px(5.0)
+                        .py(1.5)
+                        .shrink_by(0.0)
+                        .radius(HARDWARE_RADIUS)
+                        .fill(accent)
+                        .child(mono(format!("PAD {:02}", selected + 1), 9.5, 800.0, p.bg)),
+                )
+                .child(
+                    label(caption, 10.5, 650.0, color)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         )
         .child(
-            bay_button(
-                p,
-                "pad-play-loop",
-                "LOOP",
-                looping,
-                p.green,
-                compact,
-                move |state| state.set_pad_play_mode(selected, PadPlayMode::Loop),
-            )
-            .learn_press(state, play_mode),
+            row()
+                .items_center()
+                .gap(4.0)
+                .shrink_by(0.0)
+                .child(bay_button(
+                    p,
+                    "pad-cue",
+                    "CUE",
+                    cueing,
+                    p.blue,
+                    true,
+                    move |state| state.toggle_pad_cue(selected),
+                ))
+                .child(bay_button_tx(
+                    p,
+                    "load-pad",
+                    "LOAD",
+                    false,
+                    p.green,
+                    false,
+                    move |state, tx| choose_sample(tx, state.selected_pad),
+                ))
+                .child(bay_button(
+                    p,
+                    "clear-pad",
+                    "CLR",
+                    false,
+                    p.red,
+                    true,
+                    |state| state.clear_sample(state.selected_pad),
+                )),
         )
-        .child(el().w(group_gap))
-        .child(
-            bay_button(
-                p,
-                "sampler-direct",
-                "DIR",
-                !through,
-                p.amber,
-                compact,
-                |state| {
-                    if state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
-                        state.toggle_sampler_through_kills();
-                    }
-                },
-            )
-            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS),
-        )
-        .child(
-            bay_button(
-                p,
-                "sampler-thru",
-                "THRU",
-                through,
-                p.amber,
-                compact,
-                |state| {
-                    if !state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
-                        state.toggle_sampler_through_kills();
-                    }
-                },
-            )
-            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS),
-        )
-        .child(el().w(group_gap))
-        .child(bay_button_tx(
-            p,
-            "load-pad",
-            "LOAD",
-            false,
-            p.green,
-            compact,
-            move |state, tx| choose_sample(tx, state.selected_pad),
-        ))
-        .child(bay_button(
-            p,
-            "clear-pad",
-            if compact { "CLR" } else { "CLEAR" },
-            false,
-            p.red,
-            compact,
-            |state| state.clear_sample(state.selected_pad),
-        ))
 }
 
 fn waveform_bars(overview: &[f32], color: Color) -> El {
     let count = overview.len();
     let mut bars = row()
+        .key("pad-wave-bars")
         .pin(Some(2.0), Some(3.0), Some(2.0), Some(3.0))
         .items_center()
         .gap(1.0);
@@ -452,24 +445,35 @@ fn waveform_bars(overview: &[f32], color: Color) -> El {
                 .fold(0.0f32, f32::max)
         };
         bars = bars.child(
-            col().grow(1.0).min_w(0.0).h_full().justify_center().child(
-                el().w_full()
-                    .h_frac((value * 0.88).clamp(0.02, 1.0))
-                    .min_h(1.0)
-                    .fill(color),
-            ),
+            col()
+                .key(format!("pad-wave-col-{column}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .justify_center()
+                .child(
+                    el().w_full()
+                        .h_frac((value * 0.88).clamp(0.02, 1.0))
+                        .min_h(1.0)
+                        .fill(color),
+                ),
         );
     }
     bars
 }
 
-/// The selected pad's peaks in a recessed scrub well: a drag sets the start ratio, and the
-/// amber marker always follows the same parameter the START dial reads.
+/// The selected pad's peaks in a recessed droppable scrub well: drag sets START, double-click
+/// resets to 0:00, and live playhead tracks headphone CUE or active pad playback.
 fn waveform(state: &State, p: &Palette) -> El {
     let selected = state.selected_pad;
     let ratio = state.pad_start_ratio(selected);
+    let duration = state.sample_duration(selected);
     let overview = state.sample_overview(selected);
     let loaded = !state.sample_names[selected].is_empty();
+    let cueing = state.pad_cue_active == Some(selected);
+    let drop_hover = state.drag_hover_target(DropTarget::SamplePad(selected));
+    let accent = sample_accent(p, selected);
+
     let mut well = el()
         .key("pad-waveform")
         .role("slider")
@@ -478,38 +482,108 @@ fn waveform(state: &State, p: &Palette) -> El {
         .w_full()
         .min_w(0.0)
         .grow(1.0)
-        .min_h(24.0)
+        .min_h(32.0)
         .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, p.line)
+        .fill(if drop_hover { accent.alpha(0.18) } else { p.bg })
+        .border(
+            if drop_hover { 1.5 } else { 1.0 },
+            if drop_hover { accent } else { p.line },
+        )
         .clip_x()
         .cursor(Cursor::Pointer)
-        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
-            if drag.w > 0.0 {
-                state.set_pad_start_ratio(selected, (drag.x / drag.w).clamp(0.0, 1.0));
-            }
+        .accepts_drag(|_: &State, paths: &[PathBuf]| {
+            paths.iter().any(|path| accepts_audio_file(path))
         })
-        .on_double_press(move |state: &mut State| state.set_pad_start_ratio(selected, 0.0));
+        .on_drop_files(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_file_drop(DropTarget::SamplePad(selected), paths);
+            },
+        )
+        .on_drop_rejected(
+            move |state: &mut State, paths: &[PathBuf], _: &mut rune::Tx| {
+                state.handle_rejected_drop(DropTarget::SamplePad(selected), paths);
+            },
+        )
+        .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
+            state.set_drag_hover(DropTarget::SamplePad(selected), over);
+        });
 
     if loaded && let Some(buckets) = overview {
+        let playhead: Live<f32> = state.live_pad_playhead.clone();
         well = well
-            .child(waveform_bars(&buckets, p.ink.alpha(0.42)))
-            // Everything the trigger skips is dimmed behind the marker.
+            .on_drag(move |state: &mut State, drag: &mut Drag, _| {
+                if drag.w > 0.0 {
+                    state.set_pad_start_ratio(selected, (drag.x / drag.w).clamp(0.0, 1.0));
+                }
+            })
+            .on_double_press(move |state: &mut State| state.set_pad_start_ratio(selected, 0.0))
+            .child(waveform_bars(&buckets, p.ink.alpha(0.45)))
+            // Everything the trigger skips is dimmed behind the START marker.
             .child(
                 row()
+                    .key("pad-wave-dim")
                     .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
-                    .child(el().grow(ratio).h_full().fill(p.bg.alpha(0.45)))
+                    .inert()
+                    .child(el().grow(ratio).h_full().fill(p.bg.alpha(0.55)))
                     .child(el().grow((1.0 - ratio).max(0.0)).h_full()),
             )
             .child(
                 row()
+                    .key("pad-wave-start")
                     .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                    .inert()
                     .child(el().grow(ratio))
                     .child(el().w(2.0).h_full().fill(p.amber))
                     .child(el().grow((1.0 - ratio).max(0.0))),
             );
+        if state.pad_playhead_visible {
+            let head_color = if cueing { p.blue } else { p.green };
+            well = well.child(
+                el().key("pad-wave-playhead")
+                    .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                    .inert()
+                    .child(
+                        el().w_full()
+                            .h_full()
+                            .border_sides([0.0, 2.0, 0.0, 0.0], head_color)
+                            .live_w_frac(&playhead),
+                    ),
+            );
+        }
+        if cueing {
+            well = well.child(
+                el().key("pad-wave-cue-badge")
+                    .pin(Some(4.0), Some(3.0), None, None)
+                    .px(4.0)
+                    .py(1.0)
+                    .radius(HARDWARE_RADIUS)
+                    .fill(p.bg.alpha(0.85))
+                    .inert()
+                    .child(label("PHONES CUE", 8.5, 800.0, p.blue)),
+            );
+        }
+        if ratio > 0.001 {
+            well = well.child(
+                el().key("pad-wave-start-badge")
+                    .pin(None, Some(3.0), Some(4.0), None)
+                    .px(4.0)
+                    .py(1.0)
+                    .radius(HARDWARE_RADIUS)
+                    .fill(p.bg.alpha(0.85))
+                    .inert()
+                    .child(mono(
+                        format!("START {}", start_readout(duration, ratio)),
+                        8.5,
+                        750.0,
+                        p.amber,
+                    )),
+            );
+        }
     } else {
         well = well
+            .on_press(move |state: &mut State, tx: &mut rune::Tx| {
+                choose_sample(tx, state.selected_pad);
+            })
             .child(
                 col()
                     .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
@@ -521,8 +595,8 @@ fn waveform(state: &State, p: &Palette) -> El {
                 el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
                     .center()
                     .inert()
-                    .child(el().px(6.0).py(1.0).fill(p.well).child(label(
-                        "DROP SAMPLE",
+                    .child(el().px(6.0).py(1.0).fill(p.bg).child(label(
+                        "DROP OR CLICK TO LOAD SAMPLE",
                         9.0,
                         650.0,
                         p.dim,
@@ -532,13 +606,65 @@ fn waveform(state: &State, p: &Palette) -> El {
     well
 }
 
+fn inspector_knob<F>(
+    state: &State,
+    key: impl Into<String>,
+    caption: &'static str,
+    id: ParamId,
+    accent: Color,
+    format: F,
+) -> El
+where
+    F: Fn(f32) -> String + 'static,
+{
+    knob_with_format(
+        state,
+        key,
+        caption,
+        id,
+        accent,
+        KNOB_SIZE,
+        KnobLayout::SideLabel {
+            dial_slot: KNOB_SIZE,
+            dial_on_right: false,
+        },
+        format,
+    )
+}
+
 fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
     let selected = state.selected_pad;
     let duration = state.sample_duration(selected);
-    // Only the 1-deck-rack minimum (306 pt) needs the CLR/smaller-face treatment; 1600 and
-    // 1920 dual plus the 420 pt single bay have room for the full CLEAR label.
-    let compact = width < 330.0;
-    let gain = bay_knob(
+    let looping = state.pad_play_mode(selected) == PadPlayMode::Loop;
+    let play_mode = ParamId::SAMPLE_PLAY_MODE[selected];
+
+    let mode_switch = row()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.bg)
+        .border(1.0, p.line)
+        .child(
+            seg_button(
+                p,
+                "pad-play-one-shot",
+                "1-SHOT",
+                !looping,
+                p.green,
+                move |state| state.set_pad_play_mode(selected, PadPlayMode::OneShot),
+            )
+            .learn_press(state, play_mode),
+        )
+        .child(
+            seg_button(p, "pad-play-loop", "LOOP", looping, p.green, move |state| {
+                state.set_pad_play_mode(selected, PadPlayMode::Loop)
+            })
+            .learn_press(state, play_mode),
+        );
+
+    let gain = inspector_knob(
         state,
         "pad-gain",
         "GAIN",
@@ -546,7 +672,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         p.green,
         |value| format_gain_db(20.0 * value.max(1.0e-6).log10()),
     );
-    let start = bay_knob(
+    let start = inspector_knob(
         state,
         "pad-start",
         "START",
@@ -554,7 +680,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         p.amber,
         move |value| start_readout(duration, value),
     );
-    let echo = bay_knob(
+    let echo = inspector_knob(
         state,
         "pad-echo",
         "ECHO",
@@ -562,7 +688,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         p.green,
         move |value| ParamId::SAMPLE_ECHO_SEND[selected].spec().format(value),
     );
-    let verb = bay_knob(
+    let verb = inspector_knob(
         state,
         "pad-verb",
         "VERB",
@@ -571,73 +697,164 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         move |value| ParamId::SAMPLE_REVERB_SEND[selected].spec().format(value),
     );
 
+    let controls_row = row()
+        .w_full()
+        .h(KNOB_SIZE + 2.0)
+        .min_h(KNOB_SIZE + 2.0)
+        .items_center()
+        .justify_between()
+        .child(mode_switch)
+        .child(gain.w(68.0).min_w(68.0))
+        .child(start.w(58.0).min_w(58.0))
+        .child(echo.w(56.0).min_w(56.0))
+        .child(verb.w(54.0).min_w(54.0));
+
     col()
+        .key("pad-edit-bay")
         .w(width)
         .min_w(width)
         .h_full()
         .min_h(0.0)
         .padding(BAY_PAD)
-        .gap(4.0)
+        .gap(BAY_PAD)
         .radius(HARDWARE_RADIUS)
         .fill(p.well)
-        .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(6.0)
-                .child(
-                    col()
-                        .w(BAY_KNOB_W)
-                        .min_w(BAY_KNOB_W)
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(4.0)
-                        .child(gain)
-                        .child(start),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .gap(4.0)
-                        .child(edit_header(state, p, selected))
-                        .child(action_row(state, p, selected, compact))
-                        .child(waveform(state, p)),
-                )
-                .child(
-                    col()
-                        .w(BAY_KNOB_W)
-                        .min_w(BAY_KNOB_W)
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(4.0)
-                        .child(echo)
-                        .child(verb),
-                ),
+        .border(
+            1.0,
+            if state.pad_edit_mode {
+                p.amber.alpha(0.75)
+            } else {
+                p.line
+            },
         )
+        .child(inspector_header(state, p, selected))
+        .child(waveform(state, p))
+        .child(controls_row)
 }
 
 pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -> El {
     let p = palette(state.settings.theme);
+    let through = state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS);
+
+    let route_switch = row()
+        .items_center()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(
+            seg_button(p, "sampler-direct", "DIRECT", !through, p.amber, |state| {
+                if state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
+                    state.toggle_sampler_through_kills();
+                }
+            })
+            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS),
+        )
+        .child(
+            seg_button(p, "sampler-thru", "THRU KILLS", through, p.amber, |state| {
+                if !state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
+                    state.toggle_sampler_through_kills();
+                }
+            })
+            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS),
+        );
+
     let header = row()
         .w_full()
         .h(HEADER_H)
         .min_h(HEADER_H)
         .items_center()
+        .justify_between()
         .gap(8.0)
-        .child(label("SAMPLE PLAYER", TYPE_PANEL_TITLE, 750.0, p.ink))
         .child(
-            dropdown_trigger(state, p, DropdownId::SampleKit, p.amber, 168.0)
-                .h(22.0)
-                .min_h(22.0),
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(label("SAMPLE PLAYER", TYPE_PANEL_TITLE, 750.0, p.ink))
+                .child(
+                    dropdown_trigger(state, p, DropdownId::SampleKit, p.amber, 140.0)
+                        .h(22.0)
+                        .min_h(22.0),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(3.0)
+                        .child(bay_button_tx(
+                            p,
+                            "sample-kit-new",
+                            "NEW",
+                            false,
+                            p.green,
+                            false,
+                            |_, tx| super::actions::new_sample_kit(tx),
+                        ))
+                        .child(bay_button_tx(
+                            p,
+                            "sample-kit-load",
+                            "LOAD",
+                            false,
+                            p.blue,
+                            false,
+                            |_, tx| super::actions::load_sample_kit(tx),
+                        ))
+                        .child(bay_button_tx(
+                            p,
+                            "sample-kit-save",
+                            "SAVE",
+                            false,
+                            p.blue,
+                            false,
+                            |state, tx| super::actions::save_sample_kit_as(state, tx),
+                        ))
+                        .child(bay_button(
+                            p,
+                            "sample-kit-reset",
+                            "RESET",
+                            false,
+                            p.amber,
+                            false,
+                            State::reset_sample_kit,
+                        )),
+                )
+                .child(bay_button(
+                    p,
+                    "sampler-edit-mode",
+                    "EDIT PAD",
+                    state.pad_edit_mode,
+                    p.amber,
+                    true,
+                    State::toggle_pad_edit_mode,
+                ))
+                .child(label(
+                    if state.pad_edit_mode {
+                        "TOUCH PAD TO SELECT"
+                    } else {
+                        "16 PADS"
+                    },
+                    TYPE_META,
+                    600.0,
+                    if state.pad_edit_mode { p.amber } else { p.dim },
+                )),
         )
-        .child(label(&format!("{PAD_COUNT} PADS"), TYPE_META, 600.0, p.dim));
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label("ROUTE", TYPE_META, 700.0, p.dim))
+                .child(route_switch)
+                .child(bay_button(
+                    p,
+                    "sampler-stop-all",
+                    "STOP ALL",
+                    false,
+                    p.red,
+                    true,
+                    State::stop_all_samples,
+                )),
+        );
+
     let body = row()
         .w_full()
         .grow(1.0)

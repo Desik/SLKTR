@@ -923,6 +923,8 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
                 "LOADING…".to_owned()
             } else if let Some(index) = state.sample_kit {
                 crate::sample_kit::KITS[index].0.to_owned()
+            } else if let Some(name) = state.custom_sample_kit_name.as_deref() {
+                name.to_owned()
             } else if state.sample_names.iter().any(|name| !name.is_empty()) {
                 "CUSTOM".to_owned()
             } else {
