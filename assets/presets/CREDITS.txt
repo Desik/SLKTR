@@ -1,0 +1,33 @@
+YARD TAPES / 96 PADS
+
+Freesound recordings: HQ previews trimmed, levelled, faded and converted to FLAC.
+Fire And Burn is an excerpt by mushino, including in the demo. Keep attribution when reusing it.
+Ah Ha Girl: BlueSiren's Girl Chuckle (CC0), cut to one natural-pitch accent.
+Horn Call: PhonosUPF's trumpet call (CC0), pitched down and echoed.
+Gunshots: morganpurkis 385811, MATRIXXX_ 473846, magnuswaker 523091, MATRIXXX_ 484036 (CC0).
+CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+
+Reggae / HEY HEY — ellenmentor / hey hey hey yeah.wav / CC0 1.0 / https://freesound.org/people/ellenmentor/sounds/448705/
+Reggae / YEAH — ellenmentor / hey hey hey yeah.wav / CC0 1.0 / https://freesound.org/people/ellenmentor/sounds/448705/
+Steppers / FIRE AND BURN — mushino / FireAndBurn01Mushino.wav / CC BY 4.0 / https://freesound.org/people/mushino/sounds/399129/
+Steppers / LETS GO — Reitanna / let's go!.wav / CC0 1.0 / https://freesound.org/people/Reitanna/sounds/241581/
+Grime / DROP IT — Sadiquecat / Drop it / CC0 1.0 / https://freesound.org/people/Sadiquecat/sounds/802511/
+Grime / YEOW — Reitanna / YEOW!.wav / CC0 1.0 / https://freesound.org/people/Reitanna/sounds/324856/
+UK Garage / WHAT — Reitanna / what?.wav / CC0 1.0 / https://freesound.org/people/Reitanna/sounds/241480/
+UK Garage / AH HA GIRL — BlueSiren / Girl Chuckle.wav / CC0 1.0 / https://freesound.org/people/BlueSiren/sounds/377742/
+Wheels + FX / PISTOL CRACK — morganpurkis / Single Pistol Gunshot 3.wav / CC0 1.0 / https://freesound.org/people/morganpurkis/sounds/385811/
+Wheels + FX / SHOTGUN CRACK — MATRIXXX_ / Shotgun Shot 03.wav / CC0 1.0 / https://freesound.org/people/MATRIXXX_/sounds/473846/
+Wheels + FX / HEAVY SHOT — magnuswaker / Shotgun Blast 1 / CC0 1.0 / https://freesound.org/people/magnuswaker/sounds/523091/
+Wheels + FX / RIFLE — MATRIXXX_ / Rifle Gun Shot 02.wav / CC0 1.0 / https://freesound.org/people/MATRIXXX_/sounds/484036/
+
+Instrument and FX sources (Freesound CC0):
+Triple Horn   https://freesound.org/people/the_mred/sounds/741817/
+Backspins     https://freesound.org/people/templeofhades/sounds/151822/
+Roots parts used in the instruments, spins, motor stop or demo:
+Guitar        https://freesound.org/people/guitarmaster/sounds/55710/
+Organ         https://freesound.org/people/janbuilderr/sounds/847858/
+Piano         https://freesound.org/people/zuluonedrop/sounds/254729/
+Brass         https://freesound.org/people/bevibeldesign/sounds/350433/
+
+Original arrangements, synthesis and processing: SLKTR project, MIT.
