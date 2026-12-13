@@ -647,7 +647,7 @@ fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -
     };
     panel_col(p)
         .w_full()
-        .padding(6.0)
+        .padding(4.0)
         .gap(DECK_ROW_GAP)
         .child(deck_identity(state, deck, accent))
         .child(
@@ -716,7 +716,9 @@ pub(crate) fn single_deck_strip(state: &State) -> El {
     let p = palette(state.settings.theme);
     let accent = p.deck_a;
     let drop_hover = state.drag_hover_target(DropTarget::Deck(0));
-    deck_transport(state, 0, false, WAVE_HEIGHT)
+    // The single deck trades 8 pt of waveform height for the inline sampler row; the 2-deck
+    // bay keeps the full 64 pt trace.
+    deck_transport(state, 0, false, WAVE_HEIGHT - 8.0)
         .fill(if drop_hover { p.control_hover } else { p.panel })
         .border(
             if drop_hover { 2.0 } else { 1.0 },

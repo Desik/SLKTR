@@ -74,22 +74,50 @@ fn dropdown_overlay(state: &State) -> Option<El> {
 
 pub(crate) const INLINE_SAMPLER_HEIGHT: f32 = 860.0;
 
+/// Width of the sampler's centre edit bay: the wide Dub Filter card in the dual rack, and the
+/// full-width Dub Filter strip's inner column in single-deck mode.
+pub(crate) fn edit_bay_width(layout: LayoutMode, window_width: f32) -> f32 {
+    match layout {
+        LayoutMode::DualDeck => {
+            let column = (window_width - 20.0 - 12.0 - 8.0 * 4.0 - 4.0) / 5.0;
+            (column + 48.0).clamp(300.0, 430.0)
+        }
+        LayoutMode::SingleDeck => 420.0,
+    }
+}
+
+/// Opt-in layout telemetry for headless verification: prints each probed element's window rect
+/// when `SLKTR_LAYOUT_PROBE` is set, and costs nothing otherwise.
+pub(crate) fn probe(el: El, name: &'static str) -> El {
+    if std::env::var_os("SLKTR_LAYOUT_PROBE").is_none() {
+        return el;
+    }
+    el.on_layout(move |_: &mut State, r: [f32; 4]| {
+        eprintln!(
+            "layout {name}: w={:.1} h={:.1} x={:.1} y={:.1}",
+            r[2], r[3], r[0], r[1]
+        );
+    })
+}
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let (width, height) = cx.window_size();
+    let layout = state.settings.layout;
+    let edit_width = edit_bay_width(layout, width);
     let short = height < INLINE_SAMPLER_HEIGHT;
     let show_sampler = !short && !state.settings.sampler_hidden;
     let drawer = short && state.sampler_drawer;
     let extra_height = (height - INLINE_SAMPLER_HEIGHT).max(0.0);
     let gap = if short { 4.0 } else { 8.0 };
-    // Toolbars keep their intrinsic heights. The sampler takes 10% of the extra height,
+    // Toolbars keep their intrinsic heights. The two sampler rows take 20% of the extra height,
     // and in dual-deck mode the FX rack takes another 22%; the main bay fills the rest.
     let sampler_extra = if show_sampler {
-        extra_height * 0.10
+        extra_height * 0.20
     } else {
         0.0
     };
-    let body = match state.settings.layout {
+    let body = match layout {
         LayoutMode::SingleDeck => {
             // One balanced console row: tall isolator, a 3-row effects rack, and the master
             // strip. Grow weights keep the 32 / 46 / 22 split at both supported window sizes.
@@ -145,16 +173,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     // Overlay the lower rack without taking space from the faders or changing
     // the saved inline preference. Block presses through gaps between pads.
+    let body = probe(body, "body");
     let body = if drawer {
         body.child(
             el().key("sampler-scrim")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(184.0)
+                .h(sampler::SAMPLER_HEIGHT + 8.0)
                 .fill(Color::p3a(0.0, 0.0, 0.0, 0.55))
                 .on_press(|_: &mut State| {}),
         )
         .child(
-            sampler::sampler_panel(state, 0.0)
+            sampler::sampler_panel(state, 0.0, edit_width)
                 .key("sampler-drawer")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0)),
         )
@@ -167,12 +196,21 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .px(10.0)
         .py(if short { 4.0 } else { 10.0 })
         .gap(gap)
-        .child(header::header(state))
+        .child(probe(header::header(state), "header"))
         .child(body);
     if show_sampler {
-        content = content.child(sampler::sampler_panel(state, sampler_extra).key("sampler-panel"));
+        content = content.child(
+            probe(
+                sampler::sampler_panel(state, sampler_extra, edit_width),
+                "sampler-panel",
+            )
+            .key("sampler-panel"),
+        );
     }
-    let content = content.child(footer::footer(state, show_sampler || drawer, short));
+    let content = content.child(probe(
+        footer::footer(state, show_sampler || drawer, short),
+        "footer",
+    ));
 
     let mut root = col()
         .w_full()

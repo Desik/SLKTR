@@ -26,18 +26,19 @@ const SIREN_LFO_LABELS: [&str; 6] = ["SINE", "SQR", "DOWN", "UP", "CHOP", "CLASH
 
 /// Every FX card shares a title and meter band, then two control rows distributed with
 /// space-evenly. The dual rack grows the rows with its knobs.
-const CARD_HEADER_H: f32 = 36.0;
-const CARD_TITLE_H: f32 = 23.0;
+const CARD_HEADER_H: f32 = 32.0;
+const CARD_TITLE_H: f32 = 21.0;
 const CARD_ROW_H: f32 = 58.0;
-const CARD_GAP: f32 = 3.0;
+const CARD_GAP: f32 = 2.0;
 const CARD_BOTTOM_PAD: f32 = 2.0;
 const CARD_KNOB: f32 = 26.0;
-/// Width of the inline preset field in a horizontal FX card. Two 21 pt step buttons flank
-/// it, so 68 pt keeps the whole cycler inside the narrowest 1360 px rack column.
-const CARD_PRESET_W: f32 = 68.0;
+/// Allow for rack gutters so the name alone spans at least 40% of the module.
+const CARD_PRESET_FRACTION: f32 = 0.425;
 /// Fixed height of the single-deck rack's full-width Dub Filter strip: one
 /// header plus a single 58 pt control row.
-const FILTER_STRIP_H: f32 = 100.0;
+const FILTER_STRIP_H: f32 = 90.0;
+/// The dual rack keeps one 58 pt control row per card at the minimum height.
+const RACK_H: f32 = 172.0;
 
 /// Dub Siren's right-hand action strip mirrors the AUX PUNCH column width; the meter takes a
 /// narrow gutter beyond it.
@@ -201,7 +202,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     } else {
         format!("{deck_caption} ISOLATOR")
     };
-    let strips = row().w_full().grow(1.0).min_h(0.0).py(5.0).children(
+    let strips = row().w_full().grow(1.0).min_h(0.0).py(3.0).children(
         Band::ALL
             .into_iter()
             .map(|band| band_strip(state, deck, band.index())),
@@ -211,7 +212,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         row()
             .gap(8.0)
             .items_center()
-            .child(label(&title, TYPE_PANEL_TITLE, 800.0, p.ink));
+            .child(label(&title, TYPE_SECTION_TITLE, 800.0, p.ink));
     // The single-deck header keeps its Deck A tag; the dual headers already name the deck.
     let title_group = if single {
         title_group.child(label(deck_caption, TYPE_META, 750.0, accent))
@@ -219,56 +220,32 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         title_group
     };
 
-    panel_col(p)
+    let panel = panel_col(p)
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .padding(10.0)
-        .gap(5.0)
+        .padding(8.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
+                .h(18.0)
+                .min_h(18.0)
                 .justify_between()
                 .items_center()
                 .child(title_group)
                 .child(label("4 BAND", TYPE_META, 600.0, p.dim)),
         )
         .child(divider(p))
-        .child(strips)
-}
-
-fn module_preset_cycler(
-    state: &State,
-    p: &Palette,
-    module: ModuleKind,
-    accent: Color,
-    preset_width: f32,
-) -> El {
-    row()
-        .key(format!("{}-preset-controls", module.key()))
-        .gap(2.0)
-        .items_center()
-        .child(preset_step_button(
-            p,
-            format!("{}-preset-prev", module.key()),
-            ChevronDirection::Left,
-            accent,
-            move |state| state.cycle_module_preset(module, false),
-        ))
-        .child(dropdown_trigger_ghost(
-            state,
-            p,
-            DropdownId::ModulePreset(module),
-            accent,
-            preset_width,
-        ))
-        .child(preset_step_button(
-            p,
-            format!("{}-preset-next", module.key()),
-            ChevronDirection::Right,
-            accent,
-            move |state| state.cycle_module_preset(module, true),
-        ))
+        .child(strips);
+    super::probe(
+        panel,
+        if deck == 0 {
+            "isolator-a"
+        } else {
+            "isolator-b"
+        },
+    )
 }
 
 fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, accent: Color) -> El {
@@ -308,8 +285,29 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
         }
         _ => heading,
     };
-    let presets = module_preset_cycler(state, p, module, accent, CARD_PRESET_W);
-    card_header([heading, el().grow(1.0), presets])
+    // Keep the trigger directly in the header so its fraction uses the whole card.
+    card_header([
+        heading,
+        el().grow(1.0),
+        preset_step_button(
+            p,
+            format!("{}-preset-prev", module.key()),
+            ChevronDirection::Left,
+            accent,
+            move |state| state.cycle_module_preset(module, false),
+        ),
+        dropdown_trigger_ghost(state, p, DropdownId::ModulePreset(module), accent)
+            .w_frac(CARD_PRESET_FRACTION)
+            .shrink_by(0.0),
+        preset_step_button(
+            p,
+            format!("{}-preset-next", module.key()),
+            ChevronDirection::Right,
+            accent,
+            move |state| state.cycle_module_preset(module, true),
+        ),
+    ])
+    .gap(2.0)
 }
 
 fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: Color) -> El {
@@ -573,16 +571,23 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
     let route_width = 48.0;
     card_root([
         module_header(state, p, "DUB FILTER", ModuleKind::Filter, p.amber),
-        card_body(
-            card_row(
+        // Dub Filter carries no return meter, so its two rows sit tight together in the middle
+        // of the card instead of inheriting the evenly-distributed slack the other cards use.
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .justify_center()
+            .gap(2.0)
+            .child(card_row(
                 dial,
                 [row()
                     .w_full()
                     .items_center()
                     .justify_center()
                     .child(filter_knobs(state, p, dial))],
-            ),
-            card_row(
+            ))
+            .child(card_row(
                 dial,
                 [row()
                     .w_full()
@@ -592,8 +597,7 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
                     .gap(knob_spacing - (group_width + route_width) * 0.5)
                     .child(filter_mode_row(state, p, mode, mode_width))
                     .child(filter_routing_button(state, p, master, route_width))],
-            ),
-        ),
+            )),
     ])
     .key("dub-filter-inserts")
 }
@@ -921,13 +925,13 @@ fn rack_row(p: &Palette, left: El, right: El) -> El {
 /// and Dub Filter runs as a full-width strip along the bottom.
 pub(crate) fn effects_rack_vertical(state: &State) -> El {
     let p = palette(state.settings.theme);
-    panel_col(p)
+    let panel = panel_col(p)
         .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(10.0)
-        .gap(6.0)
+        .padding(6.0)
+        .gap(4.0)
         .child(section_title(p, "EFFECTS RACK", "POST-ISOLATOR"))
         .child(divider(p))
         .child(
@@ -935,7 +939,7 @@ pub(crate) fn effects_rack_vertical(state: &State) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(6.0)
+                .gap(4.0)
                 .child(rack_row(
                     p,
                     echo_section(state, p, CARD_KNOB),
@@ -949,7 +953,8 @@ pub(crate) fn effects_rack_vertical(state: &State) -> El {
                 ))
                 .child(divider(p))
                 .child(filter_strip(state, p)),
-        )
+        );
+    super::probe(panel, "rack")
 }
 
 /// Five equal rack columns: tape echo, reverb, dub filter, aux punch and dub siren.
@@ -958,11 +963,11 @@ pub(crate) fn effects_rack_horizontal(state: &State, extra_width: f32, extra_hei
     // Keep two rows within the added height and leave room for the Aux and Siren side controls
     // when the window is tall but narrow. Wider cards can accommodate larger dials.
     let dial = CARD_KNOB + (extra_height * 0.30).min(12.0 + extra_width * 0.04);
-    panel_col(p)
+    let panel = panel_col(p)
         .w_full()
-        .h(184.0 + extra_height)
-        .min_h(184.0)
-        .padding(8.0)
+        .h(RACK_H + extra_height)
+        .min_h(RACK_H)
+        .padding(6.0)
         .child(
             row()
                 .w_full()
@@ -978,5 +983,6 @@ pub(crate) fn effects_rack_horizontal(state: &State, extra_width: f32, extra_hei
                 .child(rack_column([aux_section(state, p, dial)]))
                 .child(rack_rule(p))
                 .child(rack_column([siren_section(state, p, dial)])),
-        )
+        );
+    super::probe(panel, "rack")
 }

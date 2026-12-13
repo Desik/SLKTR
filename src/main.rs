@@ -183,10 +183,11 @@ pub enum DropdownId {
     SoundPreset,
     DeckInput(usize),
     ModulePreset(ModuleKind),
+    SampleKit,
 }
 
 impl DropdownId {
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
     pub const ALL: [DropdownId; Self::COUNT] = [
         DropdownId::Output,
         DropdownId::PhonesOutput,
@@ -198,6 +199,7 @@ impl DropdownId {
         DropdownId::ModulePreset(ModuleKind::Echo),
         DropdownId::ModulePreset(ModuleKind::Reverb),
         DropdownId::ModulePreset(ModuleKind::Filter),
+        DropdownId::SampleKit,
     ];
 
     pub fn index(self) -> usize {
@@ -212,6 +214,7 @@ impl DropdownId {
             DropdownId::ModulePreset(ModuleKind::Echo) => 7,
             DropdownId::ModulePreset(ModuleKind::Reverb) => 8,
             DropdownId::ModulePreset(ModuleKind::Filter) => 9,
+            DropdownId::SampleKit => 10,
         }
     }
 }
@@ -238,6 +241,7 @@ pub enum DropdownAction {
     SelectDeckInput { deck: usize, index: usize },
     SelectSkin(usize),
     SelectSoundPreset(SoundPresetChoice),
+    SelectSampleKit(usize),
     SelectModulePreset { module: ModuleKind, index: usize },
 }
 
@@ -625,6 +629,7 @@ impl State {
         }
         apply_crate_stage_env(&mut state);
         apply_learn_stage_env(&mut state);
+        apply_sample_stage_env(&mut state);
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back so the next launch does not repeat the same failed open.
         let _ = preset::save_settings(&state.settings);
@@ -1174,6 +1179,21 @@ impl State {
     pub fn select_dropdown(&mut self, action: DropdownAction) {
         self.close_dropdown();
         match action {
+            DropdownAction::SelectSampleKit(index) => {
+                if self.pending_kit.is_some()
+                    || self.pending_sample_load.iter().any(Option::is_some)
+                {
+                    self.status = "Wait for sample loading to finish.".into();
+                    return;
+                }
+                match sample_kit::load(index) {
+                    Ok(kit) => {
+                        self.pending_kit = Some(kit);
+                        self.status = format!("Loading {}…", sample_kit::KITS[index].0);
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
             DropdownAction::SelectOutput(index) => {
                 let name = if index == 0 {
                     None
@@ -1432,6 +1452,10 @@ impl State {
     }
 
     pub fn load_sample_async(&mut self, slot: usize, path: std::path::PathBuf) {
+        if self.pending_kit.is_some() {
+            self.status = "Wait for the sample preset to finish loading.".into();
+            return;
+        }
         match self.engine.load_sample_async(slot, path) {
             Ok(request) => {
                 self.sample_loading[slot] = true;
@@ -1443,8 +1467,13 @@ impl State {
     }
 
     pub fn clear_sample(&mut self, slot: usize) {
+        if self.pending_kit.is_some() {
+            self.status = "Wait for the sample preset to finish loading.".into();
+            return;
+        }
         match self.engine.clear_sample(slot) {
             Ok(()) => {
+                self.sample_kit = None;
                 self.sample_names[slot].clear();
                 self.pending_sample_load[slot] = None;
                 self.sample_loading[slot] = false;
@@ -1464,16 +1493,56 @@ impl State {
         self.selected_pad = slot.min(self.sample_names.len().saturating_sub(1));
     }
 
+    /// Selection without triggering the pad (pointer focus, keyboard navigation).
+    pub fn select_pad_only(&mut self, slot: usize) {
+        self.select_pad(slot);
+    }
+
     pub fn select_and_trigger_sample(&mut self, slot: usize) {
         self.select_pad(slot);
         self.trigger_sample(slot);
     }
 
+    /// The pad's live playback mode. Reads the same atomics the render thread snapshots.
+    pub fn pad_play_mode(&self, slot: usize) -> PadPlayMode {
+        let slot = slot.min(PAD_COUNT - 1);
+        PadPlayMode::from_choice(self.params.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]))
+    }
+
+    pub fn set_pad_play_mode(&mut self, slot: usize, mode: PadPlayMode) {
+        let slot = slot.min(PAD_COUNT - 1);
+        self.set_param(ParamId::SAMPLE_PLAY_MODE[slot], mode as usize as f32);
+    }
+
+    /// Normalized start position (`0..=1`) for the pad's next trigger or next loop wrap.
+    pub fn pad_start_ratio(&self, slot: usize) -> f32 {
+        let slot = slot.min(PAD_COUNT - 1);
+        self.params.get(ParamId::SAMPLE_START[slot])
+    }
+
+    pub fn set_pad_start_ratio(&mut self, slot: usize, ratio: f32) {
+        let slot = slot.min(PAD_COUNT - 1);
+        self.set_param(ParamId::SAMPLE_START[slot], ratio.clamp(0.0, 1.0));
+    }
+
+    /// Length of the pad's sample in seconds, 0.0 when empty.
+    pub fn sample_duration(&self, slot: usize) -> f32 {
+        self.engine.sample_duration(slot.min(PAD_COUNT - 1))
+    }
+
+    /// Shared peak overview for the pad waveform, without copying PCM.
+    pub fn sample_overview(&self, slot: usize) -> Option<std::sync::Arc<[f32]>> {
+        self.engine.sample_overview(slot.min(PAD_COUNT - 1))
+    }
+
     pub fn trigger_sample(&mut self, slot: usize) {
+        let slot = slot.min(PAD_COUNT - 1);
         self.engine.trigger_sample(slot);
         let name = &self.sample_names[slot];
         self.status = if name.is_empty() {
             format!("Sample {:02} is empty. Load a sound first.", slot + 1)
+        } else if self.pad_play_mode(slot) == PadPlayMode::Loop {
+            format!("Looping sample {:02}: {name}", slot + 1)
         } else {
             format!("Fired sample {:02}: {name}", slot + 1)
         };
@@ -2509,6 +2578,30 @@ impl State {
         }
 
         self.engine.drain_retired_pcm();
+        if self
+            .pending_kit
+            .as_ref()
+            .is_some_and(|kit| kit.worker.is_finished())
+        {
+            let kit = self.pending_kit.take().unwrap();
+            let result = kit
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err("Sample preset worker stopped".into()))
+                .and_then(|bank| self.engine.install_sample_bank(bank));
+            self.status = match result {
+                Ok(()) => {
+                    self.sample_kit = Some(kit.index);
+                    self.selected_pad = 0;
+                    format!(
+                        "Loaded {} · {PAD_COUNT} pads",
+                        sample_kit::KITS[kit.index].0
+                    )
+                }
+                Err(error) => format!("Could not load sample preset: {error}"),
+            };
+            changed = true;
+        }
         let sample_generation = self.engine.sample_generation();
         if sample_generation != self.sample_generation {
             self.sample_generation = sample_generation;
@@ -2532,7 +2625,10 @@ impl State {
             }
             self.pending_sample_load[slot] = None;
             sample_messages.push(match completion.result {
-                Ok(name) => format!("Sample {:02} loaded: {name}", slot + 1),
+                Ok(name) => {
+                    self.sample_kit = None;
+                    format!("Sample {:02} loaded: {name}", slot + 1)
+                }
                 Err(error) => format!("Could not load sample {:02}: {error}", slot + 1),
             });
         }
@@ -2898,6 +2994,46 @@ fn apply_crate_stage_env(state: &mut State) {
     );
 }
 
+/// Snapshot / verification hook: `SLKTR_SAMPLE_KIT=<0..5>` decodes and installs a bundled
+/// sample kit synchronously at boot. `SLKTR_PAD_STAGE=edit` marks pad 02 as looping with a
+/// 35% start so snapshots show the loop badge, START readout and waveform marker. Headless runs
+/// only, so a normal window never decodes audio or stages pads on launch.
+fn apply_sample_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    if let Some(index) = std::env::var("SLKTR_SAMPLE_KIT")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        && let Some(&(label, slug)) = sample_kit::KITS.get(index)
+    {
+        match sample_kit::decode(&sample_kit::bundled_root(), slug) {
+            Ok(bank) => match state.engine.install_sample_bank(bank) {
+                Ok(()) => {
+                    state.sample_kit = Some(index);
+                    state.sample_generation = state.engine.sample_generation();
+                    state.sample_names = state.engine.sample_names();
+                    state.selected_pad = 0;
+                    state.status = format!("Loaded {label} · {PAD_COUNT} pads");
+                }
+                Err(error) => state.status = format!("Could not load sample preset: {error}"),
+            },
+            Err(error) => state.status = format!("Could not load sample preset: {error}"),
+        }
+    }
+    let pad_stage = std::env::var("SLKTR_PAD_STAGE").unwrap_or_default();
+    if pad_stage.eq_ignore_ascii_case("edit") {
+        // Write the atomics directly: `set_param` would arm MIDI Learn when the
+        // `SLKTR_LEARN_STAGE` hook is also active, replacing the staged confirmation.
+        state.params.set(
+            ParamId::SAMPLE_PLAY_MODE[1],
+            PadPlayMode::Loop as usize as f32,
+        );
+        state.params.set(ParamId::SAMPLE_START[1], 0.35);
+        state.select_pad_only(1);
+    }
+}
+
 fn meter_px(amplitude: f32) -> f32 {
     let db = 20.0 * amplitude.max(1.0e-6).log10();
     let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -3067,7 +3203,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(text) if text.len() == 1 => {
             let character = text.chars().next().unwrap_or(' ').to_ascii_lowercase();
             if let Some(slot) = "qwertyui".find(character) {
-                state.trigger_sample(slot);
+                state.trigger_sample(slot + if event.mods.shift { PAD_COUNT / 2 } else { 0 });
                 true
             } else if let Some(index) = "zxcv".find(character) {
                 state.set_band_momentary_kill(if event.mods.shift { 1 } else { 0 }, index, true);

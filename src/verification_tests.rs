@@ -6,6 +6,7 @@
 use super::*;
 use crate::crate_list::*;
 use crate::drop_files::*;
+use crate::preset::LayoutMode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -581,4 +582,161 @@ fn missing_scan_root_reports_error_without_panicking() {
             .expect("missing dual crate is not an error")
             .is_none()
     );
+}
+
+/// Pads 1, 9 and 16 cover both pad rows (the second row was appended without renumbering), and
+/// every value they carry must survive the stable-key preset JSON round trip.
+#[test]
+fn sixteen_pad_preset_round_trip_preserves_loop_and_start() {
+    // (slot, pad number label, gain, echo send, reverb send, start, play mode)
+    const STAGED: [(usize, &str, f32, f32, f32, f32, f32); 3] = [
+        (0, "01", 0.55, 0.11, 0.22, 0.10, 0.0),
+        (8, "09", 1.05, 0.66, 0.77, 0.45, 1.0),
+        (15, "16", 1.35, 0.88, 0.33, 0.92, 1.0),
+    ];
+    let store = ParamStore::new();
+    for &(slot, _, gain, echo, reverb, start, mode) in &STAGED {
+        store.set(ParamId::SAMPLE_GAIN[slot], gain);
+        store.set(ParamId::SAMPLE_ECHO_SEND[slot], echo);
+        store.set(ParamId::SAMPLE_REVERB_SEND[slot], reverb);
+        store.set(ParamId::SAMPLE_START[slot], start);
+        store.set(ParamId::SAMPLE_PLAY_MODE[slot], mode);
+    }
+    store.set(ParamId::MASTER_GAIN, -7.5);
+    store.set(ParamId::FILTER_CUTOFF_HZ, 4_321.0);
+
+    let preset = crate::preset::SoundPreset::from_store(&store, "Sixteen Pad Round Trip");
+    let json = preset.to_json_pretty().expect("serialize preset json");
+    let parsed = crate::preset::SoundPreset::from_json(&json).expect("parse preset json");
+    for key in [
+        "pad_9_play_mode",
+        "pad_16_play_mode",
+        "pad_9_start",
+        "pad_16_start",
+    ] {
+        assert!(
+            parsed.parameters.contains_key(key),
+            "preset JSON is missing {key}"
+        );
+    }
+
+    let fresh = ParamStore::new();
+    parsed.apply(&fresh).expect("apply parsed preset");
+
+    for &(slot, pad, gain, echo, reverb, start, mode) in &STAGED {
+        for (id, expected, label) in [
+            (ParamId::SAMPLE_GAIN[slot], gain, "gain"),
+            (ParamId::SAMPLE_ECHO_SEND[slot], echo, "echo send"),
+            (ParamId::SAMPLE_REVERB_SEND[slot], reverb, "reverb send"),
+            (ParamId::SAMPLE_START[slot], start, "start"),
+            (ParamId::SAMPLE_PLAY_MODE[slot], mode, "play mode"),
+        ] {
+            let actual = fresh.get(id);
+            assert!(
+                (actual - expected).abs() <= 1.0e-6,
+                "pad {pad} {label}: expected {expected}, got {actual}"
+            );
+        }
+        assert_eq!(
+            fresh.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]),
+            if mode >= 0.5 { 1 } else { 0 },
+            "pad {pad} loop mode choice"
+        );
+        assert_eq!(
+            fresh.get(ParamId::SAMPLE_START[slot]),
+            start,
+            "pad {pad} start is exact in the store"
+        );
+    }
+
+    for (id, expected) in [
+        (ParamId::MASTER_GAIN, -7.5),
+        (ParamId::FILTER_CUTOFF_HZ, 4_321.0),
+    ] {
+        let actual = fresh.get(id);
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "{}: expected {expected}, got {actual}",
+            id.key()
+        );
+    }
+}
+
+#[test]
+fn sixteen_pad_parameter_keys_are_stable_and_midi_learnable() {
+    for pad in 1..=16 {
+        let slot = pad - 1;
+        let expected = [
+            (format!("pad_{pad}_gain"), ParamId::SAMPLE_GAIN[slot]),
+            (
+                format!("pad_{pad}_echo_send"),
+                ParamId::SAMPLE_ECHO_SEND[slot],
+            ),
+            (
+                format!("pad_{pad}_reverb_send"),
+                ParamId::SAMPLE_REVERB_SEND[slot],
+            ),
+            (
+                format!("pad_{pad}_play_mode"),
+                ParamId::SAMPLE_PLAY_MODE[slot],
+            ),
+            (format!("pad_{pad}_start"), ParamId::SAMPLE_START[slot]),
+        ];
+        for (key, expected_id) in expected {
+            let resolved = ParamId::from_key(&key);
+            assert_eq!(
+                resolved,
+                Some(expected_id),
+                "{key} must resolve to {}",
+                expected_id.key()
+            );
+            assert!(
+                resolved.is_some_and(ParamId::is_midi_learnable),
+                "{key} must stay a MIDI Learn target"
+            );
+        }
+    }
+
+    for slot in 0..crate::audio::sampler::PAD_COUNT {
+        assert_eq!(
+            ParamId::SAMPLE_PLAY_MODE[slot].spec().variants,
+            &["OneShot", "Loop"][..],
+            "pad {} play mode variants",
+            slot + 1
+        );
+        assert_eq!(
+            ParamId::SAMPLE_START[slot].spec().default,
+            0.0,
+            "pad {} start defaults to the beginning",
+            slot + 1
+        );
+    }
+}
+
+#[test]
+fn inline_sampler_and_edit_bay_fit_the_1360_floor() {
+    // Read through black_box so the check stays a runtime assertion instead of a const-folded
+    // literal comparison (clippy::assertions_on_constants).
+    let sampler_height = std::hint::black_box(crate::ui::INLINE_SAMPLER_HEIGHT);
+    assert!(
+        sampler_height <= 860.0,
+        "the inline sampler must fit the 1360x860 floor, got {sampler_height}"
+    );
+    assert_eq!(
+        crate::ui::edit_bay_width(LayoutMode::SingleDeck, 1360.0),
+        420.0,
+        "single-deck edit bay is the full-width strip column"
+    );
+
+    for (width, min, max) in [(1360.0, 300.0, 430.0), (1920.0, 400.0, 430.0)] {
+        let bay = crate::ui::edit_bay_width(LayoutMode::DualDeck, width);
+        assert!(
+            (min..=max).contains(&bay),
+            "dual edit bay at {width}: expected {min}..={max}, got {bay}"
+        );
+        assert!(
+            bay > 200.0,
+            "dual edit bay at {width} must stay usable, got {bay}"
+        );
+    }
 }

@@ -211,49 +211,6 @@ pub(super) fn power_button(
         )
 }
 
-pub(crate) fn chip<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    button_face(p, key, caption, active, accent)
-        .px(9.0)
-        .py(5.0)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(button_label(p, caption, active, TYPE_BUTTON))
-}
-
-pub(crate) fn chip_tx<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State, &mut rune::Tx) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(9.0)
-        .py(5.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
-        .child(button_label(p, caption, active, TYPE_BUTTON))
-}
-
 /// A tighter button for deck rows and dense module headers.
 pub(crate) fn dense_chip<F>(
     p: &Palette,
@@ -412,6 +369,35 @@ pub(super) fn knob(
     size: f32,
     layout: KnobLayout,
 ) -> El {
+    knob_with_format(
+        state,
+        key,
+        caption,
+        id,
+        accent,
+        size,
+        layout,
+        move |value| id.spec().format(value),
+    )
+}
+
+/// A knob whose readout is formatted by the caller instead of the parameter's own unit. The
+/// formatter runs once while the view is built, so it can read live state (such as a pad's
+/// sample length) without storing a closure in the element tree.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn knob_with_format<F>(
+    state: &State,
+    key: impl Into<String>,
+    caption: &'static str,
+    id: ParamId,
+    accent: Color,
+    size: f32,
+    layout: KnobLayout,
+    format: F,
+) -> El
+where
+    F: Fn(f32) -> String + 'static,
+{
     let p = super::theme::palette(state.settings.theme);
     let spec = id.spec();
     let value = state.param(id);
@@ -448,7 +434,7 @@ pub(super) fn knob(
     } else {
         TYPE_VALUE
     };
-    let value_el = super::theme::mono(spec.format(value), value_size, 600.0, p.dim);
+    let value_el = super::theme::mono(format(value), value_size, 600.0, p.dim);
     let control = match layout {
         KnobLayout::Stacked(width) => col()
             .w(width)
@@ -853,6 +839,7 @@ fn dropdown_width(id: DropdownId) -> f32 {
         DropdownId::DeckInput(_) => 230.0,
         DropdownId::Skin => 150.0,
         DropdownId::SoundPreset => 220.0,
+        DropdownId::SampleKit => 160.0,
         DropdownId::ModulePreset(_) => 210.0,
     }
 }
@@ -900,7 +887,7 @@ fn module_accent(p: &Palette, module: ModuleKind) -> Color {
 fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
     match id {
         DropdownId::Output | DropdownId::SoundPreset => p.green,
-        DropdownId::PhonesOutput => p.amber,
+        DropdownId::PhonesOutput | DropdownId::SampleKit => p.amber,
         DropdownId::Skin => p.violet,
         DropdownId::DeckInput(0) => p.deck_a,
         DropdownId::DeckInput(_) => p.deck_b,
@@ -914,6 +901,7 @@ fn dropdown_name(id: DropdownId) -> &'static str {
         DropdownId::PhonesOutput => "Phones output",
         DropdownId::Skin => "Skin",
         DropdownId::SoundPreset => "Sound preset",
+        DropdownId::SampleKit => "Sample preset",
         DropdownId::DeckInput(0) => "Deck A input",
         DropdownId::DeckInput(_) => "Deck B input",
         DropdownId::ModulePreset(ModuleKind::Siren) => "Dub siren preset",
@@ -930,6 +918,17 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::DeckInput(deck) => state.deck_input_device_name(deck),
         DropdownId::Skin => state.settings.theme.label().to_owned(),
         DropdownId::SoundPreset => state.sound_preset_label(),
+        DropdownId::SampleKit => {
+            if state.pending_kit.is_some() {
+                "LOADING…".to_owned()
+            } else if let Some(index) = state.sample_kit {
+                crate::sample_kit::KITS[index].0.to_owned()
+            } else if state.sample_names.iter().any(|name| !name.is_empty()) {
+                "CUSTOM".to_owned()
+            } else {
+                "PRESET".to_owned()
+            }
+        }
         DropdownId::ModulePreset(module) => state.module_preset_label(module),
     }
 }
@@ -944,7 +943,7 @@ pub(crate) fn dropdown_trigger(
     accent: Color,
     width: f32,
 ) -> El {
-    dropdown_trigger_impl(state, p, id, accent, width, true)
+    dropdown_trigger_impl(state, p, id, accent, true).w(width)
 }
 
 /// The centre preset selector: a deliberate `panel_hi` surface with a 1 pt hairline in every
@@ -956,9 +955,8 @@ pub(crate) fn dropdown_trigger_ghost(
     p: &Palette,
     id: crate::DropdownId,
     accent: Color,
-    width: f32,
 ) -> El {
-    dropdown_trigger_impl(state, p, id, accent, width, false)
+    dropdown_trigger_impl(state, p, id, accent, false)
 }
 
 fn dropdown_trigger_impl(
@@ -966,7 +964,6 @@ fn dropdown_trigger_impl(
     p: &Palette,
     id: crate::DropdownId,
     accent: Color,
-    width: f32,
     field: bool,
 ) -> El {
     let open = state.dropdown_is_open(id);
@@ -991,7 +988,6 @@ fn dropdown_trigger_impl(
         .role("button")
         .label(label)
         .focusable(true)
-        .w(width)
         .h(height)
         .min_h(height)
         .px(if field { 8.0 } else { 4.0 })
@@ -1028,7 +1024,7 @@ fn dropdown_trigger_impl(
         trigger = trigger.justify_center().child(
             super::theme::label(&value, TYPE_BUTTON, 650.0, p.ink)
                 .truncate()
-                .max_w(width - 8.0),
+                .min_w(0.0),
         );
         if tweaked {
             trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
@@ -1126,6 +1122,16 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                         swatches: Some(skin_palette_preview(*theme)),
                     }),
             );
+        }
+        DropdownId::SampleKit => {
+            for (index, &(name, _)) in crate::sample_kit::KITS.iter().enumerate() {
+                options.push(MenuOption {
+                    label: name.to_owned(),
+                    action: DropdownAction::SelectSampleKit(index),
+                    active: state.sample_kit == Some(index),
+                    swatches: None,
+                });
+            }
         }
         DropdownId::SoundPreset => {
             options.extend(

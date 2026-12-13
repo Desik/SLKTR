@@ -1,7 +1,7 @@
 //! MIDI learn toggle, arm status and mapping-profile actions.
 
 use super::controls::{tiny_button, tiny_button_tx};
-use super::theme::{GREEN, LEARN, TYPE_META, label, mono, palette};
+use super::theme::{FOOTER_H, GREEN, LEARN, TYPE_META, label, mono, palette};
 use crate::State;
 use crate::midi::MidiEvent;
 use crate::midi::mapping::{LearnTarget, MidiAction};
@@ -138,7 +138,7 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
         .key("learn-feedback")
         .grow(1.)
         .min_w(0.)
-        .h(if short { 24. } else { 30. })
+        .h(if short { 24. } else { FOOTER_H })
         .px(6.)
         .items_center()
         .gap(12.)

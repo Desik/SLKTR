@@ -158,7 +158,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
 
 pub(crate) fn header(state: &State) -> El {
     let p = palette(state.settings.theme);
-    panel_col(p).w_full().h(HEADER_H).padding(6.0).child(
+    panel_col(p).w_full().h(HEADER_H).padding(4.0).child(
         row()
             .w_full()
             .h_full()
