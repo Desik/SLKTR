@@ -12,21 +12,31 @@ fn json_options(title: &str, file_name: &str) -> FileDialogOptions {
     }
 }
 
-pub(crate) fn export_preset(tx: &mut Tx) {
-    let options = json_options("Export SLKTR preset", "slktr-preset.json");
+pub(crate) fn new_preset(tx: &mut Tx) {
+    let options = json_options("New SLKTR preset", "new-preset.json");
+    tx.save_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.create_new_preset_at(&path),
+        Ok(None) => state.status = "New preset cancelled.".into(),
+        Err(error) => state.status = format!("New preset error: {error}"),
+    });
+}
+
+pub(crate) fn save_preset_as(state: &State, tx: &mut Tx) {
+    let suggested = state.suggested_preset_filename();
+    let options = json_options("Save SLKTR preset as", &suggested);
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_preset_to(&path),
-        Ok(None) => state.status = "Preset export cancelled.".into(),
-        Err(error) => state.status = format!("Preset export error: {error}"),
+        Ok(None) => state.status = "Preset save cancelled.".into(),
+        Err(error) => state.status = format!("Preset save error: {error}"),
     });
 }
 
 pub(crate) fn import_preset(tx: &mut Tx) {
-    let options = json_options("Import SLKTR preset", "slktr-preset.json");
+    let options = json_options("Load SLKTR preset", "slktr-preset.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_preset_from(&path),
-        Ok(None) => state.status = "Preset import cancelled.".into(),
-        Err(error) => state.status = format!("Preset import error: {error}"),
+        Ok(None) => state.status = "Preset load cancelled.".into(),
+        Err(error) => state.status = format!("Preset load error: {error}"),
     });
 }
 

@@ -1902,22 +1902,105 @@ impl State {
         }
     }
 
-    pub fn export_preset_to(&mut self, path: &std::path::Path) {
-        let preset = SoundPreset::from_store(&self.params, "User");
+    pub fn suggested_preset_filename(&self) -> String {
+        let base = match self.sound_preset_active {
+            Some(SoundPresetChoice::User) => self
+                .user_preset_name
+                .as_deref()
+                .unwrap_or("slktr-preset"),
+            Some(SoundPresetChoice::Factory(index)) => SOUND_PRESET_LABELS
+                .get(index)
+                .copied()
+                .unwrap_or("slktr-preset"),
+            None => "slktr-preset",
+        };
+        let mut slug = String::with_capacity(base.len() + 5);
+        let mut dash = false;
+        for ch in base.chars() {
+            if ch.is_ascii_alphanumeric() {
+                if dash && !slug.is_empty() {
+                    slug.push('-');
+                }
+                slug.push(ch.to_ascii_lowercase());
+                dash = false;
+            } else {
+                dash = true;
+            }
+        }
+        if slug.is_empty() {
+            slug.push_str("slktr-preset");
+        }
+        slug.push_str(".json");
+        slug
+    }
+
+    pub fn create_new_preset_at(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::trim)
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("New Preset")
+            .to_owned();
+        if let Some(default_preset) = factory_presets().into_iter().next() {
+            let phones = self.params.get(ParamId::PHONES_LEVEL);
+            self.apply_preset(&default_preset);
+            self.params.set(ParamId::PHONES_LEVEL, phones);
+        }
+        let preset = SoundPreset::from_store(&self.params, &name);
         match preset::export_preset(path, &preset) {
-            Ok(()) => self.status = format!("Preset exported to {}", path.display()),
-            Err(error) => self.status = format!("Could not export preset: {error}"),
+            Ok(()) => {
+                let _ = preset::save_default_preset(&preset);
+                self.user_preset_name = Some(name.clone());
+                self.sound_preset_active = Some(SoundPresetChoice::User);
+                self.status = format!("Created new preset \"{name}\" at {}", path.display());
+            }
+            Err(error) => self.status = format!("Could not create preset: {error}"),
+        }
+    }
+
+    pub fn reset_preset_to_default(&mut self) {
+        self.apply_factory_preset(0);
+        self.status = "Preset reset to Default.".into();
+    }
+
+    pub fn export_preset_to(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::trim)
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("User")
+            .to_owned();
+        let preset = SoundPreset::from_store(&self.params, &name);
+        match preset::export_preset(path, &preset) {
+            Ok(()) => {
+                let _ = preset::save_default_preset(&preset);
+                self.user_preset_name = Some(name.clone());
+                self.sound_preset_active = Some(SoundPresetChoice::User);
+                self.status = format!("Preset \"{name}\" saved to {}", path.display());
+            }
+            Err(error) => self.status = format!("Could not save preset: {error}"),
         }
     }
 
     pub fn import_preset_from(&mut self, path: &std::path::Path) {
         match preset::import_preset(path) {
-            Ok(preset) => {
+            Ok(mut preset) => {
+                if (preset.name.trim().is_empty() || preset.name == "User")
+                    && let Some(stem) = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(str::trim)
+                        .filter(|stem| !stem.is_empty())
+                {
+                    preset.name = stem.to_owned();
+                }
                 self.user_preset_name = Some(preset.name.clone());
                 self.apply_preset(&preset);
                 self.sound_preset_active = Some(SoundPresetChoice::User);
             }
-            Err(error) => self.status = format!("Could not import preset: {error}"),
+            Err(error) => self.status = format!("Could not load preset: {error}"),
         }
     }
 
