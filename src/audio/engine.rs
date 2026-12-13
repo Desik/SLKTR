@@ -2727,6 +2727,359 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_pad_commits_cover_all_sixteen_pads() {
+        let shared = test_shared();
+        for slot in 0..PAD_COUNT {
+            shared
+                .replace_sample(
+                    slot,
+                    Some(
+                        Track::from_pcm(&format!("base-{slot:02}"), ENGINE_RATE, 2, &[0.1, -0.1])
+                            .unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+
+        // 15 pad commits + 1 concurrent clear + this thread.
+        let gate = std::sync::Barrier::new(PAD_COUNT + 1);
+        std::thread::scope(|scope| {
+            for slot in 1..PAD_COUNT {
+                let shared = &shared;
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    let track =
+                        Track::from_pcm(&format!("pad-{slot:02}"), ENGINE_RATE, 2, &[0.2, -0.2])
+                            .unwrap();
+                    shared.finish_sample(slot, slot as u64, Ok(track));
+                });
+            }
+            let shared = &shared;
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                shared.replace_sample(0, None).unwrap();
+            });
+            gate.wait();
+        });
+
+        let bank = shared.samples.load();
+        assert_eq!(bank.name(0), None);
+        for slot in 1..PAD_COUNT {
+            let expected = format!("pad-{slot:02}");
+            assert_eq!(bank.name(slot), Some(expected.as_str()), "slot {slot}");
+        }
+        assert!(
+            shared
+                .sample_loading
+                .iter()
+                .all(|loading| !loading.load(ORDER))
+        );
+
+        let mut results = shared.sample_results.lock().unwrap();
+        results.sort_by_key(|event| event.request);
+        assert_eq!(results.len(), PAD_COUNT - 1);
+        for (index, event) in results.iter().enumerate() {
+            let slot = index + 1;
+            assert_eq!(event.slot, slot);
+            assert_eq!(event.request, slot as u64);
+            assert_eq!(
+                event.result.as_ref().unwrap(),
+                &format!("pad-{slot:02}"),
+                "request {slot} was not terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn pcm_retention_budget_survives_a_sixteen_pad_swap() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        for slot in 0..PAD_COUNT {
+            shared
+                .replace_sample(
+                    slot,
+                    Some(
+                        Track::from_pcm(&format!("pcm-{slot:02}"), ENGINE_RATE, 2, &[0.5; 1_024])
+                            .unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+        shared.trigger_sample_now(0);
+        dsp.render(&shared, &mut [0.0; 128], 2);
+        let guard = shared.samples.load_full();
+
+        for slot in 0..PAD_COUNT {
+            shared.replace_sample(slot, None).unwrap();
+        }
+        shared.pcm.drain();
+        shared.pcm.drain();
+        {
+            let consumer = shared.pcm.consumer.lock().unwrap();
+            assert!(consumer.pinned.len() <= PCM_SLOTS);
+            assert_eq!(consumer.pinned.len(), PAD_COUNT);
+            assert!(
+                consumer.pinned.iter().all(|pcm| Arc::strong_count(pcm) > 1),
+                "a still-guarded bank must keep every pad's PCM alive"
+            );
+        }
+
+        drop(guard);
+        shared.pcm.drain();
+        assert_eq!(shared.pcm.consumer.lock().unwrap().pinned.len(), 1);
+        // Only pad 1's voice still holds its PCM. The rest must have been released.
+        dsp.render(&shared, &mut [0.0; 8_192], 2);
+        shared.pcm.drain();
+        assert!(shared.pcm.consumer.lock().unwrap().pinned.is_empty());
+    }
+
+    fn test_dc(frames: usize, value: f32) -> Track {
+        Track::from_pcm("test-dc", ENGINE_RATE, 2, &vec![value; frames * 2]).unwrap()
+    }
+
+    fn test_sine(frames: usize, hz: f32, amplitude: f32) -> Track {
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            let value =
+                (std::f32::consts::TAU * hz * index as f32 / ENGINE_RATE as f32).sin() * amplitude;
+            pcm.push(value);
+            pcm.push(value);
+        }
+        Track::from_pcm("test-sine", ENGINE_RATE, 2, &pcm).unwrap()
+    }
+
+    fn rms_between(output: &[f32], start_frame: usize, end_frame: usize) -> f32 {
+        let start = (start_frame * 2).min(output.len());
+        let end = (end_frame * 2).min(output.len());
+        let sum: f64 = output[start..end]
+            .iter()
+            .map(|value| f64::from(*value) * f64::from(*value))
+            .sum();
+        (sum / (end.saturating_sub(start)).max(1) as f64).sqrt() as f32
+    }
+
+    /// Renders one high-frequency pad through the master chain, optionally with the Dub Filter
+    /// enabled, and returns the steady-state RMS.
+    fn sampler_hf_rms(filter_enabled: bool, through_kills: bool) -> f32 {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        shared.set_sample(8, test_sine(9_600, 6_000.0, 0.6));
+        shared.trigger_sample_now(8);
+        shared.params.set(ParamId::SAMPLE_GAIN[8], 1.0);
+        shared.params.set(ParamId::SAMPLE_ECHO_SEND[8], 0.0);
+        shared.params.set(ParamId::SAMPLE_REVERB_SEND[8], 0.0);
+        shared
+            .params
+            .set_bool(ParamId::SAMPLER_THROUGH_KILLS, through_kills);
+        shared
+            .params
+            .set_bool(ParamId::FILTER_ENABLED, filter_enabled);
+        shared.params.set(ParamId::FILTER_CUTOFF_HZ, 200.0);
+        shared.params.set(ParamId::FILTER_RESONANCE, 0.707);
+        shared.params.set(ParamId::FILTER_MODE, 0.0);
+        shared.params.set(ParamId::DUB_FILTER_ROUTING, 0.0);
+        let mut output = vec![0.0f32; 12_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        rms_between(&output, 2_400, 8_640)
+    }
+
+    fn sampler_hf_rms_with_color(color_enabled: bool) -> f32 {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        shared.set_sample(8, test_sine(9_600, 6_000.0, 0.6));
+        shared.trigger_sample_now(8);
+        shared.params.set(ParamId::SAMPLE_GAIN[8], 1.0);
+        shared.params.set(ParamId::SAMPLE_ECHO_SEND[8], 0.0);
+        shared.params.set(ParamId::SAMPLE_REVERB_SEND[8], 0.0);
+        shared
+            .params
+            .set_bool(ParamId::COLOR_FILTER_ENABLED, color_enabled);
+        shared.params.set(ParamId::COLOR_FILTER_SWEEP, -1.0);
+        shared.params.set(ParamId::COLOR_FILTER_RESONANCE, 0.707);
+        let mut output = vec![0.0f32; 12_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        rms_between(&output, 2_400, 8_640)
+    }
+
+    #[test]
+    fn aux_punch_echo_throws_a_sampler_pad_with_zero_send() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        // Pad 16 proves the second row is inside the shared punch tap.
+        shared.set_sample(15, test_dc(4_800, 0.5));
+        shared.trigger_sample_now(15);
+        shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
+        shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 0.0);
+        shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 0.0);
+        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+        shared.params.set_bool(ParamId::ECHO_PUNCH, true);
+        shared.params.set_bool(ParamId::ECHO_ENABLED, true);
+        shared.params.set(ParamId::ECHO_RETURN, 1.0);
+        shared.params.set(ParamId::ECHO_SEND, 1.0);
+        shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        shared.params.set_bool(ParamId::ECHO_SYNC, false);
+
+        let mut output = vec![0.0f32; 24_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        let meters = shared.meters.take();
+        assert!(meters.pads[15] > 0.1, "pad 16 did not trigger");
+        assert!(
+            meters.echo_return > 0.01,
+            "AUX PUNCH echo missed the sampler bus: {}",
+            meters.echo_return
+        );
+    }
+
+    #[test]
+    fn aux_punch_reverb_throws_a_sampler_pad_with_zero_send() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        // Pad 9 covers the start of the second row.
+        shared.set_sample(8, test_sine(4_800, 200.0, 0.5));
+        shared.trigger_sample_now(8);
+        shared.params.set(ParamId::SAMPLE_GAIN[8], 1.0);
+        shared.params.set(ParamId::SAMPLE_ECHO_SEND[8], 0.0);
+        shared.params.set(ParamId::SAMPLE_REVERB_SEND[8], 0.0);
+        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+        shared.params.set_bool(ParamId::REVERB_PUNCH, true);
+        shared.params.set_bool(ParamId::REVERB_ENABLED, true);
+        shared.params.set(ParamId::REVERB_RETURN, 1.0);
+        shared.params.set(ParamId::REVERB_SEND, 1.0);
+
+        let mut output = vec![0.0f32; 48_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        let meters = shared.meters.take();
+        assert!(meters.pads[8] > 0.1, "pad 9 did not trigger");
+        assert!(
+            meters.reverb_return > 0.001,
+            "AUX PUNCH reverb missed the sampler bus: {}",
+            meters.reverb_return
+        );
+    }
+
+    #[test]
+    fn second_pad_row_sends_reach_the_fx_buses() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        shared.set_sample(15, test_sine(4_800, 200.0, 0.5));
+        shared.trigger_sample_now(15);
+        shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
+        shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 1.0);
+        shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 1.0);
+        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, false);
+        shared.params.set_bool(ParamId::ECHO_ENABLED, true);
+        shared.params.set_bool(ParamId::REVERB_ENABLED, true);
+        shared.params.set(ParamId::ECHO_RETURN, 1.0);
+        shared.params.set(ParamId::REVERB_RETURN, 1.0);
+        shared.params.set(ParamId::ECHO_SEND, 1.0);
+        shared.params.set(ParamId::REVERB_SEND, 1.0);
+        shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        shared.params.set_bool(ParamId::ECHO_SYNC, false);
+
+        let mut output = vec![0.0f32; 48_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        let meters = shared.meters.take();
+        assert!(
+            meters.echo_return > 0.001,
+            "pad 16 echo send did not reach Tape Echo: {}",
+            meters.echo_return
+        );
+        assert!(
+            meters.reverb_return > 0.001,
+            "pad 16 reverb send did not reach Reverb: {}",
+            meters.reverb_return
+        );
+    }
+
+    #[test]
+    fn dub_filter_processes_the_sampler_bus() {
+        let bypassed = sampler_hf_rms(false, false);
+        let filtered_dir = sampler_hf_rms(true, false);
+        let filtered_thru = sampler_hf_rms(true, true);
+        assert!(
+            filtered_dir < bypassed * 0.5,
+            "Dub Filter did not process the DIR sampler bus: {filtered_dir} vs {bypassed}"
+        );
+        assert!(
+            filtered_thru < bypassed * 0.5,
+            "Dub Filter did not process the THRU sampler bus: {filtered_thru} vs {bypassed}"
+        );
+    }
+
+    #[test]
+    fn master_color_and_glue_process_the_sampler_bus() {
+        let bypassed = sampler_hf_rms_with_color(false);
+        let colored = sampler_hf_rms_with_color(true);
+        assert!(
+            colored < bypassed * 0.5,
+            "Master Color did not process the sampler: {colored} vs {bypassed}"
+        );
+
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        shared.set_sample(15, test_dc(9_600, 0.8));
+        shared.trigger_sample_now(15);
+        shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
+        shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 0.0);
+        shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 0.0);
+        shared.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        shared.params.set(ParamId::BUS_GLUE_MIX, 1.0);
+        shared.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -40.0);
+        let mut output = vec![0.0f32; 12_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        let meters = shared.meters.take();
+        assert!(
+            meters.glue_gain_reduction_db > 0.1,
+            "Bus Glue did not see the sampler: {} dB",
+            meters.glue_gain_reduction_db
+        );
+    }
+
+    fn sampler_punch_echo_with_kills(through: bool) -> f32 {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        shared.set_sample(15, test_dc(4_800, 0.5));
+        for band in 0..BAND_COUNT {
+            shared.params.set_bool(ParamId::BAND_KILLS[0][band], true);
+        }
+        shared
+            .params
+            .set_bool(ParamId::SAMPLER_THROUGH_KILLS, through);
+        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+        shared.params.set_bool(ParamId::ECHO_PUNCH, true);
+        shared.params.set_bool(ParamId::ECHO_ENABLED, true);
+        shared.params.set(ParamId::ECHO_RETURN, 1.0);
+        shared.params.set(ParamId::ECHO_SEND, 1.0);
+        shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
+        shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        shared.params.set_bool(ParamId::ECHO_SYNC, false);
+        // Settle the routing and kill smoothers before the pad fires.
+        dsp.render(&shared, &mut vec![0.0f32; 4_800 * 2], 2);
+        shared.trigger_sample_now(15);
+        let mut output = vec![0.0f32; 24_000 * 2];
+        dsp.render(&shared, &mut output, 2);
+        shared.meters.take().echo_return
+    }
+
+    #[test]
+    fn dir_punch_bypasses_kills_while_thru_follows_them() {
+        let direct = sampler_punch_echo_with_kills(false);
+        let through = sampler_punch_echo_with_kills(true);
+        assert!(
+            direct > 0.01,
+            "DIR punch was muted by the isolator: {direct}"
+        );
+        assert!(
+            through < direct * 0.1,
+            "THRU punch ignored the isolator kills: {through} vs {direct}"
+        );
+    }
+
+    #[test]
     fn recording_limit_retains_exact_stereo_prefix_and_recovers_after_write_error() {
         let shared = test_shared();
         let mut dsp = test_dsp();
