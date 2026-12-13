@@ -38,8 +38,6 @@ def main():
     assets = ICONS.parent
     full_size = render(APP_ICON, 256)
     (assets / "slktr-icon.png").write_bytes(full_size)
-    for variant in ("color-faders", "color", "mono", "light"):
-        (ICONS / f"slktr-{variant}.png").write_bytes(render(variant, 256))
 
     directory = [pack("<HHH", 0, 1, len(SIZES))]
     payloads = []

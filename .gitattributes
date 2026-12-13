@@ -2,3 +2,6 @@
 *.png binary
 *.ico binary
 *.wav binary
+*.flac binary
+*.mp3 binary
+*.ttf binary
