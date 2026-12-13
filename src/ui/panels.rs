@@ -602,35 +602,64 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
     .key("dub-filter-inserts")
 }
 
-/// DUB FILTER's full-width strip under the single-deck rack rows: the inline header and one
-/// centred CUT/RES + mode/routing row with no extra vertical slack.
-fn filter_strip(state: &State, p: &Palette) -> El {
-    let mode = state.params.get_choice(ParamId::FILTER_MODE).min(2);
-    let master = state.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
+/// AUX PUNCH's full-width strip under the single-deck rack rows: ECHO and VERB punch chains
+/// sit side-by-side across the full width so all six knobs and both PUNCH buttons have room.
+fn aux_strip(state: &State, p: &Palette) -> El {
+    let header = module_heading(state, p, "AUX PUNCH", ParamId::AUX_PUNCH_ENABLED, p.green);
     col()
+        .key("aux-punch")
         .w_full()
         .h(FILTER_STRIP_H)
         .min_h(FILTER_STRIP_H)
         .min_w(0.0)
         .gap(CARD_GAP)
         .pb(CARD_BOTTOM_PAD)
-        .child(module_header(
-            state,
-            p,
-            "DUB FILTER",
-            ModuleKind::Filter,
-            p.amber,
-        ))
+        .child(card_header([header]))
         .child(
             col().w_full().grow(1.0).min_h(0.0).justify_center().child(
                 row()
                     .w_full()
                     .items_center()
-                    .justify_center()
-                    .gap(20.0)
-                    .child(filter_knobs(state, p, CARD_KNOB))
-                    .child(filter_mode_row(state, p, mode, 32.0))
-                    .child(filter_routing_button(state, p, master, 58.0)),
+                    .gap(8.0)
+                    .child(
+                        aux_send_row(
+                            state,
+                            p,
+                            "ECHO",
+                            p.green,
+                            ParamId::ECHO_SEND,
+                            ParamId::ECHO_PUNCH,
+                            ParamId::ECHO_SEND_BANDPASS_HZ,
+                            ParamId::ECHO_SEND_BANDPASS_Q,
+                            "aux-echo-send",
+                            "aux-echo-hz",
+                            "aux-echo-q",
+                            "aux-echo-punch",
+                            CARD_KNOB,
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(el().w(1.0).h(44.0).fill(p.line))
+                    .child(
+                        aux_send_row(
+                            state,
+                            p,
+                            "VERB",
+                            p.violet,
+                            ParamId::REVERB_SEND,
+                            ParamId::REVERB_PUNCH,
+                            ParamId::REVERB_SEND_BANDPASS_HZ,
+                            ParamId::REVERB_SEND_BANDPASS_Q,
+                            "aux-reverb-send",
+                            "aux-reverb-hz",
+                            "aux-reverb-q",
+                            "aux-reverb-punch",
+                            CARD_KNOB,
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
+                    ),
             ),
         )
 }
@@ -921,8 +950,8 @@ fn rack_row(p: &Palette, left: El, right: El) -> El {
         .child(rack_half(right))
 }
 
-/// The single-deck rack: a full-height, no-scroll grid. Processors share the two upper rows
-/// and Dub Filter runs as a full-width strip along the bottom.
+/// The single-deck rack: a full-height, no-scroll grid. Echo, Reverb, Dub Filter and Dub Siren
+/// share the two upper rows, and Aux Punch runs as a full-width strip along the bottom.
 pub(crate) fn effects_rack_vertical(state: &State) -> El {
     let p = palette(state.settings.theme);
     let panel = panel_col(p)
@@ -948,11 +977,11 @@ pub(crate) fn effects_rack_vertical(state: &State) -> El {
                 .child(divider(p))
                 .child(rack_row(
                     p,
-                    aux_section(state, p, CARD_KNOB),
+                    filter_card(state, p, CARD_KNOB),
                     siren_section(state, p, CARD_KNOB),
                 ))
                 .child(divider(p))
-                .child(filter_strip(state, p)),
+                .child(aux_strip(state, p)),
         );
     super::probe(panel, "rack")
 }
