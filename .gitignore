@@ -1,6 +1,15 @@
 /target
+/dev/
+__pycache__/
+*.wav
+/assets/sample-kits/free-src/
+/assets/sample-kits/recordings/
+/assets/sample-kits/masters/
+/assets/sample-kits/yard-instrumentals/
 /docs/*
 !/docs/screenshots/
+/docs/screenshots/*
+!/docs/screenshots/slktr.png
 /dist
 /AGENTS.md
 /EXPLORATION.md
