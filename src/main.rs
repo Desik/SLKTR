@@ -2583,10 +2583,10 @@ impl State {
 
     /// One dispatch path for the built-in profile, learned bindings and imported profiles.
     fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
-        if self.learn.active() {
-            let Some(target) = self.learn.armed() else {
-                return false;
-            };
+        let mut learned = false;
+        if self.learn.active()
+            && let Some(target) = self.learn.armed()
+        {
             if matches!(event, MidiEvent::Note { velocity: 0, .. }) {
                 return true;
             }
@@ -2606,7 +2606,7 @@ impl State {
                 Ok(()) => format!("MIDI bound to {name}."),
                 Err(error) => format!("MIDI bound to {name}; could not save mapping: {error}"),
             };
-            return true;
+            learned = true;
         }
 
         match self.mapping.dispatch(event, &self.params) {
@@ -2621,7 +2621,7 @@ impl State {
                 }
                 true
             }
-            Dispatch::Unhandled => false,
+            Dispatch::Unhandled => learned,
         }
     }
 

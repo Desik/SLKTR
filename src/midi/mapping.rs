@@ -482,7 +482,18 @@ fn apply_param(
                 }
             }
             BindingMode::Absolute => {
-                let amount = f32::from(value) / 127.0;
+                // Bipolar controls (crossfader, pitch, colour sweep) use CC 64 as physical
+                // centre detent: map 0..=64 -> 0.0..=0.5 and 64..=127 -> 0.5..=1.0 so centre
+                // detent lands on exact 0.0 while 0 and 127 still reach exact min/max.
+                let amount = if law == ParamLaw::Curve && spec.min < 0.0 && spec.max > 0.0 {
+                    if value <= 64 {
+                        f32::from(value) / 128.0
+                    } else {
+                        0.5 + f32::from(value - 64) / 126.0
+                    }
+                } else {
+                    f32::from(value) / 127.0
+                };
                 match spec.kind {
                     ParamKind::Boolean => params.set_bool(id, value >= 64),
                     ParamKind::Choice | ParamKind::Continuous => {

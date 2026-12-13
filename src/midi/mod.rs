@@ -57,6 +57,49 @@ fn parse_message(message: &[u8]) -> Option<MidiEvent> {
     }
 }
 
+/// Detects 14-bit MIDI CC pairs (`CC 0..=31` MSB followed within a short burst by `CC 32..=63`
+/// LSB on the same channel) and suppresses the raw LSB message so DJ controllers like Numark
+/// Party Mix / Pioneer DDJ never mis-bind MIDI Learn to a wrapping LSB controller.
+struct Cc14Filter {
+    last_msb: [[Option<Instant>; 32]; 16],
+    paired: [[bool; 32]; 16],
+}
+
+impl Cc14Filter {
+    const PAIR_WINDOW: Duration = Duration::from_millis(30);
+
+    fn new() -> Self {
+        Self {
+            last_msb: [[None; 32]; 16],
+            paired: [[false; 32]; 16],
+        }
+    }
+
+    fn filter(&mut self, event: MidiEvent, now: Instant) -> Option<MidiEvent> {
+        if let MidiEvent::Control {
+            channel,
+            controller,
+            ..
+        } = event
+        {
+            let ch = usize::from(channel.saturating_sub(1)).min(15);
+            let cc = usize::from(controller);
+            if cc < 32 {
+                self.last_msb[ch][cc] = Some(now);
+            } else if cc < 64 {
+                let msb_cc = cc - 32;
+                let recent_msb = self.last_msb[ch][msb_cc]
+                    .is_some_and(|ts| now.saturating_duration_since(ts) <= Self::PAIR_WINDOW);
+                if recent_msb || self.paired[ch][msb_cc] {
+                    self.paired[ch][msb_cc] = true;
+                    return None;
+                }
+            }
+        }
+        Some(event)
+    }
+}
+
 pub struct MidiHub {
     events: Arc<Mutex<Vec<MidiEvent>>>,
     connection: Option<MidiInputConnection<()>>,
@@ -113,11 +156,14 @@ impl MidiHub {
         }
 
         let events = self.events.clone();
+        let mut cc14 = Cc14Filter::new();
         match input.connect(
             &chosen,
             "slktr-in",
             move |_timestamp, message, _| {
-                if let Some(event) = parse_message(message) {
+                if let Some(event) =
+                    parse_message(message).and_then(|ev| cc14.filter(ev, Instant::now()))
+                {
                     let mut queue = events
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -252,5 +298,33 @@ mod tests {
                 velocity: 0
             })
         );
+    }
+
+    #[test]
+    fn suppresses_paired_14bit_lsb_while_passing_standalone_7bit_cc() {
+        let mut filter = Cc14Filter::new();
+        let t0 = Instant::now();
+        let msb = MidiEvent::Control {
+            channel: 1,
+            controller: 9,
+            value: 64,
+        };
+        let lsb = MidiEvent::Control {
+            channel: 1,
+            controller: 41,
+            value: 12,
+        };
+        assert_eq!(filter.filter(msb, t0), Some(msb));
+        assert_eq!(filter.filter(lsb, t0 + Duration::from_millis(2)), None);
+        // Once paired, even a later standalone LSB nudge stays suppressed.
+        assert_eq!(filter.filter(lsb, t0 + Duration::from_secs(1)), None);
+
+        // An unpaired 7-bit controller in 32..64 passes straight through.
+        let standalone = MidiEvent::Control {
+            channel: 1,
+            controller: 48,
+            value: 100,
+        };
+        assert_eq!(filter.filter(standalone, t0), Some(standalone));
     }
 }
