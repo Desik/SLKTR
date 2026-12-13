@@ -440,6 +440,13 @@ pub struct Shared {
     sample_results: Mutex<Vec<SampleResult>>,
     sample_request: AtomicU64,
     triggers: [AtomicU64; PAD_COUNT],
+    sampler_stop_all: AtomicU64,
+    sampler_cue_cmd: AtomicU64,
+    sampler_cue_gen: AtomicU64,
+    sampler_cue_active: AtomicU8,
+    sampler_loop_mask: AtomicU16,
+    sampler_selected_pad: AtomicU8,
+    sampler_playhead: AtomicU32,
     recording: Mutex<Recording>,
     // Read progress without taking the callback's recording lock.
     recorded_frames: AtomicU64,
@@ -459,6 +466,13 @@ impl Shared {
             sample_results: Mutex::new(Vec::new()),
             sample_request: AtomicU64::new(0),
             triggers: std::array::from_fn(|_| AtomicU64::new(0)),
+            sampler_stop_all: AtomicU64::new(0),
+            sampler_cue_cmd: AtomicU64::new(0),
+            sampler_cue_gen: AtomicU64::new(0),
+            sampler_cue_active: AtomicU8::new(u8::MAX),
+            sampler_loop_mask: AtomicU16::new(0),
+            sampler_selected_pad: AtomicU8::new(0),
+            sampler_playhead: AtomicU32::new((-1.0f32).to_bits()),
             recording: Mutex::new(Recording::new()),
             recorded_frames: AtomicU64::new(0),
         }
@@ -1376,6 +1390,65 @@ impl Engine {
         self.shared.sample_generation.load(Ordering::Acquire)
     }
 
+    pub fn stop_all_samples(&self) {
+        self.shared.sampler_stop_all.fetch_add(1, Ordering::Release);
+    }
+
+    /// Toggles headphone-only audition for `slot`. If `slot` is already cueing, stops it;
+    /// otherwise starts cueing `slot` on the DJ headphones bus without touching main out.
+    pub fn toggle_cue_sample(&self, slot: usize) -> bool {
+        if slot >= PAD_COUNT {
+            return false;
+        }
+        if self.sampler_cue_active() == Some(slot) {
+            self.stop_cue_sample();
+            false
+        } else {
+            let generation = self
+                .shared
+                .sampler_cue_gen
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            self.shared
+                .sampler_cue_cmd
+                .store((generation << 8) | (slot as u64 & 0xFF), Ordering::Release);
+            true
+        }
+    }
+
+    pub fn stop_cue_sample(&self) {
+        let generation = self
+            .shared
+            .sampler_cue_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.shared
+            .sampler_cue_cmd
+            .store((generation << 8) | 0xFF, Ordering::Release);
+    }
+
+    pub fn set_selected_pad_hint(&self, slot: usize) {
+        if slot < PAD_COUNT {
+            self.shared
+                .sampler_selected_pad
+                .store(slot as u8, Ordering::Relaxed);
+        }
+    }
+
+    pub fn sampler_cue_active(&self) -> Option<usize> {
+        let active = usize::from(self.shared.sampler_cue_active.load(Ordering::Acquire));
+        (active < PAD_COUNT).then_some(active)
+    }
+
+    pub fn sampler_loop_mask(&self) -> u16 {
+        self.shared.sampler_loop_mask.load(Ordering::Acquire)
+    }
+
+    pub fn sampler_playhead(&self) -> Option<f32> {
+        let value = f32::from_bits(self.shared.sampler_playhead.load(Ordering::Acquire));
+        (value.is_finite() && value >= 0.0).then_some(value.clamp(0.0, 1.0))
+    }
+
     pub(crate) fn take_sample_results(&self) -> Vec<SampleResult> {
         std::mem::take(
             &mut *self
@@ -2016,6 +2089,11 @@ impl Dsp {
                 });
         self.sampler
             .begin_block(&sample_bank, &triggers, &sample_starts, &sample_modes);
+        self.sampler.begin_block_controls(
+            &sample_bank,
+            shared.sampler_stop_all.load(Ordering::Acquire),
+            shared.sampler_cue_cmd.load(Ordering::Acquire),
+        );
 
         self.echo_gate
             .set(if params.get_bool(ParamId::ECHO_ENABLED) {
@@ -2242,9 +2320,10 @@ impl Dsp {
                 self.deck_reverb_sends[1].next(),
             ];
             // Cue taps stay pre-crossfader so the muted deck can still be previewed.
+            // Pad headphone CUE auditions exclusively into this cue bus.
             let cue = [
-                post_a[0] * cue_gain[0] + post_b[0] * cue_gain[1],
-                post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1],
+                post_a[0] * cue_gain[0] + post_b[0] * cue_gain[1] + sample_output.cue[0],
+                post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1] + sample_output.cue[1],
             ];
             let mut dry = [
                 post_a[0] * xfade[0] * fx_gate[0] + post_b[0] * xfade[1] * fx_gate[1],
@@ -2491,6 +2570,24 @@ impl Dsp {
                 }
             }
         }
+
+        let selected_pad = usize::from(shared.sampler_selected_pad.load(ORDER)).min(PAD_COUNT - 1);
+        shared.sampler_cue_active.store(
+            self.sampler
+                .cue_active_pad()
+                .map_or(u8::MAX, |pad| pad as u8),
+            Ordering::Release,
+        );
+        shared
+            .sampler_loop_mask
+            .store(self.sampler.loop_active_mask(), Ordering::Release);
+        shared.sampler_playhead.store(
+            self.sampler
+                .pad_playhead(selected_pad)
+                .unwrap_or(-1.0)
+                .to_bits(),
+            Ordering::Release,
+        );
 
         if let Some(store) = capturing {
             shared.recorded_frames.store(store.frames() as u64, ORDER);

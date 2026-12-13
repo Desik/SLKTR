@@ -85,6 +85,8 @@ pub struct SampleOutput {
     pub dry: [f32; 2],
     pub echo: [f32; 2],
     pub reverb: [f32; 2],
+    /// Headphone-only audition bus (never routed to main speakers or FX).
+    pub cue: [f32; 2],
 }
 
 struct Pending {
@@ -108,8 +110,12 @@ pub struct Sampler {
     voices: [Option<Voice>; VOICE_COUNT],
     /// One loop voice per pad, kept apart from the one-shot pool so neither can starve the other.
     loop_voices: [Option<Voice>; PAD_COUNT],
+    /// Dedicated headphone-only audition voice for the Pad Inspector CUE button.
+    cue_voice: Option<Voice>,
     pending: [Option<Pending>; PAD_COUNT],
     last_triggers: [u64; PAD_COUNT],
+    last_stop_all: u64,
+    last_cue_cmd: u64,
     start_ratios: [f32; PAD_COUNT],
     play_modes: [PadPlayMode; PAD_COUNT],
     gains: [Smoothed; PAD_COUNT],
@@ -133,8 +139,11 @@ impl Sampler {
         Self {
             voices: std::array::from_fn(|_| None),
             loop_voices: std::array::from_fn(|_| None),
+            cue_voice: None,
             pending: std::array::from_fn(|_| None),
             last_triggers: [0; PAD_COUNT],
+            last_stop_all: 0,
+            last_cue_cmd: 0,
             start_ratios: [0.0; PAD_COUNT],
             play_modes: [PadPlayMode::OneShot; PAD_COUNT],
             gains: std::array::from_fn(|_| Smoothed::with_coeff(0.75, 0.002)),
@@ -188,6 +197,113 @@ impl Sampler {
         }
     }
 
+    /// Applies global STOP ALL and headphone CUE audition commands at the start of a block.
+    /// `cue_cmd` packs `(generation << 8) | action` where `action < PAD_COUNT` starts/restarts
+    /// headphone audition on that pad and `action == 0xFF` stops audition.
+    pub fn begin_block_controls(&mut self, bank: &SampleBank, stop_all: u64, cue_cmd: u64) {
+        if stop_all != self.last_stop_all {
+            self.last_stop_all = stop_all;
+            self.stop_all();
+        }
+        if cue_cmd != self.last_cue_cmd {
+            self.last_cue_cmd = cue_cmd;
+            let action = (cue_cmd & 0xFF) as usize;
+            if action < PAD_COUNT {
+                self.start_cue(bank, action);
+            } else {
+                self.stop_cue();
+            }
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for voice in self.voices.iter_mut().flatten() {
+            voice.releasing = true;
+            voice.declicking = true;
+        }
+        for voice in self.loop_voices.iter_mut().flatten() {
+            voice.releasing = true;
+            voice.declicking = true;
+        }
+        self.pending = std::array::from_fn(|_| None);
+        self.stop_cue();
+    }
+
+    fn start_cue(&mut self, bank: &SampleBank, pad: usize) {
+        let Some(sample) = bank.slots.get(pad).and_then(|slot| slot.as_ref()) else {
+            self.stop_cue();
+            return;
+        };
+        let frames = sample.frames();
+        if frames == 0 {
+            self.stop_cue();
+            return;
+        }
+        let position = start_frame_for(frames, self.start_ratios[pad]);
+        self.cue_voice = Some(Voice {
+            sample: sample.clone(),
+            position,
+            pad,
+            env: 0.0,
+            releasing: false,
+            declicking: false,
+        });
+    }
+
+    fn stop_cue(&mut self) {
+        if let Some(voice) = self.cue_voice.as_mut() {
+            voice.releasing = true;
+            voice.declicking = true;
+        }
+    }
+
+    /// Bitmask of pads with an actively running (non-stopping) loop voice.
+    pub fn loop_active_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (pad, slot) in self.loop_voices.iter().enumerate() {
+            if let Some(voice) = slot
+                && !voice.declicking
+            {
+                mask |= 1u16 << pad;
+            }
+        }
+        mask
+    }
+
+    /// Returns the pad currently auditioning in headphones, if any.
+    pub fn cue_active_pad(&self) -> Option<usize> {
+        self.cue_voice
+            .as_ref()
+            .filter(|voice| !voice.declicking)
+            .map(|voice| voice.pad)
+    }
+
+    /// Normalized 0..1 playhead position for `pad`, preferring headphone cue, then loop, then
+    /// the most advanced active one-shot voice on `pad`.
+    pub fn pad_playhead(&self, pad: usize) -> Option<f32> {
+        if let Some(voice) = &self.cue_voice
+            && voice.pad == pad
+            && !voice.declicking
+            && voice.sample.frames() > 0
+        {
+            return Some((voice.position as f32 / voice.sample.frames() as f32).clamp(0.0, 1.0));
+        }
+        if let Some(voice) = self.loop_voices.get(pad).and_then(|v| v.as_ref())
+            && !voice.declicking
+            && voice.sample.frames() > 0
+        {
+            return Some((voice.position as f32 / voice.sample.frames() as f32).clamp(0.0, 1.0));
+        }
+        let mut best: Option<f32> = None;
+        for voice in self.voices.iter().flatten() {
+            if voice.pad == pad && !voice.declicking && voice.sample.frames() > 0 {
+                let ratio = (voice.position as f32 / voice.sample.frames() as f32).clamp(0.0, 1.0);
+                best = Some(best.map_or(ratio, |prev| prev.min(ratio)));
+            }
+        }
+        best
+    }
+
     #[inline]
     pub fn next_frame(&mut self) -> SampleOutput {
         let mut gains = [0.0f32; PAD_COUNT];
@@ -206,6 +322,7 @@ impl Sampler {
         for pad in 0..PAD_COUNT {
             self.render_loop(pad, &gains, &echo_sends, &reverb_sends, &mut output);
         }
+        self.render_cue(&gains, &mut output);
 
         for pad in 0..PAD_COUNT {
             self.allocate_pending(pad);
@@ -249,7 +366,12 @@ impl Sampler {
         };
 
         let target = if voice.releasing { 0.0 } else { 1.0 };
-        voice.env += (target - voice.env) * env_coeff;
+        let coeff = if voice.declicking {
+            self.loop_release_coeff
+        } else {
+            env_coeff
+        };
+        voice.env += (target - voice.env) * coeff;
         let pad = voice.pad;
         let (left, right) = Self::accumulate(
             output,
@@ -332,6 +454,58 @@ impl Sampler {
 
         if voice.releasing && voice.env < DECLICK_FLOOR {
             self.loop_voices[pad] = None;
+        }
+    }
+
+    #[inline]
+    fn render_cue(&mut self, gains: &[f32; PAD_COUNT], output: &mut SampleOutput) {
+        let env_coeff = self.env_coeff;
+        let release_coeff = self.loop_release_coeff;
+        let release_frames = self.release_frames;
+        let Some(voice) = &mut self.cue_voice else {
+            return;
+        };
+        let pad = voice.pad;
+        let frames = voice.sample.frames();
+        if !voice.declicking {
+            let looping = self.play_modes[pad] == PadPlayMode::Loop;
+            if voice.position >= frames {
+                if looping {
+                    voice.position = start_frame_for(frames, self.start_ratios[pad]);
+                    voice.releasing = false;
+                } else {
+                    voice.releasing = true;
+                }
+            } else if !looping
+                && !voice.releasing
+                && frames > release_frames
+                && voice.position + release_frames >= frames
+            {
+                voice.releasing = true;
+            }
+        }
+
+        let sample = if voice.position < frames {
+            let sample = voice.sample.frame(voice.position);
+            voice.position += 1;
+            sample
+        } else {
+            [0.0, 0.0]
+        };
+
+        let target = if voice.releasing { 0.0 } else { 1.0 };
+        let coeff = if voice.declicking {
+            release_coeff
+        } else {
+            env_coeff
+        };
+        voice.env += (target - voice.env) * coeff;
+        let gain = voice.env * gains[pad];
+        output.cue[0] += sample[0] * gain;
+        output.cue[1] += sample[1] * gain;
+
+        if voice.releasing && voice.env < DECLICK_FLOOR {
+            self.cue_voice = None;
         }
     }
 
