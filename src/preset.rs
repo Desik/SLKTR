@@ -312,8 +312,8 @@ impl ModulePreset {
     }
 }
 
-// LFO shape indices: 0 Sine, 1 Square, 2 Ramp Down, 3 Ramp Up, 4 Chopper.
-const SIREN_PRESETS: [ModulePreset; 14] = [
+// LFO shape indices: 0 Sine, 1 Square, 2 Ramp Down, 3 Ramp Up, 4 Chopper, 5 Clash.
+const SIREN_PRESETS: [ModulePreset; 20] = [
     ModulePreset {
         name: "Lickshot (Classic Yard)",
         values: &[
@@ -494,6 +494,84 @@ const SIREN_PRESETS: [ModulePreset; 14] = [
             (ParamId::SIREN_DRY, 0.22),
             (ParamId::SIREN_ECHO_SEND, 0.62),
             (ParamId::SIREN_REVERB_SEND, 0.55),
+        ],
+    },
+    ModulePreset {
+        name: "FX 16",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 655.0),
+            (ParamId::SIREN_RATE_HZ, 2.8),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 1.0),
+            (ParamId::SIREN_ECHO_SEND, 0.05),
+            (ParamId::SIREN_REVERB_SEND, 0.04),
+        ],
+    },
+    ModulePreset {
+        name: "Soundboy",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 825.0),
+            (ParamId::SIREN_RATE_HZ, 5.6),
+            (ParamId::SIREN_DEPTH, 0.96),
+            (ParamId::SIREN_DRY, 0.55),
+            (ParamId::SIREN_ECHO_SEND, 0.10),
+            (ParamId::SIREN_REVERB_SEND, 0.05),
+        ],
+    },
+    ModulePreset {
+        name: "Bristol",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 275.0),
+            (ParamId::SIREN_RATE_HZ, 1.4),
+            (ParamId::SIREN_DEPTH, 0.87),
+            (ParamId::SIREN_DRY, 0.98),
+            (ParamId::SIREN_ECHO_SEND, 0.18),
+            (ParamId::SIREN_REVERB_SEND, 0.12),
+        ],
+    },
+    ModulePreset {
+        name: "Jungle Call",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 1_150.0),
+            (ParamId::SIREN_RATE_HZ, 7.0),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 0.90),
+            (ParamId::SIREN_ECHO_SEND, 0.12),
+            (ParamId::SIREN_REVERB_SEND, 0.06),
+        ],
+    },
+    ModulePreset {
+        name: "Voltage",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 815.0),
+            (ParamId::SIREN_RATE_HZ, 4.2),
+            (ParamId::SIREN_DEPTH, 0.89),
+            (ParamId::SIREN_DRY, 0.80),
+            (ParamId::SIREN_ECHO_SEND, 0.14),
+            (ParamId::SIREN_REVERB_SEND, 0.04),
+        ],
+    },
+    ModulePreset {
+        name: "War Cry",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 445.0),
+            (ParamId::SIREN_RATE_HZ, 0.42),
+            (ParamId::SIREN_DEPTH, 0.91),
+            (ParamId::SIREN_DRY, 0.80),
+            (ParamId::SIREN_ECHO_SEND, 0.18),
+            (ParamId::SIREN_REVERB_SEND, 0.16),
         ],
     },
 ];
@@ -1046,7 +1124,7 @@ mod tests {
             ModuleKind::Reverb,
             ModuleKind::Filter,
         ];
-        const EXPECTED_COUNTS: [usize; 4] = [14, 6, 6, 6];
+        const EXPECTED_COUNTS: [usize; 4] = [20, 6, 6, 6];
         for (module, expected_count) in MODULES.into_iter().zip(EXPECTED_COUNTS) {
             assert_eq!(
                 module.presets().len(),

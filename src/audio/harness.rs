@@ -1998,7 +1998,7 @@ mod tests {
 
     #[test]
     fn every_siren_lfo_shape_renders_bounded_through_the_graph() {
-        for choice in 0..5 {
+        for choice in 0..ParamId::SIREN_LFO_SHAPE.spec().variants.len() {
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
             graph.params.set(ParamId::SIREN_WAVEFORM, 2.0);
@@ -2059,8 +2059,8 @@ mod tests {
     fn every_module_preset_stays_finite_and_limiter_bounded() {
         assert_eq!(
             ModuleKind::Siren.presets().len(),
-            14,
-            "the Dub Siren bank should have fourteen presets"
+            20,
+            "the Dub Siren bank should have twenty presets"
         );
         assert_eq!(
             ModuleKind::Echo.presets().len(),

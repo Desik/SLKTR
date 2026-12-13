@@ -65,8 +65,8 @@ instrument could become:
 - **Resonant dub filter** with low-pass, high-pass and band-pass modes, smoothed cutoff/resonance
   and music-only/master routing. Echo and reverb returns survive kills and, by default, filter
   sweeps.
-- **Dub Siren** with 14 presets, sine/square/sawtooth/triangle carriers and five LFO shapes (Sine,
-  Square, Ramp Down, Ramp Up, Chopper) over an exponential ±1.5-octave sweep, a momentary
+- **Dub Siren** with 20 presets, sine/square/sawtooth/triangle/reed carriers and six LFO shapes (Sine,
+  Square, Ramp Down, Ramp Up, Chopper, Clash) over an exponential ±1.5-octave sweep, a momentary
   de-clicked FIRE gate, optional latch, dry level and echo/reverb sends. Live LFO shape changes
   glide rather than step; every trigger still resets phase to the top of the cycle.
 - **Option 2 Master:** deck FX/send flanks and tall segmented meters above a shared
@@ -119,7 +119,7 @@ instrument could become:
 - **Sound presets**: five factory recalls — Default, Heavy Dub, Siren / FX Ready, Sound System and
   Steppers / Club — plus Save/Load in the user config directory and Export/Import through file
   dialogs.
-- **Per-module effect presets**: 14 Dub Siren, 6 Tape Echo, 6 Reverb and 6 Dub Filter presets
+- **Per-module effect presets**: 20 Dub Siren, 6 Tape Echo, 6 Reverb and 6 Dub Filter presets
   recalled from each panel header without touching the rest of the rack (37 presets in total with
   the five global recalls).
 - **Folder-tree DJ crate browser**: Deck A and Deck B each keep an independent crate — folder tree,

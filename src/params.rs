@@ -238,8 +238,8 @@ const fn choice(name: &'static str, variants: &'static [&'static str], default: 
 
 const DUB_FILTER_ROUTING: &[&str] = &["Music only", "Master"];
 const FILTER_MODES: &[&str] = &["LP", "HP", "BP"];
-const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth", "Triangle"];
-const SIREN_LFO_SHAPES: &[&str] = &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper"];
+const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth", "Triangle", "Reed"];
+const SIREN_LFO_SHAPES: &[&str] = &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper", "Clash"];
 const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
 const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut"];
@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(ParamId::SIREN_LFO_SHAPE.key(), "siren_lfo_shape");
         assert_eq!(
             ParamId::SIREN_LFO_SHAPE.spec().variants,
-            &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper"]
+            &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper", "Clash"]
         );
         assert_eq!(
             ParamId::DECK_FX_ENABLED,

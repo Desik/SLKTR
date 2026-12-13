@@ -21,8 +21,8 @@ use rune::{Color, El, col, el, row};
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
 const FILTER_MODE_KEYS: [&str; 3] = ["filter-mode-lp", "filter-mode-hp", "filter-mode-bp"];
-const SIREN_WAVE_LABELS: [&str; 4] = ["SINE", "SQR", "SAW", "TRI"];
-const SIREN_LFO_LABELS: [&str; 5] = ["SINE", "SQR", "DOWN", "UP", "CHOP"];
+const SIREN_WAVE_LABELS: [&str; 5] = ["SINE", "SQR", "SAW", "TRI", "REED"];
+const SIREN_LFO_LABELS: [&str; 6] = ["SINE", "SQR", "DOWN", "UP", "CHOP", "CLASH"];
 
 /// Every FX card shares a title and meter band, then two control rows distributed with
 /// space-evenly. The dual rack grows the rows with its knobs.

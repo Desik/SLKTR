@@ -28,6 +28,7 @@ pub enum SirenWaveform {
     Square = 1,
     Sawtooth = 2,
     Triangle = 3,
+    Reed = 4,
 }
 
 impl SirenWaveform {
@@ -36,6 +37,7 @@ impl SirenWaveform {
             1 => Self::Square,
             2 => Self::Sawtooth,
             3 => Self::Triangle,
+            4 => Self::Reed,
             _ => Self::Sine,
         }
     }
@@ -48,6 +50,7 @@ pub enum SirenLfoShape {
     RampDown = 2,
     RampUp = 3,
     Chopper = 4,
+    Clash = 5,
 }
 
 impl SirenLfoShape {
@@ -57,34 +60,28 @@ impl SirenLfoShape {
             2 => Self::RampDown,
             3 => Self::RampUp,
             4 => Self::Chopper,
+            5 => Self::Clash,
             _ => Self::Sine,
         }
     }
 
-    /// Bipolar shape in `-1.0..=1.0` at the top of a cycle (`phase = 0`).
-    ///
-    /// Sine starts centred; the two-tone square starts high; the falling ramp starts at its top
-    /// and the rising ramp at its bottom. The chopper uses the same square values as its VCA
-    /// target, high for the first half of the cycle.
+    /// Bipolar (pitch, VCA) targets. A VCA value of 1 leaves the voice open.
     #[inline]
-    fn value(self, phase: f32) -> f32 {
+    fn targets(self, phase: f32) -> (f32, f32) {
         match self {
-            Self::Sine => (TAU * phase).sin(),
-            Self::Square | Self::Chopper => {
-                if phase < 0.5 {
-                    1.0
-                } else {
-                    -1.0
-                }
+            Self::Sine => ((TAU * phase).sin(), 1.0),
+            Self::Square => (if phase < 0.5 { 1.0 } else { -1.0 }, 1.0),
+            Self::Chopper => (0.0, if phase < 0.5 { 1.0 } else { -1.0 }),
+            Self::RampDown => (1.0 - 2.0 * phase, 1.0),
+            Self::RampUp => (2.0 * phase - 1.0, 1.0),
+            Self::Clash => {
+                // Fast pickup, a dip in the middle of the call, then a second swell.
+                let pitch = -0.80 * (-6.65 * phase).exp2();
+                let attack = (phase * 20.0).min(1.0);
+                let release = ((0.94 - phase) * 10.0).clamp(0.0, 1.0);
+                (pitch, 2.0 * attack * release - 1.0)
             }
-            Self::RampDown => 1.0 - 2.0 * phase,
-            Self::RampUp => 2.0 * phase - 1.0,
         }
-    }
-
-    #[inline]
-    fn is_chopper(self) -> bool {
-        matches!(self, Self::Chopper)
     }
 }
 
@@ -131,18 +128,7 @@ impl Siren {
             // phase reset.
             let live = self.on || self.gate > 1.0e-3;
             if !live {
-                // The chopper parks pitch at the base note; pitch shapes start on their
-                // own curve value so a fresh attack has no glide-in.
-                self.lfo_slew = if shape.is_chopper() {
-                    0.0
-                } else {
-                    shape.value(self.lfo_phase)
-                };
-                self.chop_slew = if shape.is_chopper() {
-                    shape.value(self.lfo_phase)
-                } else {
-                    1.0
-                };
+                (self.lfo_slew, self.chop_slew) = shape.targets(self.lfo_phase);
             }
             self.lfo_shape = shape;
         }
@@ -154,16 +140,7 @@ impl Siren {
         self.on = on;
         if rising {
             self.lfo_phase = 0.0;
-            self.lfo_slew = if self.lfo_shape.is_chopper() {
-                0.0
-            } else {
-                self.lfo_shape.value(0.0)
-            };
-            self.chop_slew = if self.lfo_shape.is_chopper() {
-                self.lfo_shape.value(0.0)
-            } else {
-                1.0
-            };
+            (self.lfo_slew, self.chop_slew) = self.lfo_shape.targets(0.0);
         }
 
         let target = if on { 1.0 } else { 0.0 };
@@ -173,18 +150,9 @@ impl Siren {
         }
 
         let depth = depth.clamp(0.0, 1.0);
-        let shape = self.lfo_shape.value(self.lfo_phase);
-        // Both slews always chase their target rather than snapping when the mode changes.
-        // A chopper parks the pitch at the base note and moves the VCA; every other shape
-        // parks the VCA open and moves the pitch. Switching between them therefore glides
-        // the outgoing property instead of stepping it.
-        if self.lfo_shape.is_chopper() {
-            self.lfo_slew += (0.0 - self.lfo_slew) * PITCH_SLEW_COEFF;
-            self.chop_slew += (shape - self.chop_slew) * CHOP_SLEW_COEFF;
-        } else {
-            self.lfo_slew += (shape - self.lfo_slew) * PITCH_SLEW_COEFF;
-            self.chop_slew += (1.0 - self.chop_slew) * CHOP_SLEW_COEFF;
-        }
+        let (bend, level) = self.lfo_shape.targets(self.lfo_phase);
+        self.lfo_slew += (bend - self.lfo_slew) * PITCH_SLEW_COEFF;
+        self.chop_slew += (level - self.chop_slew) * CHOP_SLEW_COEFF;
 
         // One-pole slews make the exponential exponent continuous even across square/ramp wraps.
         let pitch_hz = (pitch * 2.0f32.powf(self.lfo_slew * depth * DEPTH_OCTAVES))
@@ -210,14 +178,46 @@ impl Siren {
             }
             SirenWaveform::Sawtooth => 2.0 * self.phase - 1.0 - poly_blep(self.phase, step),
             SirenWaveform::Triangle => 1.0 - 4.0 * (self.phase - 0.5).abs(),
+            SirenWaveform::Reed => self.reed(step, depth),
         };
 
-        // `chop_slew` parks at 1.0 outside chopper mode, so this is unity for pitch shapes
-        // and the full depth-scaled gate for the chopper.
+        // Depth scales the pitch bend and gate together.
         let amplitude = 1.0 - depth * 0.5 * (1.0 - self.chop_slew);
 
         let tone = self.lowpass.process(tone);
         (tone * OUTPUT_GAIN * self.gate * amplitude).tanh()
+    }
+
+    fn reed(&self, step: f32, depth: f32) -> f32 {
+        let motion = if self.lfo_shape == SirenLfoShape::Clash {
+            depth
+        } else {
+            0.0
+        };
+        let t = self.lfo_phase;
+        let ramp = |start: f32, end: f32| ((t - start) / (end - start)).clamp(0.0, 1.0);
+        let peak = |center: f32, width: f32| (1.0 - (t - center).abs() / width).max(0.0);
+        // The octave speaks first. The fundamental takes over as the reed opens.
+        let body = (0.22 + 0.68 * ramp(0.19, 0.32) - 0.33 * peak(0.58, 0.09)
+            + 0.1 * peak(0.76, 0.09))
+            * ramp(0.92, 0.80);
+        let gains = [
+            body,
+            0.34 * peak(0.085, 0.08) + 0.11 * peak(0.15, 0.06),
+            0.36 * peak(0.59, 0.07) + 0.13 * peak(0.75, 0.07),
+            0.22 * peak(0.24, 0.08),
+            0.38 * peak(0.46, 0.19) + 0.18 * peak(0.63, 0.14),
+            0.34 * peak(0.20, 0.12),
+            0.24 * peak(0.15, 0.10),
+        ];
+        let steady = [0.82, 0.0, 0.15, 0.0, 0.19, 0.0, 0.05];
+        let mut tone = 0.0;
+        for (i, gain) in gains.into_iter().enumerate() {
+            let n = (i + 1) as f32;
+            let fade = (10.0 - 20.0 * n * step).clamp(0.0, 1.0);
+            tone += (steady[i] + motion * (gain - steady[i])) * fade * (TAU * self.phase * n).sin();
+        }
+        (tone * 1.12).tanh()
     }
 
     /// The pitch carried into the phase accumulator on the last rendered sample.
@@ -259,6 +259,7 @@ mod tests {
             SirenWaveform::Square,
             SirenWaveform::Sawtooth,
             SirenWaveform::Triangle,
+            SirenWaveform::Reed,
         ] {
             let mut siren = Siren::new(48_000.0);
             siren.set_waveform(waveform);
@@ -269,6 +270,29 @@ mod tests {
                 peak = peak.max(output.abs());
             }
             assert!(peak < 0.35, "{waveform:?} ran away to {peak}");
+        }
+    }
+
+    #[test]
+    fn clash_rises_then_mutes_before_each_reset() {
+        for sample_rate in [44_100.0, 48_000.0] {
+            let mut siren = Siren::new(sample_rate);
+            siren.set_waveform(SirenWaveform::Reed);
+            siren.set_lfo_shape(SirenLfoShape::Clash);
+            let period = sample_rate / 2.8;
+            for i in 0..(period * 3.0) as usize {
+                let output = siren.process(true, 655.0, 2.8, 1.0);
+                let ms = (i as f32 % period) * 1000.0 / sample_rate;
+                if (69.0..71.0).contains(&ms) {
+                    assert!((450.0..490.0).contains(&siren.last_pitch_hz()));
+                }
+                if (255.0..275.0).contains(&ms) {
+                    assert!((625.0..650.0).contains(&siren.last_pitch_hz()));
+                }
+                if ms > 335.0 {
+                    assert!(output.abs() < 0.001);
+                }
+            }
         }
     }
 
@@ -427,7 +451,7 @@ mod tests {
 
     #[test]
     fn all_lfo_shapes_stay_finite_and_bounded() {
-        for choice in 0..5 {
+        for choice in 0..=5 {
             let mut siren = Siren::new(48_000.0);
             siren.set_waveform(SirenWaveform::Sawtooth);
             siren.set_lfo_shape(SirenLfoShape::from_choice(choice));
