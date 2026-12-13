@@ -28,7 +28,8 @@ if ([string]::IsNullOrWhiteSpace($version)) {
 
 $stageName = "SLKTR-$version-win-x64"
 $distDir = Join-Path $repoRoot 'dist'
-$stageDir = Join-Path $distDir $stageName
+$stageRoot = Join-Path $distDir ([Guid]::NewGuid().ToString('N'))
+$stageDir = Join-Path $stageRoot $stageName
 $zipPath = Join-Path $distDir "$stageName.zip"
 $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
 $exePath = Join-Path $repoRoot 'target\release\slktr.exe'
@@ -61,14 +62,9 @@ try {
     Write-Host "Verified executable metadata: ProductName=SLKTR ProductVersion=$version"
 
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-    foreach ($path in @($stageDir, $zipPath, $sumsPath)) {
-        if (Test-Path -LiteralPath $path) {
-            Remove-Item -LiteralPath $path -Recurse -Force
-        }
-    }
-    New-Item -ItemType Directory -Path $stageDir | Out-Null
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-    $requiredFiles = @('README.md', 'CHANGELOG.md', 'LICENSE')
+    $requiredFiles = @('README.md', 'CHANGELOG.md')
     foreach ($name in $requiredFiles) {
         $source = Join-Path $repoRoot $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
@@ -76,12 +72,59 @@ try {
         }
         Copy-Item -LiteralPath $source -Destination (Join-Path $stageDir $name)
     }
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'assets/fonts/OpenMono-OFL.txt') -Destination $stageDir
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'assets/icons/OpenMono-Nerd-Icons-LICENSE.txt') -Destination $stageDir
+    # Keep the upstream notices intact in separate sections of the release license.
+    $licenseSources = [ordered]@{
+        'SLKTR - MIT' = 'LICENSE'
+        'OpenMono font - SIL Open Font License 1.1' = 'assets/fonts/OpenMono-OFL.txt'
+        'OpenMono Nerd icon glyphs - Apache License 2.0' = 'assets/icons/OpenMono-Nerd-Icons-LICENSE.txt'
+    }
+    $sections = foreach ($title in $licenseSources.Keys) {
+        $text = [IO.File]::ReadAllText((Join-Path $repoRoot $licenseSources[$title]))
+        if ([string]::IsNullOrWhiteSpace($text)) { throw "Empty license: $title" }
+        "=== $title ===`r`n`r`n$text"
+    }
+    [IO.File]::WriteAllText((Join-Path $stageDir 'LICENSE'), ($sections -join "`r`n`r`n"))
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'slktr.exe')
 
-    $stagedNames = @('slktr.exe', 'OpenMono-OFL.txt', 'OpenMono-Nerd-Icons-LICENSE.txt') + $requiredFiles
-    foreach ($name in $stagedNames) {
+    # The executable embeds its UI. Only verified samples and their documentation ship.
+    $allowedRootFiles = @('slktr.exe', 'LICENSE') + $requiredFiles
+    $stagedFiles = $allowedRootFiles
+    $presets = [ordered]@{
+        reggae = 'Reggae'; roots = 'Roots'; steppers = 'Steppers'; grime = 'Grime'
+        'uk-garage' = 'UK Garage'; 'wheels-fx' = 'Wheels + FX'
+    }
+    $hashes = @{}
+    foreach ($id in $presets.Keys) {
+        $name = $presets[$id]
+        $manifest = Join-Path $repoRoot "assets/sample-kits/manifests/$id.json"
+        $bank = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($bank.id -cne $id -or $bank.name -cne $name -or $bank.pads.Count -ne 16 -or $bank.groups.Count -ne 4) {
+            throw "Invalid preset: $id"
+        }
+        $folder = "Library/Presets/$name"
+        New-Item -ItemType Directory -Path (Join-Path $stageDir $folder) -Force | Out-Null
+        for ($i = 0; $i -lt 16; $i++) {
+            $pad = $bank.pads[$i]
+            $expected = '{0:00} - {1}.flac' -f ($i + 1), $pad.name
+            if ($pad.slot -ne $i -or $pad.file -ne $expected -or $pad.file -match '[/\\]') {
+                throw "Invalid preset path or slot: $($pad.file)"
+            }
+            $relative = "$folder/$($pad.file)"
+            $destination = Join-Path $stageDir $relative
+            Copy-Item -LiteralPath (Join-Path $repoRoot "assets/presets/$name/$($pad.file)") -Destination $destination
+            $digest = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
+            if ($digest -ne $pad.sha256 -or $hashes.ContainsKey($digest)) {
+                throw "Duplicate or outdated preset audio: $relative"
+            }
+            $hashes[$digest] = $true
+            $stagedFiles += $relative
+        }
+    }
+    foreach ($name in @('CREDITS.txt', 'PADS.md', 'PRESETS.md')) {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "assets/presets/$name") -Destination (Join-Path $stageDir 'Library')
+        $stagedFiles += "Library/$name"
+    }
+    foreach ($name in $stagedFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageDir $name) -PathType Leaf)) {
             throw "Staging failed; missing $name in $stageDir"
         }
@@ -95,8 +138,10 @@ try {
     New-Item -ItemType Directory -Path $smokeAppData -Force | Out-Null
 
     $previousAppData = $env:APPDATA
+    $previousKit = $env:SLKTR_SAMPLE_KIT
     try {
         $env:APPDATA = $smokeAppData
+        $env:SLKTR_SAMPLE_KIT = '1'
         $stagedExe = Join-Path $stageDir 'slktr.exe'
         $arguments = "--snap `"$smokePng`" --size 1600x960 --scale 1"
         $process = Start-Process -FilePath $stagedExe -ArgumentList $arguments -WorkingDirectory $stageDir -PassThru
@@ -115,25 +160,27 @@ try {
         }
 
         $unexpected = Get-ChildItem -LiteralPath $stageDir -File |
-            Where-Object { $stagedNames -notcontains $_.Name }
+            Where-Object { $allowedRootFiles -notcontains $_.Name }
         if ($unexpected) {
             throw "Isolation smoke test created unexpected files in the stage: $($unexpected.Name -join ', ')"
         }
     }
     finally {
         $env:APPDATA = $previousAppData
+        $env:SLKTR_SAMPLE_KIT = $previousKit
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
     Write-Host 'Isolation smoke test passed (clean APPDATA, staged working directory)'
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $tempZip = Join-Path $stageRoot "$stageName.zip"
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $stageDir,
-        $zipPath,
+        $tempZip,
         [System.IO.Compression.CompressionLevel]::Optimal,
         $true)
 
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($tempZip)
     try {
         $entryNames = @($archive.Entries | ForEach-Object { $_.FullName })
     }
@@ -141,19 +188,12 @@ try {
         $archive.Dispose()
     }
 
-    $expectedEntries = @(
-        "$stageName/slktr.exe",
-        "$stageName/README.md",
-        "$stageName/CHANGELOG.md",
-        "$stageName/LICENSE",
-        "$stageName/OpenMono-OFL.txt",
-        "$stageName/OpenMono-Nerd-Icons-LICENSE.txt"
-    )
-    foreach ($entry in $expectedEntries) {
-        if ($entryNames -notcontains $entry) {
-            throw "Zip is missing expected entry: $entry"
-        }
+    $expectedEntries = @($stagedFiles | ForEach-Object { "$stageName/$_" })
+    $diff = Compare-Object -ReferenceObject $expectedEntries -DifferenceObject $entryNames -CaseSensitive
+    if ($diff) {
+        throw "Unexpected release contents: $($diff.InputObject -join ', ')"
     }
+    Move-Item -LiteralPath $tempZip -Destination $zipPath -Force
 
     $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumsLine = "$hash  $stageName.zip"
@@ -163,12 +203,12 @@ try {
     Write-Host "Package:  $zipPath"
     Write-Host "Size:     $((Get-Item -LiteralPath $zipPath).Length) bytes"
     Write-Host "SHA256:   $hash"
-    Write-Host 'Contents:'
-    foreach ($entry in $entryNames) {
-        Write-Host "  $entry"
-    }
+    Write-Host "Library:  $($presets.Count) presets, $($hashes.Count) FLACs"
     Write-Host "Checksums: $sumsPath"
 }
 finally {
+    if (Test-Path -LiteralPath $stageRoot) {
+        Remove-Item -LiteralPath $stageRoot -Recurse -Force
+    }
     Pop-Location
 }
