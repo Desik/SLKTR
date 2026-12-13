@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.3 - 2026-12-12
+
+- Expanded the sampler to 16 pads across two rows with bundled preset banks, loop modes, start
+  offsets, and two-row keyboard/MIDI/drop routing.
+- Redesigned the Sampler Editor with a centered Pad Inspector, a single `EDIT PAD` mode toggle
+  (removing per-pad `EDIT` pills so pads stay dedicated performance triggers with outline hit
+  highlights), DJ headphone-only `CUE` pad audition, header `DIRECT / THRU KILLS` routing and
+  `STOP ALL` controls, a droppable waveform with live playhead, and subtle `Q..I` / `⇧Q..⇧I`
+  keycap hints.
+- Eliminated audio-thread mutex contention on output cue routing and live input capture, retired
+  full `Arc<Track>` and `Arc<SampleBank>` handles off the render thread, and added NaN/Inf
+  sanitization and denormal flushing across IIR/SVF/reverb loops.
+- Upgraded `LookaheadLimiter` to an O(1) monotonic peak window with smooth lookahead attack,
+  smoothed colour filter and aux return parameters, cached reverb/echo tone cutoffs, and upgraded
+  deck varispeed playback to 4-point cubic Hermite interpolation.
+- Reduced idle UI CPU usage (30 Hz wakeup cadence + cached time/GR readouts), made config and
+  crate JSON writes atomic, fixed MIDI Learn palette colours in warm skins, added `.aac` to the
+  sample picker, and wired a vinyl backspin Easter egg onto each deck's spinning disc icon.
+- Added `NEW | LOAD | SAVE | RESET` preset controls for both Sound Presets and Sample Player
+  kits (create a named blank kit/preset, load from file, save as, or reset to defaults).
+- MIDI Learn now dispatches incoming hardware controls live while Learn mode is active so you can
+  see and test mapped knobs, faders, and buttons immediately before exiting Learn, filters paired
+  14-bit CC LSB messages so DJ controllers never mis-learn wrapping LSB CCs, and maps physical
+  centre detent (`CC 64`) to exact centre on bipolar controls.
+- Swapped `DUB FILTER` and `AUX PUNCH` in the 1-Deck layout so `AUX PUNCH` gets the full-width
+  bottom strip for all six send/filter knobs and both `PUNCH` buttons.
+- Tuned `[profile.dev]` dependency optimization and wired Rune `App::dev_state` for faster
+  `rune dev` iteration.
+
 ## 0.1.2 - 2026-12-12
 
 - MIDI Learn keeps the selected control highlighted until it is remapped or the user clicks
