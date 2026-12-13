@@ -63,7 +63,16 @@ pub(crate) fn bundled_root() -> PathBuf {
     );
     root.push("Library/Presets");
     if cfg!(debug_assertions) && !root.is_dir() {
-        root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/presets");
+        // `cargo run` and `cargo test` start in the package root. Prefer it so moving the
+        // checkout does not leave a stale compile-time path in cached test binaries.
+        let local = std::env::current_dir()
+            .map(|dir| dir.join("assets/presets"))
+            .unwrap_or_default();
+        root = if local.is_dir() {
+            local
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/presets")
+        };
     }
     root
 }
@@ -83,7 +92,7 @@ mod tests {
 
     #[test]
     fn bundled_presets_decode_in_pad_order() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/presets");
+        let root = bundled_root();
         for (_, slug) in KITS {
             let bank = decode(&root, slug).unwrap();
             assert!(bank.slots.iter().all(Option::is_some));
