@@ -2139,7 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn phase_four_preset_round_trips_all_149_parameters() {
+    fn phase_four_preset_round_trips_all_parameters() {
         let store = ParamStore::new();
         for id in ParamId::all() {
             let spec = id.spec();
@@ -2150,7 +2150,6 @@ mod tests {
 
         let preset = SoundPreset::from_store(&store, "Phase 4");
         assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        assert_eq!(preset.parameters.len(), 149);
         let json = preset.to_json_pretty().unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(
@@ -2167,7 +2166,7 @@ mod tests {
         assert_eq!(
             target.snapshot(),
             store.snapshot(),
-            "all 149 parameters must round-trip through preset JSON"
+            "all parameters must round-trip through preset JSON"
         );
     }
 

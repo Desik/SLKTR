@@ -838,7 +838,7 @@ pub fn factory_presets() -> Vec<SoundPreset> {
     fx.set(ParamId::SIREN_DRY, 0.85);
     fx.set(ParamId::SIREN_ECHO_SEND, 0.55);
     fx.set(ParamId::SIREN_REVERB_SEND, 0.22);
-    for index in 0..8 {
+    for index in 0..crate::audio::sampler::PAD_COUNT {
         fx.set(ParamId::SAMPLE_ECHO_SEND[index], 0.22);
         fx.set(ParamId::SAMPLE_REVERB_SEND[index], 0.10);
     }
@@ -1199,6 +1199,60 @@ mod tests {
             store.get(ParamId::SIREN_RATE_HZ),
             ParamId::SIREN_RATE_HZ.spec().default
         );
+    }
+
+    #[test]
+    fn legacy_eight_pad_preset_keeps_the_second_row_at_defaults() {
+        // A pre-16-pad sound: only the first row's gain/send keys exist.
+        let mut parameters = serde_json::Map::new();
+        let mut legacy = Vec::new();
+        for slot in 0..8 {
+            let gain = 0.25 + slot as f32 * 0.08;
+            let echo = 0.9 - slot as f32 * 0.07;
+            let reverb = slot as f32 * 0.1;
+            legacy.push((slot, gain, echo, reverb));
+            parameters.insert(format!("pad_{}_gain", slot + 1), json!(gain));
+            parameters.insert(format!("pad_{}_echo_send", slot + 1), json!(echo));
+            parameters.insert(format!("pad_{}_reverb_send", slot + 1), json!(reverb));
+        }
+        let json = json!({
+            "schema_version": 1,
+            "name": "Eight pads",
+            "parameters": serde_json::Value::Object(parameters),
+        })
+        .to_string();
+        let preset = SoundPreset::from_json(&json).unwrap();
+        let store = ParamStore::new();
+        // Dirty every second-row pad so the assertions prove the legacy load reset them.
+        for slot in 8..crate::audio::sampler::PAD_COUNT {
+            store.set(ParamId::SAMPLE_GAIN[slot], 0.0);
+            store.set(ParamId::SAMPLE_ECHO_SEND[slot], 1.0);
+            store.set(ParamId::SAMPLE_REVERB_SEND[slot], 1.0);
+            store.set(ParamId::SAMPLE_START[slot], 1.0);
+            store.set(ParamId::SAMPLE_PLAY_MODE[slot], 1.0);
+        }
+
+        preset.apply(&store).unwrap();
+        for (slot, gain, echo, reverb) in legacy {
+            assert_eq!(store.get(ParamId::SAMPLE_GAIN[slot]), gain, "pad {slot}");
+            assert_eq!(
+                store.get(ParamId::SAMPLE_ECHO_SEND[slot]),
+                echo,
+                "pad {slot}"
+            );
+            assert_eq!(
+                store.get(ParamId::SAMPLE_REVERB_SEND[slot]),
+                reverb,
+                "pad {slot}"
+            );
+        }
+        for slot in 8..crate::audio::sampler::PAD_COUNT {
+            assert_eq!(store.get(ParamId::SAMPLE_GAIN[slot]), 0.75);
+            assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[slot]), 0.25);
+            assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[slot]), 0.0);
+            assert_eq!(store.get(ParamId::SAMPLE_START[slot]), 0.0);
+            assert_eq!(store.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]), 0);
+        }
     }
 
     #[test]

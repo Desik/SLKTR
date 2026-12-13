@@ -245,6 +245,7 @@ const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut"];
 const INPUT_ROUTINGS: &[&str] = &["Thru", "Deck A", "Deck B"];
 const DECK_SOURCES: &[&str] = &["File", "Live"];
+const PAD_PLAY_MODES: &[&str] = &["OneShot", "Loop"];
 
 /// The maximum momentary pitch bend in percentage points.
 pub const NUDGE_PERCENT: f32 = 3.5;
@@ -440,10 +441,69 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 148 — Phase 4 Dub Siren LFO shape. Legacy presets default to Sine, which is the historical
     // free-running sine sweep.
     choice("Siren LFO shape", SIREN_LFO_SHAPES, 0.0),
+    // Append the second row without renumbering saved parameters or MIDI bindings.
+    linear("Pad 9 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 10 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 11 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 12 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 13 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 14 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 15 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 16 gain", "gain", 0.0, 1.5, 0.75),
+    linear("Pad 9 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 10 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 11 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 12 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 13 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 14 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 15 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 16 echo send", "gain", 0.0, 1.0, 0.25),
+    linear("Pad 9 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 10 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 11 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 12 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 13 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 14 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 15 reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Pad 16 reverb send", "gain", 0.0, 1.0, 0.0),
+    // 173..188 — per-pad playback mode. OneShot is the historical trigger behaviour.
+    choice("Pad 1 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 2 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 3 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 4 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 5 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 6 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 7 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 8 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 9 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 10 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 11 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 12 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 13 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 14 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 15 play mode", PAD_PLAY_MODES, 0.0),
+    choice("Pad 16 play mode", PAD_PLAY_MODES, 0.0),
+    // 189..204 — per-pad start position as a normalized ratio. The UI renders the time readout.
+    linear("Pad 1 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 2 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 3 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 4 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 5 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 6 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 7 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 8 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 9 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 10 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 11 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 12 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 13 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 14 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 15 start", "", 0.0, 1.0, 0.0),
+    linear("Pad 16 start", "", 0.0, 1.0, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 149;
+    pub const COUNT: usize = 205;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -506,7 +566,7 @@ impl ParamId {
     pub const ECHO_DIVISION: Self = Self(66);
     pub const REVERB_TYPE: Self = Self(67);
 
-    pub const SAMPLE_GAIN: [Self; 8] = [
+    pub const SAMPLE_GAIN: [Self; crate::audio::sampler::PAD_COUNT] = [
         Self(68),
         Self(69),
         Self(70),
@@ -515,8 +575,16 @@ impl ParamId {
         Self(73),
         Self(74),
         Self(75),
+        Self(149),
+        Self(150),
+        Self(151),
+        Self(152),
+        Self(153),
+        Self(154),
+        Self(155),
+        Self(156),
     ];
-    pub const SAMPLE_ECHO_SEND: [Self; 8] = [
+    pub const SAMPLE_ECHO_SEND: [Self; crate::audio::sampler::PAD_COUNT] = [
         Self(76),
         Self(77),
         Self(78),
@@ -525,8 +593,16 @@ impl ParamId {
         Self(81),
         Self(82),
         Self(83),
+        Self(157),
+        Self(158),
+        Self(159),
+        Self(160),
+        Self(161),
+        Self(162),
+        Self(163),
+        Self(164),
     ];
-    pub const SAMPLE_REVERB_SEND: [Self; 8] = [
+    pub const SAMPLE_REVERB_SEND: [Self; crate::audio::sampler::PAD_COUNT] = [
         Self(84),
         Self(85),
         Self(86),
@@ -535,9 +611,54 @@ impl ParamId {
         Self(89),
         Self(90),
         Self(91),
+        Self(165),
+        Self(166),
+        Self(167),
+        Self(168),
+        Self(169),
+        Self(170),
+        Self(171),
+        Self(172),
     ];
     pub const SIREN_DRY: Self = Self(92);
     pub const SIREN_LATCH: Self = Self(93);
+
+    pub const SAMPLE_PLAY_MODE: [Self; crate::audio::sampler::PAD_COUNT] = [
+        Self(173),
+        Self(174),
+        Self(175),
+        Self(176),
+        Self(177),
+        Self(178),
+        Self(179),
+        Self(180),
+        Self(181),
+        Self(182),
+        Self(183),
+        Self(184),
+        Self(185),
+        Self(186),
+        Self(187),
+        Self(188),
+    ];
+    pub const SAMPLE_START: [Self; crate::audio::sampler::PAD_COUNT] = [
+        Self(189),
+        Self(190),
+        Self(191),
+        Self(192),
+        Self(193),
+        Self(194),
+        Self(195),
+        Self(196),
+        Self(197),
+        Self(198),
+        Self(199),
+        Self(200),
+        Self(201),
+        Self(202),
+        Self(203),
+        Self(204),
+    ];
 
     /// Deck A aliases. The 0.1.0 `DECK_*` slots keep their original names, keys and indices.
     pub const DECK_A_GAIN: Self = Self::DECK_GAIN;
@@ -799,6 +920,10 @@ mod tests {
         assert_eq!(store.get(ParamId::SAMPLE_GAIN[0]), 0.75);
         assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[0]), 0.25);
         assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[0]), 0.0);
+        for slot in 0..crate::audio::sampler::PAD_COUNT {
+            assert_eq!(store.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]), 0);
+            assert_eq!(store.get(ParamId::SAMPLE_START[slot]), 0.0);
+        }
         assert_eq!(store.get(ParamId::SIREN_DRY), 1.0);
         assert!(!store.get_bool(ParamId::SIREN_LATCH));
         assert_eq!(store.get(ParamId::DECK_B_GAIN), 0.0);
@@ -895,7 +1020,25 @@ mod tests {
         assert_eq!(ParamId::DECK_B_FX_ENABLED.index(), 146);
         assert_eq!(ParamId::PHONES_LEVEL.index(), 147);
         assert_eq!(ParamId::SIREN_LFO_SHAPE.index(), 148);
-        assert_eq!(ParamId::COUNT, 149);
+        assert_eq!(ParamId::SAMPLE_GAIN[0].index(), 68);
+        assert_eq!(ParamId::SAMPLE_GAIN[15].index(), 156);
+        assert_eq!(ParamId::SAMPLE_ECHO_SEND[0].index(), 76);
+        assert_eq!(ParamId::SAMPLE_ECHO_SEND[15].index(), 164);
+        assert_eq!(ParamId::SAMPLE_REVERB_SEND[0].index(), 84);
+        assert_eq!(ParamId::SAMPLE_REVERB_SEND[15].index(), 172);
+        assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].index(), 173);
+        assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].index(), 188);
+        assert_eq!(ParamId::SAMPLE_START[0].index(), 189);
+        assert_eq!(ParamId::SAMPLE_START[15].index(), 204);
+        assert_eq!(ParamId::COUNT, 205);
+        assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
+        assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
+        assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");
+        assert_eq!(ParamId::SAMPLE_START[15].key(), "pad_16_start");
+        assert_eq!(
+            ParamId::SAMPLE_PLAY_MODE[0].spec().variants,
+            &["OneShot", "Loop"]
+        );
         assert_eq!(ParamId::SIREN_LFO_SHAPE.key(), "siren_lfo_shape");
         assert_eq!(
             ParamId::SIREN_LFO_SHAPE.spec().variants,
@@ -983,6 +1126,8 @@ mod tests {
         }
         assert_eq!(ParamId::BAND_GAIN[0].key(), "sub_gain");
         assert_eq!(ParamId::SAMPLE_GAIN[0].key(), "pad_1_gain");
+        assert_eq!(ParamId::SAMPLE_START[15].key(), "pad_16_start");
+        assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
     }
 
     #[test]

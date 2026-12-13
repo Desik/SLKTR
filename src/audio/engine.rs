@@ -14,7 +14,7 @@ use super::master::LookaheadLimiter;
 use super::meter::{MeterBus, MeterFrame};
 use super::output::OutputController;
 use super::reverb::Reverb;
-use super::sampler::{PAD_COUNT, SampleBank, Sampler};
+use super::sampler::{PAD_COUNT, PadPlayMode, SampleBank, Sampler};
 use super::siren::{Siren, SirenLfoShape, SirenWaveform};
 use super::spring_reverb::SpringReverb;
 use super::tape_echo::{TapeEcho, division_seconds};
@@ -42,7 +42,10 @@ const ORDER: Ordering = Ordering::Relaxed;
 // Transfer a retirement reference *before* publication, while the producer is
 // still a loader/control thread. Even a last voice released mid-block can then
 // only decrement a count. No send, allocation or queue-full path in render.
-const PCM_SLOTS: usize = 64;
+//
+// Budget: 16 resident pads + 16 in-flight/retired sample edits + 2 deck tracks
+// and their retirements, with headroom for a kit install on top of a manual load.
+const PCM_SLOTS: usize = PAD_COUNT * 2 + DECK_COUNT * 2 + 32;
 
 struct PcmRetirement {
     sender: SyncSender<Arc<[f32]>>,
@@ -1279,6 +1282,35 @@ impl Engine {
         result
     }
 
+    pub(crate) fn install_sample_bank(&self, bank: SampleBank) -> Result<(), String> {
+        for track in bank.slots.iter().flatten() {
+            self.shared.pcm.protect(track)?;
+        }
+        self.shared.samples.store(Arc::new(bank));
+        self.shared
+            .sample_generation
+            .fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Returns the current pad's decoded peak overview without copying its samples.
+    pub fn sample_overview(&self, slot: usize) -> Option<Arc<[f32]>> {
+        let bank = self.shared.samples.load();
+        bank.slots
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .map(|track| track.overview_arc())
+    }
+
+    /// Length of the pad's sample in seconds, or 0.0 when the pad is empty.
+    pub fn sample_duration(&self, slot: usize) -> f32 {
+        let bank = self.shared.samples.load();
+        bank.slots
+            .get(slot)
+            .and_then(|slot| slot.as_ref())
+            .map_or(0.0, |track| track.duration() as f32)
+    }
+
     pub fn sample_names(&self) -> [String; PAD_COUNT] {
         let bank = self.shared.samples.load();
         std::array::from_fn(|slot| {
@@ -1890,6 +1922,13 @@ impl Dsp {
         for (slot, trigger) in triggers.iter_mut().enumerate() {
             *trigger = shared.triggers[slot].load(ORDER);
         }
+        let mut sample_starts = [0.0f32; PAD_COUNT];
+        let mut sample_modes = [PadPlayMode::OneShot; PAD_COUNT];
+        for slot in 0..PAD_COUNT {
+            sample_starts[slot] = params.get(ParamId::SAMPLE_START[slot]);
+            sample_modes[slot] =
+                PadPlayMode::from_choice(params.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]));
+        }
         let mut recorder = shared.recording.try_lock().ok();
         let mut capturing =
             recorder
@@ -1898,7 +1937,8 @@ impl Dsp {
                     TakeState::Capturing(store) => Some(store),
                     _ => None,
                 });
-        self.sampler.begin_block(&sample_bank, &triggers);
+        self.sampler
+            .begin_block(&sample_bank, &triggers, &sample_starts, &sample_modes);
 
         self.echo_gate
             .set(if params.get_bool(ParamId::ECHO_ENABLED) {
@@ -2161,6 +2201,14 @@ impl Dsp {
             ];
             let sample_send_gate =
                 1.0 - sampler_routing + sampler_routing * sample_send_gate.clamp(0.0, 1.0);
+            // AUX PUNCH taps the same sampler sum that feeds the dry bus and Dub Filter. In DIR
+            // this is the kill-bypassed sample; in THRU it is the post-isolator sample, so a
+            // punched slice always follows the sampler's own routing. Without this tap a pad
+            // with both send knobs at 0% could never be thrown into the echo/verb.
+            let music_punch = [
+                music_punch[0] + sample_dry[0],
+                music_punch[1] + sample_dry[1],
+            ];
             dry[0] += sample_dry[0];
             dry[1] += sample_dry[1];
             echo_input[0] += sample_output.echo[0] * sample_send_gate;

@@ -12,7 +12,7 @@ const ORDER: Ordering = Ordering::Relaxed;
 pub struct MeterFrame {
     pub bands: [f32; 4],
     pub bands_b: [f32; 4],
-    pub pads: [f32; 8],
+    pub pads: [f32; super::sampler::PAD_COUNT],
     pub siren: f32,
     pub peak_l: f32,
     pub peak_r: f32,
@@ -32,7 +32,7 @@ pub struct MeterFrame {
 pub struct MeterBus {
     bands: [AtomicU32; 4],
     bands_b: [AtomicU32; 4],
-    pads: [AtomicU32; 8],
+    pads: [AtomicU32; super::sampler::PAD_COUNT],
     siren: AtomicU32,
     peak_l: AtomicU32,
     peak_r: AtomicU32,

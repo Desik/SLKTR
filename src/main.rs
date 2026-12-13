@@ -7,6 +7,7 @@ mod drop_files;
 mod midi;
 mod params;
 mod preset;
+mod sample_kit;
 mod ui;
 mod view;
 
@@ -18,6 +19,7 @@ use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
     summarize_paths, target_label,
 };
+use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, OutputDevice};
 use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
@@ -394,10 +396,12 @@ pub struct State {
 
     pub status: String,
     recording: RecordingUi,
-    pub sample_names: [String; 8],
+    pub sample_names: [String; PAD_COUNT],
+    sample_kit: Option<usize>,
+    pending_kit: Option<sample_kit::PendingKit>,
     pub sample_generation: u64,
-    pub sample_loading: [bool; 8],
-    pending_sample_load: [Option<u64>; 8],
+    pub sample_loading: [bool; PAD_COUNT],
+    pending_sample_load: [Option<u64>; PAD_COUNT],
     pub selected_pad: usize,
     pub midi: MidiHub,
     pub mapping: MappingTable,
@@ -406,7 +410,7 @@ pub struct State {
 
     pub live_meters: [Live<f32>; 4],
     pub live_meters_b: [Live<f32>; 4],
-    pub live_pad_meters: [Live<f32>; 8],
+    pub live_pad_meters: [Live<f32>; PAD_COUNT],
     pub live_siren: Live<f32>,
     pub live_peak_l: Live<f32>,
     pub live_peak_r: Live<f32>,
@@ -429,7 +433,7 @@ pub struct State {
     tap_tempo: TapTempo,
     meter_hold: [f32; 4],
     meter_hold_b: [f32; 4],
-    pad_meter_hold: [f32; 8],
+    pad_meter_hold: [f32; PAD_COUNT],
     siren_meter_hold: f32,
     peak_hold_l: f32,
     peak_hold_r: f32,
@@ -567,7 +571,9 @@ impl State {
             sample_names,
             sample_generation,
             sample_loading,
-            pending_sample_load: [None; 8],
+            pending_sample_load: [None; PAD_COUNT],
+            sample_kit: None,
+            pending_kit: None,
             selected_pad: 0,
             midi: MidiHub::new(),
             mapping,
@@ -600,7 +606,7 @@ impl State {
             tap_tempo: TapTempo::new(),
             meter_hold: [0.0; 4],
             meter_hold_b: [0.0; 4],
-            pad_meter_hold: [0.0; 8],
+            pad_meter_hold: [0.0; PAD_COUNT],
             siren_meter_hold: 0.0,
             peak_hold_l: 0.0,
             peak_hold_r: 0.0,
@@ -1546,7 +1552,7 @@ impl State {
         if let Some(preset) = factory_presets().into_iter().nth(index) {
             // A global recall is a full-console write, but the headphone trim is a monitoring
             // preference rather than a sound: auditioning factory presets must not jump the cue
-            // level. Serialization still round-trips all 149 parameters through `SoundPreset`.
+            // level. Serialization still round-trips all parameters through `SoundPreset`.
             let phones = self.params.get(ParamId::PHONES_LEVEL);
             self.apply_preset(&preset);
             self.params.set(ParamId::PHONES_LEVEL, phones);

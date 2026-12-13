@@ -1,4 +1,9 @@
-//! One-shot sample pad bank with a small polyphonic voice pool and click-free envelopes.
+//! Sample pads with a small polyphonic one-shot pool, one loop voice per pad and click-free
+//! envelopes.
+//!
+//! Everything here runs on the render thread: `begin_block` and `next_frame` never allocate,
+//! format or build collections. Parameter writes only ever reach a voice at its next trigger or
+//! at the loop wrap point, so moving START or flipping PLAY MODE cannot jump a live position.
 
 #![allow(dead_code)]
 
@@ -6,10 +11,55 @@ use super::biquad::Smoothed;
 use super::track::Track;
 use std::sync::Arc;
 
-pub const PAD_COUNT: usize = 8;
+pub const PAD_COUNT: usize = 16;
 const VOICE_COUNT: usize = 24;
 const ENV_SECONDS: f32 = 0.003;
 const RELEASE_SECONDS: f32 = 0.004;
+/// Loop de-click fade: the release envelope reaches the −80 dB floor in this time.
+pub const LOOP_DECLICK_SECONDS: f32 = 0.005;
+/// A Loop→OneShot flip fades the last pass over this window. Four 3 ms envelope constants
+/// put the final frame below −30 dB before the sample ends, so the pass stops without a step.
+const LOOP_END_FADE_SECONDS: f32 = 0.012;
+/// The de-click envelope is considered silent below this level (≈ −80 dBFS).
+const DECLICK_FLOOR: f32 = 0.0001;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadPlayMode {
+    OneShot = 0,
+    Loop = 1,
+}
+
+impl PadPlayMode {
+    /// 0 => OneShot, anything else => Loop.
+    pub fn from_choice(choice: usize) -> Self {
+        if choice == 0 {
+            Self::OneShot
+        } else {
+            Self::Loop
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneShot => "OneShot",
+            Self::Loop => "Loop",
+        }
+    }
+}
+
+/// Exact frame for a normalized start ratio, clamped so a valid frame is always returned.
+pub fn start_frame_for(frames: u64, ratio: f32) -> u64 {
+    if frames == 0 {
+        return 0;
+    }
+    let ratio = if ratio.is_nan() {
+        0.0
+    } else {
+        ratio.clamp(0.0, 1.0)
+    };
+    let frame = (f64::from(ratio) * frames as f64) as u64;
+    frame.min(frames - 1)
+}
 
 pub struct SampleBank {
     pub slots: [Option<Arc<Track>>; PAD_COUNT],
@@ -40,6 +90,7 @@ pub struct SampleOutput {
 struct Pending {
     sample: Arc<Track>,
     pad: usize,
+    position: u64,
 }
 
 struct Voice {
@@ -48,35 +99,53 @@ struct Voice {
     pad: usize,
     env: f32,
     releasing: bool,
+    /// Explicit stop/toggle-off fade. A natural end or mode flip leaves this false so a flip
+    /// back to Loop before the pass ends can still wrap instead of killing the voice.
+    declicking: bool,
 }
 
 pub struct Sampler {
     voices: [Option<Voice>; VOICE_COUNT],
+    /// One loop voice per pad, kept apart from the one-shot pool so neither can starve the other.
+    loop_voices: [Option<Voice>; PAD_COUNT],
     pending: [Option<Pending>; PAD_COUNT],
     last_triggers: [u64; PAD_COUNT],
+    start_ratios: [f32; PAD_COUNT],
+    play_modes: [PadPlayMode; PAD_COUNT],
     gains: [Smoothed; PAD_COUNT],
     echo_sends: [Smoothed; PAD_COUNT],
     reverb_sends: [Smoothed; PAD_COUNT],
     peaks: [f32; PAD_COUNT],
     sample_rate: f32,
     env_coeff: f32,
+    loop_release_coeff: f32,
     release_frames: u64,
+    loop_end_frames: u64,
 }
 
 impl Sampler {
     pub fn new(sample_rate: f32) -> Self {
         let env_coeff = 1.0 - (-1.0 / (ENV_SECONDS * sample_rate)).exp();
+        // The per-sample factor is `exp(ln(DECLICK_FLOOR) / (LOOP_DECLICK_SECONDS * rate))`,
+        // so the envelope is at the floor after exactly `LOOP_DECLICK_SECONDS` of samples.
+        let loop_release_coeff =
+            1.0 - (DECLICK_FLOOR.ln() / (LOOP_DECLICK_SECONDS * sample_rate)).exp();
         Self {
             voices: std::array::from_fn(|_| None),
+            loop_voices: std::array::from_fn(|_| None),
             pending: std::array::from_fn(|_| None),
             last_triggers: [0; PAD_COUNT],
+            start_ratios: [0.0; PAD_COUNT],
+            play_modes: [PadPlayMode::OneShot; PAD_COUNT],
             gains: std::array::from_fn(|_| Smoothed::with_coeff(0.75, 0.002)),
             echo_sends: std::array::from_fn(|_| Smoothed::with_coeff(0.25, 0.002)),
             reverb_sends: std::array::from_fn(|_| Smoothed::with_coeff(0.0, 0.002)),
             peaks: [0.0; PAD_COUNT],
             sample_rate,
             env_coeff,
+            loop_release_coeff,
             release_frames: (RELEASE_SECONDS * sample_rate).round() as u64,
+            loop_end_frames: (LOOP_END_FADE_SECONDS * sample_rate).round() as u64,
         }
     }
 
@@ -93,14 +162,26 @@ impl Sampler {
         }
     }
 
-    /// Observes new pad triggers and starts or queues one voice per trigger.
-    pub fn begin_block(&mut self, bank: &SampleBank, triggers: &[u64; PAD_COUNT]) {
+    /// Observes new pad triggers and records the latest start/mode targets for this block.
+    ///
+    /// The arrays are copied into fixed storage: a write here only affects the next trigger or
+    /// the next loop wrap, never a voice that is already playing. Allocation-free by design.
+    pub fn begin_block(
+        &mut self,
+        bank: &SampleBank,
+        triggers: &[u64; PAD_COUNT],
+        start_ratios: &[f32; PAD_COUNT],
+        play_modes: &[PadPlayMode; PAD_COUNT],
+    ) {
         self.peaks = [0.0; PAD_COUNT];
+        self.start_ratios = *start_ratios;
+        self.play_modes = *play_modes;
         for (pad, &trigger) in triggers.iter().enumerate() {
             if trigger != self.last_triggers[pad] {
                 self.last_triggers[pad] = trigger;
-                if let Some(sample) = bank.slots[pad].as_ref().cloned() {
-                    self.start_or_queue(sample, pad);
+                match self.play_modes[pad] {
+                    PadPlayMode::OneShot => self.start_oneshot(bank, pad),
+                    PadPlayMode::Loop => self.toggle_loop(bank, pad),
                 }
             }
             self.allocate_pending(pad);
@@ -120,45 +201,10 @@ impl Sampler {
 
         let mut output = SampleOutput::default();
         for index in 0..VOICE_COUNT {
-            let Some(voice) = &mut self.voices[index] else {
-                continue;
-            };
-            let frames = voice.sample.frames();
-            if voice.position >= frames
-                || (!voice.releasing
-                    && frames > self.release_frames
-                    && voice.position + self.release_frames >= frames)
-            {
-                voice.releasing = true;
-            }
-
-            let sample = if voice.position < frames {
-                let sample = voice.sample.frame(voice.position);
-                voice.position += 1;
-                sample
-            } else {
-                [0.0, 0.0]
-            };
-
-            let target = if voice.releasing { 0.0 } else { 1.0 };
-            voice.env += (target - voice.env) * self.env_coeff;
-            let pad = voice.pad;
-            let gain = voice.env * gains[pad];
-            let left = sample[0] * gain;
-            let right = sample[1] * gain;
-
-            output.dry[0] += left;
-            output.dry[1] += right;
-            output.echo[0] += left * echo_sends[pad];
-            output.echo[1] += right * echo_sends[pad];
-            output.reverb[0] += left * reverb_sends[pad];
-            output.reverb[1] += right * reverb_sends[pad];
-            self.peaks[pad] = self.peaks[pad].max(left.abs().max(right.abs()));
-
-            let finished = voice.releasing && voice.env < 0.0001;
-            if finished {
-                self.voices[index] = None;
-            }
+            self.render_oneshot(index, &gains, &echo_sends, &reverb_sends, &mut output);
+        }
+        for pad in 0..PAD_COUNT {
+            self.render_loop(pad, &gains, &echo_sends, &reverb_sends, &mut output);
         }
 
         for pad in 0..PAD_COUNT {
@@ -171,25 +217,206 @@ impl Sampler {
         std::mem::take(&mut self.peaks)
     }
 
-    fn start_or_queue(&mut self, sample: Arc<Track>, pad: usize) {
+    #[inline]
+    fn render_oneshot(
+        &mut self,
+        index: usize,
+        gains: &[f32; PAD_COUNT],
+        echo_sends: &[f32; PAD_COUNT],
+        reverb_sends: &[f32; PAD_COUNT],
+        output: &mut SampleOutput,
+    ) {
+        let env_coeff = self.env_coeff;
+        let release_frames = self.release_frames;
+        let Some(voice) = &mut self.voices[index] else {
+            return;
+        };
+        let frames = voice.sample.frames();
+        if voice.position >= frames
+            || (!voice.releasing
+                && frames > release_frames
+                && voice.position + release_frames >= frames)
+        {
+            voice.releasing = true;
+        }
+
+        let sample = if voice.position < frames {
+            let sample = voice.sample.frame(voice.position);
+            voice.position += 1;
+            sample
+        } else {
+            [0.0, 0.0]
+        };
+
+        let target = if voice.releasing { 0.0 } else { 1.0 };
+        voice.env += (target - voice.env) * env_coeff;
+        let pad = voice.pad;
+        let (left, right) = Self::accumulate(
+            output,
+            sample,
+            voice.env,
+            gains[pad],
+            echo_sends[pad],
+            reverb_sends[pad],
+        );
+        self.peaks[pad] = self.peaks[pad].max(left.abs().max(right.abs()));
+
+        if voice.releasing && voice.env < DECLICK_FLOOR {
+            self.voices[index] = None;
+        }
+    }
+
+    #[inline]
+    fn render_loop(
+        &mut self,
+        pad: usize,
+        gains: &[f32; PAD_COUNT],
+        echo_sends: &[f32; PAD_COUNT],
+        reverb_sends: &[f32; PAD_COUNT],
+        output: &mut SampleOutput,
+    ) {
+        let env_coeff = self.env_coeff;
+        let release_coeff = self.loop_release_coeff;
+        let end_frames = self.loop_end_frames;
+        let Some(voice) = &mut self.loop_voices[pad] else {
+            return;
+        };
+        let frames = voice.sample.frames();
+        if !voice.declicking {
+            let looping = self.play_modes[pad] == PadPlayMode::Loop;
+            if voice.position >= frames {
+                // The only point where the live START and PLAY MODE values are consulted: a
+                // write never moves a voice inside its current pass, only shapes the next wrap.
+                if looping {
+                    voice.position = start_frame_for(frames, self.start_ratios[pad]);
+                    voice.releasing = false;
+                } else if !voice.releasing {
+                    voice.releasing = true;
+                }
+            } else if !looping {
+                // Flipped to OneShot before the end: fade the tail early enough that the final
+                // frame is effectively silent instead of cutting at the loop boundary.
+                if frames > end_frames && voice.position + end_frames >= frames {
+                    voice.releasing = true;
+                }
+            } else if voice.releasing {
+                // Flipped back to Loop during the tail: resume into the wrap.
+                voice.releasing = false;
+            }
+        }
+
+        let sample = if voice.position < frames {
+            let sample = voice.sample.frame(voice.position);
+            voice.position += 1;
+            sample
+        } else {
+            [0.0, 0.0]
+        };
+
+        let target = if voice.releasing { 0.0 } else { 1.0 };
+        let coeff = if voice.declicking {
+            release_coeff
+        } else {
+            env_coeff
+        };
+        voice.env += (target - voice.env) * coeff;
+        let (left, right) = Self::accumulate(
+            output,
+            sample,
+            voice.env,
+            gains[pad],
+            echo_sends[pad],
+            reverb_sends[pad],
+        );
+        self.peaks[pad] = self.peaks[pad].max(left.abs().max(right.abs()));
+
+        if voice.releasing && voice.env < DECLICK_FLOOR {
+            self.loop_voices[pad] = None;
+        }
+    }
+
+    /// Mixes one enveloped frame into the three buses and returns its dry channel pair.
+    #[inline]
+    fn accumulate(
+        output: &mut SampleOutput,
+        sample: [f32; 2],
+        env: f32,
+        gain: f32,
+        echo_send: f32,
+        reverb_send: f32,
+    ) -> (f32, f32) {
+        let gain = env * gain;
+        let left = sample[0] * gain;
+        let right = sample[1] * gain;
+        output.dry[0] += left;
+        output.dry[1] += right;
+        output.echo[0] += left * echo_send;
+        output.echo[1] += right * echo_send;
+        output.reverb[0] += left * reverb_send;
+        output.reverb[1] += right * reverb_send;
+        (left, right)
+    }
+
+    fn start_oneshot(&mut self, bank: &SampleBank, pad: usize) {
+        let Some(sample) = bank.slots[pad].as_ref().cloned() else {
+            return;
+        };
+        // A loop already running on this pad fades under the one-shot instead of stacking.
+        self.stop_loop(pad);
+        let position = start_frame_for(sample.frames(), self.start_ratios[pad]);
         if let Some(index) = self.free_voice() {
-            self.spawn(index, sample, pad);
+            self.spawn(index, sample, pad, position);
         } else {
             // The pool is busy: keep the newest trigger and start it as soon as a
             // release fade frees a voice. This is the click-free "steal" path.
-            self.pending[pad] = Some(Pending { sample, pad });
+            self.pending[pad] = Some(Pending {
+                sample,
+                pad,
+                position,
+            });
+        }
+    }
+
+    fn toggle_loop(&mut self, bank: &SampleBank, pad: usize) {
+        if let Some(voice) = &mut self.loop_voices[pad] {
+            // A retrigger inside the 5 ms de-click window is ignored rather than stacking a
+            // second voice on the same pad. Promote a natural tail to an explicit stop so a
+            // later mode change cannot resurrect it.
+            if !voice.releasing {
+                voice.releasing = true;
+            }
+            voice.declicking = true;
+            return;
+        }
+        let Some(sample) = bank.slots[pad].as_ref().cloned() else {
+            return;
+        };
+        let position = start_frame_for(sample.frames(), self.start_ratios[pad]);
+        self.loop_voices[pad] = Some(Voice {
+            sample,
+            position,
+            pad,
+            env: 0.0,
+            releasing: false,
+            declicking: false,
+        });
+    }
+
+    fn stop_loop(&mut self, pad: usize) {
+        if let Some(voice) = &mut self.loop_voices[pad] {
+            voice.releasing = true;
+            voice.declicking = true;
         }
     }
 
     fn allocate_pending(&mut self, pad: usize) {
-        if self.pending[pad].is_none() {
+        let Some(pending) = self.pending[pad].take() else {
             return;
-        }
+        };
         if let Some(index) = self.free_voice() {
-            let Some(pending) = self.pending[pad].take() else {
-                return;
-            };
-            self.spawn(index, pending.sample, pending.pad);
+            self.spawn(index, pending.sample, pending.pad, pending.position);
+        } else {
+            self.pending[pad] = Some(pending);
         }
     }
 
@@ -197,13 +424,14 @@ impl Sampler {
         self.voices.iter().position(Option::is_none)
     }
 
-    fn spawn(&mut self, index: usize, sample: Arc<Track>, pad: usize) {
+    fn spawn(&mut self, index: usize, sample: Arc<Track>, pad: usize, position: u64) {
         self.voices[index] = Some(Voice {
             sample,
-            position: 0,
+            position,
             pad,
             env: 0.0,
             releasing: false,
+            declicking: false,
         });
     }
 }
@@ -213,8 +441,16 @@ mod tests {
     use super::*;
     use crate::audio::track::ENGINE_RATE;
 
+    const ONESHOT: [PadPlayMode; PAD_COUNT] = [PadPlayMode::OneShot; PAD_COUNT];
+    const NO_STARTS: [f32; PAD_COUNT] = [0.0; PAD_COUNT];
+
     fn dc_sample(value: f32) -> Arc<Track> {
         let samples = vec![value; ENGINE_RATE as usize * 2];
+        Arc::new(Track::from_pcm("dc", ENGINE_RATE, 2, &samples).unwrap())
+    }
+
+    fn dc_sample_frames(value: f32, frames: usize) -> Arc<Track> {
+        let samples = vec![value; frames * 2];
         Arc::new(Track::from_pcm("dc", ENGINE_RATE, 2, &samples).unwrap())
     }
 
@@ -222,6 +458,20 @@ mod tests {
         let mut bank = SampleBank::empty();
         bank.slots[slot] = Some(sample);
         bank
+    }
+
+    fn solo_pad_gains(pads: &[usize]) -> [f32; PAD_COUNT] {
+        let mut gains = [0.0; PAD_COUNT];
+        for &pad in pads {
+            gains[pad] = 1.0;
+        }
+        gains
+    }
+
+    fn modes_with(pad: usize, mode: PadPlayMode) -> [PadPlayMode; PAD_COUNT] {
+        let mut modes = ONESHOT;
+        modes[pad] = mode;
+        modes
     }
 
     #[test]
@@ -237,7 +487,7 @@ mod tests {
         echo[0] = 0.4;
         reverb[0] = 0.2;
         sampler.set_pad_targets(gains, echo, reverb);
-        sampler.begin_block(&bank, &triggers);
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
 
         let mut output = SampleOutput::default();
         for _ in 0..2_000 {
@@ -273,7 +523,7 @@ mod tests {
         reverb[0] = 1.0;
         gains[2..].fill(0.0);
         sampler.set_pad_targets(gains, echo, reverb);
-        sampler.begin_block(&bank, &triggers);
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
 
         let mut output = SampleOutput::default();
         for _ in 0..2_000 {
@@ -302,14 +552,14 @@ mod tests {
         sampler.set_pad_targets(gains, [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
 
         triggers[0] = 1;
-        sampler.begin_block(&bank, &triggers);
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
         let mut previous = 0.0f32;
         let mut peak_step = 0.0f32;
         for _ in 0..500 {
             previous = sampler.next_frame().dry[0];
         }
         triggers[0] = 2;
-        sampler.begin_block(&bank, &triggers);
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
         for _ in 0..500 {
             let output = sampler.next_frame();
             assert!(output.dry[0].is_finite());
@@ -317,5 +567,345 @@ mod tests {
             previous = output.dry[0];
         }
         assert!(peak_step < 0.1, "retrigger stepped by {peak_step}");
+    }
+
+    #[test]
+    fn start_frame_is_exact_and_clamps_hostile_ratios() {
+        assert_eq!(start_frame_for(1_000, 0.0), 0);
+        assert_eq!(start_frame_for(1_000, 0.25), 250);
+        assert_eq!(start_frame_for(1_000, 0.5), 500);
+        assert_eq!(start_frame_for(1_000, 1.0), 999);
+        assert_eq!(start_frame_for(0, 0.5), 0);
+        assert_eq!(start_frame_for(1_000, f32::NAN), 0);
+        assert_eq!(start_frame_for(1_000, -3.0), 0);
+        assert_eq!(start_frame_for(1_000, 4.0), 999);
+        assert_eq!(start_frame_for(1_000, f32::INFINITY), 999);
+    }
+
+    #[test]
+    fn oneshot_starts_at_the_normalized_offset() {
+        let frames = 20_000;
+        let mut samples = vec![0.0f32; frames * 2];
+        for frame in 10_000..frames {
+            samples[frame * 2] = 0.5;
+            samples[frame * 2 + 1] = 0.5;
+        }
+        let sample = Arc::new(Track::from_pcm("offset", ENGINE_RATE, 2, &samples).unwrap());
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        let mut starts = NO_STARTS;
+        starts[0] = 0.5;
+
+        // Ratio 0 plays the silent first half, so nothing sounds before the start frame.
+        let mut silent = Sampler::new(ENGINE_RATE as f32);
+        silent.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let silent_bank = bank_with(0, Arc::clone(&sample));
+        silent.begin_block(&silent_bank, &triggers, &NO_STARTS, &ONESHOT);
+        for _ in 0..5_000 {
+            assert_eq!(silent.next_frame().dry[0], 0.0);
+        }
+
+        // Ratio 0.5 starts in the loud second half: the intro is skipped entirely.
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        for _ in 0..3_000 {
+            sampler.next_frame();
+        }
+        let bank = bank_with(0, sample);
+        sampler.begin_block(&bank, &triggers, &starts, &ONESHOT);
+        let mut first = 0.0f32;
+        for _ in 0..500 {
+            first = first.max(sampler.next_frame().dry[0].abs());
+        }
+        assert!(first > 0.4, "the offset intro was silent: {first}");
+        let mut after = 0.0f32;
+        for _ in 0..1_000 {
+            after = after.max(sampler.next_frame().dry[0].abs());
+        }
+        assert!(after > 0.45, "the offset voice stopped early: {after}");
+    }
+
+    #[test]
+    fn loop_wraps_without_a_silence_gap() {
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let frames = 480;
+        let bank = bank_with(0, dc_sample_frames(0.5, frames));
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+
+        let mut levels = Vec::new();
+        for _ in 0..frames * 4 {
+            levels.push(sampler.next_frame().dry[0]);
+        }
+        assert!(levels.iter().all(|level| level.is_finite()));
+        let settled = &levels[1_000..];
+        let floor = settled
+            .iter()
+            .fold(f32::INFINITY, |min, level| min.min(*level));
+        assert!(floor > 0.35, "loop lost energy at a wrap: {floor}");
+        let peak = settled.iter().fold(0.0f32, |max, level| max.max(*level));
+        assert!(peak > 0.45, "loop never reached level: {peak}");
+        assert!(sampler.loop_voices[0].is_some());
+    }
+
+    #[test]
+    fn loop_trigger_toggles_off_with_a_finite_declick() {
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let bank = bank_with(0, dc_sample_frames(0.5, 48_000));
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+        let mut sounding = 0.0f32;
+        for _ in 0..1_000 {
+            sounding = sampler.next_frame().dry[0];
+        }
+        assert!(sounding > 0.4);
+
+        triggers[0] = 2;
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+        // Toggling off never stacks a second loop voice on the pad.
+        assert!(sampler.loop_voices[0].is_some());
+        assert!(sampler.loop_voices[0].as_ref().is_some_and(|v| v.releasing));
+
+        let mut peak = 0.0f32;
+        let mut tail = 0.0f32;
+        for frame in 0..480 {
+            if frame == 120 {
+                // A retrigger inside the de-click window is ignored: never a second voice.
+                triggers[0] = 3;
+                sampler.begin_block(
+                    &bank,
+                    &triggers,
+                    &NO_STARTS,
+                    &modes_with(0, PadPlayMode::Loop),
+                );
+                assert!(sampler.loop_voices[0].as_ref().is_some_and(|v| v.releasing));
+                assert_eq!(sampler.loop_voices.iter().flatten().count(), 1);
+            }
+            let level = sampler.next_frame().dry[0];
+            assert!(level.is_finite());
+            peak = peak.max(level.abs());
+            tail = level.abs();
+        }
+        assert!(
+            peak <= sounding.abs() * 1.05,
+            "the fade stacked energy: {peak}"
+        );
+        assert!(
+            tail < 1.0e-3,
+            "the de-click did not settle in 10 ms: {tail}"
+        );
+        assert!(sampler.loop_voices[0].is_none());
+    }
+
+    #[test]
+    fn oneshot_trigger_fades_a_running_loop_on_the_same_pad() {
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let bank = bank_with(0, dc_sample_frames(0.5, 48_000));
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+        for _ in 0..500 {
+            sampler.next_frame();
+        }
+        assert!(sampler.loop_voices[0].is_some());
+
+        triggers[0] = 2;
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
+        assert!(
+            sampler.loop_voices[0]
+                .as_ref()
+                .is_some_and(|voice| voice.releasing),
+            "the loop must de-click under the one-shot"
+        );
+        assert_eq!(sampler.voices.iter().flatten().count(), 1);
+        for _ in 0..480 {
+            assert!(sampler.next_frame().dry[0].is_finite());
+        }
+        assert!(
+            sampler.loop_voices[0].is_none(),
+            "the loop did not fade out"
+        );
+        assert_eq!(sampler.voices.iter().flatten().count(), 1);
+        assert!(
+            sampler.next_frame().dry[0] > 0.4,
+            "the one-shot did not replace the loop"
+        );
+    }
+
+    #[test]
+    fn start_change_moves_only_the_next_loop_wrap() {
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let frames = 1_000;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let level = frame as f32 / frames as f32;
+            samples.push(level);
+            samples.push(level);
+        }
+        let sample = Arc::new(Track::from_pcm("ramp", ENGINE_RATE, 2, &samples).unwrap());
+        let bank = bank_with(0, sample);
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+        for _ in 0..900 {
+            sampler.next_frame();
+        }
+
+        let mut starts = NO_STARTS;
+        starts[0] = 0.5;
+        sampler.begin_block(&bank, &triggers, &starts, &modes_with(0, PadPlayMode::Loop));
+        let mut levels = Vec::new();
+        for _ in 0..101 {
+            levels.push(sampler.next_frame().dry[0]);
+        }
+        // The current pass keeps running from the old position; only the wrap adopts 0.5.
+        assert!(levels[0] > 0.8, "the start write jumped the position");
+        assert!(levels[99] > 0.9, "the pass ended early: {}", levels[99]);
+        assert!(
+            (levels[100] - 0.5).abs() < 0.05,
+            "wrap frame {}",
+            levels[100]
+        );
+
+        // The rebuilt loop now spans [500, 999]: every later frame stays on the upper ramp.
+        let mut floor = f32::INFINITY;
+        for _ in 0..1_500 {
+            floor = floor.min(sampler.next_frame().dry[0]);
+        }
+        assert!(floor > 0.45, "the new start frame was ignored: {floor}");
+    }
+
+    #[test]
+    fn mode_flip_mid_playback_finishes_the_current_pass() {
+        // Loop -> OneShot: play out the pass, fade the tail, then stop. Never wrap again.
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let long_bank = bank_with(0, dc_sample_frames(0.5, 4_800));
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        sampler.begin_block(
+            &long_bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+        let mut previous = 0.0f32;
+        for _ in 0..200 {
+            previous = sampler.next_frame().dry[0];
+        }
+        sampler.begin_block(&long_bank, &triggers, &NO_STARTS, &ONESHOT);
+        let mut peak_step = 0.0f32;
+        for _ in 0..6_000 {
+            let current = sampler.next_frame().dry[0];
+            assert!(current.is_finite());
+            peak_step = peak_step.max((current - previous).abs());
+            previous = current;
+        }
+        assert!(
+            sampler.loop_voices[0].is_none(),
+            "the loop wrapped after a mode flip"
+        );
+        assert!(peak_step < 0.02, "the one-shot tail stepped by {peak_step}");
+        let mut tail = 0.0f32;
+        for _ in 0..500 {
+            tail = tail.max(sampler.next_frame().dry[0].abs());
+        }
+        assert!(tail < 1.0e-3, "the finished loop kept sounding: {tail}");
+
+        // OneShot -> Loop: the running one-shot is not converted into a loop.
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let bank = bank_with(0, dc_sample_frames(0.5, 480));
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
+        for _ in 0..100 {
+            sampler.next_frame();
+        }
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(0, PadPlayMode::Loop),
+        );
+        for _ in 0..2_500 {
+            sampler.next_frame();
+        }
+        assert!(
+            sampler.loop_voices[0].is_none(),
+            "the one-shot became a loop"
+        );
+        let mut tail = 0.0f32;
+        for _ in 0..500 {
+            tail = tail.max(sampler.next_frame().dry[0].abs());
+        }
+        assert!(tail < 1.0e-3, "the one-shot did not stop: {tail}");
+    }
+
+    #[test]
+    fn loops_and_oneshots_coexist_without_stealing() {
+        let mut sampler = Sampler::new(ENGINE_RATE as f32);
+        let mut bank = SampleBank::empty();
+        bank.slots[0] = Some(dc_sample_frames(0.4, 4_800));
+        bank.slots[1] = Some(dc_sample_frames(0.5, 480));
+        sampler.set_pad_targets(solo_pad_gains(&[0, 1]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        triggers[1] = 1;
+        sampler.begin_block(
+            &bank,
+            &triggers,
+            &NO_STARTS,
+            &modes_with(1, PadPlayMode::Loop),
+        );
+
+        let peaks = {
+            for _ in 0..1_000 {
+                sampler.next_frame();
+            }
+            sampler.take_peaks()
+        };
+        assert!(peaks[0] > 0.2, "one-shot peak {}", peaks[0]);
+        assert!(peaks[1] > 0.2, "loop peak {}", peaks[1]);
+        assert_eq!(sampler.voices.iter().flatten().count(), 1);
+        assert!(sampler.loop_voices[1].is_some());
+
+        // The one-shot ends; the loop keeps running on its own dedicated voice.
+        let mut late = 0.0f32;
+        for _ in 0..5_500 {
+            late = sampler.next_frame().dry[0];
+        }
+        assert!(late > 0.3, "the loop was starved: {late}");
+        assert_eq!(sampler.voices.iter().flatten().count(), 0);
+        assert!(sampler.loop_voices[1].is_some());
     }
 }

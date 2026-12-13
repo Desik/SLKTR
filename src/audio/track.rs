@@ -98,6 +98,11 @@ impl Track {
         })
     }
 
+    pub(crate) fn with_name(mut self, name: String) -> Self {
+        self.name = name;
+        self
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
