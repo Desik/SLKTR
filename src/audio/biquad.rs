@@ -157,8 +157,11 @@ impl Biquad {
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
         let out = self.b0 * input + self.z1;
-        self.z1 = self.b1 * input - self.a1 * out + self.z2;
-        self.z2 = self.b2 * input - self.a2 * out;
+        let z1 = self.b1 * input - self.a1 * out + self.z2;
+        let z2 = self.b2 * input - self.a2 * out;
+        // Flush subnormals to zero to prevent x86 denormal stalls during silence.
+        self.z1 = if z1.abs() < 1.0e-20 { 0.0 } else { z1 };
+        self.z2 = if z2.abs() < 1.0e-20 { 0.0 } else { z2 };
         out
     }
 
@@ -232,7 +235,8 @@ impl OnePole {
 
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
-        self.z += self.coeff * (input - self.z);
+        let z = self.z + self.coeff * (input - self.z);
+        self.z = if z.abs() < 1.0e-20 { 0.0 } else { z };
         self.z
     }
 

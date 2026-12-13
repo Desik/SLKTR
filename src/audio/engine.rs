@@ -1666,10 +1666,12 @@ pub(crate) struct Dsp {
     deck_fx_gates: [Smoothed; DECK_COUNT],
     echo: TapeEcho,
     echo_gate: Smoothed,
+    echo_return: Smoothed,
     reverb: Reverb,
     spring: SpringReverb,
     reverb_type: Smoothed,
     reverb_gate: Smoothed,
+    reverb_return: Smoothed,
     dub_filter_music: DubFilter,
     dub_filter_master: DubFilter,
     filter_routing: Smoothed,
@@ -1681,6 +1683,7 @@ pub(crate) struct Dsp {
     echo_punch_bp: SendBandpass,
     reverb_punch_bp: SendBandpass,
     master: Smoothed,
+    limiter_ceiling: Smoothed,
     phones: Smoothed,
     limiter: LookaheadLimiter,
     siren: Siren,
@@ -1746,10 +1749,12 @@ impl Dsp {
             ],
             echo: TapeEcho::new(ENGINE_RATE as f32),
             echo_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
+            echo_return: Smoothed::with_coeff(0.7, PUNCH_SMOOTH_COEFF),
             reverb: Reverb::new(ENGINE_RATE as f32),
             spring: SpringReverb::new(ENGINE_RATE as f32),
             reverb_type: Smoothed::with_coeff(0.0, 0.001),
             reverb_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
+            reverb_return: Smoothed::with_coeff(0.55, PUNCH_SMOOTH_COEFF),
             dub_filter_music: DubFilter::new(ENGINE_RATE as f32),
             dub_filter_master: DubFilter::new(ENGINE_RATE as f32),
             filter_routing: Smoothed::with_coeff(0.0, 0.002),
@@ -1761,6 +1766,7 @@ impl Dsp {
             echo_punch_bp: SendBandpass::new(ENGINE_RATE as f32),
             reverb_punch_bp: SendBandpass::new(ENGINE_RATE as f32),
             master: Smoothed::with_coeff(1.0, 0.002),
+            limiter_ceiling: Smoothed::with_coeff(db_to_gain(-0.5), 0.002),
             phones: Smoothed::with_coeff(0.8, 0.004),
             limiter: LookaheadLimiter::new(ENGINE_RATE),
             siren: Siren::new(ENGINE_RATE as f32),
@@ -2031,6 +2037,9 @@ impl Dsp {
         self.reverb.set_damping(reverb_damping);
         self.spring.set_decay(reverb_size);
         self.spring.set_tone(reverb_tone);
+        self.echo_return.set(echo_return);
+        self.reverb_return.set(reverb_return);
+        self.limiter_ceiling.set(limiter_ceiling);
         self.reverb_type
             .set(if reverb_type == 0 { 0.0 } else { 1.0 });
         self.dub_filter_music.set_targets(
@@ -2321,17 +2330,26 @@ impl Dsp {
                 .echo
                 .process(echo_input.map(|sample| sample * echo_gate));
             let reverb_input = reverb_input.map(|sample| sample * reverb_gate);
-            let spring = self.spring.process(reverb_input);
-            let room = self.reverb.process(reverb_input);
             let reverb_mix = self.reverb_type.next();
-            let reverb = [
-                spring[0] + (room[0] - spring[0]) * reverb_mix,
-                spring[1] + (room[1] - spring[1]) * reverb_mix,
+            let reverb = if reverb_mix <= 1.0e-5 {
+                self.spring.process(reverb_input)
+            } else if reverb_mix >= 1.0 - 1.0e-5 {
+                self.reverb.process(reverb_input)
+            } else {
+                let spring = self.spring.process(reverb_input);
+                let room = self.reverb.process(reverb_input);
+                [
+                    spring[0] + (room[0] - spring[0]) * reverb_mix,
+                    spring[1] + (room[1] - spring[1]) * reverb_mix,
+                ]
+            };
+            let echo_return_gain = self.echo_return.next() * echo_gate;
+            let reverb_return_gain = self.reverb_return.next() * reverb_gate;
+            let echo_tap = [echo[0] * echo_return_gain, echo[1] * echo_return_gain];
+            let reverb_tap = [
+                reverb[0] * reverb_return_gain,
+                reverb[1] * reverb_return_gain,
             ];
-            let echo_return = echo_return * echo_gate;
-            let reverb_return = reverb_return * reverb_gate;
-            let echo_tap = [echo[0] * echo_return, echo[1] * echo_return];
-            let reverb_tap = [reverb[0] * reverb_return, reverb[1] * reverb_return];
             echo_return_peak = echo_return_peak
                 .max(echo_tap[0].abs())
                 .max(echo_tap[1].abs());
@@ -2361,9 +2379,10 @@ impl Dsp {
             let right = right + bypass[1];
             let ([left, right], glue_reduction_db) = self.inserts.process_glue([left, right]);
             let master_gain = self.master.next();
+            let ceiling = self.limiter_ceiling.next();
             let (master_left, master_right, reduction_db, limited) =
                 self.limiter
-                    .process(left * master_gain, right * master_gain, limiter_ceiling);
+                    .process(left * master_gain, right * master_gain, ceiling);
 
             // A dedicated phone route always leaves the main stream in clean stereo. The cue
             // monitor is still shaped by the per-deck cue switches, CUE MIX and PHONES, but it
@@ -2397,6 +2416,15 @@ impl Dsp {
                 )
             } else {
                 (cue_monitor, cue_monitor)
+            };
+
+            let left = if left.is_finite() { left } else { 0.0 };
+            let right = if right.is_finite() { right } else { 0.0 };
+            let cue_left = if cue_left.is_finite() { cue_left } else { 0.0 };
+            let cue_right = if cue_right.is_finite() {
+                cue_right
+            } else {
+                0.0
             };
 
             peak_l = peak_l.max(left.abs());

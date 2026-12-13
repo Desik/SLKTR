@@ -32,11 +32,9 @@ pub(super) struct Inserts {
     color_active: bool,
     color_low: [StateVariableFilter; 2],
     color_high: [StateVariableFilter; 2],
-    color_low_g: f32,
-    color_high_g: f32,
-    color_k: f32,
+    color_k: Smoothed,
     glue_mix: Smoothed,
-    glue_threshold_db: f32,
+    glue_threshold: Smoothed,
     glue_env: f32,
     glue_gain: f32,
     glue_attack: f32,
@@ -47,7 +45,7 @@ impl Inserts {
     pub(super) fn new() -> Self {
         let sweep = ParamId::COLOR_FILTER_SWEEP.spec().default;
         let q = ParamId::COLOR_FILTER_RESONANCE.spec().default;
-        let (low_hz, high_hz) = color_cutoffs(sweep);
+        let threshold_db = ParamId::BUS_GLUE_THRESHOLD_DB.spec().default;
         let (attack, release) = ballistics(ENGINE_RATE);
         Self {
             color_amount: Smoothed::with_coeff(0.0, 0.002),
@@ -56,11 +54,9 @@ impl Inserts {
             color_active: false,
             color_low: [StateVariableFilter::default(); 2],
             color_high: [StateVariableFilter::default(); 2],
-            color_low_g: svf_g(ENGINE_RATE as f32, low_hz),
-            color_high_g: svf_g(ENGINE_RATE as f32, high_hz),
-            color_k: 1.0 / q.max(0.2),
+            color_k: Smoothed::with_coeff(1.0 / q.max(0.2), 0.002),
             glue_mix: Smoothed::with_coeff(0.0, 0.002),
-            glue_threshold_db: ParamId::BUS_GLUE_THRESHOLD_DB.spec().default,
+            glue_threshold: Smoothed::with_coeff(db_to_gain(threshold_db), 0.002),
             glue_env: 0.0,
             glue_gain: 1.0,
             glue_attack: attack,
@@ -74,10 +70,7 @@ impl Inserts {
         let resonance = params.get(ParamId::COLOR_FILTER_RESONANCE).clamp(0.2, 12.0);
         self.color_amount.set(if color_on { 1.0 } else { 0.0 });
         self.color_sweep.set(sweep);
-        self.color_k = 1.0 / resonance;
-        let (low_hz, high_hz) = color_cutoffs(sweep);
-        self.color_low_g = svf_g(ENGINE_RATE as f32, low_hz);
-        self.color_high_g = svf_g(ENGINE_RATE as f32, high_hz);
+        self.color_k.set(1.0 / resonance);
 
         let glue_on = params.get_bool(ParamId::BUS_GLUE_ENABLED);
         self.glue_mix.set(if glue_on {
@@ -85,7 +78,8 @@ impl Inserts {
         } else {
             0.0
         });
-        self.glue_threshold_db = params.get(ParamId::BUS_GLUE_THRESHOLD_DB).clamp(-48.0, 0.0);
+        let threshold_db = params.get(ParamId::BUS_GLUE_THRESHOLD_DB).clamp(-48.0, 0.0);
+        self.glue_threshold.set(db_to_gain(threshold_db));
     }
 
     /// Applies the colour filter followed by bus glue. Kept for focused DSP tests; the engine
@@ -118,12 +112,14 @@ impl Inserts {
             return frame;
         }
         self.color_active = true;
-        let (low_left, _, _) = self.color_low[0].process(frame[0], self.color_low_g, self.color_k);
-        let (_, high_left, _) =
-            self.color_high[0].process(frame[0], self.color_high_g, self.color_k);
-        let (low_right, _, _) = self.color_low[1].process(frame[1], self.color_low_g, self.color_k);
-        let (_, high_right, _) =
-            self.color_high[1].process(frame[1], self.color_high_g, self.color_k);
+        let color_k = self.color_k.next();
+        let (low_hz, high_hz) = color_cutoffs(sweep);
+        let low_g = svf_g(ENGINE_RATE as f32, low_hz);
+        let high_g = svf_g(ENGINE_RATE as f32, high_hz);
+        let (low_left, _, _) = self.color_low[0].process(frame[0], low_g, color_k);
+        let (_, high_left, _) = self.color_high[0].process(frame[0], high_g, color_k);
+        let (low_right, _, _) = self.color_low[1].process(frame[1], low_g, color_k);
+        let (_, high_right, _) = self.color_high[1].process(frame[1], high_g, color_k);
         let filtered = if sweep < 0.0 {
             [low_left, low_right]
         } else {
@@ -147,8 +143,9 @@ impl Inserts {
         } else {
             self.glue_release
         };
-        self.glue_env += coeff * (detect - self.glue_env);
-        let threshold = db_to_gain(self.glue_threshold_db);
+        let env = self.glue_env + coeff * (detect - self.glue_env);
+        self.glue_env = if env < 1.0e-20 { 0.0 } else { env };
+        let threshold = self.glue_threshold.next();
         let desired = if self.glue_env > threshold && self.glue_env > 0.0 {
             (threshold / self.glue_env).powf(1.0 - 1.0 / GLUE_RATIO)
         } else {

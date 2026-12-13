@@ -2526,6 +2526,7 @@ mod tests {
         // tails keep ringing; take() clears the previous hold first.
         graph.params.set(ParamId::ECHO_RETURN, 0.0);
         graph.params.set(ParamId::REVERB_RETURN, 0.0);
+        let _ = graph.render_seconds(0.2); // settle the smoothed returns
         let _ = graph.meters();
         let _ = graph.render_seconds(0.1);
         let zeroed = graph.meters();

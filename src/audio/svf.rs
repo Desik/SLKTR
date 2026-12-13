@@ -20,8 +20,10 @@ impl StateVariableFilter {
         let v3 = input - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
-        self.ic1 = 2.0 * v1 - self.ic1;
-        self.ic2 = 2.0 * v2 - self.ic2;
+        let ic1 = 2.0 * v1 - self.ic1;
+        let ic2 = 2.0 * v2 - self.ic2;
+        self.ic1 = if ic1.abs() < 1.0e-20 { 0.0 } else { ic1 };
+        self.ic2 = if ic2.abs() < 1.0e-20 { 0.0 } else { ic2 };
         let lowpass = v2;
         let highpass = input - k * v1 - v2;
         let bandpass = v1;

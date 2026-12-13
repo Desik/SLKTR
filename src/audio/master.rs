@@ -7,13 +7,69 @@
 const LOOKAHEAD_MS: f32 = 3.0;
 const RELEASE_SECONDS: f32 = 0.18;
 
+/// Monotonic decreasing ring-deque for O(1) amortized sliding-window maximum without heap
+/// allocations on the audio thread.
+struct PeakDeque {
+    entries: Box<[(u64, f32)]>,
+    head: usize,
+    len: usize,
+    window: u64,
+    index: u64,
+}
+
+impl PeakDeque {
+    fn new(window: usize) -> Self {
+        let cap = (window + 1).max(2);
+        Self {
+            entries: vec![(0, 0.0); cap].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            window: window as u64,
+            index: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: f32) -> f32 {
+        let cap = self.entries.len();
+        let idx = self.index;
+        self.index = self.index.wrapping_add(1);
+
+        // Evict expired entries from the front.
+        while self.len > 0 {
+            let (front_idx, _) = self.entries[self.head];
+            if idx.wrapping_sub(front_idx) >= self.window {
+                self.head = (self.head + 1) % cap;
+                self.len -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // Maintain decreasing values from front to back.
+        while self.len > 0 {
+            let back = (self.head + self.len - 1) % cap;
+            if self.entries[back].1 <= value {
+                self.len -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let tail = (self.head + self.len) % cap;
+        self.entries[tail] = (idx, value);
+        self.len += 1;
+        self.entries[self.head].1
+    }
+}
+
 pub struct LookaheadLimiter {
     delay_l: Box<[f32]>,
     delay_r: Box<[f32]>,
-    window: Box<[f32]>,
+    peak_window: PeakDeque,
     delay_write: usize,
-    window_write: usize,
     gain: f32,
+    attack_coeff: f32,
     release_coeff: f32,
 }
 
@@ -21,14 +77,16 @@ impl LookaheadLimiter {
     pub fn new(sample_rate: u32) -> Self {
         let sample_rate_f = sample_rate as f32;
         let lookahead = ((sample_rate_f * LOOKAHEAD_MS / 1_000.0).round() as usize).max(1);
+        // Smooth attack reaches ~99% of target reduction over the 3 ms lookahead window.
+        let attack_coeff = 1.0 - (-4.6 / lookahead as f32).exp();
         let release_coeff = 1.0 - (-1.0 / (RELEASE_SECONDS * sample_rate_f)).exp();
         Self {
             delay_l: vec![0.0; lookahead].into_boxed_slice(),
             delay_r: vec![0.0; lookahead].into_boxed_slice(),
-            window: vec![0.0; lookahead + 1].into_boxed_slice(),
+            peak_window: PeakDeque::new(lookahead + 1),
             delay_write: 0,
-            window_write: 0,
             gain: 1.0,
+            attack_coeff,
             release_coeff,
         }
     }
@@ -55,15 +113,7 @@ impl LookaheadLimiter {
         }
 
         let peak = left.abs().max(right.abs());
-        self.window[self.window_write] = peak;
-        self.window_write += 1;
-        if self.window_write >= self.window.len() {
-            self.window_write = 0;
-        }
-        let window_peak = self
-            .window
-            .iter()
-            .fold(0.0f32, |peak, sample| peak.max(*sample));
+        let window_peak = self.peak_window.push(peak);
 
         let desired = if window_peak > ceiling {
             ceiling / window_peak
@@ -71,9 +121,8 @@ impl LookaheadLimiter {
             1.0
         };
         if desired < self.gain {
-            // Instant attack: the delayed signal gives the gain time to settle before the peak
-            // reaches the output.
-            self.gain = desired;
+            // Smooth attack over the lookahead window avoids a 1-sample step discontinuity.
+            self.gain += self.attack_coeff * (desired - self.gain);
         } else {
             self.gain += self.release_coeff * (desired - self.gain);
         }

@@ -70,16 +70,22 @@ impl SpringLine {
     }
 
     #[inline]
-    fn process(&mut self, input: f32, feedback: f32, cutoff: f32, sample_rate: f32) -> f32 {
+    fn set_cutoff(&mut self, sample_rate: f32, cutoff: f32) {
+        self.damp.set_cutoff(sample_rate, cutoff);
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32) -> f32 {
         let delayed = self.delay.read(self.delay_samples);
         let mut dispersed = delayed;
         for allpass in &mut self.allpasses {
             dispersed = allpass.process(dispersed);
         }
-        self.damp.set_cutoff(sample_rate, cutoff);
         let damped = self.damp.process(dispersed);
         let feedback_signal = self.highpass.highpass(damped);
-        self.delay.write(input + feedback_signal * feedback);
+        let next = input + feedback_signal * feedback;
+        self.delay
+            .write(if next.abs() < 1.0e-20 { 0.0 } else { next });
         dispersed
     }
 
@@ -98,6 +104,7 @@ pub struct SpringReverb {
     right: [SpringLine; SPRING_COUNT],
     decay: Smoothed,
     tone: Smoothed,
+    cached_tone: f32,
     dc_left: OnePole,
     dc_right: OnePole,
     sample_rate: f32,
@@ -105,7 +112,7 @@ pub struct SpringReverb {
 
 impl SpringReverb {
     pub fn new(sample_rate: f32) -> Self {
-        Self {
+        let mut reverb = Self {
             left: std::array::from_fn(|index| {
                 SpringLine::new(sample_rate, BASE_DELAYS_MS[index], index as f32 * 0.04)
             }),
@@ -118,9 +125,24 @@ impl SpringReverb {
             }),
             decay: Smoothed::with_coeff(0.7, 0.001),
             tone: Smoothed::with_coeff(0.5, 0.001),
+            cached_tone: -1.0,
             dc_left: OnePole::new(sample_rate, 55.0),
             dc_right: OnePole::new(sample_rate, 55.0),
             sample_rate,
+        };
+        reverb.update_tone_cutoffs(0.5);
+        reverb
+    }
+
+    #[inline]
+    fn update_tone_cutoffs(&mut self, tone: f32) {
+        self.cached_tone = tone;
+        let cutoff = 700.0 * 18.0f32.powf(tone);
+        for spring in &mut self.left {
+            spring.set_cutoff(self.sample_rate, cutoff);
+        }
+        for spring in &mut self.right {
+            spring.set_cutoff(self.sample_rate, cutoff);
         }
     }
 
@@ -137,16 +159,18 @@ impl SpringReverb {
         let decay = self.decay.next();
         let tone = self.tone.next();
         let feedback = 0.46 + decay * 0.49;
-        let cutoff = 700.0 * 18.0f32.powf(tone);
+        if (tone - self.cached_tone).abs() > 1.0e-5 {
+            self.update_tone_cutoffs(tone);
+        }
         let input_gain = 0.20;
 
         let mut left = 0.0;
         let mut right = 0.0;
         for spring in &mut self.left {
-            left += spring.process(input[0] * input_gain, feedback, cutoff, self.sample_rate);
+            left += spring.process(input[0] * input_gain, feedback);
         }
         for spring in &mut self.right {
-            right += spring.process(input[1] * input_gain, feedback, cutoff, self.sample_rate);
+            right += spring.process(input[1] * input_gain, feedback);
         }
 
         left = self.dc_left.highpass(left) * 0.55;

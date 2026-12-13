@@ -70,6 +70,7 @@ pub struct TapeEcho {
     time: Smoothed,
     feedback: Smoothed,
     tone: Smoothed,
+    cached_tone: f32,
     modulation: Smoothed,
     phase: f32,
     sample_rate: f32,
@@ -87,6 +88,7 @@ impl TapeEcho {
             time: Smoothed::with_coeff(0.32, 0.0004),
             feedback: Smoothed::with_coeff(0.55, 0.002),
             tone: Smoothed::with_coeff(0.6, 0.002),
+            cached_tone: -1.0,
             modulation: Smoothed::with_coeff(0.15, 0.002),
             phase: 0.0,
             sample_rate,
@@ -128,9 +130,12 @@ impl TapeEcho {
         let delayed_left = self.left.read(base);
         let delayed_right = self.right.read(base * 1.006);
 
-        let cutoff = 900.0 + tone * 11_000.0;
-        self.damp_left.set_cutoff(self.sample_rate, cutoff);
-        self.damp_right.set_cutoff(self.sample_rate, cutoff);
+        if (tone - self.cached_tone).abs() > 1.0e-5 {
+            self.cached_tone = tone;
+            let cutoff = 900.0 + tone * 11_000.0;
+            self.damp_left.set_cutoff(self.sample_rate, cutoff);
+            self.damp_right.set_cutoff(self.sample_rate, cutoff);
+        }
 
         let fed_left = self
             .highpass_left
@@ -139,8 +144,18 @@ impl TapeEcho {
             .highpass_right
             .highpass(self.damp_right.process(delayed_right));
 
-        self.left.write(input[0] + (fed_left * feedback).tanh());
-        self.right.write(input[1] + (fed_right * feedback).tanh());
+        let next_left = input[0] + (fed_left * feedback).tanh();
+        let next_right = input[1] + (fed_right * feedback).tanh();
+        self.left.write(if next_left.abs() < 1.0e-20 {
+            0.0
+        } else {
+            next_left
+        });
+        self.right.write(if next_right.abs() < 1.0e-20 {
+            0.0
+        } else {
+            next_right
+        });
 
         [delayed_left, delayed_right]
     }

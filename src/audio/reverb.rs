@@ -30,8 +30,10 @@ impl Comb {
     #[inline]
     fn process(&mut self, input: f32, feedback: f32) -> f32 {
         let output = self.buffer[self.index];
-        self.filter = output * (1.0 - self.damp) + self.filter * self.damp;
-        self.buffer[self.index] = input + self.filter * feedback;
+        let filter = output * (1.0 - self.damp) + self.filter * self.damp;
+        self.filter = if filter.abs() < 1.0e-20 { 0.0 } else { filter };
+        let next = input + self.filter * feedback;
+        self.buffer[self.index] = if next.abs() < 1.0e-20 { 0.0 } else { next };
         self.index += 1;
         if self.index >= self.buffer.len() {
             self.index = 0;
@@ -64,7 +66,8 @@ impl Allpass {
     fn process(&mut self, input: f32) -> f32 {
         let buffered = self.buffer[self.index];
         let output = -input + buffered;
-        self.buffer[self.index] = input + buffered * 0.5;
+        let next = input + buffered * 0.5;
+        self.buffer[self.index] = if next.abs() < 1.0e-20 { 0.0 } else { next };
         self.index += 1;
         if self.index >= self.buffer.len() {
             self.index = 0;

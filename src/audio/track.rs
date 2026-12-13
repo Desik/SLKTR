@@ -136,7 +136,7 @@ impl Track {
         [self.samples[offset], self.samples[offset + 1]]
     }
 
-    /// Reads a fractional frame with linear interpolation for varispeed playback.
+    /// Reads a fractional frame with 4-point cubic Hermite interpolation for varispeed playback.
     #[inline]
     pub fn interpolated_frame(&self, position: f64) -> [f32; 2] {
         if !position.is_finite() || position < 0.0 {
@@ -146,10 +146,16 @@ impl Track {
         if index >= self.frames {
             return [0.0, 0.0];
         }
+        let last = self.frames - 1;
         let frac = (position - index as f64) as f32;
-        let a = self.frame(index);
-        let b = self.frame((index + 1).min(self.frames - 1));
-        [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+        let p0 = self.frame(index.saturating_sub(1));
+        let p1 = self.frame(index);
+        let p2 = self.frame((index + 1).min(last));
+        let p3 = self.frame((index + 2).min(last));
+        [
+            hermite(p0[0], p1[0], p2[0], p3[0], frac),
+            hermite(p0[1], p1[1], p2[1], p3[1], frac),
+        ]
     }
 }
 
@@ -163,10 +169,10 @@ fn copy_at_engine_rate(
     let mut overview = PeakOverview::new(frames);
     for frame in 0..frames {
         let offset = frame * channel_count;
-        let left = source[offset];
+        let left = sanitize_pcm(source[offset]);
         // Mono duplicates; wider sources keep the first stereo pair.
         let right = if channel_count > 1 {
-            source[offset + 1]
+            sanitize_pcm(source[offset + 1])
         } else {
             left
         };
@@ -202,9 +208,17 @@ fn resample_to_engine_rate(
         let current = index * channel_count;
         let next = (index + 1).min(last_frame) * channel_count;
 
-        let left = lerp(source[current], source[next], frac);
+        let left = lerp(
+            sanitize_pcm(source[current]),
+            sanitize_pcm(source[next]),
+            frac,
+        );
         let right = if channel_count > 1 {
-            lerp(source[current + 1], source[next + 1], frac)
+            lerp(
+                sanitize_pcm(source[current + 1]),
+                sanitize_pcm(source[next + 1]),
+                frac,
+            )
         } else {
             left
         };
@@ -220,8 +234,28 @@ fn resample_to_engine_rate(
 const FRAC_SCALE: f32 = 1.0 / 4_294_967_296.0;
 
 #[inline]
+fn sanitize_pcm(sample: f32) -> f32 {
+    if sample.is_nan() {
+        0.0
+    } else if sample.is_infinite() {
+        sample.signum()
+    } else {
+        sample
+    }
+}
+
+#[inline]
 fn lerp(a: f32, b: f32, frac: f32) -> f32 {
     a + (b - a) * frac
+}
+
+#[inline]
+fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
 }
 
 /// Allocates the single normalized output buffer once with its exact final length.
