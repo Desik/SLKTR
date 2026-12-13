@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yard Tapes — SLKTR</title>
+<style>
+@font-face{font-family:Console;src:url(fonts/SLKTRConsole-Bold.ttf)}
+@font-face{font-family:Display;src:url(fonts/SLKTRDisplay-Bold.ttf)}
+@font-face{font-family:Mono;src:url(fonts/OpenMono-CondensedBlack.ttf)}
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#f4f0df;--gold:#ffc24d;--mint:#45dbac;--grey:#a1a6a6;--edge:#30353a;--panel:#171a1d}
+body{margin:auto;background:#0c0e10;color:var(--ink);max-width:1440px;padding:0 3% 28px;font:16px Console,monospace}
+header,main,nav,footer,label,.info,h2,.brand{display:flex;align-items:center;gap:12px}
+header{min-height:65px;border-bottom:1px solid var(--edge)}
+.brand{font-size:22px;margin-right:auto}
+small,label,.info,output{font:15px Mono,monospace;color:var(--grey)}
+button,footer,kbd{background:var(--panel);border:1px solid var(--edge);border-radius:4px;color:inherit;font:inherit}
+button{cursor:pointer;padding:11px 14px;touch-action:manipulation}
+button:hover{border-color:var(--accent,var(--ink))}
+:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+#demo{color:var(--mint)}
+main,h2,.info{justify-content:space-between}
+h1{font:clamp(40px,5vw,67px) Display,monospace;margin:26px 0}
+nav{gap:9px}
+nav button{padding:14px 17px;color:var(--grey)}
+button[aria-pressed=true]{background:var(--gold);color:#101010}
+#banks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.pads{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.group{--accent:var(--gold)}
+h2{font:26px Console,monospace;color:var(--accent);margin:5px 0 13px}
+.pad{position:relative;overflow:hidden;text-align:left;padding:10px 15px 8px;min-width:0;user-select:none}
+.pad.active{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,var(--panel))}
+.info span{margin-right:auto;color:var(--accent)}
+kbd{font:15px Console,monospace;color:var(--ink);padding:4px 7px;background:#0c0e10}
+.name{display:block;font-size:clamp(15px,1.65vw,22px);margin:5px 0;white-space:nowrap}
+canvas{width:100%;height:49px;display:block}
+footer{padding:24px 18px;gap:clamp(14px,4vw,60px);margin-top:28px;flex-wrap:wrap}
+label{cursor:pointer;flex:1;min-width:165px;white-space:nowrap}
+input{min-width:65px;width:100%;cursor:pointer;accent-color:var(--mint)}
+output{margin-left:auto}
+@media(max-width:1150px){
+ main{flex-wrap:wrap;gap:0;margin-bottom:20px}h1{margin:14px 0}
+ nav button{font-size:14px;padding:12px 9px}
+ .brand small,header>small{display:none}
+ footer{gap:14px;padding:15px}output{width:100%;text-align:center}
+ .pad{padding:7px 9px}canvas{height:38px}
+}
+@media(max-width:800px){
+ #banks{grid-template-columns:1fr}nav{width:100%;gap:5px;flex-wrap:wrap}nav button{flex:auto;padding:10px 5px;font-size:13px}
+ .name{font-size:clamp(14px,4vw,21px)}header{gap:6px}.brand{font-size:16px;gap:5px}
+ header button{padding:9px 7px;font-size:13px}.info{gap:5px;font-size:13px}
+ .pads{gap:6px}h2{font-size:21px}footer{margin-top:14px}
+}
+@media(max-width:650px){nav{display:grid;grid-template-columns:repeat(3,1fr)}}
+.pad[data-vocal]{border-color:#836a39}
+</style>
+<header>
+ <div class="brand"><img src="slktr-icon.png" width="32" height="32" alt="">SLKTR <small>/ SOUND SYSTEM SERIES &nbsp; 01</small></div>
+ <small>96 CUTS &nbsp; / &nbsp; 24-BIT &nbsp; / &nbsp; 48 KHZ</small>
+ <button id="demo">PLAY DEMO</button><button id="stop">STOP ALL</button>
+</header>
+<main>
+ <h1>YARD TAPES</h1>
+ <nav aria-label="16-pad presets">
+  <button aria-pressed="true">REGGAE</button>
+  <button aria-pressed="false">ROOTS</button>
+  <button aria-pressed="false">STEPPERS</button>
+  <button aria-pressed="false">GRIME</button>
+  <button aria-pressed="false">UK GARAGE</button>
+  <button aria-pressed="false">WHEELS + FX</button>
+ </nav>
+</main>
+<div id="banks"></div>
+<footer>
+ MASTER
+ <label>LEVEL <input id="level" type="range" value="72"></label>
+ <label>DUB ECHO <input id="echo" type="range" value="18"></label>
+ <label>SPRING <input id="spring" type="range" value="10"></label>
+ <output>CLICK OR USE KEYS &nbsp; / &nbsp; ESC STOPS ALL</output>
+</footer>
+<details style="margin-top:18px;color:var(--grey);line-height:1.6">
+ <summary style="cursor:pointer">RECORDING CREDITS</summary>
+ <pre id="credits" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+</details>
+<script>
+const embedded = null;
+const $ = selector => document.querySelector(selector);
+if (embedded) $('#credits').textContent = embedded['credits'];
+else fetch('presets/CREDITS.txt').then(r=>r.text()).then(text=>$('#credits').textContent=text);
+const presets = ['reggae','roots','steppers','grime','uk-garage','wheels-fx'];
+const GROUP_COLORS = ['#FF5C5C','#FFD84D','#59F28B','#4FB3FF'];
+const keys = '12345678QWERTYUI';
+const tabs = [...document.querySelectorAll('nav button')];
+const statusLine = $('output'), hint = statusLine.textContent;
+const ctx = new AudioContext();
+const master = ctx.createGain(), limiter = ctx.createDynamicsCompressor();
+limiter.threshold.value = -9;
+limiter.ratio.value = 12;
+master.connect(limiter).connect(ctx.destination);
+let delay = ctx.createDelay(), spring = ctx.createConvolver();
+const feedback = ctx.createGain(), filter = ctx.createBiquadFilter();
+const echoSend = ctx.createGain(), springSend = ctx.createGain();
+delay.delayTime.value = 45/140;
+filter.frequency.value = 2600;
+feedback.gain.value = .48;
+const impulse = ctx.createBuffer(2, Math.floor(ctx.sampleRate*1.9), ctx.sampleRate);
+for (let ch=0; ch<2; ch++) {
+ const ir = impulse.getChannelData(ch);
+ for (let i=0; i<ir.length; i++) {
+  const t = i/ctx.sampleRate;
+  ir[i] = Math.exp(-3.7*t)*((Math.random()*2-1)*.55 + .23*Math.sin(4600*t+12000*t*t+ch));
+ }
+}
+spring.buffer = impulse;
+function connectEffects() {
+ echoSend.connect(delay).connect(filter);
+ filter.connect(feedback).connect(delay);
+ filter.connect(master);
+ springSend.connect(spring).connect(master);
+}
+connectEffects();
+for (const [selector,node] of [['#level',master],['#echo',echoSend],['#spring',springSend]]) {
+ const slider = $(selector);
+ slider.oninput = () => node.gain.setTargetAtTime(slider.valueAsNumber/100,ctx.currentTime,.01);
+ node.gain.value = slider.valueAsNumber/100;
+}
+const active = new Set(), buffers = new Map();
+let generation = 0, view = 0, demoPlaying = false;
+async function read(file) {
+ if (embedded) return embedded[file];
+ const response = await fetch(file);
+ if (!response.ok) throw new Error(file);
+ return file.endsWith('.json') ? response.json() : response.arrayBuffer();
+}
+function decode(file) {
+ if (!buffers.has(file)) {
+  buffers.set(file,read(file).then(data => ctx.decodeAudioData(embedded
+   ? Uint8Array.from(atob(data), c=>c.charCodeAt(0)).buffer : data))
+   .catch(error => { buffers.delete(file); throw error; }));
+ }
+ return buffers.get(file);
+}
+function stopAll() {
+ generation++;
+ for (const voice of active) voice.stop();
+ active.clear();
+ // Replace the processors to clear feedback and convolution tails immediately.
+ echoSend.disconnect(); springSend.disconnect(); filter.disconnect(); feedback.disconnect(); spring.disconnect();
+ delay.disconnect();
+ delay = ctx.createDelay(); delay.delayTime.value = 45/140;
+ spring = ctx.createConvolver(); spring.buffer = impulse;
+ connectEffects();
+ document.querySelectorAll('.active').forEach(button=>button.classList.remove('active'));
+ demoPlaying = false;
+ $('#demo').textContent = 'PLAY DEMO';
+ statusLine.textContent = hint;
+}
+async function play(file,button,gain) {
+ const ticket = generation;
+ try {
+  const [,buffer] = await Promise.all([ctx.resume(),decode(file)]);
+  if (ticket !== generation) return;
+  const voice = ctx.createBufferSource(), volume = ctx.createGain();
+  voice.buffer = buffer;
+  volume.gain.value = gain;
+  voice.connect(volume).connect(master);
+  if (button !== $('#demo')) {
+   volume.connect(echoSend);
+   volume.connect(springSend);
+  }
+  button.classList.add('active');
+  active.add(voice);
+  button.lastVoice = voice;
+  voice.onended = () => {
+   voice.disconnect(); volume.disconnect(); active.delete(voice);
+   if (button.lastVoice !== voice || ticket !== generation) return;
+   button.classList.remove('active');
+   if (button === $('#demo')) { demoPlaying=false; button.textContent='PLAY DEMO'; }
+  };
+  voice.start();
+ } catch (error) {
+  console.error(error); stopAll(); statusLine.textContent = 'COULD NOT PLAY '+file;
+ }
+}
+$('#stop').onclick = stopAll;
+$('#demo').onclick = () => {
+ const start = !demoPlaying;
+ stopAll();
+ if (start) {
+  demoPlaying=true;
+  $('#demo').textContent='STOP DEMO';
+  play('sample-kits/demo.mp3',$('#demo'),.85);
+ }
+};
+function draw(canvas,buffer,color) {
+ const x = buffer.getChannelData(0), pen = canvas.getContext('2d');
+ pen.fillStyle = color;
+ for (let i=0; i<82; i++) {
+  let peak=0;
+  for (let k=Math.floor(i*x.length/82); k<(i+1)*x.length/82; k++) peak=Math.max(peak,Math.abs(x[k]));
+  const h = Math.max(2,Math.round(peak*50));
+  pen.fillRect(6*i,50-h,3,2*h);
+ }
+}
+async function show(index) {
+ const ticket = ++view;
+ stopAll();
+  tabs.forEach((tab,i)=>tab.setAttribute('aria-pressed',i===index));
+ $('#banks').replaceChildren();
+ try {
+   const bank = await read(`sample-kits/manifests/${presets[index]}.json`);
+  if (ticket!==view) return;
+   bank.groups.forEach((group,g)=>{
+   const section = document.createElement('section');
+   section.className = 'group';
+   section.style.setProperty('--accent', GROUP_COLORS[g]);
+    section.innerHTML=`<h2>${group.name}<small>${group.bpm?group.bpm+' BPM':'4 CUTS'}</small></h2><div class="pads"></div>`;
+   $('#banks').append(section);
+   const color = GROUP_COLORS[g];
+    for (const pad of bank.pads.slice(g*4,g*4+4)) {
+    const file = `presets/${bank.name}/${pad.file}`;
+    const button = document.createElement('button');
+    button.className='pad';
+     const key = keys[pad.slot];
+     button.title = pad.source_detail;
+     if (pad.tag==='VOX') button.dataset.vocal='true';
+    button.setAttribute('aria-keyshortcuts',key);
+    button.innerHTML=`<span class="info"><span>${pad.tag}</span>${pad.duration.toFixed(2)} S <kbd>${key}</kbd></span>
+      <span class="name">${pad.name}</span><canvas width="492" height="100"></canvas>`;
+     button.onclick = ()=>{
+      delay.delayTime.value = 45/(group.bpm||140);
+      play(file,button,pad.gain);
+     };
+    section.lastElementChild.append(button);
+    decode(file).then(buffer=>draw(button.querySelector('canvas'),buffer,color))
+     .catch(()=>{if(ticket===view) statusLine.textContent='FAILED TO LOAD '+pad.name;});
+   }
+  });
+ } catch (error) {
+  console.error(error);
+  statusLine.textContent='OPEN THE OFFLINE COPY IN DIST OR SERVE ASSETS OVER HTTP';
+ }
+}
+tabs.forEach((tab,i)=>tab.onclick=()=>show(i));
+window.addEventListener('keydown',event=>{
+ if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+ if (event.key==='Escape') return stopAll();
+ const i=keys.indexOf(event.key.toUpperCase());
+ if (i>=0) document.querySelectorAll('.pad')[i]?.click();
+});
+show(0);
+</script>
+</html>
