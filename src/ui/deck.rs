@@ -55,16 +55,26 @@ fn badge(caption: &'static str, fill: Color, color: Color) -> El {
 fn deck_record(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
     let playing = state.deck_playing[deck] && !state.deck_source_live(deck);
+    let backspinning = state.deck_backspinning[deck];
+    let spin_scale = if backspinning {
+        -6.0
+    } else if playing {
+        1.0
+    } else {
+        0.0
+    };
     el().key(format!("deck-{deck}-record-marker"))
         .size(16.0, 16.0)
         .shrink_by(0.0)
         .radius(8.0)
         .fill(accent)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| state.trigger_backspin(deck))
         .child(
             icon(&DECK_RECORD_MARK, 16.0)
                 .color(p.bg)
                 .looping(LoopSpec::rotation(1.8))
-                .time_scale(if playing { 1.0 } else { 0.0 }),
+                .time_scale(spin_scale),
         )
 }
 
