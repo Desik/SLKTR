@@ -320,10 +320,11 @@ fn open_cpal_backend(
         .build_output_stream::<f32, _, _>(
             config,
             move |output: &mut [f32], _| {
-                let mut dsp = render_dsp
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                dsp.render(&render_shared, output, channels);
+                if let Ok(mut dsp) = render_dsp.try_lock() {
+                    dsp.render(&render_shared, output, channels);
+                } else {
+                    output.fill(0.0);
+                }
             },
             move |error| {
                 let mut slot = error_lost
@@ -332,7 +333,6 @@ fn open_cpal_backend(
                 if slot.is_none() {
                     *slot = Some((key, error.to_string()));
                 }
-                eprintln!("slktr output: {error}");
             },
             None,
         )
@@ -367,7 +367,6 @@ fn open_phone_stream(
                 if slot.is_none() {
                     *slot = Some((key, error.to_string()));
                 }
-                eprintln!("slktr phones: {error}");
             },
             None,
         )
@@ -391,6 +390,8 @@ pub(crate) struct OutputController {
     phones_note: String,
     phones_lost: Option<LostFlag>,
     cue_route: Arc<AtomicU8>,
+    cue_cmd_tx: Option<rtrb::Producer<Option<rtrb::Producer<f32>>>>,
+    cue_retire_rx: Option<rtrb::Consumer<rtrb::Producer<f32>>>,
     dsp: Arc<Mutex<Dsp>>,
 }
 
@@ -412,10 +413,11 @@ impl OutputController {
     }
 
     fn closed(dsp: Arc<Mutex<Dsp>>) -> Self {
-        let cue_route = dsp
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .cue_route_handle();
+        let (cue_route, cue_cmd_tx, cue_retire_rx) = {
+            let mut guard = dsp.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (tx, rx) = guard.take_cue_channels();
+            (guard.cue_route_handle(), tx, rx)
+        };
         Self {
             streams: Streams::default(),
             automatic_fallback: false,
@@ -431,7 +433,18 @@ impl OutputController {
             phones_note: "PHONES OFF / SPLIT".to_owned(),
             phones_lost: None,
             cue_route,
+            cue_cmd_tx,
+            cue_retire_rx,
             dsp,
+        }
+    }
+
+    fn send_cue_producer(&mut self, producer: Option<rtrb::Producer<f32>>) {
+        if let Some(rx) = self.cue_retire_rx.as_mut() {
+            while rx.pop().is_ok() {}
+        }
+        if let Some(tx) = self.cue_cmd_tx.as_mut() {
+            let _ = tx.push(producer);
         }
     }
 
@@ -586,14 +599,8 @@ impl OutputController {
         let (channels, sample_rate) = select_phone_config(&endpoint)?;
         let (producer, consumer) = cue_ring();
         let (stream, lost) = open_phone_stream(key, &endpoint, consumer, channels, sample_rate)?;
-        {
-            let mut dsp = self
-                .dsp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            dsp.set_cue_producer(Some(producer));
-            self.cue_route.store(CUE_ROUTE_SEPARATE, ORDER);
-        }
+        self.send_cue_producer(Some(producer));
+        self.cue_route.store(CUE_ROUTE_SEPARATE, ORDER);
         self.phones_backend = Some(Backend::Cpal { _stream: stream });
         self.streams.phones = Some(key);
         self.phones_selected = PhonesOutput::Device(name.clone());
@@ -731,11 +738,8 @@ impl OutputController {
                 }
             }
             StreamKey::Phones(_) => {
-                {
-                    let mut dsp = self.dsp.lock().unwrap_or_else(|e| e.into_inner());
-                    self.cue_route.store(CUE_ROUTE_OFF, ORDER);
-                    dsp.clear_cue_producer();
-                }
+                self.cue_route.store(CUE_ROUTE_OFF, ORDER);
+                self.send_cue_producer(None);
                 self.phones_backend = None;
                 self.phones_lost = None;
             }
@@ -772,8 +776,11 @@ fn open_rune_default(shared: Arc<Shared>, dsp: Arc<Mutex<Dsp>>) -> (AudioOutput,
         let dsp = dsp.clone();
         move |output: &mut [f32], info: rune::AudioRenderInfo| {
             let channels = usize::from(info.channels());
-            let mut dsp = dsp.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            dsp.render(&shared, output, channels);
+            if let Ok(mut dsp) = dsp.try_lock() {
+                dsp.render(&shared, output, channels);
+            } else {
+                output.fill(0.0);
+            }
             output.len() / channels.max(1)
         }
     };
@@ -869,6 +876,12 @@ mod tests {
         output.phones_lost = Some(Arc::new(Mutex::new(Some((new, "disconnected".into())))));
         let failure = output.poll_failure().unwrap();
         assert!(!failure.pauses_transport());
+        // Simulate one render tick draining the lock-free cue detach command and UI retirement.
+        let shared = Arc::new(Shared::new(Arc::new(crate::params::ParamStore::new())));
+        output.dsp.lock().unwrap().render(&shared, &mut [0.0; 8], 2);
+        if let Some(rx) = output.cue_retire_rx.as_mut() {
+            while rx.pop().is_ok() {}
+        }
         assert!(consumer.is_abandoned());
         assert_eq!(output.streams.main, Some(main));
         output.lost = Some(Arc::new(Mutex::new(Some((

@@ -103,27 +103,49 @@ impl InputBus {
 struct FeedState {
     producer: Producer<f32>,
     stats: Arc<InputStats>,
-    source_rate: u32,
-    channels: u16,
     phase: f32,
     last: [f32; 2],
     primed: bool,
+    seen_reset: u64,
+}
+
+#[inline]
+fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+#[inline]
+fn pack_stream_format(sample_rate: u32, channels: u16) -> u64 {
+    ((u64::from(sample_rate)) << 16) | u64::from(channels)
+}
+
+#[inline]
+fn unpack_stream_format(packed: u64) -> Option<(u32, u16)> {
+    if packed == 0 {
+        return None;
+    }
+    let sample_rate = (packed >> 16) as u32;
+    let channels = (packed & 0xFFFF) as u16;
+    if sample_rate == 0 || channels == 0 {
+        return None;
+    }
+    Some((sample_rate, channels))
 }
 
 impl FeedState {
-    fn push_samples(&mut self, samples: &[f32]) {
-        let channels = usize::from(self.channels.max(1));
+    fn push_samples(&mut self, samples: &[f32], source_rate: u32, channels: u16) {
+        let channels = usize::from(channels.max(1));
         if samples.len() < channels {
             return;
         }
         let frame_count = samples.len() / channels;
-        let step = self.source_rate as f32 / ENGINE_RATE as f32;
+        let step = source_rate as f32 / ENGINE_RATE as f32;
 
         for frame in 0..frame_count {
             let offset = frame * channels;
-            let left = samples[offset];
+            let left = sanitize_sample(samples[offset]);
             let right = if channels > 1 {
-                samples[offset + 1]
+                sanitize_sample(samples[offset + 1])
             } else {
                 left
             };
@@ -133,19 +155,27 @@ impl FeedState {
                 self.primed = true;
             }
 
+            let mut overrun = false;
             while self.phase < 1.0 {
                 let l = self.last[0] + (left - self.last[0]) * self.phase;
                 let r = self.last[1] + (right - self.last[1]) * self.phase;
                 if self.producer.slots() < 2 {
                     self.stats.record_overrun();
+                    overrun = true;
                     break;
                 }
                 let _ = self.producer.push(l);
                 let _ = self.producer.push(r);
                 self.phase += step;
             }
-            self.phase -= 1.0;
-            self.last = [left, right];
+            if overrun {
+                // Keep phase non-negative after an overrun so subsequent frames never extrapolate.
+                self.phase = 0.0;
+                self.primed = false;
+            } else {
+                self.phase -= 1.0;
+                self.last = [left, right];
+            }
         }
     }
 
@@ -176,6 +206,8 @@ impl CaptureSignature {
 
 pub struct LiveInputController {
     feeds: [Arc<Mutex<FeedState>>; 2],
+    feed_formats: [Arc<AtomicU64>; 2],
+    feed_resets: [Arc<AtomicU64>; 2],
     stats: [Arc<InputStats>; 2],
     devices: Vec<AudioInputDevice>,
     desired: [Option<String>; 2],
@@ -193,24 +225,24 @@ impl LiveInputController {
             Arc::new(Mutex::new(FeedState {
                 producer: producer_a,
                 stats: stats_a.clone(),
-                source_rate: ENGINE_RATE,
-                channels: 2,
                 phase: 0.0,
                 last: [0.0, 0.0],
                 primed: false,
+                seen_reset: 0,
             })),
             Arc::new(Mutex::new(FeedState {
                 producer: producer_b,
                 stats: stats_b.clone(),
-                source_rate: ENGINE_RATE,
-                channels: 2,
                 phase: 0.0,
                 last: [0.0, 0.0],
                 primed: false,
+                seen_reset: 0,
             })),
         ];
         Self {
             feeds,
+            feed_formats: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
+            feed_resets: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
             stats: [stats_a, stats_b],
             devices: list_audio_input_devices(),
             desired: [None, None],
@@ -294,37 +326,52 @@ impl LiveInputController {
         }
 
         self.streams.clear();
-        for feed in &self.feeds {
-            feed.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .reset_resampler();
+        for deck in 0..2 {
+            self.feed_formats[deck].store(0, Ordering::Release);
+            self.feed_resets[deck].fetch_add(1, Ordering::Release);
         }
 
         for (id, name, decks, fallback) in groups {
             let deck_count = decks.len();
             let stream_id = id.clone();
-            let feeds = decks
+            let callback_feeds = decks
                 .iter()
-                .map(|&deck| (deck, self.feeds[deck].clone()))
+                .map(|&deck| {
+                    (
+                        self.feeds[deck].clone(),
+                        self.feed_formats[deck].clone(),
+                        self.feed_resets[deck].clone(),
+                    )
+                })
                 .collect::<Vec<_>>();
-            let callback_feeds = feeds.clone();
             let config = AudioInputConfig::new(ENGINE_RATE, 2)
                 .device_id(id)
                 .buffer_duration(Duration::from_millis(80))
                 .on_samples(move |samples| {
-                    for (_, feed) in &callback_feeds {
-                        let mut feed = feed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        feed.push_samples(samples);
+                    for (feed, format_atomic, reset_atomic) in &callback_feeds {
+                        let Some((source_rate, channels)) =
+                            unpack_stream_format(format_atomic.load(Ordering::Acquire))
+                        else {
+                            continue;
+                        };
+                        let Ok(mut feed) = feed.try_lock() else {
+                            continue;
+                        };
+                        let reset_gen = reset_atomic.load(Ordering::Acquire);
+                        if feed.seen_reset != reset_gen {
+                            feed.reset_resampler();
+                            feed.seen_reset = reset_gen;
+                        }
+                        feed.push_samples(samples, source_rate, channels);
                     }
                 });
 
             match AudioInputStream::open(config) {
                 Ok(stream) => {
-                    for (deck, feed) in feeds {
-                        let mut feed = feed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        feed.source_rate = stream.sample_rate();
-                        feed.channels = stream.channels();
-                        feed.reset_resampler();
+                    let packed = pack_stream_format(stream.sample_rate(), stream.channels());
+                    for &deck in &decks {
+                        self.feed_resets[deck].fetch_add(1, Ordering::Release);
+                        self.feed_formats[deck].store(packed, Ordering::Release);
                         self.status[deck] = status_for(&name, deck_count, fallback);
                     }
                     self.streams.push(LiveStream {
@@ -432,4 +479,80 @@ fn status_for(name: &str, deck_count: usize, fallback: bool) -> String {
 /// Creates the SPSC ring shared by one capture callback and one deck's render path.
 pub fn input_ring() -> (Producer<f32>, Consumer<f32>) {
     RingBuffer::new(INPUT_RING_SAMPLES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_feed(capacity: usize) -> (FeedState, Consumer<f32>, Arc<InputStats>) {
+        let (producer, consumer) = RingBuffer::new(capacity);
+        let stats = Arc::new(InputStats::default());
+        let feed = FeedState {
+            producer,
+            stats: stats.clone(),
+            phase: 0.0,
+            last: [0.0, 0.0],
+            primed: false,
+            seen_reset: 0,
+        };
+        (feed, consumer, stats)
+    }
+
+    #[test]
+    fn feed_sanitizes_non_finite_samples() {
+        let (mut feed, mut consumer, _) = test_feed(64);
+        feed.push_samples(
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 0.25, 0.5],
+            ENGINE_RATE,
+            2,
+        );
+        let mut out = Vec::new();
+        while let Ok(sample) = consumer.pop() {
+            assert!(sample.is_finite(), "non-finite sample leaked: {sample}");
+            out.push(sample);
+        }
+        assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn feed_overrun_keeps_phase_non_negative() {
+        // Tiny ring (4 samples = 2 stereo frames) forces immediate overrun.
+        let (mut feed, mut consumer, stats) = test_feed(4);
+        let input = vec![0.25f32; 32];
+        feed.push_samples(&input, ENGINE_RATE, 2);
+        assert!(stats.overruns() > 0);
+        assert!(
+            feed.phase >= 0.0,
+            "phase must stay non-negative after overrun, got {}",
+            feed.phase
+        );
+        // Drain and verify next push produces clean bounded frames.
+        while consumer.pop().is_ok() {}
+        feed.push_samples(&[0.5, -0.5, 0.5, -0.5], ENGINE_RATE, 2);
+        while let Ok(sample) = consumer.pop() {
+            assert!(sample.is_finite() && sample.abs() <= 0.5 + 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn input_bus_drains_and_records_underrun_when_enabled() {
+        let (mut producer, consumer) = RingBuffer::new(32);
+        let stats = Arc::new(InputStats::default());
+        let mut bus = InputBus::new(consumer, stats.clone());
+        let _ = producer.push(0.25);
+        let _ = producer.push(-0.25);
+
+        bus.read_block(2, true);
+        assert_eq!(bus.frame(0), [0.25, -0.25]);
+        assert_eq!(bus.frame(1), [0.0, 0.0]);
+        assert_eq!(stats.underruns(), 1);
+
+        // Disabled mode discards queued samples without recording underruns.
+        let _ = producer.push(0.9);
+        let _ = producer.push(0.9);
+        bus.read_block(2, false);
+        assert_eq!(bus.frame(0), [0.0, 0.0]);
+        assert_eq!(stats.underruns(), 1);
+    }
 }

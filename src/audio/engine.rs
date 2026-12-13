@@ -22,9 +22,9 @@ use super::track::{ENGINE_RATE, Track};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
 use crate::preset::PhonesOutput;
 use arc_swap::{ArcSwap, ArcSwapOption};
-use rtrb::Producer;
+use rtrb::{Consumer, Producer, RingBuffer};
 use rune::AudioInputDevice;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -44,17 +44,47 @@ const ORDER: Ordering = Ordering::Relaxed;
 // only decrement a count. No send, allocation or queue-full path in render.
 //
 // Budget: 16 resident pads + 16 in-flight/retired sample edits + 2 deck tracks
-// and their retirements, with headroom for a kit install on top of a manual load.
-const PCM_SLOTS: usize = PAD_COUNT * 2 + DECK_COUNT * 2 + 32;
+// and their retirements, plus retired SampleBank snapshots.
+const PCM_SLOTS: usize = PAD_COUNT * 2 + DECK_COUNT * 2 + 64;
+
+enum RetiredAsset {
+    Track(Arc<Track>),
+    Bank(Arc<SampleBank>),
+}
+
+impl RetiredAsset {
+    fn is_shared(&mut self) -> bool {
+        match self {
+            Self::Track(track) => Arc::get_mut(track).is_none(),
+            Self::Bank(bank) => Arc::get_mut(bank).is_none(),
+        }
+    }
+
+    #[cfg(test)]
+    fn strong_count(&self) -> usize {
+        match self {
+            Self::Track(track) => Arc::strong_count(track),
+            Self::Bank(bank) => Arc::strong_count(bank),
+        }
+    }
+
+    fn same_ptr(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Track(a), Self::Track(b)) => Arc::ptr_eq(a, b),
+            (Self::Bank(a), Self::Bank(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 struct PcmRetirement {
-    sender: SyncSender<Arc<[f32]>>,
+    sender: SyncSender<RetiredAsset>,
     consumer: Mutex<PcmConsumer>,
 }
 
 struct PcmConsumer {
-    incoming: Receiver<Arc<[f32]>>,
-    pinned: Vec<Arc<[f32]>>,
+    incoming: Receiver<RetiredAsset>,
+    pinned: Vec<RetiredAsset>,
 }
 
 impl PcmRetirement {
@@ -69,23 +99,36 @@ impl PcmRetirement {
         }
     }
 
-    fn protect(&self, track: &Track) -> Result<(), String> {
+    fn protect_track(&self, track: Arc<Track>) -> Result<(), String> {
         self.sender
-            .try_send(track.pcm_handle())
+            .try_send(RetiredAsset::Track(track))
+            .map_err(|_| "audio retirement queue full; retry loading".to_owned())
+    }
+
+    fn protect_bank(&self, bank: Arc<SampleBank>) -> Result<(), String> {
+        self.sender
+            .try_send(RetiredAsset::Bank(bank))
             .map_err(|_| "audio retirement queue full; retry loading".to_owned())
     }
 
     fn drain(&self) {
         let mut consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
         let PcmConsumer { incoming, pinned } = &mut *consumer;
-        // Only release an exclusive handle. A still-live voice or bank may
-        // outlast any number of deck swaps and sampler edits.
-        pinned.retain_mut(|pcm| Arc::get_mut(pcm).is_none());
+        // Only release an exclusive handle. Releasing a retired SampleBank can drop the last
+        // reference to its Tracks, so iterate until the pinned set stabilizes.
+        loop {
+            let before = pinned.len();
+            pinned.retain_mut(RetiredAsset::is_shared);
+            if pinned.len() == before {
+                break;
+            }
+        }
         while pinned.len() < PCM_SLOTS {
-            let Ok(pcm) = incoming.try_recv() else { break };
-            // Track is Clone; multiple publications can share the same PCM.
-            if !pinned.iter().any(|live| Arc::ptr_eq(live, &pcm)) {
-                pinned.push(pcm);
+            let Ok(asset) = incoming.try_recv() else {
+                break;
+            };
+            if !pinned.iter().any(|live| live.same_ptr(&asset)) {
+                pinned.push(asset);
             }
         }
     }
@@ -475,17 +518,18 @@ impl Shared {
     }
 
     fn replace_sample(&self, slot: usize, track: Option<Track>) -> Result<(), String> {
-        if let Some(track) = &track {
-            self.pcm.protect(track)?;
-        }
         let replacement = track.map(Arc::new);
+        if let Some(track) = &replacement {
+            self.pcm.protect_track(track.clone())?;
+        }
         // Loaders and clears can commit concurrently. Only the copy/edit
         // operation may retry; publish completion exactly once afterwards.
-        self.samples.rcu(|bank| {
+        let previous = self.samples.rcu(|bank| {
             let mut slots = bank.slots.clone();
             slots[slot] = replacement.clone();
             Arc::new(SampleBank { slots })
         });
+        let _ = self.pcm.protect_bank(previous);
         self.sample_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -643,7 +687,8 @@ impl Engine {
         track: Track,
         autoplay: bool,
     ) -> Result<TrackSummary, String> {
-        shared.pcm.protect(&track)?;
+        let track = Arc::new(track);
+        shared.pcm.protect_track(track.clone())?;
         let summary = TrackSummary {
             name: track.name().to_owned(),
             duration: track.duration(),
@@ -653,7 +698,7 @@ impl Engine {
         state.seek.store(0, ORDER);
         state.playing.store(autoplay, ORDER);
         state.track_ended.store(false, ORDER);
-        state.track.store(Some(Arc::new(track)));
+        state.track.store(Some(track));
         state.load_generation.fetch_add(1, ORDER);
         state.backspin_requested.store(false, ORDER);
         state.backspin_cancel.store(false, ORDER);
@@ -1284,9 +1329,12 @@ impl Engine {
 
     pub(crate) fn install_sample_bank(&self, bank: SampleBank) -> Result<(), String> {
         for track in bank.slots.iter().flatten() {
-            self.shared.pcm.protect(track)?;
+            self.shared.pcm.protect_track(track.clone())?;
         }
-        self.shared.samples.store(Arc::new(bank));
+        let bank = Arc::new(bank);
+        self.shared.pcm.protect_bank(bank.clone())?;
+        let previous = self.shared.samples.swap(bank);
+        let _ = self.shared.pcm.protect_bank(previous);
         self.shared
             .sample_generation
             .fetch_add(1, Ordering::Release);
@@ -1599,6 +1647,9 @@ impl Crossover {
     }
 }
 
+pub(crate) type CueCmdTx = Producer<Option<Producer<f32>>>;
+pub(crate) type CueRetireRx = Consumer<Producer<f32>>;
+
 pub(crate) struct Dsp {
     crossovers: [[Crossover; 2]; DECK_COUNT],
     decks: [Deck; DECK_COUNT],
@@ -1643,6 +1694,12 @@ pub(crate) struct Dsp {
     cue_route: Arc<AtomicU8>,
     /// Interleaved stereo cue frames at the engine rate, drained by a secondary output callback.
     cue_producer: Option<Producer<f32>>,
+    /// Lock-free command channel for attaching/detaching `cue_producer` without locking `Dsp`.
+    cue_cmd_rx: Consumer<Option<Producer<f32>>>,
+    cue_cmd_tx: Option<Producer<Option<Producer<f32>>>>,
+    /// Retired cue producers returned to the UI thread so drops never happen on the RT thread.
+    cue_retire_tx: Producer<Producer<f32>>,
+    cue_retire_rx: Option<Consumer<Producer<f32>>>,
 }
 
 struct DeckTransport<'a> {
@@ -1656,6 +1713,8 @@ struct DeckTransport<'a> {
 
 impl Dsp {
     pub(crate) fn new(input_buses: [InputBus; DECK_COUNT]) -> Self {
+        let (cue_cmd_tx, cue_cmd_rx) = RingBuffer::new(8);
+        let (cue_retire_tx, cue_retire_rx) = RingBuffer::new(8);
         let mut dsp = Self {
             crossovers: std::array::from_fn(|_| [Crossover::new(), Crossover::new()]),
             decks: std::array::from_fn(|_| Deck::new()),
@@ -1713,6 +1772,10 @@ impl Dsp {
             sampler_routing: Smoothed::with_coeff(0.0, 0.002),
             cue_route: Arc::new(AtomicU8::new(CUE_ROUTE_OFF)),
             cue_producer: None,
+            cue_cmd_rx,
+            cue_cmd_tx: Some(cue_cmd_tx),
+            cue_retire_tx,
+            cue_retire_rx: Some(cue_retire_rx),
         };
         dsp.echo.set_time(0.321);
         dsp.echo.set_feedback(0.55);
@@ -1729,15 +1792,23 @@ impl Dsp {
         self.cue_route.clone()
     }
 
+    /// Transfers the lock-free cue command and retirement channels to `OutputController`
+    /// once at startup so phone attach/detach never locks `Dsp` while a stream is running.
+    pub(crate) fn take_cue_channels(&mut self) -> (Option<CueCmdTx>, Option<CueRetireRx>) {
+        (self.cue_cmd_tx.take(), self.cue_retire_rx.take())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_cue_producer(&mut self, producer: Option<Producer<f32>>) {
         self.cue_producer = producer;
     }
 
-    pub(crate) fn clear_cue_producer(&mut self) {
-        self.cue_producer = None;
-    }
-
     pub(crate) fn render(&mut self, shared: &Shared, output: &mut [f32], channels: usize) {
+        while let Ok(next_producer) = self.cue_cmd_rx.pop() {
+            if let Some(old) = std::mem::replace(&mut self.cue_producer, next_producer) {
+                let _ = self.cue_retire_tx.push(old);
+            }
+        }
         let frames = output.len() / channels.max(1);
         let params = shared.params.as_ref();
         let track_guard_a = shared.decks[0].track.load();
@@ -2680,7 +2751,7 @@ mod tests {
         assert_eq!(shared.pcm.consumer.lock().unwrap().pinned.len(), 1);
         dsp.render(&shared, &mut [0.0; 8192], 2);
         let pins = shared.pcm.consumer.lock().unwrap();
-        assert_eq!(Arc::strong_count(&pins.pinned[0]), 1);
+        assert_eq!(pins.pinned[0].strong_count(), 1);
         drop(pins);
         shared.pcm.drain();
         assert!(shared.pcm.consumer.lock().unwrap().pinned.is_empty());
@@ -2819,10 +2890,10 @@ mod tests {
         {
             let consumer = shared.pcm.consumer.lock().unwrap();
             assert!(consumer.pinned.len() <= PCM_SLOTS);
-            assert_eq!(consumer.pinned.len(), PAD_COUNT);
+            assert!(consumer.pinned.len() >= PAD_COUNT);
             assert!(
-                consumer.pinned.iter().all(|pcm| Arc::strong_count(pcm) > 1),
-                "a still-guarded bank must keep every pad's PCM alive"
+                consumer.pinned.iter().all(|asset| asset.strong_count() > 1),
+                "a still-guarded bank must keep every pad's Track and SampleBank alive"
             );
         }
 
