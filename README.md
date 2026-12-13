@@ -89,7 +89,7 @@ instrument could become:
   and global send trims while leaving individual sends active.
 - **Segmented LED ladders** for master L/R, gain reduction, isolator bands and echo/reverb returns,
   with green/amber/red zones and held peak caps. Meters repaint continuously while the app runs.
-- **8-pad polyphonic sample player** with targeted per-pad load/clear, per-pad gain and
+- **16-pad polyphonic sample player** with six selectable sample presets, per-pad load/clear, gain and
   echo/reverb sends, click-free retrigger/steal and a `DIRECT` / `THRU KILLS` isolator-routing
   switch.
 - **Per-deck FILE / LIVE source** through a lock-free SPSC ring: each deck can play its loaded
@@ -134,7 +134,7 @@ instrument could become:
   kills, `5`–`8` Deck B latch kills, `Z`/`X`/`C`/`V` and Shift+`Z`/`X`/`C`/`V` momentary HOLD kills,
   `D`/`F` echo/reverb punch, `B` tap tempo, hold `S` for the siren, `L`/`O` deck loops, `A`/`G`
   and `H`/`J` deck cue set/jump, `[`/`]` and `-`/`=` momentary nudge, `P` / `Shift`+`P` backspin,
-  `\` toggles 1/2-deck layout, `/` cycles skins, `M` record, `Q W E R T Y U I` sample pads, arrows
+  `\` toggles 1/2-deck layout, `/` cycles skins, `M` record, `Q W E R T Y U I` pads 1–8 (Shift for 9–16), arrows
   seek Deck A and Shift+arrows Deck B; `Tab` opens the crate, `Up`/`Down` navigate and `Enter`
   loads.
 - Headless screenshots and tests (`--snap`), so UI changes can be checked without a display.
@@ -192,12 +192,11 @@ with C++" workload is sufficient. SLKTR is currently QA'd on Windows 11.
 ```
 
 The script reads the version from `Cargo.toml`, runs `cargo build --release --locked`, checks the
-executable’s `ProductName` and `ProductVersion` metadata, stages
-`dist/SLKTR-<version>-win-x64/` with the binary, `README.md`, `CHANGELOG.md` and `LICENSE`, then
-runs a headless `--snap` smoke test from the staged folder with an empty `APPDATA` to prove the
-package has no hidden dependency on the repository root. It writes
-`dist/SLKTR-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`. Pass `-SkipBuild` to reuse an
-existing release binary.
+executable’s `ProductName` and `ProductVersion` metadata, stages the binary, documentation,
+one combined `LICENSE` and six sample presets in a temporary folder, then runs a headless
+`--snap` smoke test from the staged folder with an empty `APPDATA` to prove the package has no
+hidden dependency on the repository root. It writes `dist/SLKTR-<version>-win-x64.zip` and
+`dist/SHA256SUMS.txt`. Pass `-SkipBuild` to reuse an existing release binary.
 
 ### macOS
 
@@ -299,13 +298,17 @@ in a mapping profile and exported/imported like any other binding:
 | 145 | `deck_a_fx_enabled` | Deck A FX ON/OFF |
 | 146 | `deck_b_fx_enabled` | Deck B FX ON/OFF |
 | 147 | `phones_level` | Headphone PHONES trim |
-| 148 | `siren_lfo_shape` | Dub Siren LFO shape (Sine / Square / Ramp Down / Ramp Up / Chopper) |
+| 148 | `siren_lfo_shape` | Dub Siren LFO shape (Sine / Square / Ramp Down / Ramp Up / Chopper / Clash) |
+| 149–172 | Pad 9–16 gain, echo send, reverb send | Second sampler row |
+| 173–188 | Pad 1–16 play mode | OneShot / Loop, learnable per pad |
+| 189–204 | Pad 1–16 start | Normalized start ratio, rendered as a time readout |
 
 The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A FX HOLD and Deck B
 FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
-profile. They add no `ParamId` entries — `ParamId::COUNT` stays 149 and preset schema v1 is
-unchanged.
+profile. They add no `ParamId` entries — `ParamId::COUNT` is 205 and preset schema v1 is
+unchanged. The built-in Akai profile maps the second pad row (pads 9–16) to notes 43–50; presets
+written before the 16-pad expansion load with the second row at its defaults.
 
 Legacy `dub_drive_*` and `tremolo_*` keys still deserialize and round-trip for old presets and
 mapping profiles, but those inserts are inert and are not offered as active learn targets.
@@ -343,9 +346,9 @@ Each effect panel header carries a compact preset selector: chevron buttons step
 registry, and clicking the name opens the full list. The active name turns accent-coloured;
 turning any knob in that module adds a `*` and dims the name until the next preset is recalled.
 
-- **Dub Siren (14):** Lickshot (Classic Yard), Roots Whoop, Slow Wail, Laser Zap, Two-Tone Claxon,
-  Chopper, Machine Gun, Sub Foghorn, Space UFO, Dub Chirp, Yard Beacon, Submarine Ping, Riser Siren
-  and Ghost Signal.
+- **Dub Siren (20):** Lickshot (Classic Yard), Roots Whoop, Slow Wail, Laser Zap, Two-Tone Claxon,
+  Chopper, Machine Gun, Sub Foghorn, Space UFO, Dub Chirp, Yard Beacon, Submarine Ping, Riser Siren,
+  Ghost Signal, FX 16, Soundboy, Bristol, Jungle Call, Voltage and War Cry.
 - **Tape Echo (6):** Classic Dub, Space Slap, Feedback Wash, Fast Skank, Dark Tape and Long Dub
   Throw.
 - **Reverb (6):** Tubby Spring, Dark Tank, Yard Room, Cavern Wash, Dub Hall and Tight Splash.
@@ -355,6 +358,28 @@ turning any knob in that module adds a `*` and dims the name until the next pres
 Module presets write only their own `ParamId` set, so a Siren recall leaves the isolator faders,
 echo timing and reverb decay untouched. They are code-defined, so every value clamps to the
 current `ParamSpec` range.
+
+## Sample banks
+
+Select **Reggae**, **Roots**, **Steppers**, **Grime**, **UK Garage** or **Wheels + FX** in the
+sample player. Each selection replaces both rows together after decoding all 16 sounds. Every
+preset is split into four categories of four pads, coloured in the theme's band order
+(Matte: red, yellow, green, blue).
+Keep `Library` beside `slktr.exe`. Each folder under `Library/Presets` contains
+16 numbered sounds. For example, `Library/Presets/UK Garage/15 - What.flac` loads
+as pad 15, labelled WHAT. The number and filename set the order and display name.
+No configuration file is needed. See `Library/PRESETS.md` for keys, chords and tempos,
+`Library/PADS.md` for assignments and `Library/CREDITS.txt` for recording credits.
+
+The six presets ship as numbered stereo **24-bit / 48 kHz FLAC** files, one directory
+per preset. A single gain adjustment per sound targets −18 LUFS in its loudest 400 ms
+(the whole clip for shorter hits), with a −3 dBFS sample-peak ceiling. Transient-heavy
+pads can land below target. FLAC preserves the resulting PCM without compressing dynamics.
+
+In the source tree, `assets/presets` holds the rendered sounds and guide.
+Run `python scripts/build_yard_tapes.py` to build `dist/Yard-Presets.zip` and
+the offline audition page `dist/Yard-Tapes.html` from the checked-in FLACs,
+manifests and demo. This requires only Python’s standard library.
 
 ## Project layout
 
@@ -448,8 +473,10 @@ sample packs or factory content added later need an explicit license.
 
 ## Content and attribution
 
-- The demo riddim is generated procedurally in `src/audio/demo.rs`; no third-party samples are
-  bundled.
+- The demo riddim is generated procedurally in `src/audio/demo.rs`.
+- The six sample presets combine original synthesis with recorded instruments, effects
+  and voices. See `Library/CREDITS.txt` for sources and terms. **Fire And Burn** by
+  mushino is CC BY 4.0 and requires attribution when reused.
 - Factory presets are code-defined parameter sets in `src/preset.rs`; no external preset packs are
   bundled.
 - The application icon is an original SLKTR asset generated for this project.
@@ -460,4 +487,5 @@ sample packs or factory content added later need an explicit license.
 
 ## License
 
-MIT © 2026 Desik. See [LICENSE](LICENSE).
+MIT © 2026 Desik. See [LICENSE](LICENSE). The Windows package’s `LICENSE` also
+includes the OpenMono font (SIL OFL 1.1) and icon glyph notices (Apache 2.0).
