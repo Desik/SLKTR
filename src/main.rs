@@ -1847,6 +1847,58 @@ impl State {
         self.apply_module_preset(module, next);
     }
 
+    #[cfg(any(debug_assertions, test))]
+    fn save_dev_state(&self) -> Vec<u8> {
+        #[derive(serde::Serialize)]
+        struct Snapshot {
+            settings: AppSettings,
+            selected_pad: usize,
+            sampler_drawer: bool,
+            crate_open: bool,
+            crate_deck: usize,
+            sample_kit: Option<usize>,
+            preset: SoundPreset,
+        }
+        let snapshot = Snapshot {
+            settings: self.settings.clone(),
+            selected_pad: self.selected_pad,
+            sampler_drawer: self.sampler_drawer,
+            crate_open: self.crate_open,
+            crate_deck: self.crate_deck,
+            sample_kit: self.sample_kit,
+            preset: SoundPreset::from_store(&self.params, "DevState"),
+        };
+        serde_json::to_vec(&snapshot).unwrap_or_default()
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn restore_dev_state(&mut self, bytes: Vec<u8>) {
+        #[derive(serde::Deserialize)]
+        struct Snapshot {
+            settings: AppSettings,
+            selected_pad: usize,
+            sampler_drawer: bool,
+            crate_open: bool,
+            crate_deck: usize,
+            sample_kit: Option<usize>,
+            preset: SoundPreset,
+        }
+        let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
+            return;
+        };
+        self.settings = snapshot.settings;
+        self.selected_pad = snapshot.selected_pad.min(PAD_COUNT - 1);
+        self.sampler_drawer = snapshot.sampler_drawer;
+        self.crate_open = snapshot.crate_open;
+        self.crate_deck = snapshot.crate_deck.min(1);
+        self.apply_preset(&snapshot.preset);
+        if let Some(kit_index) = snapshot.sample_kit
+            && let Ok(kit) = sample_kit::load(kit_index)
+        {
+            self.pending_kit = Some(kit);
+        }
+    }
+
     fn apply_preset(&mut self, preset: &SoundPreset) {
         match preset.apply(&self.params) {
             Ok(()) => {
