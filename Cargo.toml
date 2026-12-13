@@ -39,6 +39,13 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "636
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a532d671b5c98f9c8cb3" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a532d671b5c98f9c8cb3" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
 [profile.rune-hot]
 inherits = "dev"
 debug = 0
