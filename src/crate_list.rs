@@ -801,8 +801,7 @@ impl CrateList {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
         }
-        std::fs::write(path, self.to_json_pretty()?)
-            .map_err(|error| format!("could not write {}: {error}", path.display()))
+        atomic_write_string(path, &self.to_json_pretty()?)
     }
 
     pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
@@ -924,8 +923,23 @@ pub fn save_crates_to_path(a: &CrateList, b: &CrateList, path: &Path) -> Result<
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(&file).map_err(|error| format!("{error}"))?;
-    std::fs::write(path, json)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))
+    atomic_write_string(path, &json)
+}
+
+fn atomic_write_string(path: &Path, content: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    std::fs::write(&tmp_path, content)
+        .map_err(|error| format!("could not write {}: {error}", tmp_path.display()))?;
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp_path, path).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("could not replace {}: {error}", path.display())
+        })?;
+    }
+    Ok(())
 }
 
 /// Loads both deck crates. Legacy v1 single-crate files migrate into Deck A and Deck B

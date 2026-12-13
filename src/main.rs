@@ -457,6 +457,9 @@ pub struct State {
     gr_hold: f32,
     clip_until: f64,
     last_poll: f64,
+    last_gr_tenths: i32,
+    last_elapsed_secs: [i64; 2],
+    last_remaining_secs: [i64; 2],
     auto_crossfade: AutoCrossfade,
 }
 
@@ -639,6 +642,9 @@ impl State {
             gr_hold: 0.0,
             clip_until: 0.0,
             last_poll: -1.0,
+            last_gr_tenths: i32::MIN,
+            last_elapsed_secs: [i64::MIN; 2],
+            last_remaining_secs: [i64::MIN; 2],
             auto_crossfade: AutoCrossfade::default(),
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -2751,11 +2757,9 @@ impl State {
     }
 
     fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
-        // A shown window only runs `poll` again when a wake is armed. `request_poll` alone
-        // collapses into this frame's follow-up rounds, so a resting window would freeze its
-        // meters until the next pointer/key event. Re-arm the next frame from the poll itself;
-        // the 30 Hz throttle below still gates the actual meter sampling.
-        tx.wake_after(Duration::ZERO);
+        // A shown window only runs `poll` again when a wake is armed. Re-arm at ~30 Hz to match
+        // the meter/housekeeping cadence without spinning at full display refresh rate.
+        tx.wake_after(Duration::from_millis(33));
         if !poll_due(time, self.last_poll) {
             return false;
         }
@@ -2881,7 +2885,7 @@ impl State {
             self.engine.take_deck_ended(0),
             self.engine.take_deck_ended(1),
         ];
-        changed |= ended[1];
+        changed |= ended[0] || ended[1];
         for (deck, &deck_ended) in ended.iter().enumerate() {
             if !deck_ended
                 || !self.crate_for(deck).auto_next
@@ -3170,8 +3174,12 @@ impl State {
         self.gr_hold = decay_meter(self.gr_hold, block.gain_reduction_db, 0.85);
         let gr_level = (self.gr_hold / 24.0).clamp(0.0, 1.0);
         self.live_gr_segment.update(gr_level, gr_level);
-        self.live_gr
-            .set(format!("GR {:.1} dB", block.gain_reduction_db));
+        let gr_tenths = (block.gain_reduction_db * 10.0).round() as i32;
+        if gr_tenths != self.last_gr_tenths {
+            self.last_gr_tenths = gr_tenths;
+            self.live_gr
+                .set(format!("GR {:.1} dB", block.gain_reduction_db));
+        }
 
         let mut clip_changed = false;
         if block.clipped && !self.clip_hold {
@@ -3198,9 +3206,17 @@ impl State {
                 0.0
             };
             self.live_progress[deck].set(progress);
-            self.live_elapsed[deck].set(format_time(position));
-            self.live_remaining[deck]
-                .set(format!("-{}", format_time((duration - position).max(0.0))));
+            let elapsed_sec = position.max(0.0).floor() as i64;
+            if elapsed_sec != self.last_elapsed_secs[deck] {
+                self.last_elapsed_secs[deck] = elapsed_sec;
+                self.live_elapsed[deck].set(format_time(position));
+            }
+            let remaining = (duration - position).max(0.0);
+            let remaining_sec = remaining.floor() as i64;
+            if remaining_sec != self.last_remaining_secs[deck] {
+                self.last_remaining_secs[deck] = remaining_sec;
+                self.live_remaining[deck].set(format!("-{}", format_time(remaining)));
+            }
 
             let playing = self.engine.is_playing_deck(deck);
             changed |= playing != self.deck_playing[deck];

@@ -770,7 +770,12 @@ impl ParamId {
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::all().find(|id| id.key() == key)
+        static KEY_MAP: std::sync::OnceLock<std::collections::HashMap<String, ParamId>> =
+            std::sync::OnceLock::new();
+        KEY_MAP
+            .get_or_init(|| Self::all().map(|id| (id.key(), id)).collect())
+            .get(key)
+            .copied()
     }
 
     /// Legacy master-insert slots kept addressable for old presets and mapping profiles.
@@ -819,14 +824,10 @@ impl Default for ParamStore {
 impl ParamStore {
     pub fn new() -> Self {
         let values = (0..ParamId::COUNT)
-            .map(|index| AtomicU32::new(SPECS[index].default.to_bits()))
+            .map(|index| AtomicU32::new(SPECS[index].clamp(SPECS[index].default).to_bits()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let store = Self { values };
-        for id in ParamId::all() {
-            store.set(id, id.spec().default);
-        }
-        store
+        Self { values }
     }
 
     pub fn get(&self, id: ParamId) -> f32 {

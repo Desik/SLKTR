@@ -126,3 +126,49 @@ impl MeterBus {
         self.clipped.store(false, ORDER);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_bus_retains_max_across_publishes_and_resets_on_take() {
+        let bus = MeterBus::new();
+        let first = MeterFrame {
+            bands: [0.2, 0.8, 0.1, 0.3],
+            peak_l: 0.4,
+            peak_r: 0.9,
+            rms_l: 0.25,
+            rms_r: 0.5,
+            gain_reduction_db: 3.5,
+            clipped: true,
+            ..MeterFrame::default()
+        };
+        let second = MeterFrame {
+            bands: [0.6, 0.3, 0.5, 0.1],
+            peak_l: 0.7,
+            peak_r: 0.2,
+            rms_l: 0.1,
+            rms_r: 0.15,
+            gain_reduction_db: 1.0,
+            clipped: false,
+            ..MeterFrame::default()
+        };
+        bus.publish(first);
+        bus.publish(second);
+
+        let taken = bus.take();
+        assert_eq!(taken.bands, [0.6, 0.8, 0.5, 0.3]);
+        assert_eq!(taken.peak_l, 0.7);
+        assert_eq!(taken.peak_r, 0.9);
+        assert_eq!(taken.rms_l, 0.1);
+        assert_eq!(taken.rms_r, 0.15);
+        assert_eq!(taken.gain_reduction_db, 3.5);
+        assert!(taken.clipped);
+
+        let cleared = bus.take();
+        assert_eq!(cleared.peak_l, 0.0);
+        assert_eq!(cleared.peak_r, 0.0);
+        assert!(!cleared.clipped);
+    }
+}

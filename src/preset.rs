@@ -1013,8 +1013,20 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(value).map_err(|error| format!("{error}"))?;
-    std::fs::write(path, json)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    std::fs::write(&tmp_path, json)
+        .map_err(|error| format!("could not write {}: {error}", tmp_path.display()))?;
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        // On Windows, `rename` may fail if the destination is momentarily locked; fall back cleanly.
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp_path, path).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("could not replace {}: {error}", path.display())
+        })?;
+    }
+    Ok(())
 }
 
 fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
