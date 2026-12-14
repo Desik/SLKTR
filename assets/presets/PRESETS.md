@@ -1,4 +1,4 @@
-# SLKTR · Yard Tapes
+# SLKTR · Sound Crate
 
 Choose a preset in the sample player to load all 16 pads. Each block of four uses one theme colour. In Matte the order is red, yellow, green, blue.
 

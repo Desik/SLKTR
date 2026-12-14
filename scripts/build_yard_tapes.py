@@ -1,4 +1,4 @@
-"""Package the Yard Tapes audition page for offline use with no local server."""
+"""Package the Sound Crate audition page for offline use with no local server."""
 import base64
 import hashlib
 import json
@@ -29,7 +29,7 @@ def main():
     if len(paths) != 6:
         raise ValueError(f"Expected six preset manifests in {KITS / 'manifests'}, found {len(paths)}.")
     hashes = set()
-    with zipfile.ZipFile(dist / "Yard-Presets.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(dist / "Sound-Crate.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for path in paths:
             bank = json.loads(path.read_text(encoding="utf-8"))
             if [pad["slot"] for pad in bank["pads"]] != list(range(16)):
@@ -51,7 +51,7 @@ def main():
         archive.write(ROOT / "LICENSE", "LICENSE")
     data["sample-kits/demo.mp3"] = encode(KITS / "demo.mp3")
     page = page.replace("const embedded = null;", "const embedded = " + json.dumps(data) + ";")
-    out = dist / "Yard-Tapes.html"
+    out = dist / "Sound-Crate.html"
     out.write_text(page, encoding="utf-8")
     print(out)
 

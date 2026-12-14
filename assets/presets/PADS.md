@@ -1,4 +1,4 @@
-# Yard Tapes | 6 presets · 96 pads
+# Sound Crate | 6 presets · 96 pads
 
 Browser: 1–8 and Q–I. Native: Q–I and Shift + Q–I.
 UK Garage: pad 15 is a natural What accent; pad 16 is a single natural uh-ha.
