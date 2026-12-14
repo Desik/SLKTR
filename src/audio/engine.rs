@@ -415,6 +415,9 @@ struct DeckShared {
     track_ended: AtomicBool,
     position: AtomicU64,
     seek: AtomicU64,
+    /// Latest hot-cue jump request. Applied with `Deck::seek_smoothed` while playing and as a
+    /// direct landing while paused, so play/pause state is never changed by a cue jump.
+    smoothed_seek: AtomicU64,
     track: ArcSwapOption<Track>,
     /// Latest tag/audio analysis for the clock. Published by the UI/worker, never mutated here.
     analysis: ArcSwapOption<TrackAnalysis>,
@@ -433,6 +436,7 @@ impl DeckShared {
             track_ended: AtomicBool::new(false),
             position: AtomicU64::new(0),
             seek: AtomicU64::new(NO_SEEK),
+            smoothed_seek: AtomicU64::new(NO_SEEK),
             track: ArcSwapOption::empty(),
             analysis: ArcSwapOption::empty(),
             loading: AtomicBool::new(false),
@@ -781,6 +785,7 @@ impl Engine {
         let state = &shared.decks[deck];
         state.position.store(0, ORDER);
         state.seek.store(0, ORDER);
+        state.smoothed_seek.store(NO_SEEK, ORDER);
         state.playing.store(autoplay, ORDER);
         state.track_ended.store(false, ORDER);
         state.track.store(Some(track));
@@ -929,6 +934,25 @@ impl Engine {
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
         self.shared.decks[deck].track_ended.store(false, ORDER);
         self.shared.decks[deck].seek.store(frame, ORDER);
+    }
+
+    /// Jumps to a cue position without changing the play/pause state. Playing decks use the
+    /// anti-click `Deck::seek_smoothed` ramp; paused decks land directly because no samples are
+    /// rendered until PLAY. Returns false for an invalid deck or missing/non-finite position.
+    pub fn seek_deck_smoothed(&self, deck: usize, seconds: f64) -> bool {
+        if deck >= DECK_COUNT || !seconds.is_finite() {
+            return false;
+        }
+        let duration = self.duration_deck_seconds(deck);
+        if duration <= 0.0 {
+            return false;
+        }
+        let seconds = seconds.clamp(0.0, duration);
+        let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
+        let state = &self.shared.decks[deck];
+        state.track_ended.store(false, ORDER);
+        state.smoothed_seek.store(frame, ORDER);
+        true
     }
 
     pub fn seek_seconds(&self, seconds: f64) {
@@ -2080,6 +2104,8 @@ impl Dsp {
             }
         });
         let mut hard_seek = [false; DECK_COUNT];
+        let mut smoothed_seek = [None; DECK_COUNT];
+        let mut cue_seek_override = [false; DECK_COUNT];
         for (deck, transport) in transports.iter().enumerate() {
             let seek = shared.decks[deck].seek.swap(NO_SEEK, ORDER);
             if seek != NO_SEEK {
@@ -2088,6 +2114,23 @@ impl Dsp {
                     .map_or(0, |track| track.frames().saturating_sub(1));
                 self.decks[deck].set_position(seek.min(last_frame));
                 hard_seek[deck] = true;
+            }
+            let cue_seek = shared.decks[deck].smoothed_seek.swap(NO_SEEK, ORDER);
+            if cue_seek != NO_SEEK && transport.track.is_some() {
+                let last_frame = transport
+                    .track
+                    .map_or(0, |track| track.frames().saturating_sub(1));
+                let frame = cue_seek.min(last_frame);
+                if transport.playing && !self.decks[deck].is_backspinning() {
+                    self.decks[deck].seek_smoothed(frame);
+                    smoothed_seek[deck] = Some(frame);
+                } else {
+                    // A paused deck renders no samples, so land directly; the next PLAY starts
+                    // from the cue. The play/pause atomic is never changed by a cue jump.
+                    self.decks[deck].set_position(frame);
+                    hard_seek[deck] = true;
+                }
+                cue_seek_override[deck] = true;
             }
             self.decks[deck].set_pitch_percent(params.get(ParamId::DECK_PITCHES[deck]));
             self.decks[deck].set_nudge_percent(params.get(ParamId::DECK_NUDGES[deck]));
@@ -2133,7 +2176,9 @@ impl Dsp {
                 correction.synced,
                 correction.sync_rate * (1.0 + correction.phase_trim),
             );
-            if let (Some(seconds), Some(track)) = (correction.seek_seconds, transport.track) {
+            if let (Some(seconds), Some(track)) = (correction.seek_seconds, transport.track)
+                && !cue_seek_override[deck]
+            {
                 let last_frame = track.frames().saturating_sub(1);
                 let frame =
                     ((seconds * f64::from(ENGINE_RATE)).round().max(0.0) as u64).min(last_frame);
@@ -2203,7 +2248,7 @@ impl Dsp {
                         }
                         if key_lock && !backspinning {
                             let mut reanchor_ok = true;
-                            let target = clock_seek[deck].or_else(|| {
+                            let target = clock_seek[deck].or(smoothed_seek[deck]).or_else(|| {
                                 hard_seek[deck].then(|| self.decks[deck].position_frames())
                             });
                             if let Some(target) = target
@@ -3071,6 +3116,126 @@ mod tests {
         assert!(
             mix < 0.01,
             "key-lock should fade back to varispeed, got {mix}"
+        );
+    }
+
+    fn test_sine_track(seconds: usize) -> Track {
+        let frames = ENGINE_RATE as usize * seconds;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            let sample =
+                (std::f32::consts::TAU * 220.0 * index as f32 / ENGINE_RATE as f32).sin() * 0.2;
+            pcm.push(sample);
+            pcm.push(sample);
+        }
+        Track::from_pcm("cue-target", ENGINE_RATE, 2, &pcm).unwrap()
+    }
+
+    #[test]
+    fn smoothed_cue_seek_uses_ramp_while_playing_and_lands_directly_while_paused() {
+        let shared = test_shared();
+        Engine::publish_track(&shared, 0, test_sine_track(6), true, false).unwrap();
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        let mut dsp = test_dsp();
+        let mut output = vec![0.0f32; 256 * 2];
+        dsp.render(&shared, &mut output, 2);
+        assert!(!dsp.decks[0].is_seek_ramping());
+
+        let target = 3 * u64::from(ENGINE_RATE);
+        shared.decks[0].smoothed_seek.store(target, ORDER);
+        dsp.render(&shared, &mut output, 2);
+        assert!(
+            shared.decks[0].playing.load(ORDER),
+            "cue jump must keep playing"
+        );
+        assert!(
+            dsp.decks[0].is_seek_ramping(),
+            "a playing cue jump must use the anti-click seek ramp"
+        );
+        assert!(output.iter().all(|sample| sample.is_finite()));
+
+        let mut settle = vec![0.0f32; 512 * 2];
+        dsp.render(&shared, &mut settle, 2);
+        assert!(settle.iter().all(|sample| sample.is_finite()));
+        assert!(!dsp.decks[0].is_seek_ramping());
+        let playing_position = shared.position_frames();
+        assert!(
+            playing_position >= target && playing_position < target + 2_000,
+            "playing seek landed at {playing_position}, expected near {target}"
+        );
+
+        // Paused: no samples are rendered, so the cue lands directly and stays paused.
+        shared.set_deck_playing(0, false);
+        let paused_target = 4 * u64::from(ENGINE_RATE);
+        shared.decks[0].smoothed_seek.store(paused_target, ORDER);
+        dsp.render(&shared, &mut output, 2);
+        assert!(
+            !shared.decks[0].playing.load(ORDER),
+            "cue jump must keep paused"
+        );
+        assert!(
+            !dsp.decks[0].is_seek_ramping(),
+            "a paused cue jump should land without leaving a ramp pending"
+        );
+        assert_eq!(shared.position_frames(), paused_target);
+        assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn smoothed_cue_seek_reanchors_active_keylock_and_fades_back_in() {
+        let shared = test_shared();
+        Engine::publish_track(&shared, 0, test_sine_track(8), true, true).unwrap();
+        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, true);
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        let mut dsp = test_dsp();
+        let mut output = vec![0.0f32; 512 * 2];
+        for _ in 0..200 {
+            dsp.render(&shared, &mut output, 2);
+        }
+        let initial_mix = shared.keylock[0]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0.0, |adapter| adapter.mix());
+        assert!(
+            initial_mix > 0.9,
+            "key-lock should be engaged before the cue jump"
+        );
+
+        let target = 5 * u64::from(ENGINE_RATE);
+        shared.decks[0].smoothed_seek.store(target, ORDER);
+        let mut probe = vec![0.0f32; 64 * 2];
+        dsp.render(&shared, &mut probe, 2);
+        assert!(dsp.decks[0].is_seek_ramping());
+        assert!(shared.decks[0].playing.load(ORDER));
+        let anchored = shared.keylock[0]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(u64::MAX, |adapter| adapter.position_frame());
+        assert!(
+            anchored.abs_diff(target) < 512,
+            "key-lock re-anchor landed at {anchored}, expected near {target}"
+        );
+
+        for _ in 0..60 {
+            dsp.render(&shared, &mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+        assert!(!dsp.decks[0].is_seek_ramping());
+        let mix = shared.keylock[0]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0.0, |adapter| adapter.mix());
+        assert!(
+            mix > 0.85,
+            "key-lock should re-engage after the cue jump, got {mix}"
+        );
+        let position = shared.position_frames();
+        assert!(
+            position > target && position < target + 40_000,
+            "deck position after keylocked cue jump was {position}, target {target}"
         );
     }
 
