@@ -6,7 +6,7 @@
 //! beyond reading a fingerprint from the filesystem.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,30 @@ pub const GRID_NUDGE_SECONDS: f64 = 0.010;
 /// Whether a just-measured BPM is plausible enough to store or show.
 pub fn is_valid_bpm(bpm: f64) -> bool {
     bpm.is_finite() && (MIN_BPM..=MAX_BPM).contains(&bpm)
+}
+
+/// Whether a track tempo is within `tolerance_pct` of the reference at 1×, ½× or 2×.
+///
+/// This lets a 70 BPM dubplate match a 140 BPM master and 174 BPM match 87 BPM. The tolerance
+/// is applied around each octave-equivalent target, so half/double windows have the same
+/// relative width as the straight tempo window. Invalid/non-positive values never match.
+pub fn bpm_matches_window(track_bpm: f64, reference_bpm: f64, tolerance_pct: f64) -> bool {
+    if !track_bpm.is_finite()
+        || track_bpm <= 0.0
+        || !reference_bpm.is_finite()
+        || reference_bpm <= 0.0
+        || !tolerance_pct.is_finite()
+        || tolerance_pct < 0.0
+    {
+        return false;
+    }
+    let tolerance = tolerance_pct / 100.0;
+    const EPSILON: f64 = 1.0e-12;
+    [0.5, 1.0, 2.0].into_iter().any(|factor| {
+        let target = reference_bpm * factor;
+        let delta = (track_bpm - target).abs();
+        delta <= target * tolerance + EPSILON
+    })
 }
 
 // ── Key notation ───────────────────────────────────────────────────────────────────────────
@@ -41,6 +65,21 @@ const PC_AT_FIFTHS: [u8; 12] = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5];
 pub enum MusicalKey {
     Major(u8),
     Minor(u8),
+}
+
+/// Pure harmonic relationship between two keys. Runtime-only; never persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HarmonicMatch {
+    Exact,
+    Relative,
+    Adjacent,
+    None,
+}
+
+impl HarmonicMatch {
+    pub fn is_compatible(self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
 impl MusicalKey {
@@ -72,11 +111,40 @@ impl MusicalKey {
         }
     }
 
+    /// Camelot wheel number in `1..=12`, shared by `8A`/`8B` relative keys.
+    pub fn camelot_number(self) -> u8 {
+        (self.fifths_position() + 7) % 12 + 1
+    }
+
     /// Camelot wheel notation, e.g. `8A` for A minor and `8B` for C major.
     pub fn camelot(self) -> String {
-        let number = (self.fifths_position() + 7) % 12 + 1;
+        let number = self.camelot_number();
         let letter = if self.is_minor() { 'A' } else { 'B' };
         format!("{number}{letter}")
+    }
+
+    /// Harmonic relationship to a reference key on the Camelot wheel.
+    ///
+    /// `Exact` is the same key, `Relative` swaps A/B at the same number, and `Adjacent`
+    /// steps ±1 number on the same letter with 12↔1 wrap. Diagonal moves are `None`.
+    pub fn harmonic_match(self, reference: Self) -> HarmonicMatch {
+        if self == reference {
+            return HarmonicMatch::Exact;
+        }
+        let (number, reference_number) = (
+            i16::from(self.camelot_number()),
+            i16::from(reference.camelot_number()),
+        );
+        if number == reference_number && self.is_minor() != reference.is_minor() {
+            return HarmonicMatch::Relative;
+        }
+        if self.is_minor() == reference.is_minor() {
+            let distance = (number - reference_number).abs();
+            if distance == 1 || distance == 11 {
+                return HarmonicMatch::Adjacent;
+            }
+        }
+        HarmonicMatch::None
     }
 
     /// Open Key notation, e.g. `1m` for A minor and `1d` for C major.
@@ -570,10 +638,48 @@ impl FileFingerprint {
 
 /// Normalized in-memory cache key for a track path.
 ///
-/// This intentionally matches the crate's existing `to_string_lossy` identity. It never touches
-/// the filesystem, so it is safe to call while rendering the crate drawer.
+/// This is a pure string identity and never touches the filesystem, so it is safe to call while
+/// rendering the crate drawer. Backslashes and forward slashes are unified, repeated separators
+/// are collapsed, trailing separators are trimmed except for filesystem roots, and Windows keys
+/// are case-folded. POSIX paths keep their case because those filesystems are case-sensitive.
 pub fn path_cache_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+    normalize_path_key(&path.to_string_lossy())
+}
+
+pub(crate) fn normalize_path_key(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut normalized = String::with_capacity(raw.len());
+    let mut previous_slash = false;
+    for character in raw.chars() {
+        let character = if character == '\\' { '/' } else { character };
+        if character == '/' {
+            // Keep a leading `//` so UNC paths remain recognisable; collapse any further run.
+            if previous_slash && normalized.len() != 1 {
+                continue;
+            }
+            previous_slash = true;
+            normalized.push('/');
+        } else {
+            previous_slash = false;
+            normalized.push(character);
+        }
+    }
+    let is_root = normalized == "/"
+        || (normalized.len() == 3
+            && normalized.as_bytes()[1] == b':'
+            && normalized.as_bytes()[2] == b'/');
+    if !is_root {
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+    }
+    #[cfg(windows)]
+    {
+        normalized = normalized.to_lowercase();
+    }
+    normalized
 }
 
 /// One cached analysis entry. The fingerprint is the validity token; `path` is the lookup index.
@@ -592,10 +698,44 @@ pub struct CachedTrackAnalysis {
 /// Persisted once at the top level of `crate.json`. Every lookup here is a pure in-memory map
 /// operation. Fingerprint reads (`std::fs::metadata`) happen only at scan, import and track-load
 /// boundaries, never from `analysis_for_path` / `analysis_for_virtual` or Rune rendering.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct TrackAnalysisCache {
     entries: BTreeMap<String, CachedTrackAnalysis>,
+}
+
+impl<'de> Deserialize<'de> for TrackAnalysisCache {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = BTreeMap::<String, CachedTrackAnalysis>::deserialize(deserializer)?;
+        let mut entries = BTreeMap::new();
+        for (raw_key, mut entry) in raw {
+            let path = if entry.path.as_os_str().is_empty() {
+                PathBuf::from(&raw_key)
+            } else {
+                entry.path.clone()
+            };
+            entry.path = path.clone();
+            let key = path_cache_key(&path);
+            match entries.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    // Differently cased / slash-variant legacy keys collapse into one entry.
+                    let existing = slot.get_mut();
+                    existing.analysis.fill_missing_from(&entry.analysis);
+                    if existing.fingerprint.is_empty() && !entry.fingerprint.is_empty() {
+                        existing.fingerprint = entry.fingerprint;
+                        existing.analysis.fingerprint = entry.fingerprint;
+                    }
+                }
+            }
+        }
+        Ok(Self { entries })
+    }
 }
 
 impl TrackAnalysisCache {
@@ -681,6 +821,18 @@ impl TrackAnalysisCache {
 
     pub fn remove(&mut self, path: &Path) -> Option<CachedTrackAnalysis> {
         self.entries.remove(&path_cache_key(path))
+    }
+
+    /// Removes cached analyses whose normalized path is not referenced by either crate or a
+    /// loaded deck track. Pure in-memory work; returns the number of removed entries.
+    pub fn prune_unreferenced<'a>(
+        &mut self,
+        referenced: impl IntoIterator<Item = &'a Path>,
+    ) -> usize {
+        let keep: HashSet<String> = referenced.into_iter().map(path_cache_key).collect();
+        let before = self.entries.len();
+        self.entries.retain(|key, _| keep.contains(key));
+        before - self.entries.len()
     }
 
     pub fn clear(&mut self) {
@@ -1089,6 +1241,110 @@ mod tests {
         assert_eq!(MusicalKey::minor(4).camelot(), "9A");
         assert_eq!(MusicalKey::major(7).open_key(), "2d");
         assert_eq!(MusicalKey::minor(4).open_key(), "2m");
+    }
+
+    #[test]
+    fn harmonic_match_classifies_all_keys_symmetrically_with_wheel_wrap() {
+        let all_keys = (0..12)
+            .flat_map(|tonic| [MusicalKey::major(tonic), MusicalKey::minor(tonic)])
+            .collect::<Vec<_>>();
+        assert_eq!(all_keys.len(), 24);
+
+        for &reference in &all_keys {
+            let reference_number = i16::from(reference.camelot_number());
+            for &candidate in &all_keys {
+                let candidate_number = i16::from(candidate.camelot_number());
+                let expected = if candidate == reference {
+                    HarmonicMatch::Exact
+                } else if candidate_number == reference_number
+                    && candidate.is_minor() != reference.is_minor()
+                {
+                    HarmonicMatch::Relative
+                } else if candidate.is_minor() == reference.is_minor()
+                    && matches!((candidate_number - reference_number).abs(), 1 | 11)
+                {
+                    HarmonicMatch::Adjacent
+                } else {
+                    HarmonicMatch::None
+                };
+                assert_eq!(
+                    candidate.harmonic_match(reference),
+                    expected,
+                    "{} against {}",
+                    candidate.camelot(),
+                    reference.camelot()
+                );
+                assert_eq!(
+                    reference.harmonic_match(candidate),
+                    expected,
+                    "harmony must be symmetric: {} vs {}",
+                    reference.camelot(),
+                    candidate.camelot()
+                );
+            }
+        }
+
+        // Relative A/B pairs share the wheel number.
+        let a_minor = MusicalKey::parse("8A").unwrap();
+        let c_major = MusicalKey::parse("8B").unwrap();
+        assert_eq!(a_minor.harmonic_match(c_major), HarmonicMatch::Relative);
+
+        // ±1 steps wrap 12↔1 on both letters.
+        for (left, right) in [("12A", "1A"), ("12B", "1B")] {
+            let left = MusicalKey::parse(left).unwrap();
+            let right = MusicalKey::parse(right).unwrap();
+            assert_eq!(left.harmonic_match(right), HarmonicMatch::Adjacent);
+            assert_eq!(right.harmonic_match(left), HarmonicMatch::Adjacent);
+        }
+        // Diagonal moves are not compatible under the approved rule.
+        assert_eq!(
+            MusicalKey::parse("8A")
+                .unwrap()
+                .harmonic_match(MusicalKey::parse("7B").unwrap()),
+            HarmonicMatch::None
+        );
+        assert_eq!(
+            MusicalKey::parse("12A")
+                .unwrap()
+                .harmonic_match(MusicalKey::parse("1B").unwrap()),
+            HarmonicMatch::None
+        );
+        assert!(HarmonicMatch::Exact.is_compatible());
+        assert!(!HarmonicMatch::None.is_compatible());
+    }
+
+    #[test]
+    fn bpm_window_matches_straight_half_and_double_time_with_boundaries() {
+        // Straight tempo, including inclusive ±6% edges.
+        assert!(bpm_matches_window(140.0, 140.0, 6.0));
+        assert!(bpm_matches_window(131.6, 140.0, 6.0));
+        assert!(bpm_matches_window(148.4, 140.0, 6.0));
+        assert!(!bpm_matches_window(131.59, 140.0, 6.0));
+        assert!(!bpm_matches_window(148.41, 140.0, 6.0));
+
+        // Half-time dubplate against a double-time master, and 174 against 87.
+        assert!(bpm_matches_window(70.0, 140.0, 6.0));
+        assert!(bpm_matches_window(65.8, 140.0, 6.0));
+        assert!(bpm_matches_window(74.2, 140.0, 6.0));
+        assert!(!bpm_matches_window(74.3, 140.0, 6.0));
+        assert!(bpm_matches_window(174.0, 87.0, 6.0));
+        assert!(bpm_matches_window(87.0, 174.0, 6.0));
+        assert!(bpm_matches_window(280.0, 140.0, 6.0));
+        assert!(bpm_matches_window(70.0, 140.0, 0.0));
+        assert!(!bpm_matches_window(70.1, 140.0, 0.0));
+
+        // Invalid inputs never match.
+        for (track, reference, tolerance) in [
+            (f64::NAN, 140.0, 6.0),
+            (140.0, f64::INFINITY, 6.0),
+            (0.0, 140.0, 6.0),
+            (-140.0, 140.0, 6.0),
+            (140.0, 0.0, 6.0),
+            (140.0, 140.0, -1.0),
+            (140.0, 140.0, f64::NAN),
+        ] {
+            assert!(!bpm_matches_window(track, reference, tolerance));
+        }
     }
 
     #[test]
@@ -1525,5 +1781,118 @@ mod tests {
         assert_eq!(restored, analysis);
         assert_eq!(restored.hot_cues[0].label.as_deref(), Some("Intro"));
         assert_eq!(restored.beat_grid.unwrap().beats.len(), 3);
+    }
+
+    #[test]
+    fn path_cache_key_normalizes_separators_roots_and_platform_case() {
+        assert_eq!(
+            path_cache_key(Path::new("C:/Music/Set/Track.wav")),
+            path_cache_key(Path::new(r"C:\Music\Set\Track.wav"))
+        );
+        assert_eq!(
+            path_cache_key(Path::new("/music//set/track.wav")),
+            path_cache_key(Path::new("/music/set/track.wav"))
+        );
+        assert_eq!(
+            path_cache_key(Path::new("/music/set/")),
+            path_cache_key(Path::new("/music/set"))
+        );
+        assert_eq!(path_cache_key(Path::new("/")), "/");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                path_cache_key(Path::new(r"c:\MUSIC\Track.WAV")),
+                path_cache_key(Path::new("C:/music/track.wav"))
+            );
+            assert_eq!(path_cache_key(Path::new(r"C:\")), "c:/");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_ne!(
+                path_cache_key(Path::new("/music/Track.wav")),
+                path_cache_key(Path::new("/music/track.wav"))
+            );
+        }
+    }
+
+    #[test]
+    fn shared_cache_dedupes_slash_and_case_variants_and_migrates_legacy_keys() {
+        let fingerprint = FileFingerprint {
+            size: 42,
+            modified_unix_ms: Some(1_700_000_000_000),
+        };
+        let same_case_a = if cfg!(windows) {
+            "C:/Music/Track.wav"
+        } else {
+            "/music/Track.wav"
+        };
+        let same_case_b = if cfg!(windows) {
+            r"C:\Music\Track.wav"
+        } else {
+            "/music//Track.wav"
+        };
+        let mut cache = TrackAnalysisCache::default();
+        let mut first = TrackAnalysis::new(fingerprint);
+        first.set_bpm(140.0, 0.9);
+        cache.insert(PathBuf::from(same_case_a), fingerprint, first);
+        let mut second = TrackAnalysis::new(fingerprint);
+        second.set_key(MusicalKey::minor(9), 0.8);
+        cache.insert(PathBuf::from(same_case_b), fingerprint, second);
+        assert_eq!(cache.len(), 1, "slash variants must share one cache entry");
+        assert_eq!(
+            cache.get(Path::new(same_case_a)).unwrap().key,
+            Some(MusicalKey::minor(9))
+        );
+        if cfg!(windows) {
+            let mut third = TrackAnalysis::new(fingerprint);
+            third.set_bpm(141.0, 0.8);
+            cache.insert(PathBuf::from(r"c:\music\TRACK.WAV"), fingerprint, third);
+            assert_eq!(cache.len(), 1, "Windows case variants share one entry");
+            assert_eq!(
+                cache.get(Path::new("C:/music/track.wav")).unwrap().bpm,
+                Some(141.0)
+            );
+        }
+
+        let legacy = r#"{
+            "C:/Music/Track.wav": {
+                "path": "C:/Music/Track.wav",
+                "fingerprint": {"size": 42},
+                "analysis": {"bpm": 140.0}
+            },
+            "C:\\Music\\Track.wav": {
+                "path": "C:\\Music\\Track.wav",
+                "fingerprint": {"size": 42},
+                "analysis": {"key": {"Minor": 9}}
+            }
+        }"#;
+        let migrated: TrackAnalysisCache = serde_json::from_str(legacy).unwrap();
+        assert_eq!(migrated.len(), 1, "legacy duplicate keys collapse on load");
+        let merged = migrated.get(Path::new("C:/Music/Track.wav")).unwrap();
+        assert_eq!(merged.bpm, Some(140.0));
+        assert_eq!(merged.key, Some(MusicalKey::minor(9)));
+    }
+
+    #[test]
+    fn prune_unreferenced_keeps_only_referenced_paths() {
+        let fingerprint = FileFingerprint {
+            size: 7,
+            modified_unix_ms: None,
+        };
+        let kept_a = PathBuf::from("C:/Music/Keep A.wav");
+        let kept_b = PathBuf::from("C:/Music/Keep B.wav");
+        let orphan = PathBuf::from("C:/Music/Orphan.wav");
+        let mut cache = TrackAnalysisCache::default();
+        for path in [&kept_a, &kept_b, &orphan] {
+            cache.insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
+        }
+        assert_eq!(cache.len(), 3);
+        let referenced = [kept_a.as_path(), kept_b.as_path()];
+        assert_eq!(cache.prune_unreferenced(referenced), 1);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&kept_a).is_some());
+        assert!(cache.get(&kept_b).is_some());
+        assert!(cache.get(&orphan).is_none());
+        assert_eq!(cache.prune_unreferenced(referenced), 0);
     }
 }

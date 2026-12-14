@@ -124,6 +124,12 @@ impl AnalysisWorker {
         }
     }
 
+    /// Bounded request channel capacity. Callers that queue many paths can use this to pace
+    /// their own backlog without filling the worker channel.
+    pub fn queue_capacity() -> usize {
+        QUEUE_CAPACITY
+    }
+
     /// Queued plus in-flight jobs.
     pub fn pending(&self) -> usize {
         self.pending.load(Ordering::SeqCst)
