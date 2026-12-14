@@ -5,11 +5,13 @@
 //! swapped with `arc-swap`. The render callback never allocates.
 
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
+use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
 use super::deck::Deck;
 use super::demo;
 use super::filter::{DubFilter, FilterMode, SendBandpass};
 use super::input::{InputBus, LiveInputController};
 use super::inserts::Inserts;
+use super::keylock::{KeylockAdapter, KeylockConfig};
 use super::master::LookaheadLimiter;
 use super::meter::{MeterBus, MeterFrame};
 use super::output::OutputController;
@@ -21,6 +23,7 @@ use super::tape_echo::{TapeEcho, division_seconds};
 use super::track::{ENGINE_RATE, Track};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
 use crate::preset::PhonesOutput;
+use crate::track_meta::TrackAnalysis;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rune::AudioInputDevice;
@@ -45,11 +48,12 @@ const ORDER: Ordering = Ordering::Relaxed;
 //
 // Budget: 16 resident pads + 16 in-flight/retired sample edits + 2 deck tracks
 // and their retirements, plus retired SampleBank snapshots.
-const PCM_SLOTS: usize = PAD_COUNT * 2 + DECK_COUNT * 2 + 64;
+const PCM_SLOTS: usize = PAD_COUNT * 2 + DECK_COUNT * 2 + 8 + 64;
 
 enum RetiredAsset {
     Track(Arc<Track>),
     Bank(Arc<SampleBank>),
+    Keylock(Box<KeylockAdapter>),
 }
 
 impl RetiredAsset {
@@ -57,6 +61,10 @@ impl RetiredAsset {
         match self {
             Self::Track(track) => Arc::get_mut(track).is_none(),
             Self::Bank(bank) => Arc::get_mut(bank).is_none(),
+            Self::Keylock(adapter) => {
+                let _ = adapter;
+                false
+            }
         }
     }
 
@@ -65,6 +73,7 @@ impl RetiredAsset {
         match self {
             Self::Track(track) => Arc::strong_count(track),
             Self::Bank(bank) => Arc::strong_count(bank),
+            Self::Keylock(_) => 0,
         }
     }
 
@@ -108,6 +117,12 @@ impl PcmRetirement {
     fn protect_bank(&self, bank: Arc<SampleBank>) -> Result<(), String> {
         self.sender
             .try_send(RetiredAsset::Bank(bank))
+            .map_err(|_| "audio retirement queue full; retry loading".to_owned())
+    }
+
+    fn protect_keylock(&self, adapter: Box<KeylockAdapter>) -> Result<(), String> {
+        self.sender
+            .try_send(RetiredAsset::Keylock(adapter))
             .map_err(|_| "audio retirement queue full; retry loading".to_owned())
     }
 
@@ -401,6 +416,8 @@ struct DeckShared {
     position: AtomicU64,
     seek: AtomicU64,
     track: ArcSwapOption<Track>,
+    /// Latest tag/audio analysis for the clock. Published by the UI/worker, never mutated here.
+    analysis: ArcSwapOption<TrackAnalysis>,
     loading: AtomicBool,
     load_generation: AtomicU64,
     load_error: Mutex<Option<String>>,
@@ -417,6 +434,7 @@ impl DeckShared {
             position: AtomicU64::new(0),
             seek: AtomicU64::new(NO_SEEK),
             track: ArcSwapOption::empty(),
+            analysis: ArcSwapOption::empty(),
             loading: AtomicBool::new(false),
             load_generation: AtomicU64::new(0),
             load_error: Mutex::new(None),
@@ -433,6 +451,11 @@ pub struct Shared {
     /// Runtime-only momentary FX paddles. Never serialized and never a `ParamId`.
     fx_hold: [AtomicBool; DECK_COUNT],
     meters: MeterBus,
+    clock: ClockBus,
+    /// Lazily built key-lock adapters. The audio callback takes a non-blocking `try_lock` once
+    /// per block; replacement happens on the control/worker thread and old adapters retire there.
+    keylock: [Mutex<Option<Box<KeylockAdapter>>>; DECK_COUNT],
+    keylock_generation: [AtomicU64; DECK_COUNT],
     samples: ArcSwap<SampleBank>,
     pcm: PcmRetirement,
     sample_generation: AtomicU64,
@@ -459,6 +482,9 @@ impl Shared {
             decks: std::array::from_fn(|_| DeckShared::new()),
             fx_hold: std::array::from_fn(|_| AtomicBool::new(false)),
             meters: MeterBus::new(),
+            clock: ClockBus::new(),
+            keylock: std::array::from_fn(|_| Mutex::new(None)),
+            keylock_generation: std::array::from_fn(|_| AtomicU64::new(0)),
             samples: ArcSwap::from_pointee(SampleBank::empty()),
             pcm: PcmRetirement::new(),
             sample_generation: AtomicU64::new(0),
@@ -707,6 +733,7 @@ impl Engine {
         deck: usize,
         track: Track,
         autoplay: bool,
+        prepare_keylock: bool,
     ) -> Result<TrackSummary, String> {
         let track = Arc::new(track);
         shared.pcm.protect_track(track.clone())?;
@@ -714,6 +741,43 @@ impl Engine {
             name: track.name().to_owned(),
             duration: track.duration(),
         };
+        let keylock = if prepare_keylock {
+            match KeylockAdapter::new(
+                track.clone(),
+                KeylockConfig {
+                    source_frames: track.frames(),
+                    initial_position: 0,
+                    initial_rate: 1.0,
+                    initially_enabled: false,
+                },
+            ) {
+                Ok(adapter) => Some(Box::new(adapter)),
+                Err(error) => {
+                    eprintln!("slktr audio: key-lock prepare failed: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(adapter) = keylock.as_ref() {
+            eprintln!(
+                "slktr audio: deck {} key-lock prepared ({} frame latency, {} frame seek re-prime)",
+                if deck == 0 { "A" } else { "B" },
+                adapter.latency_frames(),
+                adapter.reprime_frames()
+            );
+        }
+        {
+            let mut slot = shared.keylock[deck]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let old = std::mem::replace(&mut *slot, keylock);
+            if let Some(old) = old {
+                let _ = shared.pcm.protect_keylock(old);
+            }
+            shared.keylock_generation[deck].fetch_add(1, ORDER);
+        }
         let state = &shared.decks[deck];
         state.position.store(0, ORDER);
         state.seek.store(0, ORDER);
@@ -736,7 +800,7 @@ impl Engine {
             return Err(format!("deck {deck} is out of range"));
         }
         let track = demo::make()?;
-        Self::publish_track(&self.shared, deck, track, false)
+        Self::publish_track(&self.shared, deck, track, false, false)
     }
 
     pub fn load_track(&self, path: impl AsRef<std::path::Path>) -> Result<TrackSummary, String> {
@@ -752,7 +816,7 @@ impl Engine {
             return Err(format!("deck {deck} is out of range"));
         }
         let track = Track::from_file(path)?;
-        Self::publish_track(&self.shared, deck, track, true)
+        Self::publish_track(&self.shared, deck, track, true, true)
     }
 
     /// Decodes a file on a worker thread and publishes it into the selected deck.
@@ -780,7 +844,7 @@ impl Engine {
                     let name = track.name().to_owned();
                     let output_frames = track.frames();
                     let overview_buckets = track.overview_arc().len();
-                    if let Err(error) = Self::publish_track(&shared, deck, track, true) {
+                    if let Err(error) = Self::publish_track(&shared, deck, track, true, true) {
                         *shared.decks[deck]
                             .load_error
                             .lock()
@@ -1347,6 +1411,19 @@ impl Engine {
         })
     }
 
+    /// Returns the decoded 48 kHz stereo PCM for a deck without copying it. The analysis worker
+    /// downmixes this on its own thread, avoiding a second decode when the deck already holds
+    /// the track.
+    pub fn track_deck_samples(&self, deck: usize) -> Option<Arc<[f32]>> {
+        self.shared.decks.get(deck).and_then(|state| {
+            state
+                .track
+                .load()
+                .as_ref()
+                .map(|track| track.samples_shared())
+        })
+    }
+
     pub fn track_deck_name(&self, deck: usize) -> String {
         self.shared.decks.get(deck).map_or_else(
             || "No track loaded".to_owned(),
@@ -1634,6 +1711,19 @@ impl Engine {
         self.shared.meters.take()
     }
 
+    /// Latest master-clock snapshot for the UI. Pure atomic loads.
+    pub fn clock(&self) -> ClockFrame {
+        self.shared.clock.snapshot()
+    }
+
+    /// Publishes the current analysis for a deck's clock. Called on load and whenever the
+    /// shared analysis cache/multiplier changes. The audio thread only loads a guard.
+    pub fn set_deck_analysis(&self, deck: usize, analysis: Option<Arc<TrackAnalysis>>) {
+        if let Some(state) = self.shared.decks.get(deck) {
+            state.analysis.store(analysis);
+        }
+    }
+
     pub fn clear_clip(&self) {
         self.shared.meters.clear_clip();
     }
@@ -1781,6 +1871,8 @@ pub(crate) type CueRetireRx = Consumer<Producer<f32>>;
 pub(crate) struct Dsp {
     crossovers: [[Crossover; 2]; DECK_COUNT],
     decks: [Deck; DECK_COUNT],
+    clock: MasterClock,
+    keylock: [KeylockDeckState; DECK_COUNT],
     input_buses: [InputBus; DECK_COUNT],
     deck_gains: [Smoothed; DECK_COUNT],
     crossfade: [Smoothed; DECK_COUNT],
@@ -1842,6 +1934,14 @@ struct DeckTransport<'a> {
     loop_end: f64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct KeylockDeckState {
+    enabled: bool,
+    backspin: bool,
+    loop_region: Option<(u64, u64)>,
+    generation: u64,
+}
+
 impl Dsp {
     pub(crate) fn new(input_buses: [InputBus; DECK_COUNT]) -> Self {
         let (cue_cmd_tx, cue_cmd_rx) = RingBuffer::new(8);
@@ -1849,6 +1949,8 @@ impl Dsp {
         let mut dsp = Self {
             crossovers: std::array::from_fn(|_| [Crossover::new(), Crossover::new()]),
             decks: std::array::from_fn(|_| Deck::new()),
+            clock: MasterClock::new(),
+            keylock: [KeylockDeckState::default(); DECK_COUNT],
             input_buses,
             deck_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
             crossfade: std::array::from_fn(|_| {
@@ -1945,6 +2047,13 @@ impl Dsp {
         }
         let frames = output.len() / channels.max(1);
         let params = shared.params.as_ref();
+        // Non-blocking adapter access. If a control thread is replacing an adapter, this block
+        // runs varispeed instead of waiting. Guards are held for the block so the adapter cannot
+        // be dropped while the frame loop is using it.
+        let mut keylock_slots = [
+            shared.keylock[0].try_lock().ok(),
+            shared.keylock[1].try_lock().ok(),
+        ];
         let track_guard_a = shared.decks[0].track.load();
         let track_guard_b = shared.decks[1].track.load();
         let loaded_a = &*track_guard_a;
@@ -1970,6 +2079,7 @@ impl Dsp {
                 loop_end,
             }
         });
+        let mut hard_seek = [false; DECK_COUNT];
         for (deck, transport) in transports.iter().enumerate() {
             let seek = shared.decks[deck].seek.swap(NO_SEEK, ORDER);
             if seek != NO_SEEK {
@@ -1977,9 +2087,59 @@ impl Dsp {
                     .track
                     .map_or(0, |track| track.frames().saturating_sub(1));
                 self.decks[deck].set_position(seek.min(last_frame));
+                hard_seek[deck] = true;
             }
             self.decks[deck].set_pitch_percent(params.get(ParamId::DECK_PITCHES[deck]));
             self.decks[deck].set_nudge_percent(params.get(ParamId::DECK_NUDGES[deck]));
+        }
+
+        // The master clock runs once per block from the same playheads the render loop uses.
+        // Reading analysis guards is allocation-free; the `Arc` is only borrowed for the block.
+        let analysis_guards = [
+            shared.decks[0].analysis.load(),
+            shared.decks[1].analysis.load(),
+        ];
+        let analyses = [
+            analysis_guards[0]
+                .as_ref()
+                .map(|analysis| analysis.as_ref()),
+            analysis_guards[1]
+                .as_ref()
+                .map(|analysis| analysis.as_ref()),
+        ];
+        let clock_inputs: [DeckClockInput<'_>; DECK_COUNT] = std::array::from_fn(|deck| {
+            let live = params.get_bool(ParamId::DECK_SOURCES[deck]);
+            DeckClockInput {
+                analysis: if live { None } else { analyses[deck] },
+                position_seconds: self.decks[deck].position() / f64::from(ENGINE_RATE),
+                playback_rate: self.decks[deck].playback_rate(),
+                playing: transports[deck].playing && !live,
+                master: params.get_bool(ParamId::DECK_MASTERS[deck]),
+                sync: params.get_bool(ParamId::DECK_SYNCS[deck]),
+                key_lock: params.get_bool(ParamId::DECK_KEY_LOCKS[deck]),
+                nudge_active: params.get(ParamId::DECK_NUDGES[deck]).abs() > 0.05,
+            }
+        });
+        let clock_output = self.clock.update(
+            clock_inputs,
+            params.get(ParamId::TEMPO_BPM),
+            params.get_bool(ParamId::ECHO_CLOCK_SYNC),
+        );
+        shared.clock.publish(clock_output.frame);
+        let mut clock_seek = [None; DECK_COUNT];
+        for (deck, transport) in transports.iter().enumerate() {
+            let correction = clock_output.deck[deck];
+            self.decks[deck].set_sync(
+                correction.synced,
+                correction.sync_rate * (1.0 + correction.phase_trim),
+            );
+            if let (Some(seconds), Some(track)) = (correction.seek_seconds, transport.track) {
+                let last_frame = track.frames().saturating_sub(1);
+                let frame =
+                    ((seconds * f64::from(ENGINE_RATE)).round().max(0.0) as u64).min(last_frame);
+                self.decks[deck].seek_smoothed(frame);
+                clock_seek[deck] = Some(frame);
+            }
         }
 
         let live_sources = [
@@ -1988,6 +2148,97 @@ impl Dsp {
         ];
         for (deck, live) in live_sources.into_iter().enumerate() {
             self.input_buses[deck].read_block(frames, live);
+        }
+
+        let mut keylock_using = [false; DECK_COUNT];
+        let mut keylock_owns_loop = [false; DECK_COUNT];
+        for deck in 0..DECK_COUNT {
+            let generation = shared.keylock_generation[deck].load(ORDER);
+            let state = &mut self.keylock[deck];
+            if state.generation != generation {
+                *state = KeylockDeckState {
+                    generation,
+                    ..KeylockDeckState::default()
+                };
+            }
+            let key_lock = params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
+            let backspinning = self.decks[deck].is_backspinning();
+            let speed = self.decks[deck].playback_rate();
+            let loop_region = transports[deck].track.and_then(|track| {
+                if transports[deck].loop_ab {
+                    Some((
+                        transports[deck].loop_start.max(0.0) as u64,
+                        transports[deck].loop_end.max(0.0) as u64,
+                    ))
+                } else if transports[deck].looping {
+                    Some((0, track.frames()))
+                } else {
+                    None
+                }
+            });
+            let mut using = false;
+            let mut owns_loop = false;
+            if !live_sources[deck] {
+                if let Some(slot) = keylock_slots[deck].as_mut() {
+                    if let Some(adapter) = slot.as_mut() {
+                        if key_lock != state.enabled {
+                            if key_lock {
+                                adapter.set_position(self.decks[deck].position_frames());
+                                adapter.set_rate(speed);
+                                adapter.set_enabled(true);
+                            } else {
+                                adapter.set_enabled(false);
+                            }
+                            state.enabled = key_lock;
+                        }
+                        if backspinning != state.backspin {
+                            if backspinning {
+                                adapter.set_backspin(true);
+                            } else {
+                                adapter.set_position(self.decks[deck].position_frames());
+                                adapter.set_rate(speed);
+                                adapter.set_backspin(false);
+                            }
+                            state.backspin = backspinning;
+                        }
+                        if key_lock && !backspinning {
+                            let mut reanchor_ok = true;
+                            let target = clock_seek[deck].or_else(|| {
+                                hard_seek[deck].then(|| self.decks[deck].position_frames())
+                            });
+                            if let Some(target) = target
+                                && !adapter.set_position(target)
+                            {
+                                reanchor_ok = false;
+                            }
+                            adapter.set_rate(speed);
+                            let mut loop_ok = true;
+                            if state.loop_region != loop_region {
+                                if adapter.set_loop(loop_region) {
+                                    state.loop_region = loop_region;
+                                } else {
+                                    loop_ok = false;
+                                }
+                            }
+                            using = reanchor_ok
+                                && loop_ok
+                                && adapter.fault().is_none()
+                                && !self.decks[deck].is_seek_ramping();
+                            owns_loop = using && loop_region.is_some();
+                        } else if !backspinning && adapter.mix() > 0.0 {
+                            // Key-lock was just released: keep pulling the adapter through its
+                            // fade-out before handing the deck back to varispeed.
+                            using =
+                                adapter.fault().is_none() && !self.decks[deck].is_seek_ramping();
+                            state.loop_region = None;
+                        } else {
+                            state.loop_region = None;
+                        }
+                    }
+                }
+            }
+            keylock_using[deck] = using;
+            keylock_owns_loop[deck] = owns_loop;
         }
         for deck in 0..DECK_COUNT {
             self.deck_gains[deck].set(db_to_gain(params.get(ParamId::DECK_GAINS[deck])));
@@ -2077,11 +2328,18 @@ impl Dsp {
         }
 
         let echo_sync = params.get_bool(ParamId::ECHO_SYNC);
+        let echo_bpm = if clock_output.frame.echo_clock_sync {
+            let clock_bpm = self.clock.echo_bpm();
+            if clock_bpm > 0.0 {
+                clock_bpm
+            } else {
+                params.get(ParamId::TEMPO_BPM)
+            }
+        } else {
+            params.get(ParamId::TEMPO_BPM)
+        };
         let echo_time = if echo_sync {
-            division_seconds(
-                params.get(ParamId::TEMPO_BPM),
-                params.get_choice(ParamId::ECHO_DIVISION),
-            )
+            division_seconds(echo_bpm, params.get_choice(ParamId::ECHO_DIVISION))
         } else {
             params.get(ParamId::ECHO_TIME_MS) / 1_000.0
         };
@@ -2289,6 +2547,14 @@ impl Dsp {
                 let Some(track) = transport.track else {
                     continue;
                 };
+                if keylock_owns_loop[deck] && keylock_using[deck] {
+                    if let Some(adapter) =
+                        keylock_slots[deck].as_mut().and_then(|slot| slot.as_mut())
+                    {
+                        deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
+                        continue;
+                    }
+                }
                 let past_loop_end =
                     transport.loop_ab && self.decks[deck].position() >= transport.loop_end;
                 if self.decks[deck].at_or_past_end(track) || past_loop_end {
@@ -2298,6 +2564,14 @@ impl Dsp {
                         self.decks[deck].set_position(0);
                     } else {
                         ended[deck] = true;
+                        continue;
+                    }
+                }
+                if keylock_using[deck] {
+                    if let Some(adapter) =
+                        keylock_slots[deck].as_mut().and_then(|slot| slot.as_mut())
+                    {
+                        deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
                         continue;
                     }
                 }
@@ -2755,6 +3029,93 @@ mod tests {
     }
 
     #[test]
+    fn keylock_renders_finite_audio_and_enters_the_crossfade() {
+        let shared = test_shared();
+        let frames = ENGINE_RATE as usize * 6;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            let sample =
+                (std::f32::consts::TAU * 220.0 * index as f32 / ENGINE_RATE as f32).sin() * 0.2;
+            pcm.push(sample);
+            pcm.push(sample);
+        }
+        let track = Track::from_pcm("keylock", ENGINE_RATE, 2, &pcm).unwrap();
+        Engine::publish_track(&shared, 0, track, true, true).unwrap();
+        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, true);
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        let mut dsp = test_dsp();
+        let mut output = vec![0.0f32; 512 * 2];
+        for _ in 0..200 {
+            dsp.render(&shared, &mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+        let mix = shared.keylock[0]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|adapter| adapter.mix())
+            .unwrap_or(0.0);
+        assert!(mix > 0.9, "key-lock should be fully engaged, got {mix}");
+
+        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, false);
+        for _ in 0..40 {
+            dsp.render(&shared, &mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+        let mix = shared.keylock[0]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|adapter| adapter.mix())
+            .unwrap_or(0.0);
+        assert!(
+            mix < 0.01,
+            "key-lock should fade back to varispeed, got {mix}"
+        );
+    }
+
+    #[test]
+    fn engine_clock_publishes_half_time_sync_for_a_70_to_140_pair() {
+        let shared = test_shared();
+        let pcm = [0.05f32; 4096];
+        let master_track = Track::from_pcm("master", ENGINE_RATE, 2, &pcm).unwrap();
+        let dub_track = Track::from_pcm("dub", ENGINE_RATE, 2, &pcm).unwrap();
+        Engine::publish_track(&shared, 0, master_track, true, false).unwrap();
+        Engine::publish_track(&shared, 1, dub_track, true, false).unwrap();
+
+        let mut master = TrackAnalysis::default();
+        master.set_bpm(140.0, 1.0);
+        master.beat_grid = crate::track_meta::BeatGrid::constant(140.0, 0.0);
+        master.downbeat_offset = 0.0;
+        let mut dub = TrackAnalysis::default();
+        dub.set_bpm(70.0, 1.0);
+        dub.beat_grid = crate::track_meta::BeatGrid::constant(70.0, 0.0);
+        dub.downbeat_offset = 0.0;
+        shared.decks[0].analysis.store(Some(Arc::new(master)));
+        shared.decks[1].analysis.store(Some(Arc::new(dub)));
+
+        shared.params.set_bool(ParamId::DECK_A_MASTER, true);
+        shared.params.set_bool(ParamId::DECK_B_SYNC, true);
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        shared.params.set_bool(ParamId::DECK_B_SOURCE, false);
+        let mut dsp = test_dsp();
+        let mut output = vec![0.0f32; 256 * 2];
+        dsp.render(&shared, &mut output, 2);
+
+        let clock = shared.clock.snapshot();
+        assert_eq!(clock.active_master, 0);
+        assert!(clock.available);
+        assert!((clock.master_bpm - 140.0).abs() < 1.0e-3);
+        assert!(
+            (clock.deck_bpm[1] - 70.0).abs() < 1.0e-3,
+            "70 BPM should stay at native speed as a half-time follower: {}",
+            clock.deck_bpm[1]
+        );
+        assert!(clock.sync[1]);
+        assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
     fn renders_demo_audio_without_nan() {
         let shared = test_shared();
         let track = demo::make().unwrap();
@@ -2919,13 +3280,13 @@ mod tests {
     fn pcm_retirement_preserves_outstanding_guards_and_rejects_overload() {
         let shared = test_shared();
         let make = || Track::from_pcm("pin", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
-        Engine::publish_track(&shared, 0, make(), false).unwrap();
+        Engine::publish_track(&shared, 0, make(), false, false).unwrap();
         let guard = shared.decks[0].track.load_full().unwrap();
         for _ in 1..PCM_SLOTS {
-            Engine::publish_track(&shared, 0, make(), false).unwrap();
+            Engine::publish_track(&shared, 0, make(), false, false).unwrap();
         }
         let active = shared.decks[0].track.load_full().unwrap();
-        assert!(Engine::publish_track(&shared, 0, make(), false).is_err());
+        assert!(Engine::publish_track(&shared, 0, make(), false, false).is_err());
         assert!(Arc::ptr_eq(
             &shared.decks[0].track.load_full().unwrap(),
             &active
@@ -2938,7 +3299,7 @@ mod tests {
         assert_eq!(pins(), 2, "retiring the render guard must not free PCM");
         shared.pcm.drain();
         assert_eq!(pins(), 1);
-        Engine::publish_track(&shared, 0, make(), false).unwrap();
+        Engine::publish_track(&shared, 0, make(), false, false).unwrap();
     }
 
     #[test]
