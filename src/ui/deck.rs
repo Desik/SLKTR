@@ -15,15 +15,28 @@ use super::theme::{
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
-use crate::track_meta::HOT_CUE_SLOTS;
+use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis};
 use crate::{DropdownId, State};
-use rune::{Color, Cursor, Drag, El, LoopSpec, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, Drag, El, LoopSpec, Shape, TextStyle, canvas_with, col, el, icon, row, text,
+};
 use std::path::PathBuf;
 
 /// Hardware waveform columns drawn from the 384-bucket engine overview (three buckets each).
 const WAVE_COLUMNS: usize = 128;
 const WAVE_HEIGHT: f32 = 64.0;
 const WAVE_INDICATOR_BAND: f32 = 18.0;
+/// Readability thresholds for beat-grid overlay density.
+const BEAT_TICK_MIN_PX: f32 = 5.0;
+const BAR_PHRASE_MIN_PX: f32 = 6.0;
+const MAX_GRID_MARKERS: usize = 20_000;
+const HOT_CUE_FLAG_SIZE: f32 = 12.0;
+const HOT_CUE_DIGITS: [[&str; 5]; 4] = [
+    ["010", "110", "010", "010", "111"],
+    ["111", "001", "111", "100", "111"],
+    ["111", "001", "111", "001", "111"],
+    ["101", "101", "111", "001", "001"],
+];
 const DECK_ROW_GAP: f32 = 4.0;
 const DECK_HEADER_BUTTON_W: f32 = 38.0;
 const DECK_HEADER_BUTTON_GAP: f32 = 3.0;
@@ -81,6 +94,338 @@ fn deck_record(state: &State, deck: usize, accent: Color) -> El {
                 .looping(LoopSpec::rotation(1.8))
                 .time_scale(spin_scale),
         )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridMarker {
+    seconds: f64,
+    downbeat: bool,
+    sequence: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ResolvedGrid {
+    markers: Vec<GridMarker>,
+    beat_interval: Option<f64>,
+    bar_interval: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct CueOverlay {
+    fraction: f32,
+    color: Color,
+    slot: usize,
+}
+
+#[derive(Clone)]
+struct WaveOverlay {
+    duration: f64,
+    grid: ResolvedGrid,
+    cues: Vec<CueOverlay>,
+    beat_color: Color,
+    bar_color: Color,
+    badge_text_color: Color,
+}
+
+fn periodic_times(anchor: f64, interval: f64, duration: f64, cap: usize) -> Vec<f64> {
+    if !anchor.is_finite()
+        || !interval.is_finite()
+        || interval <= 0.0
+        || !duration.is_finite()
+        || duration <= 0.0
+    {
+        return Vec::new();
+    }
+    let first = (-anchor / interval).ceil();
+    let last = ((duration - anchor) / interval).floor();
+    if !first.is_finite() || !last.is_finite() || last < first {
+        return Vec::new();
+    }
+    let count = (last - first + 1.0).max(0.0) as usize;
+    let stride = if count > cap { count / cap + 1 } else { 1 };
+    let mut times = Vec::with_capacity(count.min(cap));
+    let mut index = first;
+    while index <= last {
+        times.push(anchor + index * interval);
+        index += stride as f64;
+    }
+    times
+}
+
+fn average_interval(times: &[f64]) -> Option<f64> {
+    let mut intervals: Vec<f64> = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|interval| interval.is_finite() && *interval > 0.0)
+        .collect();
+    if intervals.is_empty() {
+        return None;
+    }
+    intervals.sort_by(f64::total_cmp);
+    Some(intervals[intervals.len() / 2])
+}
+
+/// Resolves beat and bar/downbeat markers across `[0, duration]`.
+///
+/// Constant grids extrapolate both backward toward 0 s and forward to the track end, so `SET 1`
+/// placed mid-track still paints the intro. Variable grids use their explicit beat times and
+/// anchor their bar phase to `downbeat_offset`.
+fn resolve_grid_markers(analysis: &TrackAnalysis, duration: f64) -> ResolvedGrid {
+    let mut resolved = ResolvedGrid::default();
+    if !duration.is_finite() || duration <= 0.0 {
+        return resolved;
+    }
+    let Some(grid) = analysis.beat_grid.as_ref().filter(|grid| !grid.is_empty()) else {
+        return resolved;
+    };
+    let beats_per_bar = grid.beats_per_bar().clamp(1.0, 32.0);
+    let beat_interval = grid
+        .beat_interval_seconds()
+        .filter(|interval| interval.is_finite() && *interval > 0.0);
+    let constant_lattice = grid.is_constant() || grid.beats.is_empty();
+    let fallback_anchor = if grid.first_beat_seconds.is_finite() {
+        grid.first_beat_seconds
+    } else if analysis.downbeat_offset.is_finite() {
+        analysis.downbeat_offset
+    } else {
+        0.0
+    };
+    let bar_anchor = if analysis.downbeat_offset.is_finite() {
+        analysis.downbeat_offset
+    } else {
+        fallback_anchor
+    };
+
+    let mut beats: Vec<f64>;
+    let mut bars: Vec<f64>;
+    let mut beat_interval = beat_interval;
+    let mut bar_interval = None;
+
+    if constant_lattice {
+        let Some(interval) = beat_interval else {
+            return resolved;
+        };
+        beats = periodic_times(fallback_anchor, interval, duration, MAX_GRID_MARKERS);
+        let bar_span = interval * beats_per_bar;
+        bars = periodic_times(bar_anchor, bar_span, duration, MAX_GRID_MARKERS / 4);
+        bar_interval = Some(bar_span);
+    } else {
+        beats = grid
+            .beats
+            .iter()
+            .copied()
+            .filter(|time| time.is_finite() && *time >= 0.0 && *time <= duration)
+            .collect();
+        beats.sort_by(f64::total_cmp);
+        beats.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+        if beat_interval.is_none() {
+            beat_interval = average_interval(&beats);
+        }
+        let explicit_bars = if !grid.downbeats.is_empty() {
+            &grid.downbeats
+        } else {
+            &grid.bars
+        };
+        bars = Vec::new();
+        let explicit_first = explicit_bars.iter().copied().find(|time| time.is_finite());
+        if let Some(first_explicit) = explicit_first {
+            let shift = bar_anchor - first_explicit;
+            bars = explicit_bars
+                .iter()
+                .copied()
+                .filter(|time| time.is_finite())
+                .map(|time| time + shift)
+                .filter(|time| *time >= 0.0 && *time <= duration)
+                .collect();
+            bars.sort_by(f64::total_cmp);
+            bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+            bar_interval = average_interval(&bars)
+                .or_else(|| beat_interval.map(|interval| interval * beats_per_bar));
+        } else if let Some(interval) = beat_interval {
+            let bar_span = interval * beats_per_bar;
+            bars = periodic_times(bar_anchor, bar_span, duration, MAX_GRID_MARKERS / 4);
+            bar_interval = Some(bar_span);
+        } else if !beats.is_empty() {
+            let step = beats_per_bar.round().max(1.0) as usize;
+            let start = beats
+                .iter()
+                .position(|time| *time >= bar_anchor - 1.0e-6)
+                .unwrap_or(0);
+            for (offset, time) in beats.iter().skip(start).enumerate() {
+                if offset.is_multiple_of(step) {
+                    bars.push(*time);
+                }
+            }
+        }
+    }
+
+    let match_epsilon = beat_interval
+        .map(|interval| interval.max(0.001) * 1.0e-3)
+        .unwrap_or(1.0e-4);
+    for (sequence, time) in bars.into_iter().enumerate() {
+        resolved.markers.push(GridMarker {
+            seconds: time,
+            downbeat: true,
+            sequence,
+        });
+    }
+    let bar_times = resolved
+        .markers
+        .iter()
+        .map(|marker| marker.seconds)
+        .collect::<Vec<_>>();
+    let mut beat_sequence = 0;
+    for time in beats {
+        if bar_times
+            .iter()
+            .any(|bar| (*bar - time).abs() <= match_epsilon)
+        {
+            continue;
+        }
+        resolved.markers.push(GridMarker {
+            seconds: time,
+            downbeat: false,
+            sequence: beat_sequence,
+        });
+        beat_sequence += 1;
+    }
+    resolved
+        .markers
+        .sort_by(|left, right| left.seconds.total_cmp(&right.seconds));
+    resolved.beat_interval = beat_interval;
+    resolved.bar_interval = bar_interval;
+    resolved
+}
+
+/// Applies pixel-density thinning: sub-bar beats step out when they fall below
+/// `BEAT_TICK_MIN_PX`, and long mixes whose bars fall below `BAR_PHRASE_MIN_PX` keep every
+/// fourth bar as a phrase mark. Bar downbeats remain visible on normal-length tracks.
+fn visible_grid_markers(grid: &ResolvedGrid, duration: f64, width: f32) -> Vec<GridMarker> {
+    if duration <= 0.0 || width <= 0.0 || !duration.is_finite() || !width.is_finite() {
+        return Vec::new();
+    }
+    let beat_px = grid
+        .beat_interval
+        .map(|interval| (interval / duration * f64::from(width)) as f32)
+        .unwrap_or(f32::INFINITY);
+    let bar_px = grid
+        .bar_interval
+        .map(|interval| (interval / duration * f64::from(width)) as f32)
+        .unwrap_or(f32::INFINITY);
+    let beat_stride = if beat_px >= BEAT_TICK_MIN_PX {
+        1
+    } else {
+        (BEAT_TICK_MIN_PX / beat_px.max(0.001)).ceil() as usize
+    };
+    let phrase_bars = bar_px < BAR_PHRASE_MIN_PX;
+    grid.markers
+        .iter()
+        .copied()
+        .filter(|marker| {
+            if marker.downbeat {
+                !phrase_bars || marker.sequence.is_multiple_of(4)
+            } else {
+                beat_stride <= 1 || marker.sequence.is_multiple_of(beat_stride)
+            }
+        })
+        .collect()
+}
+
+fn draw_slot_digit(mut shape: Shape, slot: usize, x: f32, y: f32, color: Color) -> Shape {
+    let Some(glyph) = HOT_CUE_DIGITS.get(slot) else {
+        return shape;
+    };
+    let cell = 1.35;
+    for (row, line) in glyph.iter().enumerate() {
+        for (column, pixel) in line.bytes().enumerate() {
+            if pixel == b'1' {
+                shape = shape.rect(
+                    [x + column as f32 * cell, y + row as f32 * cell, cell, cell],
+                    color,
+                );
+            }
+        }
+    }
+    shape
+}
+
+fn draw_wave_overlay(overlay: &WaveOverlay, width: f32, height: f32) -> Shape {
+    let mut shape = Shape::new();
+    if width <= 0.0 || height <= 0.0 {
+        return shape;
+    }
+    let markers = visible_grid_markers(&overlay.grid, overlay.duration, width);
+    for marker in markers {
+        let fraction = (marker.seconds / overlay.duration).clamp(0.0, 1.0) as f32;
+        let x = fraction * width;
+        if marker.downbeat {
+            shape = shape.rect([(x - 0.85).max(0.0), 0.0, 1.7, height], overlay.bar_color);
+        } else {
+            shape = shape.rect([(x - 0.45).max(0.0), 0.0, 0.9, height], overlay.beat_color);
+        }
+    }
+    for cue in &overlay.cues {
+        let x = cue.fraction.clamp(0.0, 1.0) * width;
+        shape = shape.rect(
+            [(x - 1.0).max(0.0), 0.0, 2.0, height],
+            cue.color.alpha(0.88),
+        );
+        let badge = HOT_CUE_FLAG_SIZE;
+        let badge_x = if x + 3.0 + badge <= width {
+            x + 3.0
+        } else {
+            (x - badge - 3.0).max(0.0)
+        };
+        let badge_y = 2.0;
+        shape = shape.rounded_rect([badge_x, badge_y, badge, badge], 2.0, cue.color);
+        let digit_x = badge_x + (badge - 3.0 * 1.35) * 0.5;
+        let digit_y = badge_y + (badge - 5.0 * 1.35) * 0.5;
+        shape = draw_slot_digit(shape, cue.slot, digit_x, digit_y, overlay.badge_text_color);
+    }
+    shape
+}
+
+fn cue_overlays(analysis: &TrackAnalysis, duration: f64, accent: Color) -> Vec<CueOverlay> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return Vec::new();
+    }
+    let mut cues = Vec::new();
+    for slot in 0..HOT_CUE_SLOTS as usize {
+        let Some(cue) = analysis.hot_cue_for_slot(slot as u8) else {
+            continue;
+        };
+        if !cue.position_seconds.is_finite() {
+            continue;
+        }
+        let color = cue.color.and_then(packed_cue_color).unwrap_or(accent);
+        cues.push(CueOverlay {
+            fraction: (cue.position_seconds / duration).clamp(0.0, 1.0) as f32,
+            color,
+            slot,
+        });
+    }
+    cues
+}
+
+fn wave_overlay(state: &State, deck: usize, accent: Color, duration: f64) -> Option<WaveOverlay> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let analysis = state.deck_analysis(deck)?;
+    let p = palette(state.settings.theme);
+    let grid = resolve_grid_markers(analysis, duration);
+    let cues = cue_overlays(analysis, duration, accent);
+    if grid.markers.is_empty() && cues.is_empty() {
+        return None;
+    }
+    Some(WaveOverlay {
+        duration,
+        grid,
+        cues,
+        beat_color: p.ink.alpha(0.24),
+        bar_color: p.ink.alpha(0.58),
+        badge_text_color: p.bg,
+    })
 }
 
 fn progress_bar(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
@@ -213,14 +558,24 @@ fn progress_bar(state: &State, deck: usize, accent: Color, wave_height: f32) -> 
         }
     }
 
-    well.child(
+    well = well.child(
         el().key(format!("deck-{deck}-wave-played"))
             .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
             .fill(accent.alpha(0.22))
             .origin(0.0, 0.5)
             .live_w_frac(&state.live_progress[deck])
             .border_sides([0.0, 1.0, 0.0, 0.0], p.ink.alpha(0.85)),
-    )
+    );
+
+    if let Some(overlay) = wave_overlay(state, deck, accent, duration) {
+        well = well.child(
+            canvas_with(move |[width, height], _scale| draw_wave_overlay(&overlay, width, height))
+                .key(format!("deck-{deck}-wave-overlay"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .inert(),
+        );
+    }
+    well
 }
 
 fn time_readout(p: &Palette, value: &rune::LiveText, width: f32, color: Color) -> El {
@@ -1078,4 +1433,182 @@ pub(crate) fn dual_console_bay(state: &State, extra_width: f32, extra_height: f3
             extra_height,
         ))
         .child(deck_column(state, 1, wave_height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track_meta::{BeatGrid, HotCue};
+
+    fn constant_analysis(bpm: f64, anchor: f64, downbeat: f64) -> TrackAnalysis {
+        let mut analysis = TrackAnalysis::default();
+        analysis.set_bpm(bpm, 0.9);
+        analysis.beat_grid = BeatGrid::constant(bpm, anchor);
+        analysis.downbeat_offset = downbeat;
+        analysis
+    }
+
+    #[test]
+    fn constant_grid_extrapolates_backward_to_track_start() {
+        let analysis = constant_analysis(120.0, 5.0, 5.0);
+        let resolved = resolve_grid_markers(&analysis, 10.0);
+        assert!(!resolved.markers.is_empty());
+        let first = resolved.markers[0].seconds;
+        assert!(first >= 0.0 && first < 0.5, "intro beat at {first}s");
+        let downbeats = resolved
+            .markers
+            .iter()
+            .filter(|marker| marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert!(downbeats.iter().any(|time| *time < 2.0));
+        assert!(downbeats.iter().any(|time| *time > 5.0));
+        assert!(resolved.markers.iter().any(|marker| !marker.downbeat));
+    }
+
+    #[test]
+    fn set_downbeat_and_nudge_shift_resolved_markers() {
+        let mut analysis = constant_analysis(120.0, 1.0, 1.0);
+        let before = resolve_grid_markers(&analysis, 12.0);
+        let before_bars = before
+            .markers
+            .iter()
+            .filter(|marker| marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert!(analysis.set_downbeat(2.0));
+        let shifted = resolve_grid_markers(&analysis, 12.0);
+        let shifted_bars = shifted
+            .markers
+            .iter()
+            .filter(|marker| marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert_ne!(before_bars, shifted_bars, "SET 1 must move bar markers");
+        assert_eq!(analysis.nudge_beat_grid(0.010), Some(0.010));
+        let nudged = resolve_grid_markers(&analysis, 12.0);
+        let nudged_bars = nudged
+            .markers
+            .iter()
+            .filter(|marker| marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert!(
+            (nudged_bars[0] - shifted_bars[0] - 0.010).abs() < 1.0e-6,
+            "nudge shifts bars by 10 ms"
+        );
+    }
+
+    #[test]
+    fn variable_grid_uses_explicit_beats_and_anchors_bars_to_downbeat_offset() {
+        let mut analysis = TrackAnalysis::default();
+        analysis.beat_grid = Some(BeatGrid::variable(
+            120.0,
+            0.25,
+            vec![0.25, 0.75, 1.25, 1.75, 2.25, 2.75],
+            vec![0.25, 2.25],
+            vec![0.25],
+        ));
+        analysis.downbeat_offset = 0.25;
+        let resolved = resolve_grid_markers(&analysis, 4.0);
+        let bars = resolved
+            .markers
+            .iter()
+            .filter(|marker| marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert_eq!(bars, vec![0.25, 2.25]);
+        let beats = resolved
+            .markers
+            .iter()
+            .filter(|marker| !marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert_eq!(beats, vec![0.75, 1.25, 1.75, 2.75]);
+
+        assert!(analysis.set_downbeat(1.25));
+        let moved = resolve_grid_markers(&analysis, 4.0);
+        let moved_bars = moved
+            .markers
+            .iter()
+            .filter(|marker| marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert_eq!(moved_bars, vec![1.25, 3.25], "SET 1 re-anchors bars");
+        let moved_beats = moved
+            .markers
+            .iter()
+            .filter(|marker| !marker.downbeat)
+            .map(|marker| marker.seconds)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            moved_beats,
+            vec![0.25, 0.75, 1.75, 2.25, 2.75],
+            "variable explicit beat timing stays intact"
+        );
+    }
+
+    #[test]
+    fn long_track_thins_beats_and_phrase_thins_bars() {
+        let analysis = constant_analysis(140.0, 0.2, 0.2);
+        let short = resolve_grid_markers(&analysis, 30.0);
+        let short_visible = visible_grid_markers(&short, 30.0, 600.0);
+        assert_eq!(short_visible.len(), short.markers.len());
+        assert!(short_visible.iter().filter(|m| m.downbeat).count() >= 6);
+
+        let long = resolve_grid_markers(&analysis, 900.0);
+        let long_bars = long.markers.iter().filter(|m| m.downbeat).count();
+        let long_beats = long.markers.iter().filter(|m| !m.downbeat).count();
+        let visible = visible_grid_markers(&long, 900.0, 600.0);
+        let visible_bars = visible.iter().filter(|m| m.downbeat).count();
+        let visible_beats = visible.iter().filter(|m| !m.downbeat).count();
+        assert!(long_bars > 100);
+        assert!(long_beats > 100);
+        assert!(visible_bars > 0, "phrase bars stay visible");
+        assert!(
+            visible_bars <= long_bars / 3 + 2,
+            "bars thin to every fourth phrase mark: {} of {long_bars}",
+            visible_bars
+        );
+        assert!(
+            visible_beats < long_beats / 4,
+            "sub-bar beats are thinned on long tracks"
+        );
+        assert!(
+            visible.len() < 250,
+            "thinned overlay stays legible: {}",
+            visible.len()
+        );
+    }
+
+    #[test]
+    fn hot_cue_overlays_use_exact_fractions_packed_colors_and_slot_numbers() {
+        let mut analysis = TrackAnalysis::default();
+        analysis.hot_cues = vec![
+            HotCue {
+                index: 0,
+                position_seconds: 2.5,
+                label: None,
+                color: Some(0x22E55E),
+            },
+            HotCue {
+                index: 3,
+                position_seconds: 7.5,
+                label: None,
+                color: None,
+            },
+        ];
+        let accent = packed_cue_color(0x3FA9FF).unwrap();
+        let cues = cue_overlays(&analysis, 10.0, accent);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].slot, 0);
+        assert!((cues[0].fraction - 0.25).abs() < 1.0e-6);
+        assert_eq!(cues[0].color, packed_cue_color(0x22E55E).unwrap());
+        assert_eq!(cues[1].slot, 3);
+        assert!((cues[1].fraction - 0.75).abs() < 1.0e-6);
+        assert_eq!(
+            cues[1].color, accent,
+            "missing cue color falls back to accent"
+        );
+    }
 }

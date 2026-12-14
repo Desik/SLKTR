@@ -103,6 +103,78 @@ fn card_root(children: impl IntoIterator<Item = El>) -> El {
         .children(children)
 }
 
+/// Compact beat-phase sweep, downbeat pulse and phase-lock lamp. The animated parts are live
+/// bindings updated from the audio clock snapshot, so playback pulses never rebuild the view.
+fn beat_lock_indicator(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    let clock = state.clock_frame();
+    let index = deck.min(1);
+    let locked = clock.phase_locked[index];
+    let is_master = clock.active_master == index as u8;
+    let bar_color = if locked {
+        p.green
+    } else if is_master {
+        accent
+    } else {
+        p.muted
+    };
+    let label = if locked {
+        "Beat phase locked"
+    } else if is_master {
+        "Master beat phase"
+    } else {
+        "Beat phase"
+    };
+    row()
+        .key(format!("deck-{deck}-beat-lock"))
+        .role("img")
+        .label(label)
+        .h(16.0)
+        .min_h(16.0)
+        .shrink_by(0.0)
+        .px(2.0)
+        .gap(1.0)
+        .items_center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, if locked { p.green.alpha(0.7) } else { p.line })
+        .child(
+            el().w(10.0)
+                .h(3.0)
+                .shrink_by(0.0)
+                .radius(1.5)
+                .fill(p.line.alpha(0.65))
+                .child(
+                    el().w_full()
+                        .h_full()
+                        .radius(1.5)
+                        .fill(bar_color)
+                        .origin(0.0, 0.5)
+                        .live_w_frac(&state.live_beat_phase),
+                ),
+        )
+        .child(
+            el().w(3.0)
+                .h(3.0)
+                .shrink_by(0.0)
+                .radius(1.5)
+                .fill(if is_master { accent } else { p.amber })
+                .live_opacity(&state.live_downbeat_pulse),
+        )
+        .child(
+            el().w(3.0)
+                .h(9.0)
+                .shrink_by(0.0)
+                .radius(1.5)
+                .fill(if locked {
+                    p.green
+                } else if clock.available {
+                    p.dim
+                } else {
+                    p.line
+                }),
+        )
+}
+
 fn band_strip(state: &State, deck: usize, index: usize) -> El {
     let p = palette(state.settings.theme);
     let band = Band::ALL[index];
@@ -208,7 +280,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
             .map(|band| band_strip(state, deck, band.index())),
     );
 
-    let title_group = row().grow(1.0).min_w(0.0).gap(8.0).items_center().child(
+    let title_group = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(
         label(&title, TYPE_SECTION_TITLE, 800.0, p.ink)
             .truncate()
             .grow(1.0)
@@ -216,7 +288,11 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     );
     // The single-deck header keeps its Deck A tag; the dual headers already name the deck.
     let title_group = if single {
-        title_group.child(label(deck_caption, TYPE_META, 750.0, accent))
+        title_group.child(
+            label(deck_caption, TYPE_META, 750.0, accent)
+                .truncate()
+                .shrink_by(0.0),
+        )
     } else {
         title_group
     };
@@ -234,10 +310,11 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     let master = state.params.get_bool(ParamId::DECK_MASTERS[deck]);
     let key_lock = state.params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
     let sync_controls = row()
-        .gap(3.0)
+        .gap(2.0)
         .items_center()
         .shrink_by(0.0)
         .child(bpm_readout.shrink_by(0.0))
+        .child(beat_lock_indicator(state, p, deck, accent))
         .child(
             tiny_button(
                 p,
@@ -251,6 +328,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
                 },
                 move |state| state.toggle_param(ParamId::DECK_SYNCS[deck]),
             )
+            .px(4.0)
             .label("Tempo and phase sync")
             .learn_press(state, ParamId::DECK_SYNCS[deck]),
         )
@@ -263,6 +341,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
                 p.green,
                 move |state| state.toggle_deck_master(deck),
             )
+            .px(4.0)
             .label("Master clock")
             .learn_press(state, ParamId::DECK_MASTERS[deck]),
         )
@@ -275,6 +354,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
                 p.amber,
                 move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
             )
+            .px(4.0)
             .label("Key lock")
             .learn_press(state, ParamId::DECK_KEY_LOCKS[deck]),
         );
