@@ -96,12 +96,12 @@ impl LookaheadLimiter {
         self.delay_l.len()
     }
 
-    /// Processes one stereo frame and returns `(left, right, gain_reduction_db, clipped)`.
+    /// Processes one stereo frame and returns `(left, right, linear_gain, clipped)`.
     ///
-    /// `ceiling` is a linear amplitude. The output is clamped to the ceiling even after the gain
-    /// stage, so the brickwall guarantee is absolute apart from floating-point rounding.
+    /// Avoiding `log10` per sample lets the audio block compute gain reduction in dB once from
+    /// the minimum gain across the block.
     #[inline]
-    pub fn process(&mut self, left: f32, right: f32, ceiling: f32) -> (f32, f32, f32, bool) {
+    pub fn process_gain(&mut self, left: f32, right: f32, ceiling: f32) -> (f32, f32, f32, bool) {
         let ceiling = ceiling.clamp(0.01, 1.0);
         let delayed_l = self.delay_l[self.delay_write];
         let delayed_r = self.delay_r[self.delay_write];
@@ -129,12 +129,23 @@ impl LookaheadLimiter {
 
         let reduced_l = (delayed_l * self.gain).clamp(-ceiling, ceiling);
         let reduced_r = (delayed_r * self.gain).clamp(-ceiling, ceiling);
-        let reduction_db = if self.gain < 1.0 {
-            -20.0 * self.gain.max(1.0e-6).log10()
+        (reduced_l, reduced_r, self.gain, peak > ceiling)
+    }
+
+    /// Processes one stereo frame and returns `(left, right, gain_reduction_db, clipped)`.
+    ///
+    /// `ceiling` is a linear amplitude. The output is clamped to the ceiling even after the gain
+    /// stage, so the brickwall guarantee is absolute apart from floating-point rounding.
+    #[inline]
+    #[cfg(test)]
+    pub fn process(&mut self, left: f32, right: f32, ceiling: f32) -> (f32, f32, f32, bool) {
+        let (reduced_l, reduced_r, gain, clipped) = self.process_gain(left, right, ceiling);
+        let reduction_db = if gain < 1.0 {
+            -20.0 * gain.max(1.0e-6).log10()
         } else {
             0.0
         };
-        (reduced_l, reduced_r, reduction_db, peak > ceiling)
+        (reduced_l, reduced_r, reduction_db, clipped)
     }
 }
 

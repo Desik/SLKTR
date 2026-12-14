@@ -146,6 +146,10 @@ impl Inserts {
         let env = self.glue_env + coeff * (detect - self.glue_env);
         self.glue_env = if env < 1.0e-20 { 0.0 } else { env };
         let threshold = self.glue_threshold.next();
+        if mix <= 0.000_01 {
+            self.glue_gain = 1.0;
+            return (frame, 0.0);
+        }
         let desired = if self.glue_env > threshold && self.glue_env > 0.0 {
             (threshold / self.glue_env).powf(1.0 - 1.0 / GLUE_RATIO)
         } else {
@@ -157,9 +161,6 @@ impl Inserts {
             self.glue_release
         };
         self.glue_gain += gain_coeff * (desired - self.glue_gain);
-        if mix <= 0.000_01 {
-            return (frame, 0.0);
-        }
         let applied_gain = 1.0 + (self.glue_gain - 1.0) * mix;
         let reduction_db = if applied_gain < 0.999_99 {
             -20.0 * applied_gain.max(1.0e-6).log10()

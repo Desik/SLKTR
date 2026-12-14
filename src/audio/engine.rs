@@ -2183,7 +2183,7 @@ impl Dsp {
         let mut sum_sq_r = 0.0f64;
         let mut gain_reduction_db = 0.0f32;
         let mut glue_gain_reduction_db = 0.0f32;
-        let mut limiter_gain_reduction_db = 0.0f32;
+        let mut limiter_min_gain = 1.0f32;
         let mut clipped = false;
         let mut ended = [false; DECK_COUNT];
         let mut backspin_landed = [false; DECK_COUNT];
@@ -2194,8 +2194,15 @@ impl Dsp {
         for frame in 0..frames {
             let sample_output = self.sampler.next_frame();
             let sample_direct = sample_output.dry;
-            let sample_split_left = self.sampler_crossovers[0].split(sample_direct[0]);
-            let sample_split_right = self.sampler_crossovers[1].split(sample_direct[1]);
+            let sampler_routing = self.sampler_routing.next();
+            let (sample_split_left, sample_split_right) = if sampler_routing > 1.0e-5 {
+                (
+                    self.sampler_crossovers[0].split(sample_direct[0]),
+                    self.sampler_crossovers[1].split(sample_direct[1]),
+                )
+            } else {
+                ([0.0; 4], [0.0; 4])
+            };
 
             let mut deck_output = [[0.0f32; 2]; DECK_COUNT];
             for (deck, transport) in transports.iter().enumerate() {
@@ -2353,7 +2360,6 @@ impl Dsp {
             // Direct mode bypasses the isolator; through-kills routes the sample's dry signal
             // through the same band gains and kills. Its per-pad aux sends follow the isolator
             // gate so an all-band kill also clears the sample from the FX buses.
-            let sampler_routing = self.sampler_routing.next();
             let sample_dry = [
                 sample_direct[0] + (sample_filtered[0] - sample_direct[0]) * sampler_routing,
                 sample_direct[1] + (sample_filtered[1] - sample_direct[1]) * sampler_routing,
@@ -2438,18 +2444,30 @@ impl Dsp {
             let wet = [echo_tap[0] + reverb_tap[0], echo_tap[1] + reverb_tap[1]];
 
             // Music-only filters the dry bus and adds the wet returns afterwards. Master filters
-            // the full post-FX sum. Both paths run continuously and the output crossfades.
-            let filtered_music = self.dub_filter_music.process(dry);
-            let filtered_master = self
-                .dub_filter_master
-                .process([dry[0] + wet[0], dry[1] + wet[1]]);
+            // the full post-FX sum. Outside a routing crossfade, only the active path runs.
             let routing = self.filter_routing.next();
-            let left = filtered_music[0]
-                + wet[0]
-                + (filtered_master[0] - filtered_music[0] - wet[0]) * routing;
-            let right = filtered_music[1]
-                + wet[1]
-                + (filtered_master[1] - filtered_music[1] - wet[1]) * routing;
+            let [left, right] = if routing <= 1.0e-5 {
+                self.dub_filter_master.reset_if_active();
+                let filtered_music = self.dub_filter_music.process(dry);
+                [filtered_music[0] + wet[0], filtered_music[1] + wet[1]]
+            } else if routing >= 1.0 - 1.0e-5 {
+                self.dub_filter_music.reset_if_active();
+                self.dub_filter_master
+                    .process([dry[0] + wet[0], dry[1] + wet[1]])
+            } else {
+                let filtered_music = self.dub_filter_music.process(dry);
+                let filtered_master = self
+                    .dub_filter_master
+                    .process([dry[0] + wet[0], dry[1] + wet[1]]);
+                [
+                    filtered_music[0]
+                        + wet[0]
+                        + (filtered_master[0] - filtered_music[0] - wet[0]) * routing,
+                    filtered_music[1]
+                        + wet[1]
+                        + (filtered_master[1] - filtered_music[1] - wet[1]) * routing,
+                ]
+            };
 
             // Colour is an insert on the processed path only; FX-OFF decks rejoin afterwards so
             // Bus Glue then compresses the full mix, dry bypass included, before the limiter.
@@ -2459,9 +2477,9 @@ impl Dsp {
             let ([left, right], glue_reduction_db) = self.inserts.process_glue([left, right]);
             let master_gain = self.master.next();
             let ceiling = self.limiter_ceiling.next();
-            let (master_left, master_right, reduction_db, limited) =
+            let (master_left, master_right, limiter_gain, limited) =
                 self.limiter
-                    .process(left * master_gain, right * master_gain, ceiling);
+                    .process_gain(left * master_gain, right * master_gain, ceiling);
 
             // A dedicated phone route always leaves the main stream in clean stereo. The cue
             // monitor is still shaped by the per-deck cue switches, CUE MIX and PHONES, but it
@@ -2511,10 +2529,7 @@ impl Dsp {
             sum_sq_l += f64::from(left) * f64::from(left);
             sum_sq_r += f64::from(right) * f64::from(right);
             glue_gain_reduction_db = glue_gain_reduction_db.max(glue_reduction_db);
-            limiter_gain_reduction_db = limiter_gain_reduction_db.max(reduction_db);
-            gain_reduction_db = gain_reduction_db
-                .max(glue_gain_reduction_db)
-                .max(limiter_gain_reduction_db);
+            limiter_min_gain = limiter_min_gain.min(limiter_gain);
             clipped |= limited;
 
             if let Some(store) = capturing.as_deref_mut() {
@@ -2606,6 +2621,15 @@ impl Dsp {
                 .position
                 .store(self.decks[deck].position_frames(), ORDER);
         }
+
+        let limiter_gain_reduction_db = if limiter_min_gain < 1.0 {
+            -20.0 * limiter_min_gain.max(1.0e-6).log10()
+        } else {
+            0.0
+        };
+        gain_reduction_db = gain_reduction_db
+            .max(glue_gain_reduction_db)
+            .max(limiter_gain_reduction_db);
 
         let frames = frames.max(1) as f64;
         shared.meters.publish(MeterFrame {

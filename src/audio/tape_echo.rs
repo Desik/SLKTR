@@ -119,12 +119,18 @@ impl TapeEcho {
         let tone = self.tone.next();
         let modulation = self.modulation.next();
 
-        self.phase += 0.31 / self.sample_rate;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
-        }
-        let wow = (TAU * self.phase).sin() * modulation * 0.0025 * self.sample_rate;
-        let flutter = (TAU * self.phase * 3.7).sin() * modulation * 0.0007 * self.sample_rate;
+        let (wow, flutter) = if modulation > 0.0 {
+            self.phase += 0.31 / self.sample_rate;
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+            }
+            (
+                (TAU * self.phase).sin() * modulation * 0.0025 * self.sample_rate,
+                (TAU * self.phase * 3.7).sin() * modulation * 0.0007 * self.sample_rate,
+            )
+        } else {
+            (0.0, 0.0)
+        };
 
         let base = time * self.sample_rate + wow + flutter;
         let delayed_left = self.left.read(base);

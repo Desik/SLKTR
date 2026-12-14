@@ -41,17 +41,21 @@ pub struct DubFilter {
     mode_weights: [Smoothed; 3],
     enabled: Smoothed,
     sample_rate: f32,
+    cached_log_cutoff: f32,
+    cached_g: f32,
+    bypassed: bool,
 }
 
 impl DubFilter {
     pub fn new(sample_rate: f32) -> Self {
         let cutoff = 18_000.0f32;
+        let log_cutoff = cutoff.ln();
         let coeff = glide(sample_rate, FILTER_GLIDE_SECONDS);
         let mode_coeff = glide(sample_rate, MODE_GLIDE_SECONDS);
         Self {
             left: StateVariableFilter::default(),
             right: StateVariableFilter::default(),
-            log_cutoff: Smoothed::with_coeff(cutoff.ln(), coeff),
+            log_cutoff: Smoothed::with_coeff(log_cutoff, coeff),
             q: Smoothed::with_coeff(0.7, coeff),
             mode_weights: [
                 Smoothed::with_coeff(1.0, mode_coeff),
@@ -60,6 +64,9 @@ impl DubFilter {
             ],
             enabled: Smoothed::with_coeff(0.0, coeff),
             sample_rate,
+            cached_log_cutoff: log_cutoff,
+            cached_g: svf_g(sample_rate, cutoff),
+            bypassed: true,
         }
     }
 
@@ -74,23 +81,44 @@ impl DubFilter {
         self.enabled.set(if enabled { 1.0 } else { 0.0 });
     }
 
+    /// Clears stale integrator energy when this routing path is settled at zero weight.
+    #[inline]
+    pub fn reset_if_active(&mut self) {
+        if !self.bypassed {
+            self.left.reset();
+            self.right.reset();
+            self.bypassed = true;
+        }
+    }
+
     #[inline]
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
-        let cutoff = self.log_cutoff.next().exp();
+        let log_cutoff = self.log_cutoff.next();
         let q = self.q.next();
-        let g = svf_g(self.sample_rate, cutoff);
+        let low = self.mode_weights[0].next();
+        let high = self.mode_weights[1].next();
+        let band = self.mode_weights[2].next();
+        let enabled = self.enabled.next();
+
+        if enabled <= 1.0e-5 {
+            self.reset_if_active();
+            return input;
+        }
+        self.bypassed = false;
+
+        if (log_cutoff - self.cached_log_cutoff).abs() > 1.0e-4 {
+            self.cached_log_cutoff = log_cutoff;
+            self.cached_g = svf_g(self.sample_rate, log_cutoff.exp());
+        }
+        let g = self.cached_g;
         let k = 1.0 / q;
 
         let (low_l, high_l, band_l) = self.left.process(input[0], g, k);
         let (low_r, high_r, band_r) = self.right.process(input[1], g, k);
 
-        let low = self.mode_weights[0].next();
-        let high = self.mode_weights[1].next();
-        let band = self.mode_weights[2].next();
         let filtered_l = low_l * low + high_l * high + band_l * band;
         let filtered_r = low_r * low + high_r * high + band_r * band;
 
-        let enabled = self.enabled.next();
         [
             input[0] + (filtered_l - input[0]) * enabled,
             input[1] + (filtered_r - input[1]) * enabled,

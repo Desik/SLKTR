@@ -33,7 +33,8 @@ impl Allpass {
     fn process(&mut self, input: f32) -> f32 {
         let delayed = self.buffer[self.index];
         let output = delayed - self.gain * input;
-        self.buffer[self.index] = input + self.gain * output;
+        let next = input + self.gain * output;
+        self.buffer[self.index] = if next.abs() < 1.0e-20 { 0.0 } else { next };
         self.index += 1;
         if self.index >= self.buffer.len() {
             self.index = 0;
@@ -159,7 +160,7 @@ impl SpringReverb {
         let decay = self.decay.next();
         let tone = self.tone.next();
         let feedback = 0.46 + decay * 0.49;
-        if (tone - self.cached_tone).abs() > 1.0e-5 {
+        if (tone - self.cached_tone).abs() > 2.0e-3 {
             self.update_tone_cutoffs(tone);
         }
         let input_gain = 0.20;
