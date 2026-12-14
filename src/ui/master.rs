@@ -38,6 +38,8 @@ const METER_CAPTION_H: f32 = 12.5;
 const CORE_ROW_GAP: f32 = 1.0;
 /// Keep a visible breath between FX and ECHO even if a future layout shrinks the ladder.
 const ECHO_MIN_GAP: f32 = 8.0;
+/// Shared 2-deck/1-deck master header height; matches the 19 pt CLIP button with a little air.
+const MASTER_HEADER_H: f32 = 22.0;
 /// Space between the inward-facing insert and headphone knobs.
 const INSERT_COLUMN_GUTTER: f32 = 9.0;
 
@@ -168,7 +170,7 @@ fn master_header(state: &State, p: &Palette) -> El {
     // Equal side slots keep CLIP on the stereo meter axis at every bridge width.
     row()
         .w_full()
-        .min_h(CONTROL_H_SMALL)
+        .min_h(MASTER_HEADER_H)
         .items_center()
         .gap(4.0)
         .child(
@@ -826,8 +828,8 @@ fn console_insert_column(
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .gap(2.0)
-        .justify_start()
+        .gap(1.0)
+        .justify_center()
         .child(row().w_full().items_center().gap(3.0).children(heading))
         .children(insert.knobs.into_iter().map(|(key, caption, id)| {
             knob(
@@ -854,6 +856,7 @@ fn console_deck_controls(
 ) -> El {
     let [color, glue] = insert_specs(p);
     let stacked = layout != BridgeControlsLayout::Compact;
+    let column_gutter = if stacked { INSERT_COLUMN_GUTTER } else { 6.0 };
     let mut cue_row = if stacked {
         row()
             .w_full()
@@ -873,7 +876,7 @@ fn console_deck_controls(
                         cue_size,
                     )),
             )
-            .child(el().w(INSERT_COLUMN_GUTTER))
+            .child(el().w(column_gutter))
             .child(
                 col()
                     .grow(1.0)
@@ -908,7 +911,7 @@ fn console_deck_controls(
                 .grow(1.0)
                 .min_w(0.0),
             )
-            .child(el().w(INSERT_COLUMN_GUTTER))
+            .child(el().w(column_gutter))
             .child(
                 knob(
                     state,
@@ -929,63 +932,72 @@ fn console_deck_controls(
     if layout == BridgeControlsLayout::WideRow {
         cue_row = cue_row.grow(1.0);
     }
-    let inserts_box = row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_stretch()
-        .padding(if stacked { 6.0 } else { 3.0 })
-        .radius(HARDWARE_RADIUS)
-        .fill(p.bg)
-        .border(1.0, p.line)
-        .child(console_insert_column(
-            state,
-            p,
-            color,
-            insert_size,
-            cue_size,
-            true,
-            layout,
-        ))
-        .child(
-            row()
-                .w(INSERT_COLUMN_GUTTER)
-                .h_full()
-                .justify_center()
-                .child(el().w(1.0).h_full().fill(p.line)),
-        )
-        .child(console_insert_column(
-            state,
-            p,
-            glue,
-            insert_size,
-            cue_size,
-            false,
-            layout,
-        ));
+    let inserts_box = super::probe(
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_stretch()
+            .padding(if stacked { 6.0 } else { 3.0 })
+            .radius(HARDWARE_RADIUS)
+            .fill(p.bg)
+            .border(1.0, p.line)
+            .child(console_insert_column(
+                state,
+                p,
+                color,
+                insert_size,
+                insert_size,
+                true,
+                layout,
+            ))
+            .child(
+                row()
+                    .w(column_gutter)
+                    .h_full()
+                    .justify_center()
+                    .child(el().w(1.0).h_full().fill(p.line)),
+            )
+            .child(console_insert_column(
+                state,
+                p,
+                glue,
+                insert_size,
+                insert_size,
+                false,
+                layout,
+            )),
+        "master-inserts",
+    );
 
-    let mut cue_box = col()
-        .w_full()
-        .padding(if stacked { 6.0 } else { 3.0 })
-        .gap(if stacked { 6.0 } else { 4.0 })
-        .radius(HARDWARE_RADIUS)
-        .fill(p.bg)
-        .border(1.0, p.line)
-        .child(cue_row)
-        .child(cue_buttons(state, p));
+    let mut cue_box = super::probe(
+        col()
+            .w_full()
+            .padding(if stacked { 6.0 } else { 3.0 })
+            .gap(if stacked { 6.0 } else { 2.0 })
+            .radius(HARDWARE_RADIUS)
+            .fill(p.bg)
+            .border(1.0, p.line)
+            .child(cue_row)
+            .child(cue_buttons(state, p)),
+        "master-cue",
+    );
     if layout == BridgeControlsLayout::WideRow {
         cue_box = cue_box.grow(1.0).min_h(0.0);
     }
 
-    let controls = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .px(4.0)
-        .py(4.0)
-        .gap(if stacked { 8.0 } else { 4.0 })
-        .child(inserts_box)
-        .child(cue_box);
+    let controls = super::probe(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .px(4.0)
+            .py(if stacked { 4.0 } else { 3.0 })
+            .gap(if stacked { 8.0 } else { 3.0 })
+            .child(inserts_box)
+            .child(cue_box),
+        "master-controls",
+    );
     row()
         .key("master-deck-controls")
         .w_full()
@@ -1107,7 +1119,7 @@ fn crossfader(p: &Palette, state: &State, bridge_extra_width: f32) -> El {
     col()
         .key("crossfader-bridge")
         .w_full()
-        .h(66.0)
+        .h(62.0)
         .shrink_by(0.0)
         .py(2.0)
         .justify_between()
@@ -1241,18 +1253,26 @@ pub(crate) fn console_center(state: &State, extra_width: f32, extra_height: f32)
             )
         }
         BridgeControlsLayout::Compact => {
-            // Each column reserves most of its added width for the side label and value, and stays
-            // subordinate to the MASTER dial on very large displays.
+            // Compact inserts and cue boxes share the limited vertical space with the master core.
+            // Cap both dial sizes so their labels keep breathing room above each box border even
+            // when the inline sampler reduces the deck bay (for example 1360×860). The narrow
+            // 270 pt bridge also trims the cue dial so side labels stay inside the box borders.
+            let narrow = bridge_w < 300.0;
+            let cue_dial = (CONSOLE.cue_knob + (extra_height * 0.12).min(7.0)).min(39.0);
             (
-                (CONSOLE.cue_knob + (extra_height * 0.14).min(bridge_extra_width * 0.22)).min(66.0),
-                (CONSOLE.insert_knob + (extra_height * 0.12).min(bridge_extra_width * 0.20))
-                    .min(60.0),
+                if narrow { cue_dial - 4.0 } else { cue_dial },
+                (CONSOLE.insert_knob + (extra_height * 0.18).min(10.0)).min(34.0),
             )
         }
     };
+    let meter_base = if controls_layout == BridgeControlsLayout::Compact {
+        CONSOLE.meter_height - 12.0
+    } else {
+        CONSOLE.meter_height
+    };
     let sizes = MasterSizes {
         center_width: CONSOLE.center_width.max(master_knob + 12.0),
-        meter_height: CONSOLE.meter_height + (extra_height * 0.38).min(280.0),
+        meter_height: meter_base + (extra_height * 0.38).min(280.0),
         master_knob,
         send_knob: CONSOLE.send_knob + core_dial_growth,
         cue_knob,
@@ -1265,7 +1285,7 @@ pub(crate) fn console_center(state: &State, extra_width: f32, extra_height: f32)
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(4.0)
+        .padding(3.0)
         .gap(1.0)
         .child(master_header(state, p))
         .child(master_core(state, p, sizes))
