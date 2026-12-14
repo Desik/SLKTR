@@ -1967,10 +1967,9 @@ impl State {
 
     pub fn suggested_preset_filename(&self) -> String {
         let base = match self.sound_preset_active {
-            Some(SoundPresetChoice::User) => self
-                .user_preset_name
-                .as_deref()
-                .unwrap_or("slktr-preset"),
+            Some(SoundPresetChoice::User) => {
+                self.user_preset_name.as_deref().unwrap_or("slktr-preset")
+            }
             Some(SoundPresetChoice::Factory(index)) => SOUND_PRESET_LABELS
                 .get(index)
                 .copied()
@@ -3737,8 +3736,7 @@ fn main() {
     #[cfg(windows)]
     rune::set_app_icon_resource(1); // winres's application icon in build.rs
     #[cfg(not(windows))]
-    if let Err(error) = rune::set_app_icon(include_bytes!("../assets/slktr-icon.png").as_slice())
-    {
+    if let Err(error) = rune::set_app_icon(include_bytes!("../assets/slktr-icon.png").as_slice()) {
         eprintln!("Could not load the SLKTR app icon: {error}");
     }
 
