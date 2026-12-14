@@ -479,17 +479,22 @@ impl State {
             settings.layout == LayoutMode::SingleDeck,
         );
         apply_transport_stage(&params);
-        let engine = Engine::new(params.clone());
-        let output_selection = engine.switch_output_device(settings.output_device.clone());
+        let initial_output = settings.output_device.clone();
+        let initial_phones = settings.phones_output.clone();
+        let (engine, output_selection) = Engine::new_with_output(
+            params.clone(),
+            settings.output_device.clone(),
+            settings.phones_output.clone(),
+        );
         settings.output_device = output_selection.device;
-        let phones_selection = engine.switch_phones_output(settings.phones_output.clone());
-        settings.phones_output = phones_selection.phones_output;
-        let output_status = phones_selection.note;
+        settings.phones_output = output_selection.phones_output;
+        let output_status = output_selection.note;
+        let settings_normalized =
+            settings.output_device != initial_output || settings.phones_output != initial_phones;
         engine.configure_deck_inputs([
             settings.deck_a_input_device.clone(),
             settings.deck_b_input_device.clone(),
         ]);
-        engine.sync_deck_sources();
         let source_env = apply_source_env(&params);
         let source_override = source_env && rune::is_headless();
         if source_env && !source_override {
@@ -502,11 +507,9 @@ impl State {
         let deck_loading = std::array::from_fn(|deck| engine.deck_loading(deck));
         let deck_playing = std::array::from_fn(|deck| engine.is_playing_deck(deck));
         let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
-        let input_devices = engine.live_input_devices();
+        let input_devices = engine.cached_live_input_devices();
         let deck_input_status = std::array::from_fn(|deck| engine.deck_input_status(deck));
-        let output_devices = engine.output_devices();
-        let phones_output_devices = engine.phones_output_devices();
-        let main_ch34_available = engine.main_supports_ch34();
+        let (output_devices, phones_output_devices, main_ch34_available) = engine.output_catalog();
         let sample_names = engine.sample_names();
         let sample_generation = engine.sample_generation();
         let sample_loading = engine.sample_loading_slots();
@@ -655,8 +658,10 @@ impl State {
         apply_learn_stage_env(&mut state);
         apply_sample_stage_env(&mut state);
         // A missing device or an unavailable phone route is normalised to a valid fallback at
-        // boot; write that back so the next launch does not repeat the same failed open.
-        let _ = preset::save_settings(&state.settings);
+        // boot; write that back only when normalisation changed the persisted selection.
+        if settings_normalized {
+            let _ = preset::save_settings(&state.settings);
+        }
         state
     }
 
@@ -3019,16 +3024,16 @@ impl State {
             changed = true;
         }
         let sample_generation = self.engine.sample_generation();
+        let sample_loading = self.engine.sample_loading_slots();
         if sample_generation != self.sample_generation {
             self.sample_generation = sample_generation;
             self.sample_names = self.engine.sample_names();
-            self.sample_loading = self.engine.sample_loading_slots();
+            self.sample_loading = sample_loading;
             self.selected_pad = self
                 .selected_pad
                 .min(self.sample_names.len().saturating_sub(1));
             changed = true;
         }
-        let sample_loading = self.engine.sample_loading_slots();
         if sample_loading != self.sample_loading {
             self.sample_loading = sample_loading;
             changed = true;

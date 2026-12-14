@@ -657,6 +657,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(params: Arc<ParamStore>) -> Self {
+        Self::new_with_output(params, None, PhonesOutput::Off).0
+    }
+
+    /// Boots the engine directly on the persisted output and headphone routes so startup opens
+    /// the audio stream once instead of opening System Default and immediately reopening.
+    pub fn new_with_output(
+        params: Arc<ParamStore>,
+        device: Option<String>,
+        phones: PhonesOutput,
+    ) -> (Self, OutputSelection) {
         let shared = Arc::new(Shared::new(params));
         let (producer_a, consumer_a) = super::input::input_ring();
         let (producer_b, consumer_b) = super::input::input_ring();
@@ -670,12 +680,9 @@ impl Engine {
             InputBus::new(consumer_a, stats_a),
             InputBus::new(consumer_b, stats_b),
         ])));
-        let output = Mutex::new(OutputController::open(
-            shared.clone(),
-            dsp,
-            None,
-            PhonesOutput::Off,
-        ));
+        let controller = OutputController::open(shared.clone(), dsp, device, phones);
+        let selection = Self::output_selection(&controller);
+        let output = Mutex::new(controller);
 
         let engine = Self {
             shared,
@@ -685,7 +692,7 @@ impl Engine {
         };
         let _ = engine.load_demo();
         eprintln!("slktr audio: {}", engine.output_note());
-        engine
+        (engine, selection)
     }
 
     fn output_note(&self) -> String {
@@ -983,6 +990,54 @@ impl Engine {
             output.set_phones(phones);
         }
         Self::output_selection(&output)
+    }
+
+    /// Single-pass output catalog for boot: enumerates OS output endpoints once and derives the
+    /// phones list and Main Ch 3/4 availability from the same snapshot.
+    pub fn output_catalog(
+        &self,
+    ) -> (
+        Vec<super::output::OutputDevice>,
+        Vec<super::output::OutputDevice>,
+        bool,
+    ) {
+        let (selected, endpoint_name) = {
+            let output = self
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                output.selected().map(str::to_owned),
+                output.endpoint_name().map(str::to_owned),
+            )
+        };
+        let outputs = super::output::output_devices();
+        let excluded = selected.as_deref().or(endpoint_name.as_deref());
+        let phones = outputs
+            .iter()
+            .filter(|device| excluded.is_none_or(|name| device.name != name))
+            .cloned()
+            .collect();
+        let main_has_four = match selected.as_deref() {
+            Some(name) => outputs
+                .iter()
+                .find(|device| device.name == name)
+                .is_some_and(|device| device.channels >= 4),
+            None => outputs
+                .iter()
+                .find(|device| device.is_default)
+                .is_some_and(|device| device.channels >= 4),
+        };
+        let main_ch34 = main_has_four && super::output::supports_main_ch34(selected.as_deref());
+        (outputs, phones, main_ch34)
+    }
+
+    pub fn cached_live_input_devices(&self) -> Vec<AudioInputDevice> {
+        let input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        input.devices().to_vec()
     }
 
     pub fn live_input_devices(&self) -> Vec<AudioInputDevice> {
