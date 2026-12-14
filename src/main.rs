@@ -27,8 +27,8 @@ use crate::drop_files::{
     summarize_paths, target_label,
 };
 use crate::track_meta::{
-    BpmMultiplier, FileFingerprint, ImportedCrate, TrackAnalysis, TrackAnalysisCache,
-    path_cache_key,
+    BeatGrid, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
+    ImportedCrate, TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
 use audio::clock::ClockFrame;
 use audio::sampler::{PAD_COUNT, PadPlayMode};
@@ -359,6 +359,15 @@ impl SegmentMeter {
     }
 }
 
+/// Fields the user has edited manually for one cached path. A late analysis worker may still
+/// fill missing BPM/key data, but these fields win over the worker result for this session.
+#[derive(Clone, Copy, Debug, Default)]
+struct ManualAnalysisEdits {
+    grid: bool,
+    downbeat: bool,
+    hot_cues: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordingUi {
     Idle,
@@ -402,6 +411,8 @@ pub struct State {
     /// Every accepted/backlogged analysis path and the fingerprint it was queued with.
     analysis_seen: HashMap<String, FileFingerprint>,
     analysis_backlog: VecDeque<AnalysisRequest>,
+    /// Per-path manual beat-grid/downbeat/hot-cue edits that must survive worker merges.
+    manual_analysis_edits: HashMap<String, ManualAnalysisEdits>,
     analysis_cache_dirty: bool,
     last_analysis_save: f64,
     import_busy: bool,
@@ -624,6 +635,7 @@ impl State {
             analysis_worker: AnalysisWorker::new(),
             analysis_seen: HashMap::new(),
             analysis_backlog: VecDeque::new(),
+            manual_analysis_edits: HashMap::new(),
             analysis_cache_dirty: false,
             last_analysis_save: 0.0,
             import_busy: false,
@@ -716,6 +728,7 @@ impl State {
         apply_crate_stage_env(&mut state);
         apply_learn_stage_env(&mut state);
         apply_sample_stage_env(&mut state);
+        apply_phase3_stage_env(&mut state);
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.
         if settings_normalized {
@@ -977,6 +990,22 @@ impl State {
             "Echo time in milliseconds.".into()
         } else {
             "Echo locked to tempo.".into()
+        };
+    }
+
+    /// `CLK` selects the master-clock BPM source for Tape Echo. `ParamStore` keeps the invariant
+    /// that enabling `CLK` also enables `ECHO_SYNC`, and disabling tempo sync clears `CLK`.
+    pub fn toggle_echo_clock_sync(&mut self) {
+        if self.arm_learn(ParamId::ECHO_CLOCK_SYNC) {
+            return;
+        }
+        self.sound_preset_active = None;
+        let enable = !self.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
+        self.params.set_bool(ParamId::ECHO_CLOCK_SYNC, enable);
+        self.status = if enable {
+            "Echo clock lock on: Tape Echo follows the master clock with tempo sync enabled.".into()
+        } else {
+            "Echo clock lock off; tempo sync unchanged.".into()
         };
     }
 
@@ -2272,6 +2301,335 @@ impl State {
         }
     }
 
+    /// Pure analysis lookup for the loaded file track. LIVE decks and empty decks return `None`.
+    pub fn deck_analysis(&self, deck: usize) -> Option<&TrackAnalysis> {
+        let deck = deck.min(1);
+        if self.deck_source_live(deck) {
+            return None;
+        }
+        let path = self.deck_track_paths[deck].as_deref()?;
+        self.analysis_cache.get(path)
+    }
+
+    /// Hot cue shown in one of the four compact deck pads. Pure; safe during view rendering.
+    pub fn deck_hot_cue(&self, deck: usize, slot: usize) -> Option<&HotCue> {
+        if slot >= HOT_CUE_SLOTS as usize {
+            return None;
+        }
+        self.deck_analysis(deck)?.hot_cue_for_slot(slot as u8)
+    }
+
+    /// True when the deck has a loaded file track whose analysis can be edited.
+    pub fn deck_controls_available(&self, deck: usize) -> bool {
+        let deck = deck.min(1);
+        !self.deck_source_live(deck)
+            && !self.deck_loading[deck]
+            && self.deck_durations[deck] > 0.0
+            && self.deck_track_paths[deck].is_some()
+    }
+
+    /// True when the loaded file track has a non-empty beat grid to nudge.
+    pub fn deck_grid_available(&self, deck: usize) -> bool {
+        self.deck_controls_available(deck)
+            && self
+                .deck_analysis(deck)
+                .and_then(|analysis| analysis.beat_grid.as_ref())
+                .is_some_and(|grid| !grid.is_empty())
+    }
+
+    fn editable_deck_path(&self, deck: usize) -> Result<PathBuf, String> {
+        let deck = deck.min(1);
+        let label = deck_label(deck);
+        if self.deck_source_live(deck) {
+            return Err(format!(
+                "{label} is in LIVE mode; hot cues and beat-grid edits apply to file tracks."
+            ));
+        }
+        if self.deck_loading[deck] {
+            return Err(format!("{label} is still loading."));
+        }
+        if self.engine.duration_deck_seconds(deck) <= 0.0 {
+            return Err(format!("Load a file track on {label} first."));
+        }
+        self.deck_track_paths[deck]
+            .clone()
+            .ok_or_else(|| format!("{label} has no file-backed track to edit."))
+    }
+
+    /// Returns the loaded deck's cache path, creating an analysis entry from the file
+    /// fingerprint at this user-action boundary when none exists yet.
+    fn ensure_deck_analysis_entry(&mut self, deck: usize) -> Result<PathBuf, String> {
+        let path = self.editable_deck_path(deck)?;
+        if self.analysis_cache.get(&path).is_none() {
+            let fingerprint = FileFingerprint::from_path(&path)
+                .ok_or_else(|| format!("Could not read {} for analysis.", path.display()))?;
+            self.manual_analysis_edits.remove(&path_cache_key(&path));
+            self.analysis_cache
+                .insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
+        }
+        Ok(path)
+    }
+
+    fn deck_playhead_seconds(&self, deck: usize) -> f64 {
+        let deck = deck.min(1);
+        let duration = self.engine.duration_deck_seconds(deck);
+        if duration <= 0.0 {
+            return 0.0;
+        }
+        self.engine.position_deck_seconds(deck).clamp(0.0, duration)
+    }
+
+    fn mark_manual_analysis_edit(
+        &mut self,
+        path: &Path,
+        edits: ManualAnalysisEdits,
+        message: String,
+    ) {
+        let entry = self
+            .manual_analysis_edits
+            .entry(path_cache_key(path))
+            .or_default();
+        entry.grid |= edits.grid;
+        entry.downbeat |= edits.downbeat;
+        entry.hot_cues |= edits.hot_cues;
+        self.republish_analysis_for_path(path);
+        self.analysis_cache_dirty = false;
+        self.status = message;
+        self.save_crate();
+    }
+
+    /// Moves the downbeat / bar anchor to the current playhead ("SET 1").
+    pub fn set_deck_downbeat(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let path = match self.ensure_deck_analysis_entry(deck) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let playhead = self.deck_playhead_seconds(deck);
+        let mut had_grid = false;
+        let changed = self.analysis_cache.get_mut(&path).is_some_and(|analysis| {
+            had_grid = analysis
+                .beat_grid
+                .as_ref()
+                .is_some_and(|grid| !grid.is_empty());
+            analysis.set_downbeat(playhead)
+        });
+        if !changed {
+            self.status = format!("Could not set {} downbeat.", deck_label(deck));
+            return;
+        }
+        self.mark_manual_analysis_edit(
+            &path,
+            ManualAnalysisEdits {
+                grid: had_grid,
+                downbeat: true,
+                hot_cues: false,
+            },
+            format!(
+                "{} downbeat set at {}.",
+                deck_label(deck),
+                format_time(playhead)
+            ),
+        );
+    }
+
+    /// Nudges the loaded deck's beat grid by 10 ms (`direction < 0` earlier, `> 0` later).
+    pub fn nudge_deck_grid(&mut self, deck: usize, direction: i8) {
+        let deck = deck.min(1);
+        if direction == 0 {
+            return;
+        }
+        let path = match self.editable_deck_path(deck) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let has_grid = self
+            .analysis_cache
+            .get(&path)
+            .and_then(|analysis| analysis.beat_grid.as_ref())
+            .is_some_and(|grid| !grid.is_empty());
+        if !has_grid {
+            self.status = format!("No beat grid is available on {}.", deck_label(deck));
+            return;
+        }
+        let path = match self.ensure_deck_analysis_entry(deck) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let delta = if direction < 0 {
+            -GRID_NUDGE_SECONDS
+        } else {
+            GRID_NUDGE_SECONDS
+        };
+        let applied = self
+            .analysis_cache
+            .get_mut(&path)
+            .and_then(|analysis| analysis.nudge_beat_grid(delta));
+        let Some(applied) = applied else {
+            self.status = format!("No beat grid is available on {}.", deck_label(deck));
+            return;
+        };
+        let message = if applied.abs() < 1.0e-9 {
+            format!("{} beat grid is already at 0:00.", deck_label(deck))
+        } else {
+            format!(
+                "{} beat grid nudged {:+.0} ms.",
+                deck_label(deck),
+                applied * 1_000.0
+            )
+        };
+        self.mark_manual_analysis_edit(
+            &path,
+            ManualAnalysisEdits {
+                grid: true,
+                downbeat: true,
+                hot_cues: false,
+            },
+            message,
+        );
+    }
+
+    /// Left-click on a hot-cue pad: trigger a populated slot or store the playhead in an empty
+    /// slot. Clearing is a separate action for right-click / Shift-click.
+    pub fn press_hot_cue(&mut self, deck: usize, slot: usize) {
+        let deck = deck.min(1);
+        if slot >= HOT_CUE_SLOTS as usize {
+            return;
+        }
+        let occupied = self
+            .deck_analysis(deck)
+            .and_then(|analysis| analysis.hot_cue_for_slot(slot as u8))
+            .is_some();
+        if occupied {
+            self.trigger_hot_cue(deck, slot);
+        } else {
+            self.place_hot_cue(deck, slot);
+        }
+    }
+
+    /// Triggers a populated hot cue. Play/pause is preserved by the engine: playing decks use
+    /// `Deck::seek_smoothed`, paused decks land directly and stay paused.
+    pub fn trigger_hot_cue(&mut self, deck: usize, slot: usize) {
+        let deck = deck.min(1);
+        if slot >= HOT_CUE_SLOTS as usize {
+            self.status = format!("Hot cue slots are 1–{HOT_CUE_SLOTS}.");
+            return;
+        }
+        if let Err(error) = self.editable_deck_path(deck) {
+            self.status = error;
+            return;
+        }
+        let Some(position) = self
+            .deck_analysis(deck)
+            .and_then(|analysis| analysis.hot_cue_for_slot(slot as u8))
+            .map(|cue| cue.position_seconds)
+        else {
+            self.status = format!("{} hot cue {} is empty.", deck_label(deck), slot + 1);
+            return;
+        };
+        let duration = self.engine.duration_deck_seconds(deck).max(0.0);
+        let target = position.clamp(0.0, duration);
+        if self.engine.seek_deck_smoothed(deck, target) {
+            self.deck_positions[deck] = target;
+            self.status = format!(
+                "{} hot cue {} at {}{}.",
+                deck_label(deck),
+                slot + 1,
+                format_time(target),
+                if self.engine.is_playing_deck(deck) {
+                    ""
+                } else {
+                    " (paused)"
+                }
+            );
+        } else {
+            self.status = format!(
+                "Could not jump {} to hot cue {}.",
+                deck_label(deck),
+                slot + 1
+            );
+        }
+    }
+
+    /// Stores the current playhead as a new hot cue in an empty slot and persists it.
+    pub fn place_hot_cue(&mut self, deck: usize, slot: usize) {
+        let deck = deck.min(1);
+        if slot >= HOT_CUE_SLOTS as usize {
+            self.status = format!("Hot cue slots are 1–{HOT_CUE_SLOTS}.");
+            return;
+        }
+        let path = match self.ensure_deck_analysis_entry(deck) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let playhead = self.deck_playhead_seconds(deck);
+        let placed = self
+            .analysis_cache
+            .get_mut(&path)
+            .is_some_and(|analysis| analysis.place_hot_cue(slot as u8, playhead));
+        if !placed {
+            self.status = format!(
+                "{} hot cue {} already has a cue.",
+                deck_label(deck),
+                slot + 1
+            );
+            return;
+        }
+        self.mark_manual_analysis_edit(
+            &path,
+            ManualAnalysisEdits {
+                grid: false,
+                downbeat: false,
+                hot_cues: true,
+            },
+            format!(
+                "{} hot cue {} set at {}.",
+                deck_label(deck),
+                slot + 1,
+                format_time(playhead)
+            ),
+        );
+    }
+
+    /// Clears one populated hot-cue slot and persists. Empty slots and live decks are no-ops.
+    pub fn clear_hot_cue(&mut self, deck: usize, slot: usize) {
+        let deck = deck.min(1);
+        if slot >= HOT_CUE_SLOTS as usize {
+            return;
+        }
+        let Ok(path) = self.editable_deck_path(deck) else {
+            return;
+        };
+        let cleared = self
+            .analysis_cache
+            .get_mut(&path)
+            .is_some_and(|analysis| analysis.clear_hot_cue(slot as u8));
+        if !cleared {
+            return;
+        }
+        self.mark_manual_analysis_edit(
+            &path,
+            ManualAnalysisEdits {
+                grid: false,
+                downbeat: false,
+                hot_cues: true,
+            },
+            format!("{} hot cue {} cleared.", deck_label(deck), slot + 1),
+        );
+    }
+
     /// Pure virtual-track analysis lookup: the shared cache wins, imported metadata is the
     /// fallback for missing files or not-yet-analyzed imports.
     pub fn analysis_for_virtual<'a>(
@@ -2472,6 +2830,8 @@ impl State {
                     existing.fill_missing_from(&track.analysis);
                 }
             } else {
+                self.manual_analysis_edits
+                    .remove(&path_cache_key(&track.path));
                 self.analysis_cache
                     .insert(track.path.clone(), fingerprint, track.analysis.clone());
             }
@@ -2545,8 +2905,17 @@ impl State {
             match outcome.result {
                 Ok(analysis) => {
                     let path = outcome.path.clone();
-                    self.analysis_cache
-                        .merge_analysis(outcome.path, outcome.fingerprint, analysis);
+                    let edits = self
+                        .manual_analysis_edits
+                        .get(&path_cache_key(&path))
+                        .copied();
+                    merge_analysis_preserving_manual_edits(
+                        &mut self.analysis_cache,
+                        outcome.path,
+                        outcome.fingerprint,
+                        analysis,
+                        edits,
+                    );
                     self.republish_analysis_for_path(&path);
                     self.analysis_cache_dirty = true;
                     changed = true;
@@ -2638,6 +3007,7 @@ impl State {
         let current = FileFingerprint::from_path(path);
         if !current.is_some_and(|fingerprint| self.analysis_cache.is_current(path, fingerprint)) {
             self.analysis_cache.remove(path);
+            self.manual_analysis_edits.remove(&path_cache_key(path));
             self.analysis_cache_dirty = true;
         }
     }
@@ -2657,6 +3027,7 @@ impl State {
                 .is_some_and(|fingerprint| self.analysis_cache.is_current(&path, fingerprint))
             {
                 self.analysis_cache.remove(&path);
+                self.manual_analysis_edits.remove(&path_cache_key(&path));
                 changed = true;
             }
         }
@@ -3282,6 +3653,10 @@ impl State {
             // Momentary actions normally arrive through `Dispatch::ActionHold`; a one-shot
             // press here still punches the hold on so a legacy/odd controller cannot stick off.
             MidiAction::DeckFxHold(deck) => self.set_fx_hold(deck, true),
+            MidiAction::HotCue { deck, slot } if deck < 2 && slot < HOT_CUE_SLOTS as usize => {
+                self.trigger_hot_cue(deck, slot);
+            }
+            MidiAction::HotCue { .. } => {}
         }
     }
 
@@ -4017,6 +4392,15 @@ fn action_label(action: MidiAction) -> &'static str {
         MidiAction::CrateToggle => "Crate toggle",
         MidiAction::DeckFxHold(0) => "Deck A FX hold",
         MidiAction::DeckFxHold(_) => "Deck B FX hold",
+        MidiAction::HotCue { deck: 0, slot: 0 } => "Deck A hot cue 1",
+        MidiAction::HotCue { deck: 0, slot: 1 } => "Deck A hot cue 2",
+        MidiAction::HotCue { deck: 0, slot: 2 } => "Deck A hot cue 3",
+        MidiAction::HotCue { deck: 0, slot: 3 } => "Deck A hot cue 4",
+        MidiAction::HotCue { deck: 1, slot: 0 } => "Deck B hot cue 1",
+        MidiAction::HotCue { deck: 1, slot: 1 } => "Deck B hot cue 2",
+        MidiAction::HotCue { deck: 1, slot: 2 } => "Deck B hot cue 3",
+        MidiAction::HotCue { deck: 1, slot: 3 } => "Deck B hot cue 4",
+        MidiAction::HotCue { .. } => "Hot cue",
     }
 }
 
@@ -4183,6 +4567,75 @@ fn apply_sample_stage_env(state: &mut State) {
         state.params.set(ParamId::SAMPLE_START[1], 0.35);
         state.select_pad_only(1);
     }
+}
+
+/// Merges a worker analysis result while keeping any beat-grid, downbeat or hot-cue fields the
+/// user edited during this session. Other fields (such as newly measured BPM/key) still land.
+fn merge_analysis_preserving_manual_edits(
+    cache: &mut TrackAnalysisCache,
+    path: PathBuf,
+    fingerprint: FileFingerprint,
+    analysis: TrackAnalysis,
+    edits: Option<ManualAnalysisEdits>,
+) {
+    let existing = edits.and_then(|_| cache.get(&path).cloned());
+    cache.merge_analysis(path.clone(), fingerprint, analysis);
+    if let (Some(edits), Some(existing)) = (edits, existing)
+        && let Some(current) = cache.get_mut(&path)
+    {
+        if edits.grid && existing.beat_grid.is_some() {
+            current.beat_grid = existing.beat_grid;
+        }
+        if edits.downbeat {
+            current.downbeat_offset = existing.downbeat_offset;
+        }
+        if edits.hot_cues {
+            current.hot_cues = existing.hot_cues;
+        }
+    }
+}
+
+/// Snapshot / verification hook: `SLKTR_PHASE3_STAGE=1` seeds the demo deck's cache entry with
+/// a constant beat grid, imported-style labeled/colored hot cues and CLK on. Headless only.
+fn apply_phase3_stage_env(state: &mut State) {
+    if !rune::is_headless() || std::env::var("SLKTR_PHASE3_STAGE").is_err() {
+        return;
+    }
+    let path = PathBuf::from("staged://phase3-demo.wav");
+    let fingerprint = FileFingerprint::default();
+    let mut analysis = TrackAnalysis::new(fingerprint);
+    analysis.set_bpm(140.0, 0.92);
+    analysis.beat_grid = BeatGrid::constant(140.0, 0.12);
+    analysis.downbeat_offset = 0.12;
+    analysis.hot_cues = vec![
+        HotCue {
+            index: 0,
+            position_seconds: 1.25,
+            label: Some("Intro".into()),
+            color: Some(0x22E55E),
+        },
+        HotCue {
+            index: 1,
+            position_seconds: 5.50,
+            label: Some("Drop".into()),
+            color: Some(0xFF2E2E),
+        },
+        HotCue {
+            index: 3,
+            position_seconds: 12.0,
+            label: Some("Dub Out".into()),
+            color: Some(0xFFB000),
+        },
+    ];
+    state
+        .analysis_cache
+        .insert(path.clone(), fingerprint, analysis);
+    state.deck_track_paths[0] = Some(path.clone());
+    state.publish_deck_analysis(0, &path);
+    // `CLK` on also enables `ECHO_SYNC` through the ParamStore invariant.
+    state.params.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
+    state.deck_positions[0] = 0.12;
+    state.status = "Phase 3 staged: hot cues, beat grid and Echo CLK ready.".into();
 }
 
 fn meter_px(amplitude: f32) -> f32 {
@@ -4479,6 +4932,23 @@ mod tests {
     }
 
     #[test]
+    fn hot_cue_midi_actions_have_deck_and_slot_specific_labels() {
+        assert_eq!(
+            action_label(MidiAction::HotCue { deck: 0, slot: 0 }),
+            "Deck A hot cue 1"
+        );
+        assert_eq!(
+            action_label(MidiAction::HotCue { deck: 1, slot: 3 }),
+            "Deck B hot cue 4"
+        );
+        assert_eq!(
+            action_label(MidiAction::HotCue { deck: 5, slot: 9 }),
+            "Hot cue"
+        );
+        assert_eq!(ParamId::COUNT, 212);
+    }
+
+    #[test]
     fn meter_poll_and_decay_advance_without_pointer_events() {
         // 120 display frames at 60 Hz = 2 s. Without any pointer/key input, the poll throttle
         // still samples at 30 Hz, so meter holds decay on their own.
@@ -4663,6 +5133,80 @@ mod tests {
             );
         }
         assert_eq!(slots.len(), DropdownId::COUNT);
+    }
+
+    #[test]
+    fn worker_merge_preserves_manual_grid_downbeat_and_hot_cues_but_fills_missing_metadata() {
+        use crate::track_meta::MusicalKey;
+
+        let path = PathBuf::from("Z:/slktr-tests/manual-edit.wav");
+        let fingerprint = FileFingerprint {
+            size: 123,
+            modified_unix_ms: Some(1_700_000_000_000),
+        };
+        let mut manual = TrackAnalysis::new(fingerprint);
+        manual.beat_grid = BeatGrid::constant(140.0, 0.12);
+        manual.downbeat_offset = 0.12;
+        manual.place_hot_cue(1, 5.5);
+        let mut cache = TrackAnalysisCache::new();
+        cache.insert(path.clone(), fingerprint, manual);
+
+        let mut worker = TrackAnalysis::new(fingerprint);
+        worker.set_bpm(140.5, 0.9);
+        worker.set_key(MusicalKey::minor(9), 0.8);
+        worker.beat_grid = BeatGrid::constant(140.5, 0.50);
+        worker.downbeat_offset = 0.50;
+        worker.hot_cues.push(HotCue {
+            index: 0,
+            position_seconds: 1.0,
+            label: Some("Worker".into()),
+            color: None,
+        });
+        merge_analysis_preserving_manual_edits(
+            &mut cache,
+            path.clone(),
+            fingerprint,
+            worker,
+            Some(ManualAnalysisEdits {
+                grid: true,
+                downbeat: true,
+                hot_cues: true,
+            }),
+        );
+        let merged = cache.get(&path).unwrap();
+        assert_eq!(merged.bpm, Some(140.5), "worker fills missing BPM");
+        assert_eq!(merged.key, Some(MusicalKey::minor(9)));
+        assert_eq!(
+            merged.beat_grid.as_ref().unwrap().first_beat_seconds,
+            0.12,
+            "manual grid nudge survives"
+        );
+        assert_eq!(merged.downbeat_offset, 0.12);
+        assert_eq!(merged.hot_cues.len(), 1);
+        assert_eq!(merged.hot_cues[0].position_seconds, 5.5);
+
+        // SET 1 on a track with no grid yet keeps the manual downbeat while accepting a grid.
+        let path_b = PathBuf::from("Z:/slktr-tests/downbeat-only.wav");
+        let mut downbeat_only = TrackAnalysis::new(fingerprint);
+        downbeat_only.downbeat_offset = 1.75;
+        cache.insert(path_b.clone(), fingerprint, downbeat_only);
+        let mut grid_only_worker = TrackAnalysis::new(fingerprint);
+        grid_only_worker.beat_grid = BeatGrid::constant(120.0, 0.5);
+        grid_only_worker.downbeat_offset = 0.5;
+        merge_analysis_preserving_manual_edits(
+            &mut cache,
+            path_b.clone(),
+            fingerprint,
+            grid_only_worker,
+            Some(ManualAnalysisEdits {
+                grid: false,
+                downbeat: true,
+                hot_cues: false,
+            }),
+        );
+        let merged = cache.get(&path_b).unwrap();
+        assert_eq!(merged.beat_grid.as_ref().unwrap().first_beat_seconds, 0.5);
+        assert_eq!(merged.downbeat_offset, 1.75);
     }
 
     #[test]

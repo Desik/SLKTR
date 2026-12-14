@@ -49,6 +49,12 @@ pub enum MidiAction {
     CrateToggle,
     /// Runtime-only per-deck FX HOLD paddle. Note On / CC >= 64 presses; release lets go.
     DeckFxHold(usize),
+    /// Trigger one of a deck's four hot-cue pads. Cues live in `TrackAnalysisCache`, not in
+    /// `ParamStore`, so these are one-shot actions rather than transient parameters.
+    HotCue {
+        deck: usize,
+        slot: usize,
+    },
 }
 
 impl MidiAction {
@@ -1111,6 +1117,47 @@ mod tests {
             learn.armed(),
             Some(LearnTarget::Action(MidiAction::DeckFxHold(1)))
         );
+    }
+
+    #[test]
+    fn hot_cue_actions_dispatch_and_round_trip_through_learn_profiles() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        let action = MidiAction::HotCue { deck: 1, slot: 3 };
+        assert!(!action.is_momentary());
+        table.learn_action_binding(action, note(72, 127));
+        assert_eq!(
+            table.dispatch(note(72, 127), &params),
+            Dispatch::Action(action)
+        );
+        assert_eq!(table.dispatch(note(72, 0), &params), Dispatch::Handled);
+
+        let second = MidiAction::HotCue { deck: 0, slot: 2 };
+        table.learn_action_binding(second, cc(103, 127));
+        assert_eq!(
+            table.dispatch(cc(103, 127), &params),
+            Dispatch::Action(second)
+        );
+        assert_eq!(table.dispatch(cc(103, 0), &params), Dispatch::Handled);
+
+        let profile = table.to_profile("hot-cues");
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        assert_eq!(
+            restored.dispatch(note(72, 127), &params),
+            Dispatch::Action(action)
+        );
+        assert_eq!(
+            restored.dispatch(cc(103, 127), &params),
+            Dispatch::Action(second)
+        );
+
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(learn.arm_action(action));
+        assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
+        assert_eq!(ParamId::COUNT, 212, "hot cues use MidiAction, not ParamId");
     }
 
     #[test]
