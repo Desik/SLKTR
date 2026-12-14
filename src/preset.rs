@@ -5,6 +5,7 @@
 
 use crate::midi::mapping::{MappingProfile, MappingTable};
 use crate::params::{ParamId, ParamStore};
+use crate::track_meta::KeyNotation;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -205,6 +206,9 @@ pub struct AppSettings {
     /// Dedicated headphone cue routing. Older files without this field load as `Off`.
     #[serde(default)]
     pub phones_output: PhonesOutput,
+    /// Phase 2 key readout preference. Older settings without this field load as Standard.
+    #[serde(default)]
+    pub key_notation: KeyNotation,
 }
 
 impl Default for AppSettings {
@@ -218,6 +222,7 @@ impl Default for AppSettings {
             deck_a_input_device: None,
             deck_b_input_device: None,
             phones_output: PhonesOutput::Off,
+            key_notation: KeyNotation::Standard,
         }
     }
 }
@@ -1676,6 +1681,7 @@ mod tests {
         assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
         assert_eq!(settings.theme, Theme::Matte);
         assert_eq!(settings.layout, LayoutMode::DualDeck);
+        assert_eq!(settings.key_notation, KeyNotation::Standard);
         settings.validate().unwrap();
         assert!(settings_path().ends_with("settings.json"));
 
@@ -1841,6 +1847,53 @@ mod tests {
             PhonesOutput::Device("USB Headset".into()).device_name(),
             Some("USB Headset")
         );
+    }
+
+    #[test]
+    fn key_notation_defaults_to_standard_and_all_notations_round_trip() {
+        assert_eq!(AppSettings::default().key_notation, KeyNotation::Standard);
+
+        for notation in KeyNotation::ALL {
+            let settings = AppSettings {
+                key_notation: notation,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.key_notation, notation);
+            assert_eq!(parsed, settings);
+            parsed.validate().unwrap();
+        }
+
+        assert_eq!(
+            serde_json::to_value(KeyNotation::Standard).unwrap(),
+            json!("standard")
+        );
+        assert_eq!(
+            serde_json::to_value(KeyNotation::Camelot).unwrap(),
+            json!("camelot")
+        );
+        assert_eq!(
+            serde_json::to_value(KeyNotation::OpenKey).unwrap(),
+            json!("open_key")
+        );
+    }
+
+    #[test]
+    fn legacy_settings_without_key_notation_load_as_standard() {
+        for version in [1, SETTINGS_SCHEMA_VERSION] {
+            let legacy = json!({
+                "schema_version": version,
+                "theme": "rasta",
+                "layout": "single_deck",
+                "output_device": null,
+                "deck_a_input_device": null,
+                "deck_b_input_device": null
+            });
+            let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+            assert_eq!(parsed.key_notation, KeyNotation::Standard);
+            assert_eq!(parsed.schema_version, version);
+        }
     }
 
     #[test]
