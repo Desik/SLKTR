@@ -1,0 +1,63 @@
+<svg viewBox="0 -43 550 523" fill="currentColor" aria-hidden="true">
+  <defs>
+    <g id="tweeter" stroke="var(--paper)" stroke-width="2.5">
+      <path d="M0 0h58v42H0zM58 0l43 23v42L58 42z"/>
+      <path d="M63 8l33 18v31L63 39z" fill="url(#mesh)" stroke="none"/>
+      <path d="M5 5h48v32H5zM5 5l16 12h16L53 5M5 37l16-12h16l16 12"/>
+      <path d="M5 5l16 12v8L5 37zM53 5L37 17v8l16 12z" fill="url(#mesh)" stroke-width="1"/>
+      <path d="M21 17h16v8H21z" fill="var(--paper)"/>
+    </g>
+    <pattern id="mesh" width="5" height="5" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="var(--paper)" />
+    </pattern>
+    <pattern id="menu-mesh" width="5" height="5" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="var(--gold)" />
+    </pattern>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <rect width="2" height="6" fill="currentColor"/>
+    </pattern>
+    <g id="cone" stroke="var(--paper)">
+      <circle r="61" stroke-width="3"/>
+      <circle r="55" fill="var(--cone-mesh, url(#mesh))" />
+      <circle r="44" stroke-width="4"/>
+      {[38,34,30,26,22].map(r => <circle r={r} fill="none"/>)}
+      <circle r="17" stroke-width="2"/>
+      <path d="M-11 0a11 11 0 0 1 11-11" fill="none" stroke-width="3"/>
+      {[0,90,180,270].map(a => <circle transform={`rotate(${a})`} cx="41" cy="41" r="1.6"/>)}
+    </g>
+    <g id="bin" stroke="var(--paper)" stroke-width="2.5">
+      <path d="M0 0h152v190H0z"/>
+      <path d="M152 0l48 24v190l-48-24z"/>
+      <path d="M0 190h152l48 24H48z"/>
+      <path d="M18 194h131l32 16H50z" fill="url(#mesh)" stroke="none"/>
+      <path d="M158 10l35 18v175l-35-18z" fill="url(#mesh)" stroke="none"/>
+      <use href="#cone" x="76" y="72"/>
+      <path d="M9 142h134v38H9zM9 180l43-29h48l43 29M76 152v28"/>
+      <path d="M10 144h130l-39 8H51z" fill="var(--paper)"/>
+      <path d="M168 81l14 3v30l-14-2z"/>
+    </g>
+  </defs>
+  <circle cx="276" cy="237" r="215" fill="var(--red)"/>
+  <path d="M9 437l373-42 161 33-309 45z" fill="url(#hatch)"/>
+  <g transform="translate(55 265) skewY(-5)">
+    {[0,1,2,3].map(i => <use href="#tweeter" x={103+i*67} y="-268"/>)}
+    <use href="#bin" x="0"/>
+    <use href="#bin" x="150"/>
+    <use href="#bin" x="300"/>
+    <g stroke="var(--paper)" stroke-width="3">
+      <path d="M46 0v-135h362V0zM408-135l44 22V0h-44z"/>
+      <path d="M415-123l31 15V-7h-31z" fill="url(#mesh)" stroke="none"/>
+      {[0,1,2].map(i => <g transform={`translate(${107+i*120} -67)`}>
+        <use href="#cone" transform="scale(.84)"/>
+        <path d="M-60-67V67"/>
+      </g>)}
+      <path d="M95-135v-91h267v91zM362-226l43 23v68h-43z"/>
+      <path d="M370-213l27 15v56h-27z" fill="url(#mesh)" stroke="none"/>
+      {[0,1].map(i => <g transform={`translate(${105+i*133} -216)`}>
+        <path d="M0 0h113v71H0zM0 0l36 27h41l36-27M0 71l36-27h41l36 27"/>
+        <path d="M0 0l36 27v17L0 71zM113 0L77 27v17l36 27z" fill="url(#mesh)"/>
+      </g>)}
+    </g>
+  </g>
+  <path fill="var(--ink)" d="M75 104l-52-23 8-14zM69 126l-67 3 1-16zM85 83L53 35l14-6zM460 62l30-52 14 10zM473 78l62-33 6 17zM482 96l64-3-2 15z"/>
+</svg>

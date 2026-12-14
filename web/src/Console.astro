@@ -1,0 +1,110 @@
+---
+import Pads from './Pads.astro';
+import Art from './Art.astro';
+const skins = [
+  ['Matte', '', ['#fa5358', '#ffdc41', '#56d491', '#62b7fb']],
+  ['Rasta', 'rasta-', ['#ff3434', '#ffa100', '#ffe130', '#39f468']],
+  ['Preamp', 'preamp-', ['#ffac2e', '#e7aa54', '#cab059', '#b99a68']],
+  ['Roots', 'roots-', ['#e14c2d', '#ff9135', '#f5cc52', '#7fc46b']],
+] as const;
+const layouts = [
+  ['slktr', '2 decks', 'Mix two tracks with the crossfader. Cue the next tune in your headphones while the room hears the master.'],
+  ['one-deck', '1 deck', 'Give one track or live input the whole preamp. The isolator sits on the left, the effects in the middle and the master on the right.'],
+];
+const modules = [
+  ['isolator', 'Four-band isolator', 'Cut sub, bass, mids or tops on each deck. Use KILL to mute a band or HOLD to bring it back as soon as you let go.'],
+  ['echo', 'Tape echo', 'Tap in the tempo and send one hit into the delay. Turn up feedback to stretch the repeats across the next bar.'],
+  ['reverb', 'Reverb', 'Splash a snare through the spring tank or put the whole tune in a room. Shape the tail with decay and damping.'],
+  ['filter', 'Dub filter', 'Sweep out the low end for a build. In Music mode, the echo and reverb tails keep ringing through the sweep.'],
+  ['siren', 'Dub siren', 'Choose a siren preset and hold FIRE. Change the pitch and sweep rate, then feed the call into the echo.'],
+  ['punch', 'Aux punch', 'Dial in a frequency range and hold PUNCH to send just that part of the tune into echo or reverb.'],
+  ['master', 'Master', 'Shape the final mix with the Colour Filter and Bus Glue compressor. Check the stereo meters and set your headphone level.'],
+  ['editor', 'Sample editor', 'Select a pad and move its start point to the first beat. Choose a one-shot or a loop, then adjust gain, echo and reverb for that pad.'],
+];
+---
+<section id="console">
+  <div class="wrap">
+    <div class="split">
+      <h2 class="illustrated">One deck or two<Art kind="tower"/></h2>
+      <p>Mix two tunes or give one track the whole console. Each deck has its own four-band isolator, with tape echo and reverb at your fingertips.</p>
+    </div>
+    <div class="layouts" role="group" aria-label="Console layout">
+      <div class="skins" role="group" aria-label="Preview a console skin">
+        {skins.map(([name, prefix, colors]) => <>
+          <input type="radio" name="skin" id={`skin-${name.toLowerCase()}`} value={prefix} data-skin={name} checked={prefix === 'roots-'}/>
+          <label for={`skin-${name.toLowerCase()}`}>
+            <span aria-hidden="true">{colors.map(color => <i style={{ background: color }}/>)}</span>
+            {name}
+          </label>
+        </>)}
+      </div>
+      {layouts.map(([id, title], i) => <>
+        <input type="radio" name="layout" id={`layout-${id}`} checked={i === 0}/>
+        <label for={`layout-${id}`}>{title.split(' ')[0]} <span>{title.split(' ')[1]}</span></label>
+      </>)}
+      {layouts.map(([id, title, text]) => (
+        <figure class={`layout-${id}`}>
+          <a href={`/roots-${id}.png`} data-file={`${id}.png`} data-layout={title}><img src={`/roots-${id}.png`} alt={`Enlarge the SLKTR console with ${title}`} width="1920" height="1152" loading="lazy"/></a>
+          <figcaption>{text}</figcaption>
+        </figure>
+      ))}
+    </div>
+    <div class="rack" id="rack">
+      <h2>Inside the rack</h2>
+      <div class="choices" role="group" aria-label="Module close-ups">
+        {modules.map(([id, title], i) => (
+          <button type="button" aria-pressed={i === 0 ? 'true' : 'false'} aria-controls={id}>
+            <Art kind={id}/>{title}
+          </button>
+        ))}
+      </div>
+      {modules.map(([id, title, text], i) => (
+        <figure id={id} hidden={i !== 0}>
+          <a href={`/roots-${id}.png`}><img src={`/roots-${id}.png`} alt={`Enlarge the ${title} controls`} loading="lazy"/></a>
+          <figcaption>{text}</figcaption>
+        </figure>
+      ))}
+    </div>
+    <div class="sampler" id="sampler">
+      <div class="split">
+        <h2 class="illustrated">16 sample pads<Art kind="crate"/></h2>
+        <p>Pick one of six kits from Sound Crate or drop in your own sounds. Set the start point, loop a phrase and send each pad to echo or reverb.</p>
+      </div>
+      <Pads/>
+    </div>
+    <section id="midi" class="split" aria-labelledby="midi-heading">
+      <div>
+        <h2 class="illustrated" id="midi-heading">MIDI Learn<Art kind="midi"/></h2>
+        <p>Put the bass on a fader, echo on a knob or the siren on a pad.</p>
+        <ol>
+          <li>Click <strong>MIDI LEARN</strong>.</li>
+          <li>Select the control you want to map.</li>
+          <li>Move a fader, turn a knob or press a button on your controller.</li>
+        </ol>
+        <p>Once <strong>MAPPED</strong> appears, you’re ready. Repeat for another control or press <strong>Esc</strong> to finish.</p>
+      </div>
+      <figure>
+        <a href="/roots-midi-deck.png"><img src="/roots-midi-deck.png" width="1200" height="277" loading="lazy" alt="Deck B with PLAY highlighted in MIDI Learn"/></a>
+        <a href="/roots-midi-mapped.png"><img src="/roots-midi-mapped.png" width="1200" height="54" loading="lazy" alt="Deck B play and pause mapped to note 0 on MIDI channel 2 and saved"/></a>
+        <div class="learn-controls">
+          <a href="/roots-midi-knob.png"><img src="/roots-midi-knob.png" width="144" height="148" loading="lazy" alt="Tape Echo feedback knob highlighted while waiting for a MIDI message"/></a>
+          <a href="/roots-midi-slider.png"><img src="/roots-midi-slider.png" width="310" height="490" loading="lazy" alt="Deck A bass fader highlighted while waiting for a MIDI message"/></a>
+          <span>Highlighted corners show which control is waiting for your MIDI input.</span>
+        </div>
+        <figcaption>Using your PC keyboard? The built-in shortcuts work right away. Press <strong>Space</strong> to play or pause Deck A, or <strong>1–4</strong> to cut its frequency bands.</figcaption>
+      </figure>
+    </section>
+  </div>
+</section>
+
+<script is:inline>
+  const choices = document.querySelectorAll('.choices button');
+  for (const choice of choices) {
+    choice.addEventListener('click', () => {
+      for (const button of choices) {
+        button.setAttribute('aria-pressed', String(button === choice));
+        document.getElementById(button.getAttribute('aria-controls')).hidden = button !== choice;
+      }
+    });
+  }
+</script>

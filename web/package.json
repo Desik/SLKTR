@@ -1,0 +1,18 @@
+{
+  "name": "slktr-site",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "astro build",
+    "dev": "astro dev",
+    "preview": "astro preview"
+  },
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "^5.3.1",
+    "@fontsource-variable/oswald": "^5.3.1",
+    "@fontsource/anton": "^5.3.1",
+    "astro": "^7.5.1"
+  }
+}

@@ -1,0 +1,18 @@
+export const pads = [
+  ['Loose Chop', 'Reggae/01 - Loose Chop'],
+  ['Pocket Organ', 'Reggae/02 - Pocket Organ'],
+  ['Round Bass', 'Reggae/05 - Round Bass'],
+  ['One Drop Bar', 'Reggae/08 - One Drop Bar'],
+  ['Melodica', 'Reggae/04 - Melodica'],
+  ['Triple Horn', 'Wheels + FX/10 - Triple Horn'],
+  ['Downstroke', 'Wheels + FX/09 - Downstroke'],
+  ['Hey hey', 'Reggae/15 - Hey Hey'],
+  ['Yard Piano', 'Reggae/03 - Yard Piano'],
+  ['Cross Stick', 'Reggae/06 - Cross Stick'],
+  ['Hand Drum', 'Reggae/07 - Hand Drum'],
+  ['Cabasa', 'Reggae/09 - Cabasa'],
+  ['Rim Answer', 'Reggae/11 - Rim Answer'],
+  ['Brass Lift', 'Reggae/14 - Brass Lift'],
+  ['Quick Flick', 'Wheels + FX/01 - Quick Flick'],
+  ['Dance Whistle', 'Wheels + FX/16 - Dance Whistle'],
+];

@@ -9,7 +9,7 @@ __pycache__/
 /docs/*
 !/docs/screenshots/
 /docs/screenshots/*
-!/docs/screenshots/slktr.png
+!/docs/screenshots/*.png
 /dist
 /AGENTS.md
 /EXPLORATION.md
@@ -17,3 +17,6 @@ __pycache__/
 *.tmp
 Thumbs.db
 .DS_Store
+/web/node_modules/
+/web/.astro/
+/web/dist/
