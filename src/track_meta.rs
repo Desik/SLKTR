@@ -1,0 +1,1254 @@
+//! Shared Phase 1 track metadata contract.
+//!
+//! This module is the boundary between the tag/analysis worker, the external importers and the
+//! crate/cache layer. Everything here is plain data with `serde` derives so analysis results,
+//! imported playlists and cached beat grids survive a restart. No DSP or file I/O happens here
+//! beyond reading a fingerprint from the filesystem.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Tempo values outside this range are treated as missing rather than displayed as a bogus BPM.
+pub const MIN_BPM: f64 = 40.0;
+pub const MAX_BPM: f64 = 300.0;
+
+/// Whether a just-measured BPM is plausible enough to store or show.
+pub fn is_valid_bpm(bpm: f64) -> bool {
+    bpm.is_finite() && (MIN_BPM..=MAX_BPM).contains(&bpm)
+}
+
+// ── Key notation ───────────────────────────────────────────────────────────────────────────
+
+const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+/// Circle-of-fifths index for each pitch class, counted from C major / A minor.
+const FIFTHS_FROM_C: [u8; 12] = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5];
+/// Inverse of [`FIFTHS_FROM_C`].
+const PC_AT_FIFTHS: [u8; 12] = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5];
+
+/// A musical key as a pitch class plus mode. Pitch classes are always reduced modulo 12
+/// (0 = C, 1 = C#, ..., 11 = B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MusicalKey {
+    Major(u8),
+    Minor(u8),
+}
+
+impl MusicalKey {
+    pub fn major(tonic: u8) -> Self {
+        Self::Major(tonic % 12)
+    }
+
+    pub fn minor(tonic: u8) -> Self {
+        Self::Minor(tonic % 12)
+    }
+
+    pub fn tonic(self) -> u8 {
+        match self {
+            Self::Major(tonic) | Self::Minor(tonic) => tonic % 12,
+        }
+    }
+
+    pub fn is_minor(self) -> bool {
+        matches!(self, Self::Minor(_))
+    }
+
+    /// Standard notation, e.g. `Am`, `C#`, `F#m`.
+    pub fn standard(self) -> String {
+        let name = NOTE_NAMES[self.tonic() as usize];
+        if self.is_minor() {
+            format!("{name}m")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Camelot wheel notation, e.g. `8A` for A minor and `8B` for C major.
+    pub fn camelot(self) -> String {
+        let number = (self.fifths_position() + 7) % 12 + 1;
+        let letter = if self.is_minor() { 'A' } else { 'B' };
+        format!("{number}{letter}")
+    }
+
+    /// Open Key notation, e.g. `1m` for A minor and `1d` for C major.
+    pub fn open_key(self) -> String {
+        let number = self.fifths_position() + 1;
+        let letter = if self.is_minor() { 'm' } else { 'd' };
+        format!("{number}{letter}")
+    }
+
+    pub fn notation(self, notation: KeyNotation) -> String {
+        match notation {
+            KeyNotation::Standard => self.standard(),
+            KeyNotation::Camelot => self.camelot(),
+            KeyNotation::OpenKey => self.open_key(),
+        }
+    }
+
+    /// Parse standard (`Am`), Camelot (`8A`) or Open Key (`1m`) notation.
+    ///
+    /// Note names accept `#`/`♯` and `b`/`♭`; major, minor, maj and min suffixes are accepted.
+    pub fn parse(text: &str) -> Option<Self> {
+        let compact = text
+            .trim()
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        if compact.is_empty() {
+            return None;
+        }
+
+        // Wheel notation always starts with a number: 1..=12 followed by one letter.
+        if compact.as_bytes()[0].is_ascii_digit() {
+            let last = compact.chars().next_back()?;
+            let number = compact[..compact.len() - last.len_utf8()]
+                .parse::<u8>()
+                .ok()?;
+            if (1..=12).contains(&number) {
+                return Self::from_wheel(number, last.to_ascii_lowercase());
+            }
+        }
+
+        let lower = compact.to_ascii_lowercase();
+        let (note, minor) = if let Some(note) = lower.strip_suffix("major") {
+            (note, false)
+        } else if let Some(note) = lower.strip_suffix("maj") {
+            (note, false)
+        } else if let Some(note) = lower.strip_suffix("minor") {
+            (note, true)
+        } else if let Some(note) = lower.strip_suffix("min") {
+            (note, true)
+        } else if let Some(note) = lower.strip_suffix('m') {
+            (note, true)
+        } else {
+            (lower.as_str(), false)
+        };
+        let tonic = parse_note(note)?;
+        Some(if minor {
+            Self::minor(tonic)
+        } else {
+            Self::major(tonic)
+        })
+    }
+
+    fn fifths_position(self) -> u8 {
+        match self {
+            Self::Major(tonic) => FIFTHS_FROM_C[(tonic % 12) as usize],
+            // The relative major is three semitones above the minor tonic.
+            Self::Minor(tonic) => FIFTHS_FROM_C[((tonic + 3) % 12) as usize],
+        }
+    }
+
+    fn from_fifths(fifths: u8, major: bool) -> Self {
+        let relative_major = PC_AT_FIFTHS[(fifths % 12) as usize];
+        if major {
+            Self::major(relative_major)
+        } else {
+            Self::minor((relative_major + 9) % 12)
+        }
+    }
+
+    fn from_wheel(number: u8, letter: char) -> Option<Self> {
+        let (fifths, major) = match letter {
+            // Camelot: 8A = A minor, 8B = C major.
+            'a' => ((number + 4) % 12, false),
+            'b' => ((number + 4) % 12, true),
+            // Open Key: 1m = A minor, 1d = C major.
+            'm' => (number - 1, false),
+            'd' => (number - 1, true),
+            _ => return None,
+        };
+        Some(Self::from_fifths(fifths, major))
+    }
+}
+
+impl fmt::Display for MusicalKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.standard())
+    }
+}
+
+fn parse_note(note: &str) -> Option<u8> {
+    let mut characters = note.chars();
+    let base = match characters.next()?.to_ascii_lowercase() {
+        'c' => 0,
+        'd' => 2,
+        'e' => 4,
+        'f' => 5,
+        'g' => 7,
+        'a' => 9,
+        'b' => 11,
+        _ => return None,
+    };
+    let mut pitch_class = base;
+    for accidental in characters {
+        pitch_class = match accidental {
+            '#' | '♯' => pitch_class + 1,
+            'b' | '♭' => pitch_class + 11,
+            _ => return None,
+        };
+    }
+    Some(pitch_class % 12)
+}
+
+/// The notation a crate row or deck readout uses. This is a UI preference, not audio state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyNotation {
+    #[default]
+    Standard,
+    Camelot,
+    OpenKey,
+}
+
+impl KeyNotation {
+    pub const ALL: [KeyNotation; 3] = [
+        KeyNotation::Standard,
+        KeyNotation::Camelot,
+        KeyNotation::OpenKey,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyNotation::Standard => "STANDARD",
+            KeyNotation::Camelot => "CAMELOT",
+            KeyNotation::OpenKey => "OPEN KEY",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            KeyNotation::Standard => "STD",
+            KeyNotation::Camelot => "CAM",
+            KeyNotation::OpenKey => "OPEN",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            KeyNotation::Standard => KeyNotation::Camelot,
+            KeyNotation::Camelot => KeyNotation::OpenKey,
+            KeyNotation::OpenKey => KeyNotation::Standard,
+        }
+    }
+}
+
+// ── Tempo and beat grid ───────────────────────────────────────────────────────────────────
+
+/// Per-track tempo octave correction. Dub, steppers and 140 BPM bass music often analyze at
+/// half or double the tempo a DJ counts, so the correction is stored with the analysis instead
+/// of editing the measured BPM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BpmMultiplier {
+    Half,
+    #[default]
+    Normal,
+    Double,
+}
+
+impl BpmMultiplier {
+    pub fn factor(self) -> f64 {
+        match self {
+            BpmMultiplier::Half => 0.5,
+            BpmMultiplier::Normal => 1.0,
+            BpmMultiplier::Double => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BpmMultiplier::Half => "×0.5",
+            BpmMultiplier::Normal => "×1",
+            BpmMultiplier::Double => "×2",
+        }
+    }
+
+    /// Normal → double → half → normal, matching a single BPM toggle button.
+    pub fn cycle(self) -> Self {
+        match self {
+            BpmMultiplier::Normal => BpmMultiplier::Double,
+            BpmMultiplier::Double => BpmMultiplier::Half,
+            BpmMultiplier::Half => BpmMultiplier::Normal,
+        }
+    }
+}
+
+/// Whether a beat grid is exactly described by `bpm` + `first_beat_seconds`.
+///
+/// Constant grids keep the derived `beats`/`downbeats`/`bars` vectors in memory for Phase 2,
+/// but their JSON representation omits them. They are reconstructed from the BPM and anchor on
+/// load. Variable grids keep their full timing arrays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeatGridKind {
+    Constant,
+    #[default]
+    Variable,
+}
+
+/// A beat grid in seconds from the start of the decoded track.
+///
+/// `bpm` plus `first_beat_seconds` describes a constant grid. `beats`, `downbeats` and `bars`
+/// carry full imported or analyzed times when the grid varies. Phase 1 persists those arrays
+/// only for variable grids so a large Rekordbox/Serato import does not bloat `crate.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BeatGrid {
+    pub bpm: f64,
+    pub first_beat_seconds: f64,
+    pub beats: Vec<f64>,
+    pub downbeats: Vec<f64>,
+    pub bars: Vec<f64>,
+    pub kind: BeatGridKind,
+}
+
+impl BeatGrid {
+    /// A constant-tempo grid anchored at `first_beat_seconds`.
+    pub fn constant(bpm: f64, first_beat_seconds: f64) -> Option<Self> {
+        if !is_valid_bpm(bpm) || !first_beat_seconds.is_finite() {
+            return None;
+        }
+        Some(Self {
+            bpm,
+            first_beat_seconds,
+            kind: BeatGridKind::Constant,
+            ..Self::default()
+        })
+    }
+
+    /// A variable-tempo grid with explicit beat/downbeat/bar times.
+    pub fn variable(
+        bpm: f64,
+        first_beat_seconds: f64,
+        beats: Vec<f64>,
+        downbeats: Vec<f64>,
+        bars: Vec<f64>,
+    ) -> Self {
+        Self {
+            bpm,
+            first_beat_seconds,
+            beats,
+            downbeats,
+            bars,
+            kind: BeatGridKind::Variable,
+        }
+    }
+
+    pub fn is_constant(&self) -> bool {
+        self.kind == BeatGridKind::Constant
+    }
+
+    pub fn mark_constant(&mut self) {
+        self.kind = BeatGridKind::Constant;
+    }
+
+    pub fn mark_variable(&mut self) {
+        self.kind = BeatGridKind::Variable;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.beats.is_empty()
+            && self.downbeats.is_empty()
+            && self.bars.is_empty()
+            && !is_valid_bpm(self.bpm)
+    }
+
+    pub fn beat_interval_seconds(&self) -> Option<f64> {
+        if is_valid_bpm(self.bpm) {
+            return Some(60.0 / self.bpm);
+        }
+        let (first, last) = (self.beats.first()?, self.beats.last()?);
+        let intervals = self.beats.len().checked_sub(1)?;
+        if intervals == 0 || !first.is_finite() || !last.is_finite() {
+            return None;
+        }
+        let interval = (last - first) / intervals as f64;
+        (interval > 0.0 && interval.is_finite()).then_some(interval)
+    }
+
+    /// The nearest beat to `seconds`, using the explicit beat list when present and the
+    /// constant BPM anchor otherwise.
+    pub fn nearest_beat_seconds(&self, seconds: f64) -> Option<f64> {
+        if !seconds.is_finite() {
+            return None;
+        }
+        if !self.beats.is_empty() {
+            let index = self.beats.partition_point(|beat| *beat <= seconds);
+            return match (index.checked_sub(1), self.beats.get(index)) {
+                (Some(previous), Some(next)) => {
+                    let previous = self.beats[previous];
+                    if (seconds - previous).abs() <= (next - seconds).abs() {
+                        Some(previous)
+                    } else {
+                        Some(*next)
+                    }
+                }
+                (Some(previous), None) => self.beats.get(previous).copied(),
+                (None, Some(next)) => Some(*next),
+                (None, None) => None,
+            };
+        }
+        let interval = self.beat_interval_seconds()?;
+        if !self.first_beat_seconds.is_finite() {
+            return None;
+        }
+        let offset = ((seconds - self.first_beat_seconds) / interval).round();
+        Some(self.first_beat_seconds + offset * interval)
+    }
+
+    /// Beats per bar implied by the first two downbeats, falling back to four.
+    pub fn beats_per_bar(&self) -> f64 {
+        let interval = self
+            .beat_interval_seconds()
+            .filter(|interval| *interval > 0.0);
+        if let (Some(first), Some(second), Some(interval)) =
+            (self.downbeats.first(), self.downbeats.get(1), interval)
+        {
+            let bars = ((second - first) / interval).round();
+            if bars >= 1.0 {
+                return bars;
+            }
+        }
+        4.0
+    }
+}
+
+fn is_variable_kind(kind: &BeatGridKind) -> bool {
+    *kind == BeatGridKind::Variable
+}
+
+/// Serialization view that drops the derived arrays for constant grids and empty arrays for
+/// every grid.
+#[derive(Serialize)]
+struct BeatGridSer<'a> {
+    bpm: f64,
+    first_beat_seconds: f64,
+    #[serde(skip_serializing_if = "is_variable_kind")]
+    kind: BeatGridKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beats: Option<&'a [f64]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downbeats: Option<&'a [f64]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bars: Option<&'a [f64]>,
+}
+
+impl Serialize for BeatGrid {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let derived = self.is_constant();
+        BeatGridSer {
+            bpm: self.bpm,
+            first_beat_seconds: self.first_beat_seconds,
+            kind: self.kind,
+            beats: (!derived && !self.beats.is_empty()).then_some(self.beats.as_slice()),
+            downbeats: (!derived && !self.downbeats.is_empty())
+                .then_some(self.downbeats.as_slice()),
+            bars: (!derived && !self.bars.is_empty()).then_some(self.bars.as_slice()),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+struct BeatGridDe {
+    #[serde(default)]
+    bpm: f64,
+    #[serde(default)]
+    first_beat_seconds: f64,
+    #[serde(default)]
+    kind: BeatGridKind,
+    #[serde(default)]
+    beats: Option<Vec<f64>>,
+    #[serde(default)]
+    downbeats: Option<Vec<f64>>,
+    #[serde(default)]
+    bars: Option<Vec<f64>>,
+}
+
+impl<'de> Deserialize<'de> for BeatGrid {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = BeatGridDe::deserialize(deserializer)?;
+        Ok(Self {
+            bpm: raw.bpm,
+            first_beat_seconds: raw.first_beat_seconds,
+            beats: raw.beats.unwrap_or_default(),
+            downbeats: raw.downbeats.unwrap_or_default(),
+            bars: raw.bars.unwrap_or_default(),
+            kind: raw.kind,
+        })
+    }
+}
+
+// ── Cues, analysis and fingerprint ────────────────────────────────────────────────────────
+
+/// One imported or user-placed hot cue. `color` is packed `0xRRGGBB`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HotCue {
+    #[serde(default)]
+    pub index: u8,
+    #[serde(default)]
+    pub position_seconds: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub color: Option<u32>,
+}
+
+/// Where a `TrackAnalysis` came from. Used for diagnostics and the drawer status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisSource {
+    #[default]
+    Unknown,
+    Tags,
+    Import,
+    Audio,
+}
+
+impl AnalysisSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            AnalysisSource::Unknown => "NONE",
+            AnalysisSource::Tags => "TAGS",
+            AnalysisSource::Import => "IMPORT",
+            AnalysisSource::Audio => "AUDIO",
+        }
+    }
+}
+
+/// Cheap file identity used to invalidate cached analysis. Size catches almost every edit;
+/// modification time covers same-size rewrites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileFingerprint {
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified_unix_ms: Option<u64>,
+}
+
+impl FileFingerprint {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&metadata))
+    }
+
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        let modified_unix_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+        Self {
+            size: metadata.len(),
+            modified_unix_ms,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.size == 0 && self.modified_unix_ms.is_none()
+    }
+
+    pub fn matches(&self, path: &Path) -> bool {
+        !self.is_empty() && Self::from_path(path).is_some_and(|current| current == *self)
+    }
+}
+
+/// Normalized in-memory cache key for a track path.
+///
+/// This intentionally matches the crate's existing `to_string_lossy` identity. It never touches
+/// the filesystem, so it is safe to call while rendering the crate drawer.
+pub fn path_cache_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// One cached analysis entry. The fingerprint is the validity token; `path` is the lookup index.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CachedTrackAnalysis {
+    #[serde(default)]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub fingerprint: FileFingerprint,
+    #[serde(default)]
+    pub analysis: TrackAnalysis,
+}
+
+/// Shared analysis cache for both decks.
+///
+/// Persisted once at the top level of `crate.json`. Every lookup here is a pure in-memory map
+/// operation. Fingerprint reads (`std::fs::metadata`) happen only at scan, import and track-load
+/// boundaries, never from `analysis_for_path` / `analysis_for_virtual` or Rune rendering.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TrackAnalysisCache {
+    entries: BTreeMap<String, CachedTrackAnalysis>,
+}
+
+impl TrackAnalysisCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &CachedTrackAnalysis> {
+        self.entries.values()
+    }
+
+    pub fn get_entry(&self, path: &Path) -> Option<&CachedTrackAnalysis> {
+        self.entries.get(&path_cache_key(path))
+    }
+
+    /// Pure in-memory lookup. No `stat` call.
+    pub fn get(&self, path: &Path) -> Option<&TrackAnalysis> {
+        self.get_entry(path).map(|entry| &entry.analysis)
+    }
+
+    /// Mutable lookup for UI actions such as the 0.5x/2x BPM override.
+    pub fn get_mut(&mut self, path: &Path) -> Option<&mut TrackAnalysis> {
+        self.entries
+            .get_mut(&path_cache_key(path))
+            .map(|entry| &mut entry.analysis)
+    }
+
+    pub fn fingerprint(&self, path: &Path) -> Option<FileFingerprint> {
+        self.get_entry(path).map(|entry| entry.fingerprint)
+    }
+
+    /// Pure fingerprint comparison against an already-read value. No `stat` call.
+    pub fn is_current(&self, path: &Path, fingerprint: FileFingerprint) -> bool {
+        self.get_entry(path)
+            .is_some_and(|entry| entry.fingerprint == fingerprint)
+    }
+
+    pub fn insert(
+        &mut self,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        mut analysis: TrackAnalysis,
+    ) {
+        analysis.fingerprint = fingerprint;
+        let key = path_cache_key(&path);
+        self.entries.insert(
+            key,
+            CachedTrackAnalysis {
+                path,
+                fingerprint,
+                analysis,
+            },
+        );
+    }
+
+    pub fn insert_analysis(&mut self, path: PathBuf, analysis: TrackAnalysis) {
+        let fingerprint = analysis.fingerprint;
+        self.insert(path, fingerprint, analysis);
+    }
+
+    /// Merges a new analysis into an existing cache entry. The incoming BPM/key/grid win where
+    /// present, while missing imported fields, hot cues and a user 0.5x/2x override survive.
+    pub fn merge_analysis(
+        &mut self,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        mut analysis: TrackAnalysis,
+    ) {
+        if let Some(existing) = self.get(&path).cloned() {
+            analysis.fill_missing_from(&existing);
+            analysis.bpm_multiplier = existing.bpm_multiplier;
+        }
+        self.insert(path, fingerprint, analysis);
+    }
+
+    pub fn remove(&mut self, path: &Path) -> Option<CachedTrackAnalysis> {
+        self.entries.remove(&path_cache_key(path))
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Everything Phase 1 knows about a track's musical metadata.
+///
+/// `bpm` is the measured/imported value; the effective display tempo is
+/// [`Self::effective_bpm`], which applies [`Self::bpm_multiplier`]. `downbeat_offset` is the
+/// seconds from the track start to the first downbeat, so Phase 2 can align beat phase without
+/// re-deriving it from the grid.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackAnalysis {
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub bpm_confidence: f32,
+    #[serde(default)]
+    pub beat_grid: Option<BeatGrid>,
+    #[serde(default)]
+    pub hot_cues: Vec<HotCue>,
+    #[serde(default)]
+    pub key: Option<MusicalKey>,
+    #[serde(default)]
+    pub key_confidence: f32,
+    #[serde(default)]
+    pub bpm_multiplier: BpmMultiplier,
+    #[serde(default)]
+    pub downbeat_offset: f64,
+    #[serde(default)]
+    pub fingerprint: FileFingerprint,
+    #[serde(default)]
+    pub source: AnalysisSource,
+}
+
+impl TrackAnalysis {
+    pub fn new(fingerprint: FileFingerprint) -> Self {
+        Self {
+            fingerprint,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_bpm(&mut self, bpm: f64, confidence: f32) {
+        if is_valid_bpm(bpm) {
+            self.bpm = Some(bpm);
+            self.bpm_confidence = confidence.clamp(0.0, 1.0);
+        } else {
+            self.bpm = None;
+            self.bpm_confidence = 0.0;
+        }
+    }
+
+    pub fn set_key(&mut self, key: MusicalKey, confidence: f32) {
+        self.key = Some(key);
+        self.key_confidence = confidence.clamp(0.0, 1.0);
+    }
+
+    pub fn effective_bpm(&self) -> Option<f64> {
+        self.bpm
+            .filter(|bpm| is_valid_bpm(*bpm))
+            .map(|bpm| bpm * self.bpm_multiplier.factor())
+    }
+
+    pub fn bpm_text(&self) -> String {
+        let Some(bpm) = self.effective_bpm() else {
+            return "—".to_owned();
+        };
+        if (bpm - bpm.round()).abs() < 0.05 {
+            format!("{bpm:.0}")
+        } else {
+            format!("{bpm:.1}")
+        }
+    }
+
+    pub fn key_text(&self, notation: KeyNotation) -> String {
+        self.key
+            .map_or_else(|| "—".to_owned(), |key| key.notation(notation))
+    }
+
+    /// True when the track still needs audio analysis to fill BPM, key or a beat grid.
+    pub fn needs_analysis(&self) -> bool {
+        self.bpm.is_none()
+            || self.key.is_none()
+            || self.beat_grid.as_ref().is_none_or(|grid| grid.is_empty())
+    }
+
+    pub fn cycle_bpm_multiplier(&mut self) -> BpmMultiplier {
+        self.bpm_multiplier = self.bpm_multiplier.cycle();
+        self.bpm_multiplier
+    }
+
+    /// Fills fields this analysis is missing from a stronger source (for example audio analysis
+    /// completing BPM/beat grid imported tags).
+    pub fn fill_missing_from(&mut self, other: &Self) {
+        if self.bpm.is_none()
+            && let Some(bpm) = other.bpm
+        {
+            self.bpm = Some(bpm);
+            self.bpm_confidence = other.bpm_confidence;
+        }
+        if self.beat_grid.as_ref().is_none_or(|grid| grid.is_empty())
+            && let Some(grid) = other.beat_grid.as_ref().filter(|grid| !grid.is_empty())
+        {
+            self.beat_grid = Some(grid.clone());
+        }
+        if self.key.is_none()
+            && let Some(key) = other.key
+        {
+            self.key = Some(key);
+            self.key_confidence = other.key_confidence;
+        }
+        if self.hot_cues.is_empty() && !other.hot_cues.is_empty() {
+            self.hot_cues = other.hot_cues.clone();
+        }
+        if self.downbeat_offset == 0.0 && other.downbeat_offset != 0.0 {
+            self.downbeat_offset = other.downbeat_offset;
+        }
+    }
+}
+
+// ── External import tree ──────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSource {
+    #[default]
+    Unknown,
+    Rekordbox,
+    Serato,
+    M3u,
+}
+
+impl ImportSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportSource::Unknown => "FILE",
+            ImportSource::Rekordbox => "REKORDBOX",
+            ImportSource::Serato => "SERATO",
+            ImportSource::M3u => "M3U",
+        }
+    }
+}
+
+/// One track referenced by an external crate/playlist. The importer resolves and fingerprints
+/// it; missing files stay in the tree so the drawer can flag them and Phase 2 can relink.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportedTrack {
+    #[serde(default)]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub analysis: TrackAnalysis,
+    #[serde(default)]
+    pub missing: bool,
+}
+
+impl ImportedTrack {
+    pub fn new(path: PathBuf) -> Self {
+        let title = path.file_stem().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        Self {
+            path,
+            title,
+            ..Self::default()
+        }
+    }
+}
+
+/// A playlist node from Rekordbox, a Serato `%%` path component or an M3U list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportedPlaylist {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tracks: Vec<ImportedTrack>,
+    #[serde(default)]
+    pub children: Vec<ImportedPlaylist>,
+}
+
+impl ImportedPlaylist {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.tracks.len() + self.children.iter().map(Self::track_count).sum::<usize>()
+    }
+
+    pub fn all_tracks(&self) -> Vec<&ImportedTrack> {
+        let mut tracks = self.tracks.iter().collect::<Vec<_>>();
+        for child in &self.children {
+            tracks.extend(child.all_tracks());
+        }
+        tracks
+    }
+}
+
+/// The complete result of reading one external library file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportedCrate {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source: ImportSource,
+    /// The imported file or Serato library folder. Used to replace a re-imported crate rather
+    /// than appending a duplicate.
+    #[serde(default)]
+    pub origin: Option<PathBuf>,
+    #[serde(default)]
+    pub playlists: Vec<ImportedPlaylist>,
+    /// Non-fatal parser messages ("Skipped 2 unsupported tracks"), surfaced in the status line.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl ImportedCrate {
+    pub fn new(name: impl Into<String>, source: ImportSource) -> Self {
+        Self {
+            name: name.into(),
+            source,
+            ..Self::default()
+        }
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.playlists
+            .iter()
+            .map(ImportedPlaylist::track_count)
+            .sum()
+    }
+
+    pub fn missing_count(&self) -> usize {
+        self.all_tracks()
+            .into_iter()
+            .filter(|track| track.missing)
+            .count()
+    }
+
+    pub fn all_tracks(&self) -> Vec<&ImportedTrack> {
+        let mut tracks = Vec::new();
+        for playlist in &self.playlists {
+            tracks.extend(playlist.all_tracks());
+        }
+        tracks
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.playlists.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "slktr-meta-{name}-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn key_notation_matches_the_camelot_and_open_key_wheels() {
+        assert_eq!(MusicalKey::major(0).standard(), "C");
+        assert_eq!(MusicalKey::major(0).camelot(), "8B");
+        assert_eq!(MusicalKey::major(0).open_key(), "1d");
+        assert_eq!(MusicalKey::minor(9).standard(), "Am");
+        assert_eq!(MusicalKey::minor(9).camelot(), "8A");
+        assert_eq!(MusicalKey::minor(9).open_key(), "1m");
+        // Relative major/minor share a Camelot number and stay one fifth apart in Open Key.
+        assert_eq!(
+            MusicalKey::minor(9).camelot()[..1],
+            MusicalKey::major(0).camelot()[..1]
+        );
+        assert_eq!(MusicalKey::major(7).camelot(), "9B");
+        assert_eq!(MusicalKey::minor(4).camelot(), "9A");
+        assert_eq!(MusicalKey::major(7).open_key(), "2d");
+        assert_eq!(MusicalKey::minor(4).open_key(), "2m");
+    }
+
+    #[test]
+    fn key_parser_accepts_standard_camelot_open_key_and_flats() {
+        for text in ["Am", "a minor", "8A", "8a", "1m"] {
+            assert_eq!(
+                MusicalKey::parse(text),
+                Some(MusicalKey::minor(9)),
+                "{text}"
+            );
+        }
+        for text in ["C", "C major", "8B", "1d"] {
+            assert_eq!(
+                MusicalKey::parse(text),
+                Some(MusicalKey::major(0)),
+                "{text}"
+            );
+        }
+        assert_eq!(MusicalKey::parse("F#m"), Some(MusicalKey::minor(6)));
+        assert_eq!(MusicalKey::parse("Gb"), Some(MusicalKey::major(6)));
+        assert_eq!(MusicalKey::parse("B♭m"), Some(MusicalKey::minor(10)));
+        assert_eq!(MusicalKey::parse("13A"), None);
+        assert_eq!(MusicalKey::parse("H"), None);
+        assert_eq!(MusicalKey::parse(""), None);
+    }
+
+    #[test]
+    fn key_notation_cycles_and_formats() {
+        let key = MusicalKey::minor(9);
+        assert_eq!(key.notation(KeyNotation::Standard), "Am");
+        assert_eq!(key.notation(KeyNotation::Camelot), "8A");
+        assert_eq!(key.notation(KeyNotation::OpenKey), "1m");
+        assert_eq!(KeyNotation::Standard.next(), KeyNotation::Camelot);
+        assert_eq!(KeyNotation::Camelot.next(), KeyNotation::OpenKey);
+        assert_eq!(KeyNotation::OpenKey.next(), KeyNotation::Standard);
+    }
+
+    #[test]
+    fn bpm_multiplier_overrides_are_stored_and_applied() {
+        let mut analysis = TrackAnalysis::default();
+        analysis.set_bpm(140.0, 0.9);
+        assert_eq!(analysis.effective_bpm(), Some(140.0));
+        assert_eq!(analysis.bpm_text(), "140");
+
+        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Double);
+        assert_eq!(analysis.effective_bpm(), Some(280.0));
+        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Half);
+        assert_eq!(analysis.effective_bpm(), Some(70.0));
+        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Normal);
+        assert_eq!(analysis.effective_bpm(), Some(140.0));
+
+        analysis.set_bpm(0.0, 1.0);
+        assert_eq!(analysis.bpm, None);
+        assert_eq!(analysis.bpm_text(), "—");
+    }
+
+    #[test]
+    fn beat_grid_nearest_beat_uses_constant_anchor_and_explicit_beats() {
+        let grid = BeatGrid::constant(120.0, 0.25).unwrap();
+        assert_eq!(grid.beat_interval_seconds(), Some(0.5));
+        assert_eq!(grid.nearest_beat_seconds(2.26), Some(2.25));
+        assert_eq!(grid.beats_per_bar(), 4.0);
+
+        let explicit = BeatGrid {
+            bpm: 120.0,
+            first_beat_seconds: 0.0,
+            beats: vec![0.0, 0.51, 1.02, 1.55],
+            downbeats: vec![0.0, 2.04],
+            bars: vec![0.0],
+            kind: BeatGridKind::Variable,
+        };
+        assert_eq!(explicit.nearest_beat_seconds(0.50), Some(0.51));
+        assert_eq!(explicit.nearest_beat_seconds(1.54), Some(1.55));
+        assert_eq!(explicit.nearest_beat_seconds(-0.1), Some(0.0));
+    }
+
+    #[test]
+    fn constant_beat_grids_omit_derived_arrays_from_json() {
+        let grid = BeatGrid {
+            bpm: 140.0,
+            first_beat_seconds: 0.5,
+            beats: vec![0.5, 0.9286, 1.3571, 1.7857],
+            downbeats: vec![0.5],
+            bars: vec![0.5],
+            kind: BeatGridKind::Constant,
+        };
+        let value = serde_json::to_value(&grid).unwrap();
+        assert_eq!(value["kind"], "constant");
+        assert_eq!(value["bpm"], 140.0);
+        assert!(value.get("beats").is_none());
+        assert!(value.get("downbeats").is_none());
+        assert!(value.get("bars").is_none());
+
+        let restored: BeatGrid = serde_json::from_value(value).unwrap();
+        assert!(restored.is_constant());
+        assert!(restored.beats.is_empty());
+        let nearest = restored.nearest_beat_seconds(1.0).unwrap();
+        assert!((nearest - 0.9286).abs() < 1.0e-3);
+
+        let variable = BeatGrid::variable(120.0, 0.0, vec![0.0, 0.51], vec![0.0], vec![0.0]);
+        let value = serde_json::to_value(&variable).unwrap();
+        assert_eq!(value["beats"].as_array().map(Vec::len), Some(2));
+        assert!(value.get("kind").is_none(), "variable is the default kind");
+        let restored: BeatGrid = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.kind, BeatGridKind::Variable);
+        assert_eq!(restored.beats.len(), 2);
+
+        // Old v3/late-v2 JSON without `kind` keeps explicit arrays as a variable grid.
+        let old: BeatGrid =
+            serde_json::from_str(r#"{"bpm":120.0,"first_beat_seconds":0.0,"beats":[0.0,0.52]}"#)
+                .unwrap();
+        assert_eq!(old.kind, BeatGridKind::Variable);
+        assert_eq!(old.beats.len(), 2);
+    }
+
+    #[test]
+    fn analysis_needs_work_until_bpm_key_and_grid_are_present() {
+        let mut analysis = TrackAnalysis::default();
+        assert!(analysis.needs_analysis());
+        analysis.set_bpm(128.0, 0.8);
+        assert!(analysis.needs_analysis());
+        analysis.set_key(MusicalKey::minor(9), 0.8);
+        assert!(analysis.needs_analysis());
+        analysis.beat_grid = BeatGrid::constant(128.0, 0.0);
+        assert!(!analysis.needs_analysis());
+
+        let mut imported = TrackAnalysis::default();
+        imported.set_bpm(174.0, 0.0);
+        imported.set_key(MusicalKey::major(7), 0.0);
+        analysis.fill_missing_from(&imported);
+        assert_eq!(analysis.bpm, Some(128.0), "existing values win");
+        assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
+    }
+
+    #[test]
+    fn fingerprint_detects_file_changes() {
+        let path = temp_file("fingerprint", b"one");
+        let fingerprint = FileFingerprint::from_path(&path).unwrap();
+        assert_eq!(fingerprint.size, 3);
+        assert!(fingerprint.matches(&path));
+
+        std::fs::write(&path, b"two-two").unwrap();
+        assert!(!fingerprint.matches(&path));
+        assert_eq!(FileFingerprint::from_path(&path).unwrap().size, 7);
+
+        let missing = path.with_extension("absent");
+        assert!(FileFingerprint::from_path(&missing).is_none());
+        assert!(!FileFingerprint::from_path(&path).unwrap().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn shared_analysis_cache_lookup_is_pure_and_fingerprint_checked() {
+        let path = PathBuf::from("Z:/does/not/exist/track.wav");
+        let fingerprint = FileFingerprint {
+            size: 42,
+            modified_unix_ms: Some(1_700_000_000_000),
+        };
+        let mut analysis = TrackAnalysis::new(fingerprint);
+        analysis.set_bpm(140.0, 0.9);
+        analysis.set_key(MusicalKey::minor(9), 0.8);
+
+        let mut cache = TrackAnalysisCache::default();
+        cache.insert(path.clone(), fingerprint, analysis);
+        // No filesystem entry exists; these lookups must stay in memory.
+        assert_eq!(cache.get(&path).unwrap().bpm, Some(140.0));
+        assert!(cache.is_current(&path, fingerprint));
+        assert!(!cache.is_current(
+            &path,
+            FileFingerprint {
+                size: 43,
+                ..fingerprint
+            }
+        ));
+        assert_eq!(cache.len(), 1);
+
+        cache.get_mut(&path).unwrap().cycle_bpm_multiplier();
+        assert_eq!(cache.get(&path).unwrap().effective_bpm(), Some(280.0));
+
+        let json = serde_json::to_string(&cache).unwrap();
+        let restored: TrackAnalysisCache = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.get(&path).unwrap().effective_bpm(), Some(280.0));
+        assert_eq!(restored.fingerprint(&path), Some(fingerprint));
+    }
+
+    #[test]
+    fn cache_merge_keeps_manual_multiplier_and_imported_cues() {
+        let path = PathBuf::from("Z:/does/not/exist/merged.flac");
+        let fingerprint = FileFingerprint {
+            size: 99,
+            modified_unix_ms: Some(1_700_000_000_000),
+        };
+        let mut imported = TrackAnalysis::new(fingerprint);
+        imported.set_bpm(150.0, 0.0);
+        imported.set_key(MusicalKey::minor(9), 0.0);
+        imported.bpm_multiplier = BpmMultiplier::Double;
+        imported.hot_cues.push(HotCue {
+            index: 0,
+            position_seconds: 1.25,
+            label: Some("Drop".into()),
+            color: Some(0xFF0000),
+        });
+
+        let mut cache = TrackAnalysisCache::default();
+        cache.insert(path.clone(), fingerprint, imported);
+
+        let mut analyzed = TrackAnalysis::new(fingerprint);
+        analyzed.set_bpm(151.0, 0.9);
+        analyzed.beat_grid = BeatGrid::constant(151.0, 0.1);
+        cache.merge_analysis(path.clone(), fingerprint, analyzed);
+
+        let merged = cache.get(&path).unwrap();
+        assert_eq!(merged.bpm, Some(151.0), "measured audio BPM wins");
+        assert_eq!(
+            merged.bpm_multiplier,
+            BpmMultiplier::Double,
+            "manual override survives a worker result"
+        );
+        assert_eq!(merged.key, Some(MusicalKey::minor(9)));
+        assert_eq!(merged.hot_cues.len(), 1);
+        assert!(merged.beat_grid.is_some());
+    }
+
+    #[test]
+    fn imported_tree_counts_flattens_and_flags_missing_tracks() {
+        let mut root = ImportedPlaylist::new("My Set");
+        let mut missing = ImportedTrack::new(PathBuf::from("moved/track.mp3"));
+        missing.missing = true;
+        root.tracks.push(missing);
+        let mut child = ImportedPlaylist::new("%%House");
+        child
+            .tracks
+            .push(ImportedTrack::new(PathBuf::from("a.wav")));
+        child
+            .tracks
+            .push(ImportedTrack::new(PathBuf::from("b.wav")));
+        root.children.push(child);
+
+        let mut imported = ImportedCrate::new("rekordbox.xml", ImportSource::Rekordbox);
+        imported.playlists.push(root);
+        assert_eq!(imported.track_count(), 3);
+        assert_eq!(imported.missing_count(), 1);
+        assert_eq!(imported.all_tracks().len(), 3);
+        assert!(!imported.is_empty());
+    }
+
+    #[test]
+    fn analysis_with_full_grid_and_cues_round_trips_through_json() {
+        let mut analysis = TrackAnalysis::new(FileFingerprint {
+            size: 42,
+            modified_unix_ms: Some(1_700_000_000_000),
+        });
+        analysis.set_bpm(140.0, 0.75);
+        analysis.set_key(MusicalKey::minor(9), 0.5);
+        analysis.beat_grid = Some(BeatGrid {
+            bpm: 140.0,
+            first_beat_seconds: 0.1,
+            beats: vec![0.1, 0.528, 0.957],
+            downbeats: vec![0.1, 1.385],
+            bars: vec![0.1],
+            kind: BeatGridKind::Variable,
+        });
+        analysis.hot_cues.push(HotCue {
+            index: 0,
+            position_seconds: 0.1,
+            label: Some("Intro".into()),
+            color: Some(0x00FF88),
+        });
+        analysis.downbeat_offset = 0.1;
+        analysis.source = AnalysisSource::Audio;
+
+        let json = serde_json::to_string(&analysis).unwrap();
+        let restored: TrackAnalysis = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, analysis);
+        assert_eq!(restored.hot_cues[0].label.as_deref(), Some("Intro"));
+        assert_eq!(restored.beat_grid.unwrap().beats.len(), 3);
+    }
+}

@@ -126,6 +126,14 @@ impl Track {
         self.overview.clone()
     }
 
+    /// Cheap shared handle to the interleaved 48 kHz stereo PCM.
+    ///
+    /// The analysis worker downmixes this on its own thread instead of decoding the file a
+    /// second time when a deck already holds the track.
+    pub fn samples_shared(&self) -> Arc<[f32]> {
+        self.samples.clone()
+    }
+
     /// Reads one normalized stereo frame.
     #[inline]
     pub fn frame(&self, index: u64) -> [f32; 2] {
