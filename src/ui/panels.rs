@@ -292,6 +292,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
                 .min_h(24.0)
                 .justify_between()
                 .items_center()
+                .gap(10.0)
                 .child(title_group)
                 .child(sync_controls),
         )
@@ -426,7 +427,7 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
         )
         .child(
             tiny_button(p, "echo-clock-sync", "CLK", clock_sync, p.green, |state| {
-                state.toggle_param(ParamId::ECHO_CLOCK_SYNC)
+                state.toggle_echo_clock_sync()
             })
             .label("Lock Tape Echo to the master clock")
             .learn_press(state, ParamId::ECHO_CLOCK_SYNC),

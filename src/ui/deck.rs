@@ -4,6 +4,7 @@ use super::actions::choose_deck_track;
 use super::controls::{
     MINUS_ICON, PLUS_ICON, dense_chip, dropdown_trigger, icon_momentary_button, inline_knob,
     labeled_icon_button, labeled_icon_button_with_order, tiny_button, tiny_button_tx,
+    vertical_knob,
 };
 use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, SET_CUE};
 use super::learn::LearnControl;
@@ -14,6 +15,7 @@ use super::theme::{
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
+use crate::track_meta::HOT_CUE_SLOTS;
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, LoopSpec, TextStyle, col, el, icon, row, text};
 use std::path::PathBuf;
@@ -27,6 +29,9 @@ const DECK_HEADER_BUTTON_W: f32 = 38.0;
 const DECK_HEADER_BUTTON_GAP: f32 = 3.0;
 const DECK_DIAL_SIZE: f32 = 24.0;
 const DECK_SIDE_GAP: f32 = 8.0;
+const HOT_CUE_STRIP_H: f32 = 24.0;
+const SINGLE_DECK_CONTROL_W: f32 = 264.0;
+const SINGLE_HOT_CUE_STRIP_W: f32 = 620.0;
 // The waveform and transport end halfway between LIVE and CRATE.
 const DECK_SIDE_W: f32 = 2.0 * DECK_HEADER_BUTTON_W + 1.5 * DECK_HEADER_BUTTON_GAP - DECK_SIDE_GAP;
 
@@ -392,6 +397,207 @@ fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
         .child(loop_controls)
 }
 
+fn packed_cue_color(value: u32) -> Option<Color> {
+    rune::color::hex(&format!("#{:06x}", value & 0x00FF_FFFF))
+}
+
+/// Four hot-cue pads plus compact downbeat and ±10 ms beat-grid controls. Every handler calls a
+/// `State` action; no cache mutation or file I/O happens in the view.
+fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Option<f32>) -> El {
+    let p = palette(state.settings.theme);
+    let enabled = state.deck_controls_available(deck);
+    let grid_enabled = state.deck_grid_available(deck);
+    let deck_tag = if deck == 0 { "A" } else { "B" };
+    let mut strip = row()
+        .key(format!("deck-{deck}-cue-grid"))
+        .h(HOT_CUE_STRIP_H)
+        .min_h(HOT_CUE_STRIP_H)
+        .gap(3.0)
+        .items_center();
+    strip = if let Some(width) = max_width {
+        strip.w(width).shrink_by(0.0)
+    } else {
+        strip.w_full()
+    };
+
+    for slot in 0..HOT_CUE_SLOTS as usize {
+        let cue = state.deck_hot_cue(deck, slot);
+        let populated = cue.is_some();
+        let cue_color = cue
+            .and_then(|cue| cue.color)
+            .and_then(packed_cue_color)
+            .unwrap_or(accent);
+        let caption = match cue {
+            Some(cue) => cue
+                .label
+                .as_deref()
+                .filter(|label| !label.trim().is_empty())
+                .map_or_else(
+                    || crate::format_time(cue.position_seconds),
+                    ToOwned::to_owned,
+                ),
+            None => "+".to_owned(),
+        };
+        let accessible = match cue {
+            Some(cue) => format!(
+                "Deck {deck_tag} hot cue {}: {} at {}",
+                slot + 1,
+                cue.label.as_deref().unwrap_or("cue"),
+                crate::format_time(cue.position_seconds)
+            ),
+            None => format!("Deck {deck_tag} hot cue {}: empty", slot + 1),
+        };
+        let mut pad = el()
+            .key(format!("deck-{deck}-hot-cue-{slot}"))
+            .role("button")
+            .label(accessible)
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(HOT_CUE_STRIP_H)
+            .px(4.0)
+            .radius(HARDWARE_RADIUS)
+            .fill(if populated {
+                cue_color.alpha(0.18)
+            } else {
+                p.well
+            })
+            .border(
+                1.0,
+                if populated {
+                    cue_color.alpha(0.85)
+                } else {
+                    p.line
+                },
+            )
+            .opacity(if enabled { 1.0 } else { 0.48 })
+            .disabled(!enabled)
+            .child(
+                row()
+                    .w_full()
+                    .h(HOT_CUE_STRIP_H - 2.0)
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        el().w(17.0)
+                            .h(16.0)
+                            .shrink_by(0.0)
+                            .radius(2.0)
+                            .fill(if populated { cue_color } else { p.panel_hi })
+                            .center()
+                            .child(label(
+                                &format!("{}", slot + 1),
+                                TYPE_META,
+                                800.0,
+                                if populated { p.bg } else { p.dim },
+                            )),
+                    )
+                    .child(
+                        label(
+                            &caption,
+                            TYPE_META,
+                            700.0,
+                            if populated { p.ink } else { p.dim },
+                        )
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    ),
+            );
+        if enabled {
+            pad = pad
+                .cursor(Cursor::Pointer)
+                .hover_fill(if populated {
+                    cue_color.alpha(0.28)
+                } else {
+                    p.control_hover
+                })
+                .hover_border(if populated { cue_color } else { accent })
+                .on_press(move |state: &mut State| {
+                    if state.shift_held {
+                        state.clear_hot_cue(deck, slot);
+                    } else {
+                        state.press_hot_cue(deck, slot);
+                    }
+                })
+                .learn_press(state, MidiAction::HotCue { deck, slot });
+            if !state.learn.active() {
+                pad = pad.on_secondary_press(
+                    move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
+                        state.clear_hot_cue(deck, slot);
+                    },
+                );
+            }
+        }
+        strip = strip.child(pad);
+    }
+
+    let controls_opacity = if enabled { 1.0 } else { 0.48 };
+    let grid_opacity = if grid_enabled { 1.0 } else { 0.48 };
+    let set_one = tiny_button(
+        p,
+        format!("deck-{deck}-downbeat-set"),
+        "SET 1",
+        false,
+        p.amber,
+        move |state| state.set_deck_downbeat(deck),
+    )
+    .size(42.0, HOT_CUE_STRIP_H)
+    .shrink_by(0.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .label("Set downbeat to playhead (SET 1)")
+    .disabled(!enabled)
+    .opacity(controls_opacity);
+    let earlier = tiny_button(
+        p,
+        format!("deck-{deck}-grid-nudge-earlier"),
+        "−10",
+        false,
+        accent,
+        move |state| state.nudge_deck_grid(deck, -1),
+    )
+    .size(28.0, HOT_CUE_STRIP_H)
+    .shrink_by(0.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .label("Nudge beat grid 10 ms earlier")
+    .disabled(!grid_enabled)
+    .opacity(grid_opacity);
+    let later = tiny_button(
+        p,
+        format!("deck-{deck}-grid-nudge-later"),
+        "+10",
+        false,
+        accent,
+        move |state| state.nudge_deck_grid(deck, 1),
+    )
+    .size(28.0, HOT_CUE_STRIP_H)
+    .shrink_by(0.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .label("Nudge beat grid 10 ms later")
+    .disabled(!grid_enabled)
+    .opacity(grid_opacity);
+
+    strip = strip
+        .child(el().w(1.0).h(16.0).shrink_by(0.0).fill(p.line))
+        .child(set_one)
+        .child(earlier)
+        .child(later);
+    super::probe(
+        strip,
+        if deck == 0 {
+            "cue-grid-a"
+        } else {
+            "cue-grid-b"
+        },
+    )
+}
+
 fn nudge_group(state: &State, deck: usize, accent: Color, side_w: f32) -> El {
     let p = palette(state.settings.theme);
     let nudge = state.param(ParamId::DECK_NUDGES[deck]);
@@ -650,14 +856,113 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
         .child(deck_header_controls(p, state, deck, accent))
 }
 
-fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
-    let p = palette(state.settings.theme);
-    let accent = deck_accent(p, deck);
-    let readout = if state.deck_source_live(deck) {
+fn deck_readout(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
+    let accent = deck_accent(&palette(state.settings.theme), deck);
+    if state.deck_source_live(deck) {
         live_input_row(state, deck, accent, compact, wave_height)
     } else {
         progress_row(state, deck, accent, wave_height)
-    };
+    }
+}
+
+/// 1-deck dedicated right-hand panel: GAIN, PITCH and the pitch nudge pair sit horizontally so
+/// the waveform keeps the full remaining width. Beat-grid controls stay on the hot-cue row.
+fn single_deck_control_panel(state: &State, deck: usize, accent: Color, height: f32) -> El {
+    let p = palette(state.settings.theme);
+    let dial = (height - 38.0).clamp(42.0, 54.0);
+    let nudge_w = 2.0 * CONTROL_H_SMALL + 3.0;
+    let divider = || el().w(1.0).h(24.0).shrink_by(0.0).fill(p.line);
+    let panel = row()
+        .key(format!("deck-{deck}-gain-pitch-panel"))
+        .w(SINGLE_DECK_CONTROL_W)
+        .h(height)
+        .shrink_by(0.0)
+        .px(7.0)
+        .py(1.0)
+        .items_center()
+        .gap(7.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .child(vertical_knob(
+                    state,
+                    format!("deck-{deck}-gain"),
+                    "GAIN",
+                    ParamId::DECK_GAINS[deck],
+                    accent,
+                    dial,
+                )),
+        )
+        .child(divider())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .child(vertical_knob(
+                    state,
+                    format!("deck-{deck}-pitch"),
+                    "PITCH",
+                    ParamId::DECK_PITCHES[deck],
+                    p.amber,
+                    dial,
+                )),
+        )
+        .child(divider())
+        .child(
+            col()
+                .shrink_by(0.0)
+                .items_center()
+                .gap(2.0)
+                .child(label("NUDGE", TYPE_META, 700.0, p.muted))
+                .child(nudge_group(state, deck, accent, nudge_w)),
+        );
+    super::probe(panel, "single-deck-gain-pitch")
+}
+
+fn single_deck_transport(state: &State, wave_height: f32) -> El {
+    let p = palette(state.settings.theme);
+    let accent = deck_accent(p, 0);
+    let readout = deck_readout(state, 0, false, wave_height);
+    let row_h = wave_height + DECK_ROW_GAP + CONTROL_H_SMALL;
+    panel_col(p)
+        .w_full()
+        .padding(4.0)
+        .gap(DECK_ROW_GAP)
+        .child(deck_identity(state, 0, accent))
+        .child(
+            row()
+                .w_full()
+                .h(row_h)
+                .items_start()
+                .gap(DECK_SIDE_GAP)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(DECK_ROW_GAP)
+                        .child(readout)
+                        .child(transport_buttons(state, 0, accent)),
+                )
+                .child(single_deck_control_panel(state, 0, accent, row_h)),
+        )
+        .child(row().w_full().justify_start().child(hot_cue_grid_strip(
+            state,
+            0,
+            accent,
+            Some(SINGLE_HOT_CUE_STRIP_W),
+        )))
+}
+
+fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
+    let p = palette(state.settings.theme);
+    let accent = deck_accent(p, deck);
+    let readout = deck_readout(state, deck, compact, wave_height);
     panel_col(p)
         .w_full()
         .padding(4.0)
@@ -679,6 +984,7 @@ fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -
                 )
                 .child(deck_side_controls(state, deck, accent, wave_height)),
         )
+        .child(hot_cue_grid_strip(state, deck, accent, None))
 }
 
 /// One deck's whole column is the drop target, so a drag anywhere over the transport or its
@@ -731,7 +1037,7 @@ pub(crate) fn single_deck_strip(state: &State, wave_extra: f32) -> El {
     let drop_hover = state.drag_hover_target(DropTarget::Deck(0));
     // The single deck trades 8 pt of waveform height at the compact floor for the inline sampler
     // row, then grows smoothly with extra vertical space.
-    deck_transport(state, 0, false, (WAVE_HEIGHT - 8.0) + wave_extra)
+    single_deck_transport(state, (WAVE_HEIGHT - 8.0) + wave_extra)
         .fill(if drop_hover { p.control_hover } else { p.panel })
         .border(
             if drop_hover { 2.0 } else { 1.0 },

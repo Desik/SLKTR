@@ -366,8 +366,13 @@ const KNOB_LABEL_GAP: f32 = 3.0;
 
 pub(super) enum KnobLayout {
     Stacked(f32),
+    /// Caption above the dial, value below — used by the dedicated 1-deck gain/pitch panel.
+    Vertical,
     Inline,
-    SideLabel { dial_slot: f32, dial_on_right: bool },
+    SideLabel {
+        dial_slot: f32,
+        dial_on_right: bool,
+    },
 }
 
 pub(super) fn knob(
@@ -457,6 +462,12 @@ where
             .gap(KNOB_LABEL_GAP)
             .child(dial)
             .child(caption_el.truncate().max_w(width))
+            .child(value_el),
+        KnobLayout::Vertical => col()
+            .items_center()
+            .gap(KNOB_LABEL_GAP)
+            .child(caption_el)
+            .child(dial)
             .child(value_el),
         KnobLayout::Inline => row()
             .items_center()
@@ -573,6 +584,18 @@ pub(crate) fn inline_knob(
     size: f32,
 ) -> El {
     knob(state, key, caption, id, accent, size, KnobLayout::Inline)
+}
+
+/// A vertical dial with its caption above and value readout below.
+pub(crate) fn vertical_knob(
+    state: &State,
+    key: impl Into<String>,
+    caption: &'static str,
+    id: ParamId,
+    accent: Color,
+    size: f32,
+) -> El {
+    knob(state, key, caption, id, accent, size, KnobLayout::Vertical)
 }
 
 /// Fallback drag sensitivity for a band fader. The live meter is published on a 0..200 point
