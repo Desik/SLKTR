@@ -469,10 +469,11 @@ fn insert_block(state: &State, p: &Palette, insert: InsertSpec, knob: f32) -> El
 /// The tray uses the same skin panel face as the FX modules so it blends with every palette.
 fn inserts_tray(state: &State, p: &Palette, sizes: MasterSizes) -> El {
     let [color, glue] = insert_specs(p);
+    let tray_h = (122.0 + (sizes.insert_knob - STRIP.insert_knob) * 1.75).min(200.0);
     col()
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .h(tray_h)
+        .min_h(116.0)
         .padding(5.0)
         .gap(5.0)
         .fill(p.panel)
@@ -735,6 +736,16 @@ fn deck_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
         .child(mono(id.spec().format(value), 9.0, 600.0, p.muted))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeControlsLayout {
+    /// Compact default (1360×720..1920×1080): side-labelled dials in 2×2 + 1×2 cue.
+    Compact,
+    /// Tall-narrow (e.g. 1360×1440): 2×2 stacked dials + 1×2 stacked cue.
+    TallStacked,
+    /// Wide-tall (e.g. 2560×1440, 3840×2160): side-by-side inserts (matching 1-Deck) + 1×2 cue.
+    WideRow,
+}
+
 fn console_insert_column(
     state: &State,
     p: &Palette,
@@ -742,8 +753,61 @@ fn console_insert_column(
     size: f32,
     dial_slot: f32,
     dial_on_right: bool,
+    layout: BridgeControlsLayout,
 ) -> El {
     let title = label(insert.title, TYPE_META, 800.0, insert.accent);
+    if layout != BridgeControlsLayout::Compact {
+        let power = power_button(
+            p,
+            format!("{}-toggle", insert.key),
+            insert.title,
+            insert.enabled,
+            state.params.get_bool(insert.enabled),
+            insert.accent,
+        );
+        let knobs_group = if layout == BridgeControlsLayout::WideRow {
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_evenly()
+                .children(insert.knobs.into_iter().map(|(key, caption, id)| {
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .child(stacked_knob(state, key, caption, id, insert.accent, size))
+                }))
+        } else {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_evenly()
+                .children(insert.knobs.into_iter().map(|(key, caption, id)| {
+                    stacked_knob(state, key, caption, id, insert.accent, size)
+                }))
+        };
+        return col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .items_center()
+            .gap(4.0)
+            .child(
+                row()
+                    .h(18.0)
+                    .items_center()
+                    .justify_center()
+                    .gap(4.0)
+                    .child(power)
+                    .child(title),
+            )
+            .child(knobs_group);
+    }
     let power = el().w(dial_slot).h(18.0).center().child(power_button(
         p,
         format!("{}-toggle", insert.key),
@@ -763,7 +827,7 @@ fn console_insert_column(
         .min_w(0.0)
         .min_h(0.0)
         .gap(2.0)
-        .justify_center()
+        .justify_start()
         .child(row().w_full().items_center().gap(3.0).children(heading))
         .children(insert.knobs.into_iter().map(|(key, caption, id)| {
             knob(
@@ -781,85 +845,147 @@ fn console_insert_column(
         }))
 }
 
-fn console_deck_controls(state: &State, p: &Palette, insert_size: f32, cue_size: f32) -> El {
+fn console_deck_controls(
+    state: &State,
+    p: &Palette,
+    insert_size: f32,
+    cue_size: f32,
+    layout: BridgeControlsLayout,
+) -> El {
     let [color, glue] = insert_specs(p);
-    let controls = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .px(2.0)
-        .py(4.0)
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .items_stretch()
-                .child(console_insert_column(
-                    state,
-                    p,
-                    color,
-                    insert_size,
-                    cue_size,
-                    true,
-                ))
-                .child(
-                    row()
-                        .w(INSERT_COLUMN_GUTTER)
-                        .h_full()
-                        .justify_center()
-                        .child(el().w(1.0).h_full().fill(p.line)),
-                )
-                .child(console_insert_column(
-                    state,
-                    p,
-                    glue,
-                    insert_size,
-                    cue_size,
-                    false,
-                )),
-        )
-        .child(divider(p))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(
-                    knob(
+    let stacked = layout != BridgeControlsLayout::Compact;
+    let mut cue_row = if stacked {
+        row()
+            .w_full()
+            .py(2.0)
+            .items_center()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .child(stacked_knob(
                         state,
                         "cue-mix",
                         "CUE MIX",
                         ParamId::CUE_MIX,
                         p.blue,
                         cue_size,
-                        KnobLayout::SideLabel {
-                            dial_slot: cue_size,
-                            dial_on_right: true,
-                        },
-                    )
+                    )),
+            )
+            .child(el().w(INSERT_COLUMN_GUTTER))
+            .child(
+                col()
                     .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(el().w(INSERT_COLUMN_GUTTER))
-                .child(
-                    knob(
+                    .min_w(0.0)
+                    .items_center()
+                    .child(stacked_knob(
                         state,
                         "phones-level",
                         "PHONES",
                         ParamId::PHONES_LEVEL,
                         p.green,
                         cue_size,
-                        KnobLayout::SideLabel {
-                            dial_slot: cue_size,
-                            dial_on_right: false,
-                        },
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
+                    )),
+            )
+    } else {
+        row()
+            .w_full()
+            .items_center()
+            .child(
+                knob(
+                    state,
+                    "cue-mix",
+                    "CUE MIX",
+                    ParamId::CUE_MIX,
+                    p.blue,
+                    cue_size,
+                    KnobLayout::SideLabel {
+                        dial_slot: cue_size,
+                        dial_on_right: true,
+                    },
+                )
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(el().w(INSERT_COLUMN_GUTTER))
+            .child(
+                knob(
+                    state,
+                    "phones-level",
+                    "PHONES",
+                    ParamId::PHONES_LEVEL,
+                    p.green,
+                    cue_size,
+                    KnobLayout::SideLabel {
+                        dial_slot: cue_size,
+                        dial_on_right: false,
+                    },
+                )
+                .grow(1.0)
+                .min_w(0.0),
+            )
+    };
+    if layout == BridgeControlsLayout::WideRow {
+        cue_row = cue_row.grow(1.0);
+    }
+    let inserts_box = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_stretch()
+        .padding(if stacked { 6.0 } else { 3.0 })
+        .radius(HARDWARE_RADIUS)
+        .fill(p.bg)
+        .border(1.0, p.line)
+        .child(console_insert_column(
+            state,
+            p,
+            color,
+            insert_size,
+            cue_size,
+            true,
+            layout,
+        ))
+        .child(
+            row()
+                .w(INSERT_COLUMN_GUTTER)
+                .h_full()
+                .justify_center()
+                .child(el().w(1.0).h_full().fill(p.line)),
         )
+        .child(console_insert_column(
+            state,
+            p,
+            glue,
+            insert_size,
+            cue_size,
+            false,
+            layout,
+        ));
+
+    let mut cue_box = col()
+        .w_full()
+        .padding(if stacked { 6.0 } else { 3.0 })
+        .gap(if stacked { 6.0 } else { 4.0 })
+        .radius(HARDWARE_RADIUS)
+        .fill(p.bg)
+        .border(1.0, p.line)
+        .child(cue_row)
         .child(cue_buttons(state, p));
+    if layout == BridgeControlsLayout::WideRow {
+        cue_box = cue_box.grow(1.0).min_h(0.0);
+    }
+
+    let controls = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .px(4.0)
+        .py(4.0)
+        .gap(if stacked { 8.0 } else { 4.0 })
+        .child(inserts_box)
+        .child(cue_box);
     row()
         .key("master-deck-controls")
         .w_full()
@@ -908,7 +1034,7 @@ fn crossfader(p: &Palette, state: &State, bridge_extra_width: f32) -> El {
     let value = state.param(ParamId::CROSSFADER).clamp(-1.0, 1.0);
     let fraction = (value + 1.0) * 0.5;
     // The slot and auto-fade buttons share the same endpoints.
-    let travel = (238.0 + bridge_extra_width * 0.8).min(326.0);
+    let travel = (238.0 + bridge_extra_width * 0.85).min(520.0);
     let slider_h = 20.0f32;
     let track_h = 6.0f32;
     let track_y = (slider_h - track_h) * 0.5;
@@ -1031,17 +1157,24 @@ fn crossfader(p: &Palette, state: &State, bridge_extra_width: f32) -> El {
         )
 }
 
-/// Share extra height between the stereo core and the two equal-width insert modules.
-pub(crate) fn master_strip(state: &State, extra_height: f32) -> El {
+/// Share extra height and width between the stereo core and the two equal-width insert modules.
+pub(crate) fn master_strip(state: &State, extra_width: f32, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
-    let growth = (extra_height * 0.075).min(12.0);
+    let strip_extra_w = extra_width * 0.22;
+    let growth = (extra_height * 0.075 + (strip_extra_w * 0.025).min(6.0))
+        .min(12.0 + strip_extra_w * 0.14)
+        .min(30.0);
+    let master_knob = STRIP.master_knob + growth;
     let sizes = MasterSizes {
-        meter_height: STRIP.meter_height + extra_height * 0.39,
-        master_knob: STRIP.master_knob + growth,
+        center_width: STRIP.center_width.max(master_knob + 14.0),
+        meter_height: STRIP.meter_height + (extra_height * 0.39).min(300.0),
+        master_knob,
         send_knob: STRIP.send_knob + growth,
         cue_knob: STRIP.cue_knob + growth,
-        insert_knob: STRIP.insert_knob + (extra_height * 0.12).min(19.0),
-        ..STRIP
+        insert_knob: STRIP.insert_knob
+            + (extra_height * 0.12 + (strip_extra_w * 0.03).min(8.0))
+                .min(19.0 + strip_extra_w * 0.14)
+                .min(34.0),
     };
     panel_col(p)
         .w_full()
@@ -1054,27 +1187,80 @@ pub(crate) fn master_strip(state: &State, extra_height: f32) -> El {
         .child(master_header(state, p))
         .child(master_core(state, p, sizes))
         .child(inserts_tray(state, p, sizes))
+        .child(el().grow(1.0).min_h(0.0))
         .child(limiter_block(p, state))
 }
 
-/// In the 2-Deck bay, the bridge takes 20% of added width; both decks share the rest.
+/// In the 2-Deck bay, the bridge takes 20% of added width (up to a ceiling); both decks share the rest.
 pub(crate) fn console_center(state: &State, extra_width: f32, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
-    let bridge_extra_width = extra_width * 0.20;
-    let core_dial_growth = (extra_height * 0.10).min(12.0 + bridge_extra_width * 0.15);
+    let bridge_extra_width = (extra_width * 0.20).min(340.0);
+    let bridge_w = 270.0 + bridge_extra_width;
+    let controls_layout = if bridge_w >= 440.0 && extra_height >= 140.0 {
+        BridgeControlsLayout::WideRow
+    } else if extra_height >= 200.0 {
+        BridgeControlsLayout::TallStacked
+    } else {
+        BridgeControlsLayout::Compact
+    };
+    let core_dial_growth = (extra_height * 0.10)
+        .min(12.0 + bridge_extra_width * 0.15)
+        .min(46.0);
     let master_knob = CONSOLE.master_knob + core_dial_growth;
+    let (cue_knob, insert_knob) = match controls_layout {
+        BridgeControlsLayout::WideRow => {
+            // Four insert dials sit side-by-side (COLOR [SWEEP RES] | GLUE [THRESH MIX]),
+            // leaving room for large dials in both the Inserts and Cue boxes.
+            let per_insert_w = (bridge_w - 84.0 - 34.0) * 0.25;
+            let max_insert_w = (per_insert_w - 28.0).max(36.0);
+            let controls_h = 152.0 + extra_height * 0.56 - core_dial_growth;
+            let max_dial_h = ((controls_h - 86.0) * 0.5 - 34.0).max(36.0);
+            let insert_dial = (CONSOLE.insert_knob + (extra_height * 0.12).min(36.0))
+                .min(max_insert_w)
+                .min(max_dial_h)
+                .min(60.0);
+            let cue_dial = (CONSOLE.cue_knob + (extra_height * 0.12).min(34.0))
+                .min(max_dial_h)
+                .min(64.0);
+            (cue_dial, insert_dial)
+        }
+        BridgeControlsLayout::TallStacked => {
+            // On tall-narrow bridges, switch inserts + cue to centered 2×2 + 1×2 stacked knobs.
+            let col_half_w = (bridge_w - 84.0 - 30.0) * 0.5;
+            let max_dial_w = (col_half_w - 28.0).max(34.0);
+            let controls_h = 152.0 + extra_height * 0.56 - core_dial_growth;
+            let max_dial_h = ((controls_h - 80.0) / 3.0 - 34.0).max(30.0);
+            let max_dial = max_dial_w.min(max_dial_h);
+            (
+                (CONSOLE.cue_knob + (extra_height * 0.10).min(34.0))
+                    .min(max_dial)
+                    .min(62.0),
+                (CONSOLE.insert_knob + (extra_height * 0.11).min(36.0))
+                    .min(max_dial)
+                    .min(58.0),
+            )
+        }
+        BridgeControlsLayout::Compact => {
+            // Each column reserves most of its added width for the side label and value, and stays
+            // subordinate to the MASTER dial on very large displays.
+            (
+                (CONSOLE.cue_knob + (extra_height * 0.14).min(bridge_extra_width * 0.22)).min(66.0),
+                (CONSOLE.insert_knob + (extra_height * 0.12).min(bridge_extra_width * 0.20))
+                    .min(60.0),
+            )
+        }
+    };
     let sizes = MasterSizes {
         center_width: CONSOLE.center_width.max(master_knob + 12.0),
-        meter_height: CONSOLE.meter_height + extra_height * 0.38,
+        meter_height: CONSOLE.meter_height + (extra_height * 0.38).min(280.0),
         master_knob,
         send_knob: CONSOLE.send_knob + core_dial_growth,
-        // Each column reserves most of its added width for the label and value.
-        cue_knob: CONSOLE.cue_knob + (extra_height * 0.14).min(bridge_extra_width * 0.25),
-        insert_knob: CONSOLE.insert_knob + (extra_height * 0.12).min(bridge_extra_width * 0.22),
+        cue_knob,
+        insert_knob,
     };
     panel_col(p)
         .key("master-bridge")
-        .w(270.0 + bridge_extra_width)
+        .w(bridge_w)
         .min_w(270.0)
         .shrink_by(0.0)
         .h_full()
@@ -1088,6 +1274,7 @@ pub(crate) fn console_center(state: &State, extra_width: f32, extra_height: f32)
             p,
             sizes.insert_knob,
             sizes.cue_knob,
+            controls_layout,
         ))
         .child(crossfader(p, state, bridge_extra_width))
 }

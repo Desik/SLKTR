@@ -612,6 +612,7 @@ fn inspector_knob<F>(
     caption: &'static str,
     id: ParamId,
     accent: Color,
+    size: f32,
     format: F,
 ) -> El
 where
@@ -623,20 +624,24 @@ where
         caption,
         id,
         accent,
-        KNOB_SIZE,
+        size,
         KnobLayout::SideLabel {
-            dial_slot: KNOB_SIZE,
+            dial_slot: size,
             dial_on_right: false,
         },
         format,
     )
 }
 
-fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
+fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
     let selected = state.selected_pad;
     let duration = state.sample_duration(selected);
     let looping = state.pad_play_mode(selected) == PadPlayMode::Loop;
     let play_mode = ParamId::SAMPLE_PLAY_MODE[selected];
+    let knob_growth = (extra_height * 0.10)
+        .min((width - 420.0).max(0.0) * 0.08)
+        .min(12.0);
+    let knob_size = KNOB_SIZE + knob_growth;
 
     let mode_switch = row()
         .shrink_by(0.0)
@@ -670,6 +675,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         "GAIN",
         ParamId::SAMPLE_GAIN[selected],
         p.green,
+        knob_size,
         |value| format_gain_db(20.0 * value.max(1.0e-6).log10()),
     );
     let start = inspector_knob(
@@ -678,6 +684,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         "START",
         ParamId::SAMPLE_START[selected],
         p.amber,
+        knob_size,
         move |value| start_readout(duration, value),
     );
     let echo = inspector_knob(
@@ -686,6 +693,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         "ECHO",
         ParamId::SAMPLE_ECHO_SEND[selected],
         p.green,
+        knob_size,
         move |value| ParamId::SAMPLE_ECHO_SEND[selected].spec().format(value),
     );
     let verb = inspector_knob(
@@ -694,20 +702,21 @@ fn edit_bay(state: &State, p: &Palette, width: f32) -> El {
         "VERB",
         ParamId::SAMPLE_REVERB_SEND[selected],
         p.violet,
+        knob_size,
         move |value| ParamId::SAMPLE_REVERB_SEND[selected].spec().format(value),
     );
 
     let controls_row = row()
         .w_full()
-        .h(KNOB_SIZE + 2.0)
-        .min_h(KNOB_SIZE + 2.0)
+        .h(knob_size + 2.0)
+        .min_h(knob_size + 2.0)
         .items_center()
         .justify_between()
         .child(mode_switch)
-        .child(gain.w(68.0).min_w(68.0))
-        .child(start.w(58.0).min_w(58.0))
-        .child(echo.w(56.0).min_w(56.0))
-        .child(verb.w(54.0).min_w(54.0));
+        .child(gain.w(68.0 + knob_growth).min_w(68.0 + knob_growth))
+        .child(start.w(58.0 + knob_growth).min_w(58.0 + knob_growth))
+        .child(echo.w(56.0 + knob_growth).min_w(56.0 + knob_growth))
+        .child(verb.w(54.0 + knob_growth).min_w(54.0 + knob_growth));
 
     col()
         .key("pad-edit-bay")
@@ -861,7 +870,7 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
         .min_h(0.0)
         .gap(BODY_GAP)
         .child(pad_bank(state, 0).grow(1.0).min_w(0.0))
-        .child(edit_bay(state, p, edit_width))
+        .child(edit_bay(state, p, edit_width, extra_height))
         .child(pad_bank(state, PAD_BANK).grow(1.0).min_w(0.0));
 
     panel_col(p)

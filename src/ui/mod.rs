@@ -74,15 +74,21 @@ fn dropdown_overlay(state: &State) -> Option<El> {
 
 pub(crate) const INLINE_SAMPLER_HEIGHT: f32 = 860.0;
 
-/// Width of the sampler's centre edit bay: the wide Dub Filter card in the dual rack, and the
-/// full-width Dub Filter strip's inner column in single-deck mode.
+/// Width of the sampler's centre edit bay: the wide Dub Filter card in the dual rack, and a
+/// balanced centre column in single-deck mode, growing smoothly on wide displays.
 pub(crate) fn edit_bay_width(layout: LayoutMode, window_width: f32) -> f32 {
     match layout {
         LayoutMode::DualDeck => {
-            let column = (window_width - 20.0 - 12.0 - 8.0 * 4.0 - 4.0) / 5.0;
-            (column + 124.0).clamp(384.0, 430.0)
+            if window_width > 1_920.0 {
+                (430.0 + (window_width - 1_920.0) * 0.14).min(600.0)
+            } else {
+                let column = (window_width - 20.0 - 12.0 - 8.0 * 4.0 - 4.0) / 5.0;
+                (column + 124.0).clamp(384.0, 430.0)
+            }
         }
-        LayoutMode::SingleDeck => 420.0,
+        LayoutMode::SingleDeck => {
+            (420.0 + (window_width - MIN_WINDOW_SIZE.0).max(0.0) * 0.10).clamp(420.0, 600.0)
+        }
     }
 }
 
@@ -108,19 +114,29 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let short = height < INLINE_SAMPLER_HEIGHT;
     let show_sampler = !short && !state.settings.sampler_hidden;
     let drawer = short && state.sampler_drawer;
+    let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
     let extra_height = (height - INLINE_SAMPLER_HEIGHT).max(0.0);
     let gap = if short { 4.0 } else { 8.0 };
-    // Toolbars keep their intrinsic heights. The two sampler rows take 20% of the extra height,
-    // and in dual-deck mode the FX rack takes another 22%; the main bay fills the rest.
+    // Toolbars keep their intrinsic heights. The two sampler rows take 20% of the extra height
+    // (capped on very tall displays), and the remaining height — including the freed sampler slot
+    // when hidden — flows into the console body.
     let sampler_extra = if show_sampler {
-        extra_height * 0.20
+        (extra_height * 0.20).min(180.0)
     } else {
         0.0
     };
+    let body_baseline = if show_sampler {
+        INLINE_SAMPLER_HEIGHT
+    } else {
+        INLINE_SAMPLER_HEIGHT - sampler::SAMPLER_HEIGHT - 8.0
+    };
+    let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra).max(0.0);
     let body = match layout {
         LayoutMode::SingleDeck => {
+            let wave_extra = (body_extra_height * 0.12).min(64.0);
+            let main_extra_height = (body_extra_height - wave_extra).max(0.0);
             // One balanced console row: tall isolator, a 3-row effects rack, and the master
-            // strip. Grow weights keep the 32 / 46 / 22 split at both supported window sizes.
+            // strip. Grow weights keep the 32 / 46 / 22 split across supported window sizes.
             let main = row()
                 .w_full()
                 .grow(1.0)
@@ -133,13 +149,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .min_h(0.0),
                 )
                 .child(
-                    panels::effects_rack_vertical(state)
+                    panels::effects_rack_vertical(state, extra_width, main_extra_height)
                         .grow(46.0)
                         .min_w(520.0)
                         .min_h(0.0),
                 )
                 .child(
-                    master::master_strip(state, extra_height - sampler_extra)
+                    master::master_strip(state, extra_width, main_extra_height)
                         .grow(22.0)
                         .min_w(280.0)
                         .min_h(0.0),
@@ -149,13 +165,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(gap)
-                .child(deck::single_deck_strip(state))
+                .child(deck::single_deck_strip(state, wave_extra))
                 .child(with_crate(state, main))
         }
         LayoutMode::DualDeck => {
-            let rack_extra = extra_height * 0.22;
-            let bay_extra = extra_height - sampler_extra - rack_extra;
-            let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
+            let rack_extra = (body_extra_height * 0.26).min(190.0);
+            let bay_extra = (body_extra_height - rack_extra).max(0.0);
             let main = col()
                 .w_full()
                 .grow(1.0)

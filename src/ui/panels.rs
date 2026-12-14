@@ -604,12 +604,13 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
 
 /// AUX PUNCH's full-width strip under the single-deck rack rows: ECHO and VERB punch chains
 /// sit side-by-side across the full width so all six knobs and both PUNCH buttons have room.
-fn aux_strip(state: &State, p: &Palette) -> El {
+fn aux_strip(state: &State, p: &Palette, dial: f32, height: f32) -> El {
     let header = module_heading(state, p, "AUX PUNCH", ParamId::AUX_PUNCH_ENABLED, p.green);
+    let divider_h = (44.0 + (dial - CARD_KNOB)).clamp(44.0, 76.0);
     col()
         .key("aux-punch")
         .w_full()
-        .h(FILTER_STRIP_H)
+        .h(height)
         .min_h(FILTER_STRIP_H)
         .min_w(0.0)
         .gap(CARD_GAP)
@@ -635,12 +636,12 @@ fn aux_strip(state: &State, p: &Palette) -> El {
                             "aux-echo-hz",
                             "aux-echo-q",
                             "aux-echo-punch",
-                            CARD_KNOB,
+                            dial,
                         )
                         .grow(1.0)
                         .min_w(0.0),
                     )
-                    .child(el().w(1.0).h(44.0).fill(p.line))
+                    .child(el().w(1.0).h(divider_h).fill(p.line))
                     .child(
                         aux_send_row(
                             state,
@@ -655,7 +656,7 @@ fn aux_strip(state: &State, p: &Palette) -> El {
                             "aux-reverb-hz",
                             "aux-reverb-q",
                             "aux-reverb-punch",
-                            CARD_KNOB,
+                            dial,
                         )
                         .grow(1.0)
                         .min_w(0.0),
@@ -952,8 +953,19 @@ fn rack_row(p: &Palette, left: El, right: El) -> El {
 
 /// The single-deck rack: a full-height, no-scroll grid. Echo, Reverb, Dub Filter and Dub Siren
 /// share the two upper rows, and Aux Punch runs as a full-width strip along the bottom.
-pub(crate) fn effects_rack_vertical(state: &State) -> El {
+pub(crate) fn effects_rack_vertical(state: &State, extra_width: f32, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
+    // Scale the 2x2 card dials and the lower Aux Punch strip together, letting width contribute
+    // on wide-short windows while keeping tall-narrow windows bounded by card width.
+    let max_for_w = 44.0 + extra_width * 0.055;
+    let dial = (32.0 + extra_height * 0.085 + (extra_width * 0.006).min(6.0))
+        .min(max_for_w)
+        .min(72.0);
+    let aux_max_for_w = 38.0 + extra_width * 0.045;
+    let aux_dial = (28.0 + extra_height * 0.065 + (extra_width * 0.005).min(6.0))
+        .min(aux_max_for_w)
+        .min(58.0);
+    let aux_height = FILTER_STRIP_H + (aux_dial - CARD_KNOB) + (extra_height * 0.04).min(24.0);
     let panel = panel_col(p)
         .w_full()
         .h_full()
@@ -971,17 +983,17 @@ pub(crate) fn effects_rack_vertical(state: &State) -> El {
                 .gap(4.0)
                 .child(rack_row(
                     p,
-                    echo_section(state, p, CARD_KNOB),
-                    reverb_section(state, p, CARD_KNOB),
+                    echo_section(state, p, dial),
+                    reverb_section(state, p, dial),
                 ))
                 .child(divider(p))
                 .child(rack_row(
                     p,
-                    filter_card(state, p, CARD_KNOB),
-                    siren_section(state, p, CARD_KNOB),
+                    filter_card(state, p, dial),
+                    siren_section(state, p, dial),
                 ))
                 .child(divider(p))
-                .child(aux_strip(state, p)),
+                .child(aux_strip(state, p, aux_dial, aux_height)),
         );
     super::probe(panel, "rack")
 }
@@ -990,8 +1002,8 @@ pub(crate) fn effects_rack_vertical(state: &State) -> El {
 pub(crate) fn effects_rack_horizontal(state: &State, extra_width: f32, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
     // Keep two rows within the added height and leave room for the Aux and Siren side controls
-    // when the window is tall but narrow. Wider cards can accommodate larger dials.
-    let dial = CARD_KNOB + (extra_height * 0.30).min(12.0 + extra_width * 0.04);
+    // when the window is tall but narrow. Wider cards can accommodate larger dials up to a cap.
+    let dial = (CARD_KNOB + (extra_height * 0.30).min(12.0 + extra_width * 0.04)).min(72.0);
     let panel = panel_col(p)
         .w_full()
         .h(RACK_H + extra_height)

@@ -392,12 +392,12 @@ fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
         .child(loop_controls)
 }
 
-fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
+fn nudge_group(state: &State, deck: usize, accent: Color, side_w: f32) -> El {
     let p = palette(state.settings.theme);
     let nudge = state.param(ParamId::DECK_NUDGES[deck]);
     let mut group = row()
         .h(CONTROL_H_SMALL)
-        .w(DECK_SIDE_W)
+        .w(side_w)
         .gap(3.0)
         .items_center()
         .justify_center();
@@ -434,7 +434,7 @@ fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
         group = group.child(
             el().key(format!("nudge-tip-{deck}"))
                 .absolute(0.0, -22.0)
-                .size(DECK_SIDE_W, 20.0)
+                .size(side_w, 20.0)
                 .inert()
                 .fill(p.panel_hi)
                 .border(1.0, p.line)
@@ -447,8 +447,11 @@ fn nudge_group(state: &State, deck: usize, accent: Color) -> El {
 
 fn deck_side_controls(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
+    let dial = (DECK_DIAL_SIZE + (wave_height - WAVE_HEIGHT).max(0.0) * 0.14).min(36.0);
+    let side_w = DECK_SIDE_W + (dial - DECK_DIAL_SIZE);
+    let knob_h = CONTROL_H_SMALL.max(dial);
     col()
-        .w(DECK_SIDE_W)
+        .w(side_w)
         .h_full()
         .shrink_by(0.0)
         .items_start()
@@ -465,9 +468,9 @@ fn deck_side_controls(state: &State, deck: usize, accent: Color, wave_height: f3
                         "GAIN",
                         ParamId::DECK_GAINS[deck],
                         accent,
-                        DECK_DIAL_SIZE,
+                        dial,
                     )
-                    .h(CONTROL_H_SMALL),
+                    .h(knob_h),
                 )
                 .child(
                     inline_knob(
@@ -476,12 +479,12 @@ fn deck_side_controls(state: &State, deck: usize, accent: Color, wave_height: f3
                         "PITCH",
                         ParamId::DECK_PITCHES[deck],
                         p.amber,
-                        DECK_DIAL_SIZE,
+                        dial,
                     )
-                    .h(CONTROL_H_SMALL),
+                    .h(knob_h),
                 ),
         )
-        .child(nudge_group(state, deck, accent))
+        .child(nudge_group(state, deck, accent, side_w))
 }
 
 fn deck_header_button(button: El) -> El {
@@ -722,13 +725,13 @@ fn deck_column(state: &State, deck: usize, wave_height: f32) -> El {
 
 /// Full-width Deck A transport strip for the single-deck preamp. The strip itself is the deck
 /// drop target so a drop over its readout, transport or knobs loads Deck A.
-pub(crate) fn single_deck_strip(state: &State) -> El {
+pub(crate) fn single_deck_strip(state: &State, wave_extra: f32) -> El {
     let p = palette(state.settings.theme);
     let accent = p.deck_a;
     let drop_hover = state.drag_hover_target(DropTarget::Deck(0));
-    // The single deck trades 8 pt of waveform height for the inline sampler row; the 2-deck
-    // bay keeps the full 64 pt trace.
-    deck_transport(state, 0, false, WAVE_HEIGHT - 8.0)
+    // The single deck trades 8 pt of waveform height at the compact floor for the inline sampler
+    // row, then grows smoothly with extra vertical space.
+    deck_transport(state, 0, false, (WAVE_HEIGHT - 8.0) + wave_extra)
         .fill(if drop_hover { p.control_hover } else { p.panel })
         .border(
             if drop_hover { 2.0 } else { 1.0 },
@@ -754,8 +757,9 @@ pub(crate) fn single_deck_strip(state: &State) -> El {
 
 /// The entire 2-Deck main bay: Deck A, the centre master/cue/crossfader bridge and Deck B.
 pub(crate) fn dual_console_bay(state: &State, extra_width: f32, extra_height: f32) -> El {
-    // Share the added height between the waveform and the isolator underneath it.
-    let wave_height = WAVE_HEIGHT + extra_height * 0.34;
+    // Share the added height between the waveform and the isolator underneath it, capped on
+    // ultra-tall displays so the isolator faders keep the dominant share.
+    let wave_height = WAVE_HEIGHT + (extra_height * 0.34).min(160.0);
     row()
         .w_full()
         .grow(1.0)
