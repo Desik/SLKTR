@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 pub const MIN_BPM: f64 = 40.0;
 pub const MAX_BPM: f64 = 300.0;
 
+/// Number of hot-cue pads exposed per deck. Imported cues with higher indices stay in the cache.
+pub const HOT_CUE_SLOTS: u8 = 4;
+/// Fine beat-grid phase nudge step for live-played roots/dub alignment.
+pub const GRID_NUDGE_SECONDS: f64 = 0.010;
+
 /// Whether a just-measured BPM is plausible enough to store or show.
 pub fn is_valid_bpm(bpm: f64) -> bool {
     bpm.is_finite() && (MIN_BPM..=MAX_BPM).contains(&bpm)
@@ -770,6 +775,117 @@ impl TrackAnalysis {
         self.bpm_multiplier
     }
 
+    /// Sets the bar anchor at `seconds`. Constant grids also move their beat anchor; variable
+    /// grids keep their explicit beat timing and use `downbeat_offset` as the bar anchor.
+    pub fn set_downbeat(&mut self, seconds: f64) -> bool {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return false;
+        }
+        self.downbeat_offset = seconds;
+        if let Some(grid) = self.beat_grid.as_mut()
+            && (grid.is_constant() || grid.beats.is_empty())
+        {
+            grid.first_beat_seconds = seconds;
+        }
+        true
+    }
+
+    /// Shifts the whole beat grid and downbeat anchor by `delta_seconds`, returning the shift
+    /// actually applied. The shift is clamped so no finite grid marker moves before 0 s and is
+    /// `None` when there is no usable grid.
+    pub fn nudge_beat_grid(&mut self, delta_seconds: f64) -> Option<f64> {
+        if !delta_seconds.is_finite() {
+            return None;
+        }
+        let grid = self.beat_grid.as_mut()?;
+        if grid.is_empty() {
+            return None;
+        }
+        let mut earliest = f64::INFINITY;
+        let mut consider = |value: f64| {
+            if value.is_finite() {
+                earliest = earliest.min(value);
+            }
+        };
+        consider(grid.first_beat_seconds);
+        for &beat in &grid.beats {
+            consider(beat);
+        }
+        for &downbeat in &grid.downbeats {
+            consider(downbeat);
+        }
+        for &bar in &grid.bars {
+            consider(bar);
+        }
+        if self.downbeat_offset.is_finite() {
+            consider(self.downbeat_offset);
+        }
+        if !earliest.is_finite() {
+            return None;
+        }
+        let applied = if delta_seconds < 0.0 && earliest >= 0.0 {
+            delta_seconds.max(-earliest)
+        } else {
+            delta_seconds
+        };
+        grid.first_beat_seconds += applied;
+        for beat in &mut grid.beats {
+            if beat.is_finite() {
+                *beat += applied;
+            }
+        }
+        for downbeat in &mut grid.downbeats {
+            if downbeat.is_finite() {
+                *downbeat += applied;
+            }
+        }
+        for bar in &mut grid.bars {
+            if bar.is_finite() {
+                *bar += applied;
+            }
+        }
+        if self.downbeat_offset.is_finite() {
+            self.downbeat_offset += applied;
+        }
+        Some(applied)
+    }
+
+    /// Returns the hot cue assigned to one of the four deck pads, if present.
+    pub fn hot_cue_for_slot(&self, slot: u8) -> Option<&HotCue> {
+        if slot >= HOT_CUE_SLOTS {
+            return None;
+        }
+        self.hot_cues.iter().find(|cue| cue.index == slot)
+    }
+
+    /// Places a new unlabeled cue in an empty pad slot. Populated slots are never overwritten.
+    pub fn place_hot_cue(&mut self, slot: u8, position_seconds: f64) -> bool {
+        if slot >= HOT_CUE_SLOTS
+            || !position_seconds.is_finite()
+            || position_seconds < 0.0
+            || self.hot_cue_for_slot(slot).is_some()
+        {
+            return false;
+        }
+        self.hot_cues.push(HotCue {
+            index: slot,
+            position_seconds,
+            label: None,
+            color: None,
+        });
+        true
+    }
+
+    /// Removes the hot cue in one pad slot. Imported cues outside slots 0..3 are preserved.
+    pub fn clear_hot_cue(&mut self, slot: u8) -> bool {
+        if slot >= HOT_CUE_SLOTS {
+            return false;
+        }
+        let before = self.hot_cues.len();
+        self.hot_cues.retain(|cue| cue.index != slot);
+        self.hot_cues.len() != before
+    }
+
     /// Fills fields this analysis is missing from a stronger source (for example audio analysis
     /// completing BPM/beat grid imported tags).
     pub fn fill_missing_from(&mut self, other: &Self) {
@@ -1218,6 +1334,165 @@ mod tests {
         assert_eq!(imported.missing_count(), 1);
         assert_eq!(imported.all_tracks().len(), 3);
         assert!(!imported.is_empty());
+    }
+
+    #[test]
+    fn downbeat_set_moves_constant_anchor_and_variable_bar_anchor_only() {
+        let mut constant = TrackAnalysis::default();
+        constant.beat_grid = BeatGrid::constant(140.0, 0.5);
+        constant.downbeat_offset = 0.5;
+        assert!(constant.set_downbeat(1.25));
+        assert_eq!(constant.downbeat_offset, 1.25);
+        assert_eq!(
+            constant.beat_grid.as_ref().unwrap().first_beat_seconds,
+            1.25
+        );
+        assert!(!constant.set_downbeat(f64::NAN));
+        assert!(!constant.set_downbeat(-0.1));
+
+        let mut variable = TrackAnalysis::default();
+        variable.beat_grid = Some(BeatGrid::variable(
+            140.0,
+            0.5,
+            vec![0.5, 0.93, 1.36],
+            vec![0.5, 2.21],
+            vec![0.5, 2.21],
+        ));
+        variable.downbeat_offset = 0.5;
+        assert!(variable.set_downbeat(1.75));
+        assert_eq!(variable.downbeat_offset, 1.75);
+        let grid = variable.beat_grid.as_ref().unwrap();
+        assert_eq!(grid.first_beat_seconds, 0.5);
+        assert_eq!(grid.beats, vec![0.5, 0.93, 1.36]);
+        assert_eq!(grid.downbeats, vec![0.5, 2.21]);
+    }
+
+    #[test]
+    fn grid_nudge_shifts_constant_and_variable_phase_together_and_clamps_at_zero() {
+        let mut constant = TrackAnalysis::default();
+        let mut grid = BeatGrid::constant(120.0, 0.5).unwrap();
+        grid.beats = vec![0.5, 1.0, 1.5];
+        grid.downbeats = vec![0.5];
+        grid.bars = vec![0.5];
+        constant.beat_grid = Some(grid);
+        constant.downbeat_offset = 0.5;
+
+        assert_eq!(constant.nudge_beat_grid(-0.010), Some(-0.010));
+        let grid = constant.beat_grid.as_ref().unwrap();
+        assert!((grid.first_beat_seconds - 0.49).abs() < 1.0e-9);
+        assert!((grid.beats[0] - 0.49).abs() < 1.0e-9);
+        assert!((grid.downbeats[0] - 0.49).abs() < 1.0e-9);
+        assert!((constant.downbeat_offset - 0.49).abs() < 1.0e-9);
+        assert_eq!(constant.nudge_beat_grid(0.020), Some(0.020));
+        assert!((constant.downbeat_offset - 0.51).abs() < 1.0e-9);
+
+        // A shift that would push a marker before track start is reduced to land on 0 s.
+        let mut edge = TrackAnalysis::default();
+        edge.beat_grid = BeatGrid::constant(120.0, 0.006);
+        edge.downbeat_offset = 0.006;
+        assert_eq!(edge.nudge_beat_grid(-0.010), Some(-0.006));
+        assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
+        assert_eq!(edge.downbeat_offset, 0.0);
+        assert_eq!(edge.nudge_beat_grid(-0.010), Some(0.0));
+        assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
+
+        let mut variable = TrackAnalysis::default();
+        variable.beat_grid = Some(BeatGrid::variable(
+            140.0,
+            0.100,
+            vec![0.100, 0.528],
+            vec![0.100, 0.957],
+            vec![0.100, 0.957],
+        ));
+        variable.downbeat_offset = 0.100;
+        assert_eq!(variable.nudge_beat_grid(0.010), Some(0.010));
+        let grid = variable.beat_grid.as_ref().unwrap();
+        assert!((grid.first_beat_seconds - 0.110).abs() < 1.0e-9);
+        assert!((grid.beats[0] - 0.110).abs() < 1.0e-9);
+        assert!((grid.beats[1] - 0.538).abs() < 1.0e-9);
+        assert!((grid.downbeats[1] - 0.967).abs() < 1.0e-9);
+        assert!((grid.bars[1] - 0.967).abs() < 1.0e-9);
+        assert!((variable.downbeat_offset - 0.110).abs() < 1.0e-9);
+
+        let mut empty = TrackAnalysis::default();
+        assert_eq!(empty.nudge_beat_grid(0.010), None);
+        empty.beat_grid = BeatGrid::constant(120.0, 0.0);
+        empty.beat_grid.as_mut().unwrap().bpm = 0.0;
+        empty.beat_grid.as_mut().unwrap().first_beat_seconds = f64::NAN;
+        assert_eq!(empty.nudge_beat_grid(0.010), None);
+    }
+
+    #[test]
+    fn hot_cue_slots_preserve_imported_and_out_of_range_cues() {
+        let mut analysis = TrackAnalysis::default();
+        analysis.hot_cues.push(HotCue {
+            index: 2,
+            position_seconds: 4.5,
+            label: Some("Drop".into()),
+            color: Some(0x00FF88),
+        });
+        analysis.hot_cues.push(HotCue {
+            index: 7,
+            position_seconds: 9.0,
+            label: Some("Outro".into()),
+            color: Some(0xFF0000),
+        });
+        assert_eq!(
+            analysis
+                .hot_cue_for_slot(2)
+                .and_then(|cue| cue.label.as_deref()),
+            Some("Drop")
+        );
+        assert!(analysis.hot_cue_for_slot(4).is_none());
+
+        assert!(analysis.place_hot_cue(0, 1.25));
+        assert!(
+            !analysis.place_hot_cue(0, 2.0),
+            "populated slots stay intact"
+        );
+        assert!(!analysis.place_hot_cue(4, 2.0));
+        assert!(!analysis.place_hot_cue(1, f64::NAN));
+        assert!(!analysis.place_hot_cue(1, -1.0));
+        assert_eq!(analysis.hot_cue_for_slot(0).unwrap().position_seconds, 1.25);
+        assert_eq!(analysis.hot_cue_for_slot(0).unwrap().label, None);
+        assert_eq!(analysis.hot_cue_for_slot(0).unwrap().color, None);
+
+        assert!(analysis.clear_hot_cue(2));
+        assert!(!analysis.clear_hot_cue(2));
+        assert!(!analysis.clear_hot_cue(4));
+        assert!(analysis.hot_cue_for_slot(2).is_none());
+        assert_eq!(analysis.hot_cues.len(), 2, "slot 0 and index 7 remain");
+        assert_eq!(analysis.hot_cues[0].index, 7);
+        assert_eq!(analysis.hot_cues[0].position_seconds, 9.0);
+        assert_eq!(analysis.hot_cues[1].index, 0);
+    }
+
+    #[test]
+    fn manual_grid_and_hot_cue_edits_round_trip_through_cache_json() {
+        let path = PathBuf::from("Z:/does/not/exist/edited.wav");
+        let fingerprint = FileFingerprint {
+            size: 321,
+            modified_unix_ms: Some(1_700_000_000_000),
+        };
+        let mut analysis = TrackAnalysis::new(fingerprint);
+        analysis.set_bpm(140.0, 0.9);
+        analysis.beat_grid = BeatGrid::constant(140.0, 0.25);
+        analysis.downbeat_offset = 0.25;
+        assert!(analysis.place_hot_cue(0, 1.5));
+        assert!(analysis.set_downbeat(0.35));
+        assert_eq!(analysis.nudge_beat_grid(-0.010), Some(-0.010));
+
+        let mut cache = TrackAnalysisCache::default();
+        cache.insert(path.clone(), fingerprint, analysis.clone());
+        let json = serde_json::to_string(&cache).unwrap();
+        let restored: TrackAnalysisCache = serde_json::from_str(&json).unwrap();
+        let restored = restored.get(&path).unwrap();
+        assert_eq!(restored, &analysis);
+        assert!((restored.downbeat_offset - 0.34).abs() < 1.0e-9);
+        assert!((restored.beat_grid.as_ref().unwrap().first_beat_seconds - 0.34).abs() < 1.0e-9);
+        assert_eq!(restored.hot_cues.len(), 1);
+        assert_eq!(restored.hot_cues[0].index, 0);
+        assert_eq!(restored.hot_cues[0].position_seconds, 1.5);
     }
 
     #[test]
