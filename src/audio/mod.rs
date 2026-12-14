@@ -1,6 +1,7 @@
 //! The audio engine and its DSP building blocks.
 
 pub mod biquad;
+pub mod clock;
 pub mod deck;
 pub mod demo;
 pub mod engine;
@@ -10,6 +11,7 @@ pub mod graph;
 pub(crate) mod harness;
 pub mod input;
 mod inserts;
+pub mod keylock;
 pub mod master;
 pub mod meter;
 pub mod output;
