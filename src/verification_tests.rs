@@ -460,7 +460,7 @@ fn session_boot_clears_persisted_loaded_markers_but_mark_loaded_sets_them() {
 }
 
 #[test]
-fn schema_v2_dual_crate_round_trip_keeps_tree_and_runtime_state_out() {
+fn schema_v3_dual_crate_round_trip_keeps_tree_and_runtime_state_out() {
     let root = TempRoot::new("schema");
     let deck_a_root = root.dir("Deck A");
     let set_one = root.dir("Deck A/Set One");
@@ -504,8 +504,8 @@ fn schema_v2_dual_crate_round_trip_keeps_tree_and_runtime_state_out() {
 
     let raw = std::fs::read_to_string(&file).expect("read saved crate");
     let value: serde_json::Value = serde_json::from_str(&raw).expect("valid crate json");
-    assert_eq!(value["schema_version"].as_u64(), Some(2));
-    let decks = value.get("decks").expect("schema v2 writes a decks object");
+    assert_eq!(value["schema_version"].as_u64(), Some(3));
+    let decks = value.get("decks").expect("schema v3 writes a decks object");
     assert!(decks.get("a").is_some());
     assert!(decks.get("b").is_some());
 

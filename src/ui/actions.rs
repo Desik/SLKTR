@@ -90,6 +90,23 @@ pub(crate) fn choose_crate_files(tx: &mut Tx) {
     });
 }
 
+/// Imports an external library file. The parser runs on a `State` worker thread; this callback
+/// only forwards the selected path.
+pub(crate) fn import_crate(tx: &mut Tx) {
+    let options = FileDialogOptions::new()
+        .filter("Crate files", &["xml", "crate", "m3u", "m3u8"])
+        .filter_label("Crate files");
+    let options = FileDialogOptions {
+        title: "Import Rekordbox XML, Serato crate or M3U".into(),
+        ..options
+    };
+    tx.open_file(options, |state: &mut State, result, _| match result {
+        Ok(Some(path)) => state.import_crate_file(path),
+        Ok(None) => state.status = "Crate import cancelled.".into(),
+        Err(error) => state.status = format!("Crate import dialog error: {error}"),
+    });
+}
+
 pub(crate) fn choose_deck_track(tx: &mut Tx, deck: usize) {
     let options = FileDialogOptions::new()
         .filter(

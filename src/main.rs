@@ -1,24 +1,36 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod analysis;
 mod audio;
 mod crate_list;
 mod drop_files;
+mod importers;
 mod midi;
 mod params;
 mod preset;
 mod sample_kit;
+mod track_meta;
 mod ui;
 mod view;
 
 #[cfg(test)]
 mod verification_tests;
 
-use crate::crate_list::{CrateActivation, CrateList, CrateScanResult, scan_folder};
+use crate::analysis::{AnalysisRequest, AnalysisWorker};
+use crate::crate_list::{
+    CrateActivation, CrateList, CrateRow, CrateRowKind, CrateScanResult, VirtualTrackId,
+    scan_folder,
+};
 use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
     summarize_paths, target_label,
 };
+use crate::track_meta::{
+    BpmMultiplier, FileFingerprint, ImportedCrate, TrackAnalysis, TrackAnalysisCache,
+    path_cache_key,
+};
+use audio::clock::ClockFrame;
 use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, OutputDevice};
@@ -29,7 +41,7 @@ use preset::{
     AppSettings, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme, factory_presets,
 };
 use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -384,6 +396,23 @@ pub struct State {
     pub crate_scanning: [bool; 2],
     crate_scan: [Option<Receiver<Result<CrateScanResult, String>>>; 2],
     crate_scan_queue: [VecDeque<PathBuf>; 2],
+    /// Tag/audio analysis shared by both decks. Persisted once at the root of `crate.json`.
+    pub analysis_cache: TrackAnalysisCache,
+    analysis_worker: AnalysisWorker,
+    /// Every accepted/backlogged analysis path and the fingerprint it was queued with.
+    analysis_seen: HashMap<String, FileFingerprint>,
+    analysis_backlog: VecDeque<AnalysisRequest>,
+    analysis_cache_dirty: bool,
+    last_analysis_save: f64,
+    import_busy: bool,
+    import_rx: Option<Receiver<Result<ImportedCrate, String>>>,
+    pending_import_deck: usize,
+    /// Virtual track waiting for the engine's load generation to advance.
+    pending_virtual_load: [Option<VirtualTrackId>; 2],
+    /// Path whose deck decode should seed analysis with the already-decoded PCM.
+    pending_analysis_path: [Option<PathBuf>; 2],
+    /// The track path currently loaded on each deck, used to republish clock analysis.
+    deck_track_paths: [Option<PathBuf>; 2],
     /// Which deck/crate/pad is under a desktop drag right now. The UI draws accent borders
     /// from this; every drop, reject and drag-leave clears it.
     pub drag_hover: DropHover,
@@ -393,6 +422,9 @@ pub struct State {
     pub deck_input_underruns: [u64; 2],
     pub deck_input_overruns: [u64; 2],
     pub live_input_stats: [LiveText; 2],
+    /// Latest clock BPM per deck, animated without rebuilding the view.
+    pub live_clock_bpm: [LiveText; 2],
+    last_phase_locked: [bool; 2],
     pub deck_backspinning: [bool; 2],
     /// Runtime-only per-deck FX HOLD paddles. Not a parameter and not serialized.
     pub fx_hold: [bool; 2],
@@ -529,11 +561,24 @@ impl State {
                 None
             }
         };
-        let (mut crate_a, mut crate_b, crate_error) = match crate_list::load_default_crates() {
-            Ok(Some((crate_a, crate_b))) => (crate_a, crate_b, None),
-            Ok(None) => (CrateList::new(), CrateList::new(), None),
-            Err(error) => (CrateList::new(), CrateList::new(), Some(error)),
-        };
+        let (mut crate_a, mut crate_b, analysis_cache, crate_error) =
+            match crate_list::load_default_crates_with_cache() {
+                Ok(Some((crate_a, crate_b, analysis_cache))) => {
+                    (crate_a, crate_b, analysis_cache, None)
+                }
+                Ok(None) => (
+                    CrateList::new(),
+                    CrateList::new(),
+                    TrackAnalysisCache::new(),
+                    None,
+                ),
+                Err(error) => (
+                    CrateList::new(),
+                    CrateList::new(),
+                    TrackAnalysisCache::new(),
+                    Some(error),
+                ),
+            };
         // The engine always boots onto its generated demo (Deck A) or an empty deck. A
         // persisted `loaded` index describes the previous session, so never paint LOADED
         // until this session has actually loaded that row.
@@ -575,6 +620,18 @@ impl State {
             crate_scanning: [false; 2],
             crate_scan: [None, None],
             crate_scan_queue: std::array::from_fn(|_| VecDeque::new()),
+            analysis_cache,
+            analysis_worker: AnalysisWorker::new(),
+            analysis_seen: HashMap::new(),
+            analysis_backlog: VecDeque::new(),
+            analysis_cache_dirty: false,
+            last_analysis_save: 0.0,
+            import_busy: false,
+            import_rx: None,
+            pending_import_deck: 0,
+            pending_virtual_load: [None, None],
+            pending_analysis_path: [None, None],
+            deck_track_paths: [None, None],
             drag_hover: DropHover::default(),
             pending_crate_load: [None, None],
             input_devices,
@@ -582,6 +639,8 @@ impl State {
             deck_input_underruns: [0; 2],
             deck_input_overruns: [0; 2],
             live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
+            live_clock_bpm: std::array::from_fn(|_| LiveText::new("— BPM")),
+            last_phase_locked: [false; 2],
             deck_backspinning,
             fx_hold: [false; 2],
             source_override,
@@ -698,6 +757,25 @@ impl State {
         }
         self.sound_preset_active = None;
         self.params.set_bool(id, !self.params.get_bool(id));
+    }
+
+    /// Master-clock election is a radio group: enabling one deck clears the other.
+    pub fn toggle_deck_master(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let id = ParamId::DECK_MASTERS[deck];
+        if self.arm_learn(id) {
+            return;
+        }
+        let enable = !self.params.get_bool(id);
+        for (index, master) in ParamId::DECK_MASTERS.iter().enumerate() {
+            self.params.set_bool(*master, enable && index == deck);
+        }
+        self.sound_preset_active = None;
+        self.status = if enable {
+            format!("{} is the master clock.", deck_label(deck))
+        } else {
+            "Master clock released.".to_owned()
+        };
     }
 
     pub fn fx_hold_active(&self, deck: usize) -> bool {
@@ -2167,6 +2245,487 @@ impl State {
             .map(|(index, _)| *index)
     }
 
+    // ── Shared analysis cache and virtual metadata ───────────────────────────────────────
+
+    /// Pure in-memory analysis lookup. Never stats the file; fingerprint validation happens at
+    /// scan, import and track-load boundaries.
+    pub fn analysis_for_path(&self, path: &Path) -> Option<&TrackAnalysis> {
+        self.analysis_cache.get(path)
+    }
+
+    /// Latest master-clock snapshot for the deck readouts.
+    pub fn clock_frame(&self) -> ClockFrame {
+        self.engine.clock()
+    }
+
+    /// Tells the engine's clock which analysis belongs to a deck. Pure cache read + Arc clone.
+    fn publish_deck_analysis(&self, deck: usize, path: &Path) {
+        let analysis = self.analysis_cache.get(path).cloned().map(Arc::new);
+        self.engine.set_deck_analysis(deck, analysis);
+    }
+
+    fn republish_analysis_for_path(&self, path: &Path) {
+        for (deck, loaded) in self.deck_track_paths.iter().enumerate() {
+            if loaded.as_deref() == Some(path) {
+                self.publish_deck_analysis(deck, path);
+            }
+        }
+    }
+
+    /// Pure virtual-track analysis lookup: the shared cache wins, imported metadata is the
+    /// fallback for missing files or not-yet-analyzed imports.
+    pub fn analysis_for_virtual<'a>(
+        &'a self,
+        crate_list: &'a CrateList,
+        id: &VirtualTrackId,
+    ) -> Option<&'a TrackAnalysis> {
+        let track = crate_list.virtual_track(id)?;
+        self.analysis_cache
+            .get(&track.path)
+            .or(Some(&track.analysis))
+    }
+
+    /// Pure row lookup used by the Rune crate drawer.
+    pub fn analysis_for_row<'a>(
+        &'a self,
+        crate_list: &'a CrateList,
+        row: &CrateRow,
+    ) -> Option<&'a TrackAnalysis> {
+        match &row.kind {
+            CrateRowKind::Track { index } => crate_list
+                .entries
+                .get(*index)
+                .and_then(|entry| self.analysis_cache.get(&entry.path)),
+            CrateRowKind::VirtualTrack { id } => self.analysis_for_virtual(crate_list, id),
+            _ => None,
+        }
+    }
+
+    /// Analysis for the drawer's selected row. Pure; safe during rendering.
+    pub fn selected_analysis(&self, deck: usize) -> Option<&TrackAnalysis> {
+        let list = self.crate_for(deck);
+        let row = list.visible_rows().get(list.selected_row)?.clone();
+        self.analysis_for_row(list, &row)
+    }
+
+    /// The selected row's BPM override for the drawer button. Pure.
+    pub fn selected_bpm_multiplier(&self, deck: usize) -> BpmMultiplier {
+        self.selected_analysis(deck)
+            .map_or(BpmMultiplier::Normal, |analysis| analysis.bpm_multiplier)
+    }
+
+    /// Cycles the selected track's 0.5x / 1x / 2x override in the shared cache. This is a user
+    /// action, so reading the fingerprint here is allowed.
+    pub fn cycle_selected_bpm_multiplier(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let Some((path, virtual_id, missing)) = self.selected_crate_target(deck) else {
+            self.status = "Select a track before changing its BPM multiplier.".into();
+            return;
+        };
+        if missing {
+            self.status = "Can't change BPM for a missing file.".into();
+            return;
+        }
+        if self.analysis_cache.get(&path).is_none() {
+            let Some(fingerprint) = FileFingerprint::from_path(&path) else {
+                self.status = format!("Could not read {} for BPM analysis.", path.display());
+                return;
+            };
+            let mut analysis = virtual_id
+                .as_ref()
+                .and_then(|id| self.crate_for(deck).virtual_track_analysis(id).cloned())
+                .unwrap_or_default();
+            analysis.fingerprint = fingerprint;
+            self.analysis_cache
+                .insert(path.clone(), fingerprint, analysis);
+        }
+        if let Some(analysis) = self.analysis_cache.get_mut(&path) {
+            let multiplier = analysis.cycle_bpm_multiplier();
+            let bpm = analysis.bpm_text();
+            self.republish_analysis_for_path(&path);
+            self.analysis_cache_dirty = true;
+            self.save_crate();
+            self.status = if bpm == "—" {
+                format!("BPM multiplier: {}.", multiplier.label())
+            } else {
+                format!("BPM multiplier: {} ({bpm} BPM).", multiplier.label())
+            };
+            return;
+        }
+        if let Some(id) = virtual_id {
+            let multiplier = self
+                .crate_for_mut(deck)
+                .virtual_track_analysis_mut(&id)
+                .map(TrackAnalysis::cycle_bpm_multiplier);
+            if let Some(multiplier) = multiplier {
+                self.save_crate();
+                self.status = format!("BPM multiplier: {}.", multiplier.label());
+                return;
+            }
+        }
+        self.status = "No analysis is available for this track yet.".into();
+    }
+
+    pub fn cycle_key_notation(&mut self) {
+        self.settings.key_notation = self.settings.key_notation.next();
+        let label = self.settings.key_notation.label();
+        self.status = match preset::save_settings(&self.settings) {
+            Ok(()) => format!("Key notation: {label}."),
+            Err(error) => format!("Key notation: {label}; could not save settings: {error}"),
+        };
+    }
+
+    /// Drawer status line: import first, then analysis queue/worker state.
+    pub fn analysis_status_text(&self) -> String {
+        if self.import_busy {
+            return "IMPORTING…".to_owned();
+        }
+        let pending = self.analysis_seen.len();
+        if pending == 0 {
+            return String::new();
+        }
+        let worker_pending = self.analysis_worker.pending();
+        if self.analysis_worker.busy() {
+            format!("ANALYZING {worker_pending}/{pending}")
+        } else {
+            format!("QUEUED {pending}")
+        }
+    }
+
+    pub fn crate_import_busy(&self) -> bool {
+        self.import_busy
+    }
+
+    fn selected_crate_target(
+        &self,
+        deck: usize,
+    ) -> Option<(PathBuf, Option<VirtualTrackId>, bool)> {
+        let list = self.crate_for(deck);
+        let row = list.visible_rows().get(list.selected_row)?.clone();
+        match row.kind {
+            CrateRowKind::Track { index } => list
+                .entries
+                .get(index)
+                .map(|entry| (entry.path.clone(), None, false)),
+            CrateRowKind::VirtualTrack { id } => list
+                .virtual_track(&id)
+                .map(|track| (track.path.clone(), Some(id), track.missing)),
+            _ => None,
+        }
+    }
+
+    /// Imports a Rekordbox XML, Serato crate or M3U on a worker thread. The file dialog and
+    /// parser stay outside the hot-reloaded UI; only the result is applied on the UI thread.
+    pub fn import_crate_file(&mut self, path: PathBuf) {
+        if self.import_busy {
+            self.status = "Wait for the current crate import to finish.".into();
+            return;
+        }
+        let deck = self.active_crate_deck();
+        let display = path.display().to_string();
+        let (sender, receiver) = mpsc::channel();
+        self.import_rx = Some(receiver);
+        self.import_busy = true;
+        self.pending_import_deck = deck;
+        self.crate_open = true;
+        self.crate_deck = deck;
+        self.status = format!("Importing {display}…");
+        let spawned = std::thread::Builder::new()
+            .name("slktr-import".to_owned())
+            .spawn(move || {
+                let result = importers::import_file(&path).map(|mut imported| {
+                    let relinked = importers::relink_missing_tracks(&mut imported, None);
+                    if relinked > 0 {
+                        imported
+                            .warnings
+                            .push(format!("Relinked {relinked} missing track(s)."));
+                    }
+                    imported
+                });
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            self.import_rx = None;
+            self.import_busy = false;
+            self.status = "Could not start the crate import worker.".into();
+        }
+    }
+
+    /// Seeds the shared cache from imported metadata and queues audio analysis only for tracks
+    /// still missing BPM, key or a beat grid. Runs on the UI thread but only at the import
+    /// boundary.
+    fn prepare_imported_analysis(&mut self, imported: &ImportedCrate) {
+        for track in imported.all_tracks() {
+            if track.missing || !crate_list::is_supported_audio(&track.path) {
+                continue;
+            }
+            let fingerprint = if track.analysis.fingerprint.is_empty() {
+                FileFingerprint::from_path(&track.path)
+            } else {
+                Some(track.analysis.fingerprint)
+            };
+            let Some(fingerprint) = fingerprint else {
+                continue;
+            };
+            if self.analysis_cache.is_current(&track.path, fingerprint) {
+                if let Some(existing) = self.analysis_cache.get_mut(&track.path) {
+                    existing.fill_missing_from(&track.analysis);
+                }
+            } else {
+                self.analysis_cache
+                    .insert(track.path.clone(), fingerprint, track.analysis.clone());
+            }
+            self.republish_analysis_for_path(&track.path);
+            if self
+                .analysis_cache
+                .get(&track.path)
+                .is_some_and(TrackAnalysis::needs_analysis)
+            {
+                self.queue_analysis(track.path.clone(), fingerprint, None);
+            }
+        }
+    }
+
+    fn queue_analysis(
+        &mut self,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        pcm: Option<Arc<[f32]>>,
+    ) {
+        if fingerprint.is_empty() {
+            return;
+        }
+        let key = path_cache_key(&path);
+        if self.analysis_cache.is_current(&path, fingerprint)
+            && self
+                .analysis_cache
+                .get(&path)
+                .is_some_and(|analysis| !analysis.needs_analysis())
+        {
+            return;
+        }
+        if let Some(expected) = self.analysis_seen.get(&key) {
+            if *expected == fingerprint {
+                return;
+            }
+            // A file changed while an older job was queued. Keep the newer fingerprint as the
+            // only accepted result and drop any not-yet-submitted older backlog entry.
+            self.analysis_backlog
+                .retain(|request| path_cache_key(&request.path) != key);
+        }
+        self.analysis_seen.insert(key, fingerprint);
+        let request = AnalysisRequest {
+            path,
+            fingerprint,
+            pcm,
+        };
+        if !self.analysis_worker.submit(request.clone()) {
+            self.analysis_backlog.push_back(request);
+        }
+    }
+
+    fn drain_analysis_backlog(&mut self) {
+        while let Some(request) = self.analysis_backlog.front().cloned() {
+            if !self.analysis_worker.submit(request) {
+                break;
+            }
+            self.analysis_backlog.pop_front();
+        }
+    }
+
+    fn poll_analysis(&mut self, time: f64) -> bool {
+        let mut changed = false;
+        while let Some(outcome) = self.analysis_worker.try_recv() {
+            let key = path_cache_key(&outcome.path);
+            let expected = self.analysis_seen.remove(&key);
+            if expected != Some(outcome.fingerprint) {
+                // A newer queue entry superseded this result.
+                continue;
+            }
+            match outcome.result {
+                Ok(analysis) => {
+                    let path = outcome.path.clone();
+                    self.analysis_cache
+                        .merge_analysis(outcome.path, outcome.fingerprint, analysis);
+                    self.republish_analysis_for_path(&path);
+                    self.analysis_cache_dirty = true;
+                    changed = true;
+                }
+                Err(error) => {
+                    self.status =
+                        format!("Analysis failed for {}: {error}", outcome.path.display());
+                    changed = true;
+                }
+            }
+        }
+        self.drain_analysis_backlog();
+        if self.analysis_cache_dirty
+            && (self.analysis_seen.is_empty() || time - self.last_analysis_save >= 2.0)
+        {
+            self.save_crate();
+            self.analysis_cache_dirty = false;
+            self.last_analysis_save = time;
+        }
+        changed
+    }
+
+    fn poll_import(&mut self) -> bool {
+        let event = self
+            .import_rx
+            .as_ref()
+            .and_then(|receiver| match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("crate import worker stopped unexpectedly".to_owned()))
+                }
+            });
+        let Some(result) = event else {
+            return false;
+        };
+        self.import_rx = None;
+        self.import_busy = false;
+        let deck = self.pending_import_deck.min(1);
+        match result {
+            Ok(imported) => {
+                let warning_count = imported.warnings.len();
+                let first_warning = imported.warnings.first().cloned();
+                self.prepare_imported_analysis(&imported);
+                let summary = self.crate_for_mut(deck).add_imported_crate(imported);
+                self.crate_open = true;
+                self.crate_deck = deck;
+                self.save_crate();
+                let mut status = if summary.tracks == 0 {
+                    format!("Imported {}: no supported tracks.", summary.name)
+                } else {
+                    format!(
+                        "Imported {}: {} track(s), {} playlist(s).",
+                        summary.name, summary.tracks, summary.playlists
+                    )
+                };
+                if summary.missing > 0 {
+                    status.push_str(&format!(
+                        " {} missing file(s); relink is Phase 2.",
+                        summary.missing
+                    ));
+                }
+                if summary.skipped > 0 {
+                    status.push_str(&format!(" Skipped {} unsupported.", summary.skipped));
+                }
+                if summary.replaced {
+                    status.push_str(" Replaced the previous import.");
+                }
+                if warning_count > 0 {
+                    status.push_str(&format!(" {warning_count} warning(s)."));
+                    if let Some(warning) = first_warning {
+                        status.push(' ');
+                        status.push_str(&warning);
+                    }
+                }
+                self.status = status;
+                true
+            }
+            Err(error) => {
+                self.status = format!("Crate import failed: {error}");
+                true
+            }
+        }
+    }
+
+    /// Explicit fingerprint validation at a load boundary. Removes stale cache entries so the
+    /// pure UI lookup cannot show analysis for a changed file.
+    fn validate_analysis_cache_for(&mut self, path: &Path) {
+        let current = FileFingerprint::from_path(path);
+        if !current.is_some_and(|fingerprint| self.analysis_cache.is_current(path, fingerprint)) {
+            self.analysis_cache.remove(path);
+            self.analysis_cache_dirty = true;
+        }
+    }
+
+    /// Explicit fingerprint validation for cached tracks inside a scanned folder. Only cached
+    /// paths are stat-ed, not every scanned file.
+    fn validate_analysis_cache_under(&mut self, folder: &Path) {
+        let paths = self
+            .analysis_cache
+            .entries()
+            .filter(|entry| entry.path.starts_with(folder))
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for path in paths {
+            if !FileFingerprint::from_path(&path)
+                .is_some_and(|fingerprint| self.analysis_cache.is_current(&path, fingerprint))
+            {
+                self.analysis_cache.remove(&path);
+                changed = true;
+            }
+        }
+        if changed {
+            self.analysis_cache_dirty = true;
+        }
+    }
+
+    fn load_virtual_track_for(
+        &mut self,
+        deck: usize,
+        id: VirtualTrackId,
+        path: PathBuf,
+        title: String,
+    ) {
+        let deck = deck.min(1);
+        self.validate_analysis_cache_for(&path);
+        self.crate_for_mut(deck).reveal_virtual_track(&id);
+        self.pending_crate_load[deck] = None;
+        self.pending_virtual_load[deck] = Some(id);
+        self.pending_analysis_path[deck] = Some(path.clone());
+        self.deck_track_paths[deck] = Some(path.clone());
+        self.engine.set_deck_analysis(deck, None);
+        self.crate_for_mut(deck).loaded = None;
+        self.crate_for_mut(deck).loaded_virtual = None;
+        match self.engine.load_deck_async(deck, path) {
+            Ok(()) => {
+                self.deck_loading[deck] = true;
+                self.status = format!("Loading imported track on {}: {title}", deck_label(deck));
+            }
+            Err(error) => {
+                self.pending_virtual_load[deck] = None;
+                self.pending_analysis_path[deck] = None;
+                self.deck_track_paths[deck] = None;
+                self.engine.set_deck_analysis(deck, None);
+                self.status = format!("Could not load imported track: {error}");
+            }
+        }
+    }
+
+    /// Loads a virtual track selected by its stable id. Returns false when the id no longer
+    /// resolves or the file is missing.
+    fn load_virtual_neighbor_for(&mut self, deck: usize, id: VirtualTrackId) -> bool {
+        let deck = deck.min(1);
+        let (path, title, missing) = {
+            let Some(track) = self.crate_for(deck).virtual_track(&id) else {
+                return false;
+            };
+            let title = if track.title.is_empty() {
+                track.path.file_stem().map_or_else(
+                    || track.path.to_string_lossy().into_owned(),
+                    |stem| stem.to_string_lossy().into_owned(),
+                )
+            } else {
+                track.title.clone()
+            };
+            (track.path.clone(), title, track.missing)
+        };
+        if missing {
+            self.status = format!(
+                "Missing imported file: {} (relink lands in Phase 2).",
+                path.display()
+            );
+            return false;
+        }
+        self.load_virtual_track_for(deck, id, path, title);
+        true
+    }
+
     pub fn toggle_crate(&mut self, deck: usize) {
         let deck = self.crate_deck_target(deck);
         self.close_dropdown();
@@ -2271,6 +2830,51 @@ impl State {
                 self.load_crate_index_for(deck, index);
                 true
             }
+            Some(CrateActivation::VirtualFolder {
+                crate_id,
+                playlist,
+                expanded,
+            }) => {
+                self.crate_open = true;
+                self.crate_deck = deck;
+                let name = self.crate_for(deck).virtual_crate(&crate_id).map_or_else(
+                    || crate_id.clone(),
+                    |virtual_crate| virtual_crate.name.clone(),
+                );
+                let state = if expanded { "expanded" } else { "collapsed" };
+                self.status = format!(
+                    "Imported crate {name} {state} (playlist {}).",
+                    if playlist.is_empty() {
+                        "root".to_owned()
+                    } else {
+                        playlist
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    }
+                );
+                true
+            }
+            Some(CrateActivation::VirtualTrack {
+                id,
+                path,
+                title,
+                missing,
+            }) => {
+                self.crate_open = true;
+                self.crate_deck = deck;
+                if missing {
+                    self.status = format!(
+                        "Missing imported file: {} (relink lands in Phase 2).",
+                        path.display()
+                    );
+                    true
+                } else {
+                    self.load_virtual_track_for(deck, id, path, title);
+                    true
+                }
+            }
             None => false,
         }
     }
@@ -2287,6 +2891,20 @@ impl State {
         }
         if self.deck_loading[deck] {
             self.status = format!("{} is already loading.", deck_label(deck));
+            return;
+        }
+        let virtual_active = self.crate_for(deck).loaded_virtual.is_some()
+            || self.crate_for(deck).selected_virtual.is_some();
+        if virtual_active {
+            let next = self.crate_for(deck).active_virtual_neighbor(delta);
+            if let Some(id) = next {
+                self.load_virtual_neighbor_for(deck, id);
+            } else {
+                self.status = format!(
+                    "No playable imported track next to the current selection on {}.",
+                    deck_label(deck)
+                );
+            }
             return;
         }
         let crate_list = self.crate_for(deck);
@@ -2318,9 +2936,15 @@ impl State {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return;
         };
+        self.validate_analysis_cache_for(&entry.path);
         // Reveal the row before loading so a track inside a closed folder is visible.
         self.crate_for_mut(deck).reveal_entry(index);
         self.pending_crate_load[deck] = Some((index, entry.path.clone()));
+        self.pending_virtual_load[deck] = None;
+        self.pending_analysis_path[deck] = Some(entry.path.clone());
+        self.deck_track_paths[deck] = Some(entry.path.clone());
+        self.engine.set_deck_analysis(deck, None);
+        self.crate_for_mut(deck).loaded_virtual = None;
         match self.engine.load_deck_async(deck, entry.path) {
             Ok(()) => {
                 self.deck_loading[deck] = true;
@@ -2333,6 +2957,9 @@ impl State {
             }
             Err(error) => {
                 self.pending_crate_load[deck] = None;
+                self.pending_analysis_path[deck] = None;
+                self.deck_track_paths[deck] = None;
+                self.engine.set_deck_analysis(deck, None);
                 self.status = format!("Could not load crate track: {error}");
             }
         }
@@ -2597,22 +3224,37 @@ impl State {
     }
 
     fn save_crate(&mut self) {
-        if let Err(error) = crate_list::save_default_crates(&self.crate_a, &self.crate_b) {
+        if let Err(error) = crate_list::save_default_crates_with_cache(
+            &self.crate_a,
+            &self.crate_b,
+            &self.analysis_cache,
+        ) {
             self.status = format!("Could not save crate: {error}");
         }
     }
 
     pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
         let deck = deck.min(1);
+        self.validate_analysis_cache_for(&path);
         self.pending_crate_load[deck] = None;
+        self.pending_virtual_load[deck] = None;
+        self.pending_analysis_path[deck] = Some(path.clone());
+        self.deck_track_paths[deck] = Some(path.clone());
+        self.engine.set_deck_analysis(deck, None);
         self.crate_for_mut(deck).loaded = None;
+        self.crate_for_mut(deck).loaded_virtual = None;
         let label = path.display().to_string();
         match self.engine.load_deck_async(deck, path) {
             Ok(()) => {
                 self.deck_loading[deck] = true;
                 self.status = format!("Loading {label} on {}…", deck_label(deck));
             }
-            Err(error) => self.status = format!("Could not load that file: {error}"),
+            Err(error) => {
+                self.pending_analysis_path[deck] = None;
+                self.deck_track_paths[deck] = None;
+                self.engine.set_deck_analysis(deck, None);
+                self.status = format!("Could not load that file: {error}");
+            }
         }
     }
 
@@ -2811,6 +3453,9 @@ impl State {
             changed = true;
         }
 
+        changed |= self.poll_import();
+        changed |= self.poll_analysis(time);
+
         for deck in 0..2 {
             let scan_event =
                 self.crate_scan[deck]
@@ -2838,6 +3483,7 @@ impl State {
                                 folder.display()
                             );
                         } else {
+                            self.validate_analysis_cache_under(&folder);
                             let added = self.crate_for_mut(deck).add_scan(scan);
                             self.save_crate();
                             let mut status = if had_tracks {
@@ -2898,6 +3544,21 @@ impl State {
             {
                 continue;
             }
+            if self.crate_for(deck).loaded_virtual.is_some() {
+                match self.crate_for(deck).active_virtual_neighbor(1) {
+                    Some(id) => {
+                        self.load_virtual_neighbor_for(deck, id);
+                    }
+                    None => {
+                        self.status = format!(
+                            "Auto-next: no playable imported track follows on {}.",
+                            deck_label(deck)
+                        );
+                    }
+                }
+                changed = true;
+                continue;
+            }
             if self.crate_for(deck).entries.is_empty() {
                 self.status = format!(
                     "Auto-next: crate {} is empty.",
@@ -2924,7 +3585,12 @@ impl State {
             if let Some(error) = self.engine.take_deck_load_error(deck) {
                 self.deck_loading[deck] = false;
                 self.pending_crate_load[deck] = None;
+                self.pending_virtual_load[deck] = None;
+                self.pending_analysis_path[deck] = None;
+                self.deck_track_paths[deck] = None;
+                self.engine.set_deck_analysis(deck, None);
                 self.crate_for_mut(deck).loaded = None;
+                self.crate_for_mut(deck).loaded_virtual = None;
                 self.status = format!("Could not load that file on {}: {error}", deck_label(deck));
                 changed = true;
             }
@@ -2955,6 +3621,19 @@ impl State {
                         list.mark_loaded(index, Some(duration));
                         self.save_crate();
                     }
+                }
+                if let Some(id) = self.pending_virtual_load[deck].take() {
+                    self.crate_for_mut(deck).mark_loaded_virtual(id);
+                    self.save_crate();
+                }
+                if let Some(path) = self.pending_analysis_path[deck].take() {
+                    if let Some(fingerprint) = FileFingerprint::from_path(&path) {
+                        let pcm = self.engine.track_deck_samples(deck);
+                        self.queue_analysis(path, fingerprint, pcm);
+                    }
+                }
+                if let Some(path) = self.deck_track_paths[deck].clone() {
+                    self.publish_deck_analysis(deck, &path);
                 }
                 let name = self.deck_names[deck].clone();
                 if !name.is_empty() && name != "No track loaded" {
@@ -3112,6 +3791,20 @@ impl State {
             }
         }
 
+        let clock = self.engine.clock();
+        for (deck, bpm) in clock.deck_bpm.into_iter().enumerate() {
+            let text = if bpm.is_finite() && bpm > 0.0 {
+                format!("{bpm:.1} BPM")
+            } else {
+                "— BPM".to_owned()
+            };
+            self.live_clock_bpm[deck].set(text);
+        }
+        if clock.phase_locked != self.last_phase_locked {
+            self.last_phase_locked = clock.phase_locked;
+            changed = true;
+        }
+
         let block = self.engine.meters();
         for (index, value) in block.bands.into_iter().enumerate() {
             self.meter_hold[index] = decay_meter(self.meter_hold[index], value, 0.82);
@@ -3251,7 +3944,11 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if let Err(error) = crate_list::save_default_crates(&self.crate_a, &self.crate_b) {
+        if let Err(error) = crate_list::save_default_crates_with_cache(
+            &self.crate_a,
+            &self.crate_b,
+            &self.analysis_cache,
+        ) {
             eprintln!("slktr crate: could not save on exit: {error}");
         }
     }

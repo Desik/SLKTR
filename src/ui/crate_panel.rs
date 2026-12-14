@@ -1,15 +1,16 @@
 //! DJ crate drawer: per-deck track lists, selection, loading and crate actions.
 
-use super::actions::{choose_crate_files, choose_crate_folder};
+use super::actions::{choose_crate_files, choose_crate_folder, import_crate};
 use super::controls::{tiny_button, tiny_button_tx};
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
     panel_col,
 };
 use crate::State;
-use crate::crate_list::{CrateEntry, CrateRow};
+use crate::crate_list::{CrateEntry, CrateList, CrateRow, CrateRowKind};
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::preset::LayoutMode;
+use crate::track_meta::{BpmMultiplier, KeyNotation};
 use rune::{Cursor, El, Icon, ScrollSpec, col, el, icon, row};
 
 // The crate tree uses the same 12 pt / 1.6 pt selectors as the preset steppers, so folder
@@ -72,12 +73,26 @@ fn crate_tabs(state: &State, p: &Palette, deck: usize) -> El {
     tabs
 }
 
+fn format_duration(seconds: Option<f64>) -> Option<String> {
+    seconds
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| format!("{:.0}:{:02.0}", (seconds / 60.0).floor(), seconds % 60.0))
+}
+
 fn duration_text(entry: &CrateEntry) -> String {
-    match entry.duration {
-        Some(seconds) if seconds.is_finite() && seconds >= 0.0 => {
-            format!("{:.0}:{:02.0}", (seconds / 60.0).floor(), seconds % 60.0)
-        }
-        _ => entry.format.clone(),
+    format_duration(entry.duration).unwrap_or_else(|| entry.format.clone())
+}
+
+/// Compact `BPM · KEY` readout for a track row. Pure: the analysis cache lookup is in-memory.
+fn analysis_label(state: &State, crate_list: &CrateList, row: &CrateRow) -> Option<String> {
+    let analysis = state.analysis_for_row(crate_list, row)?;
+    let bpm = analysis.bpm_text();
+    let key = analysis.key_text(state.settings.key_notation);
+    match (bpm.as_str(), key.as_str()) {
+        ("—", "—") => None,
+        ("—", key) => Some(key.to_owned()),
+        (bpm, "—") => Some(bpm.to_owned()),
+        (bpm, key) => Some(format!("{bpm} · {key}")),
     }
 }
 
@@ -152,21 +167,25 @@ fn folder_row(state: &State, deck: usize, row_index: usize, node: &CrateRow) -> 
         )
 }
 
-fn track_row(
+fn track_row_visual(
     state: &State,
     deck: usize,
     row_index: usize,
     node: &CrateRow,
-    entry_index: usize,
+    title: &str,
+    number: &str,
+    duration: Option<String>,
+    analysis: Option<String>,
+    loaded: bool,
+    missing: bool,
 ) -> El {
     let p = palette(state.settings.theme);
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let crate_list = state.active_crate();
     let selected = crate_list.selected_row == row_index;
-    let loaded = crate_list.loaded == Some(entry_index);
-    let entry = crate_list.entries.get(entry_index);
-    let title = entry.map_or(node.label.as_str(), |entry| entry.title.as_str());
-    let marker = if loaded {
+    let marker = if missing {
+        p.red
+    } else if loaded {
         p.green
     } else if selected {
         accent
@@ -180,15 +199,29 @@ fn track_row(
     } else {
         p.panel_hi
     };
-    let duration = entry.map_or_else(
+    let number = mono(number.to_owned(), TYPE_META, 700.0, marker).shrink_by(0.0);
+    let analysis = analysis.map_or_else(
         || el().size(0.0, 0.0),
-        |entry| {
+        |text| {
             mono(
-                duration_text(entry),
+                text,
+                TYPE_META,
+                600.0,
+                if selected { p.ink } else { p.muted },
+            )
+            .shrink_by(0.0)
+        },
+    );
+    let duration = duration.map_or_else(
+        || el().size(0.0, 0.0),
+        |text| {
+            mono(
+                text,
                 TYPE_META,
                 600.0,
                 if selected { p.muted } else { p.dim },
             )
+            .shrink_by(0.0)
         },
     );
 
@@ -209,6 +242,8 @@ fn track_row(
             1.0,
             if selected {
                 accent
+            } else if missing {
+                p.red
             } else if loaded {
                 p.green
             } else {
@@ -229,7 +264,7 @@ fn track_row(
         })
         .child(el().w(row_indent(node.depth)).shrink_by(0.0))
         .child(el().w(2.0).h(12.0).fill(marker).shrink_by(0.0))
-        .child(mono(format!("{:02}", entry_index + 1), TYPE_META, 700.0, marker).shrink_by(0.0))
+        .child(number)
         .child(
             label(
                 title,
@@ -241,8 +276,17 @@ fn track_row(
             .grow(1.0)
             .min_w(0.0),
         )
-        .child(duration.shrink_by(0.0))
-        .child(if loaded {
+        .child(analysis)
+        .child(duration)
+        .child(if missing {
+            el().px(4.0)
+                .py(1.0)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.red.alpha(0.12))
+                .border(1.0, p.red.alpha(0.75))
+                .shrink_by(0.0)
+                .child(label("MISSING", TYPE_META, 750.0, p.red))
+        } else if loaded {
             el().px(4.0)
                 .py(1.0)
                 .radius(HARDWARE_RADIUS)
@@ -253,6 +297,54 @@ fn track_row(
         } else {
             el().size(0.0, 0.0)
         })
+}
+
+fn track_row(
+    state: &State,
+    deck: usize,
+    row_index: usize,
+    node: &CrateRow,
+    entry_index: usize,
+) -> El {
+    let crate_list = state.active_crate();
+    let entry = crate_list.entries.get(entry_index);
+    let loaded = crate_list.loaded == Some(entry_index);
+    let title = entry.map_or(node.label.as_str(), |entry| entry.title.as_str());
+    let number = format!("{:02}", entry_index + 1);
+    let duration = entry.map(duration_text);
+    let analysis = analysis_label(state, crate_list, node);
+    track_row_visual(
+        state, deck, row_index, node, title, &number, duration, analysis, loaded, false,
+    )
+}
+
+fn virtual_track_row(state: &State, deck: usize, row_index: usize, node: &CrateRow) -> El {
+    let crate_list = state.active_crate();
+    let id = node.virtual_track_id();
+    let track = id.and_then(|id| crate_list.virtual_track(id));
+    let loaded = id.is_some_and(|id| crate_list.loaded_virtual.as_ref() == Some(id));
+    let title = track.map_or(node.label.as_str(), |track| {
+        if track.title.is_empty() {
+            node.label.as_str()
+        } else {
+            track.title.as_str()
+        }
+    });
+    let number = id.map_or_else(|| "—".to_owned(), |id| format!("{:02}", id.track + 1));
+    let duration = track.and_then(|track| format_duration(track.duration));
+    let analysis = analysis_label(state, crate_list, node);
+    track_row_visual(
+        state,
+        deck,
+        row_index,
+        node,
+        title,
+        &number,
+        duration,
+        analysis,
+        loaded,
+        node.missing,
+    )
 }
 
 fn crate_tree(state: &State, deck: usize) -> El {
@@ -266,7 +358,7 @@ fn crate_tree(state: &State, deck: usize) -> El {
             .items_center()
             .justify_center()
             .child(label(
-                "Add a folder or audio files",
+                "Add a folder, audio files or import a crate",
                 TYPE_BUTTON_SMALL,
                 550.0,
                 p.dim,
@@ -281,9 +373,12 @@ fn crate_tree(state: &State, deck: usize) -> El {
         .children(
             rows.iter()
                 .enumerate()
-                .map(|(row_index, row)| match row.track_index() {
-                    Some(entry_index) => track_row(state, deck, row_index, row, entry_index),
-                    None => folder_row(state, deck, row_index, row),
+                .map(|(row_index, row)| match &row.kind {
+                    CrateRowKind::Track { index } => track_row(state, deck, row_index, row, *index),
+                    CrateRowKind::VirtualTrack { .. } => {
+                        virtual_track_row(state, deck, row_index, row)
+                    }
+                    _ => folder_row(state, deck, row_index, row),
                 }),
         )
 }
@@ -296,7 +391,8 @@ pub(crate) fn crate_panel(state: &State) -> El {
     let folder_count = crate_list.folders.len();
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let title = if deck == 0 { "CRATE A" } else { "CRATE B" };
-    let count_line = if folder_count > 0 {
+    let imported_count = crate_list.virtual_crates.len();
+    let mut count_line = if folder_count > 0 {
         format!(
             "{track_count} TRACK{} · {folder_count} FOLDER{}",
             if track_count == 1 { "" } else { "S" },
@@ -308,6 +404,13 @@ pub(crate) fn crate_panel(state: &State) -> El {
             if track_count == 1 { "" } else { "S" }
         )
     };
+    if imported_count > 0 {
+        count_line.push_str(&format!(
+            " · {imported_count} IMPORT{}",
+            if imported_count == 1 { "" } else { "S" }
+        ));
+    }
+    let analysis_status = state.analysis_status_text();
     let drop_hover = state.drag_hover_target(DropTarget::Crate(deck));
 
     panel_col(p)
@@ -389,6 +492,14 @@ pub(crate) fn crate_panel(state: &State) -> El {
                     accent,
                     |_, tx| choose_crate_files(tx),
                 ))
+                .child(tiny_button_tx(
+                    p,
+                    "crate-import",
+                    "IMPORT",
+                    state.crate_import_busy(),
+                    accent,
+                    |_, tx| import_crate(tx),
+                ))
                 .child(tiny_button(
                     p,
                     "crate-clear",
@@ -405,6 +516,52 @@ pub(crate) fn crate_panel(state: &State) -> El {
                     p.green,
                     |state| state.toggle_crate_auto_next(),
                 )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .items_center()
+                .child(tiny_button(
+                    p,
+                    "crate-key-notation",
+                    "KEY",
+                    state.settings.key_notation != KeyNotation::Standard,
+                    accent,
+                    |state| state.cycle_key_notation(),
+                ))
+                .child(
+                    mono(
+                        state.settings.key_notation.short_label().to_owned(),
+                        TYPE_META,
+                        700.0,
+                        p.muted,
+                    )
+                    .shrink_by(0.0),
+                )
+                .child(tiny_button(
+                    p,
+                    "crate-bpm-multiplier",
+                    "BPM",
+                    state.selected_bpm_multiplier(deck) != BpmMultiplier::Normal,
+                    p.amber,
+                    move |state| state.cycle_selected_bpm_multiplier(deck),
+                ))
+                .child(
+                    mono(
+                        state.selected_bpm_multiplier(deck).label().to_owned(),
+                        TYPE_META,
+                        700.0,
+                        p.muted,
+                    )
+                    .shrink_by(0.0),
+                )
+                .child(el().grow(1.0))
+                .child(if analysis_status.is_empty() {
+                    el().size(0.0, 0.0)
+                } else {
+                    mono(analysis_status, TYPE_META, 700.0, p.amber).shrink_by(0.0)
+                }),
         )
         .child(crate_tree(state, deck))
         .child(
