@@ -500,10 +500,18 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     linear("Pad 14 start", "", 0.0, 1.0, 0.0),
     linear("Pad 15 start", "", 0.0, 1.0, 0.0),
     linear("Pad 16 start", "", 0.0, 1.0, 0.0),
+    // 205..211 — Phase 2 master clock, sync, key-lock and echo clock. Append-only.
+    boolean("Deck A sync", false),
+    boolean("Deck B sync", false),
+    boolean("Deck A master", false),
+    boolean("Deck B master", false),
+    boolean("Deck A key lock", false),
+    boolean("Deck B key lock", false),
+    boolean("Echo clock sync", false),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 205;
+    pub const COUNT: usize = 212;
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -660,6 +668,15 @@ impl ParamId {
         Self(204),
     ];
 
+    // Phase 2 append-only clock and key-lock controls.
+    pub const DECK_A_SYNC: Self = Self(205);
+    pub const DECK_B_SYNC: Self = Self(206);
+    pub const DECK_A_MASTER: Self = Self(207);
+    pub const DECK_B_MASTER: Self = Self(208);
+    pub const DECK_A_KEY_LOCK: Self = Self(209);
+    pub const DECK_B_KEY_LOCK: Self = Self(210);
+    pub const ECHO_CLOCK_SYNC: Self = Self(211);
+
     /// Deck A aliases. The 0.1.0 `DECK_*` slots keep their original names, keys and indices.
     pub const DECK_A_GAIN: Self = Self::DECK_GAIN;
     pub const DECK_A_PITCH: Self = Self::DECK_PITCH;
@@ -725,6 +742,10 @@ impl ParamId {
 
     /// Deck-indexed universal FX enable, aligned with every other `DECK_*` parameter group.
     pub const DECK_FX_ENABLED: [Self; 2] = [Self::DECK_A_FX_ENABLED, Self::DECK_B_FX_ENABLED];
+    /// Phase 2 per-deck sync and key-lock groups.
+    pub const DECK_SYNCS: [Self; 2] = [Self::DECK_A_SYNC, Self::DECK_B_SYNC];
+    pub const DECK_MASTERS: [Self; 2] = [Self::DECK_A_MASTER, Self::DECK_B_MASTER];
+    pub const DECK_KEY_LOCKS: [Self; 2] = [Self::DECK_A_KEY_LOCK, Self::DECK_B_KEY_LOCK];
 
     /// Deck-indexed parameter groups used by the dual-deck engine and UI.
     pub const DECK_GAINS: [Self; 2] = [Self::DECK_A_GAIN, Self::DECK_B_GAIN];
@@ -1031,7 +1052,26 @@ mod tests {
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].index(), 188);
         assert_eq!(ParamId::SAMPLE_START[0].index(), 189);
         assert_eq!(ParamId::SAMPLE_START[15].index(), 204);
-        assert_eq!(ParamId::COUNT, 205);
+        assert_eq!(ParamId::DECK_A_SYNC.index(), 205);
+        assert_eq!(ParamId::DECK_B_SYNC.index(), 206);
+        assert_eq!(ParamId::DECK_A_MASTER.index(), 207);
+        assert_eq!(ParamId::DECK_B_MASTER.index(), 208);
+        assert_eq!(ParamId::DECK_A_KEY_LOCK.index(), 209);
+        assert_eq!(ParamId::DECK_B_KEY_LOCK.index(), 210);
+        assert_eq!(ParamId::ECHO_CLOCK_SYNC.index(), 211);
+        assert_eq!(
+            ParamId::DECK_SYNCS,
+            [ParamId::DECK_A_SYNC, ParamId::DECK_B_SYNC]
+        );
+        assert_eq!(
+            ParamId::DECK_MASTERS,
+            [ParamId::DECK_A_MASTER, ParamId::DECK_B_MASTER]
+        );
+        assert_eq!(
+            ParamId::DECK_KEY_LOCKS,
+            [ParamId::DECK_A_KEY_LOCK, ParamId::DECK_B_KEY_LOCK]
+        );
+        assert_eq!(ParamId::COUNT, 212);
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
         assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");
@@ -1052,6 +1092,13 @@ mod tests {
         assert_eq!(ParamId::COLOR_FILTER_SWEEP.key(), "color_filter_sweep");
         assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.key(), "bus_glue_threshold");
         assert_eq!(ParamId::DECK_A_FX_ENABLED.key(), "deck_a_fx_enabled");
+        assert_eq!(ParamId::DECK_A_SYNC.key(), "deck_a_sync");
+        assert_eq!(ParamId::DECK_B_SYNC.key(), "deck_b_sync");
+        assert_eq!(ParamId::DECK_A_MASTER.key(), "deck_a_master");
+        assert_eq!(ParamId::DECK_B_MASTER.key(), "deck_b_master");
+        assert_eq!(ParamId::DECK_A_KEY_LOCK.key(), "deck_a_key_lock");
+        assert_eq!(ParamId::DECK_B_KEY_LOCK.key(), "deck_b_key_lock");
+        assert_eq!(ParamId::ECHO_CLOCK_SYNC.key(), "echo_clock_sync");
         assert_eq!(ParamId::PHONES_LEVEL.key(), "phones_level");
     }
 
