@@ -19,8 +19,8 @@ mod verification_tests;
 
 use crate::analysis::{AnalysisRequest, AnalysisWorker};
 use crate::crate_list::{
-    CrateActivation, CrateList, CrateRow, CrateRowKind, CrateScanResult, VirtualTrackId,
-    scan_folder,
+    CrateActivation, CrateEntry, CrateList, CrateReference, CrateRow, CrateRowKind,
+    CrateScanResult, CrateSort, DEFAULT_BPM_WINDOW_PCT, VirtualCrate, VirtualTrackId, scan_folder,
 };
 use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
@@ -28,9 +28,10 @@ use crate::drop_files::{
 };
 use crate::track_meta::{
     BeatGrid, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
-    ImportedCrate, TrackAnalysis, TrackAnalysisCache, path_cache_key,
+    ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack, MusicalKey, TrackAnalysis,
+    TrackAnalysisCache, path_cache_key,
 };
-use audio::clock::ClockFrame;
+use audio::clock::{ClockFrame, MASTER_NONE};
 use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, OutputDevice};
@@ -40,8 +41,8 @@ use params::{NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{
     AppSettings, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme, factory_presets,
 };
-use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, Tx};
-use std::collections::{HashMap, VecDeque};
+use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, TextEdit, Tx};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -92,6 +93,10 @@ pub const SOUND_PRESET_LABELS: [&str; 5] = [
 
 /// A full two-unit throw (Deck A to Deck B) takes this long at the UI poll rate.
 const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
+/// Bulk analysis admits a small batch each poll and keeps only a short backlog beyond the
+/// worker's own bounded request queue.
+const BULK_ANALYSIS_BATCH: usize = 4;
+const BULK_ANALYSIS_BACKLOG_WINDOW: usize = 4;
 /// A manual crossfader write is treated as a cancel if it differs from our last ramp write.
 const AUTO_CROSSFADE_WRITE_EPSILON: f32 = 1.0e-4;
 
@@ -368,6 +373,22 @@ struct ManualAnalysisEdits {
     hot_cues: bool,
 }
 
+struct RelinkJob {
+    deck: usize,
+    receiver: Receiver<Result<Vec<(String, ImportedCrate)>, String>>,
+}
+
+struct BulkAnalysisJob {
+    deck: usize,
+    receiver: Option<Receiver<Vec<(PathBuf, FileFingerprint)>>>,
+    candidates: VecDeque<(PathBuf, FileFingerprint)>,
+    total_hint: usize,
+    total: usize,
+    completed: usize,
+    pending: HashSet<String>,
+    collector_done: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordingUi {
     Idle,
@@ -398,6 +419,11 @@ pub struct State {
     pub main_ch34_available: bool,
     pub crate_a: CrateList,
     pub crate_b: CrateList,
+    /// Runtime Rune text models for each crate drawer's search field. Mirrored into
+    /// `CrateList::query.text`; never serialized.
+    pub crate_search_edits: [TextEdit; 2],
+    /// Last master-relative reference derived per crate, used to resync filtered rows.
+    last_crate_references: [CrateReference; 2],
     pub crate_open: bool,
     sampler_drawer: bool,
     /// The deck whose crate is active in the drawer and targeted by crate shortcuts.
@@ -418,6 +444,8 @@ pub struct State {
     import_busy: bool,
     import_rx: Option<Receiver<Result<ImportedCrate, String>>>,
     pending_import_deck: usize,
+    relink_job: Option<RelinkJob>,
+    bulk_analysis: Option<BulkAnalysisJob>,
     /// Virtual track waiting for the engine's load generation to advance.
     pending_virtual_load: [Option<VirtualTrackId>; 2],
     /// Path whose deck decode should seed analysis with the already-decoded PCM.
@@ -435,7 +463,13 @@ pub struct State {
     pub live_input_stats: [LiveText; 2],
     /// Latest clock BPM per deck, animated without rebuilding the view.
     pub live_clock_bpm: [LiveText; 2],
+    /// Master beat phase and downbeat pulse for the phase-lock indicator.
+    pub live_beat_phase: Live<f32>,
+    pub live_downbeat_pulse: Live<f32>,
     last_phase_locked: [bool; 2],
+    last_active_master: u8,
+    /// Headless snapshot-only clock preview; `None` in normal runs.
+    staged_clock: Option<ClockFrame>,
     pub deck_backspinning: [bool; 2],
     /// Runtime-only per-deck FX HOLD paddles. Not a parameter and not serialized.
     pub fx_hold: [bool; 2],
@@ -625,6 +659,8 @@ impl State {
             main_ch34_available,
             crate_a,
             crate_b,
+            crate_search_edits: std::array::from_fn(|_| TextEdit::default()),
+            last_crate_references: [CrateReference::default(); 2],
             crate_open: false,
             sampler_drawer: false,
             crate_deck: 0,
@@ -641,6 +677,8 @@ impl State {
             import_busy: false,
             import_rx: None,
             pending_import_deck: 0,
+            relink_job: None,
+            bulk_analysis: None,
             pending_virtual_load: [None, None],
             pending_analysis_path: [None, None],
             deck_track_paths: [None, None],
@@ -652,7 +690,11 @@ impl State {
             deck_input_overruns: [0; 2],
             live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
             live_clock_bpm: std::array::from_fn(|_| LiveText::new("— BPM")),
+            live_beat_phase: Live::new(0.0),
+            live_downbeat_pulse: Live::new(0.35),
             last_phase_locked: [false; 2],
+            last_active_master: MASTER_NONE,
+            staged_clock: None,
             deck_backspinning,
             fx_hold: [false; 2],
             source_override,
@@ -729,6 +771,8 @@ impl State {
         apply_learn_stage_env(&mut state);
         apply_sample_stage_env(&mut state);
         apply_phase3_stage_env(&mut state);
+        apply_phase4_stage_env(&mut state);
+        apply_phase5_stage_env(&mut state);
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.
         if settings_normalized {
@@ -2262,6 +2306,115 @@ impl State {
         self.crate_for_mut(deck)
     }
 
+    /// Master-relative reference for one crate drawer.
+    ///
+    /// An elected master deck wins. With no master elected, 2-deck mode uses the deck opposite
+    /// the crate being browsed; 1-deck mode falls back to Deck A, the only visible deck.
+    pub fn crate_reference_for(&self, deck: usize) -> CrateReference {
+        let deck = self.crate_deck_target(deck);
+        let reference_deck =
+            crate_reference_deck(self.settings.layout, self.clock_frame().active_master, deck);
+        CrateReference::from_analysis(self.deck_analysis(reference_deck))
+    }
+
+    /// Active query rows for a crate drawer. Pure in-memory; safe during view rendering.
+    pub fn crate_rows_for(&self, deck: usize) -> Vec<CrateRow> {
+        let deck = self.crate_deck_target(deck);
+        let reference = self.crate_reference_for(deck);
+        self.crate_for(deck)
+            .visible_rows_with(&self.analysis_cache, reference)
+    }
+
+    /// `(matched, total)` track counts for the active query.
+    pub fn crate_match_counts(&self, deck: usize) -> (usize, usize) {
+        let deck = self.crate_deck_target(deck);
+        let reference = self.crate_reference_for(deck);
+        self.crate_for(deck)
+            .match_counts_with(&self.analysis_cache, reference)
+    }
+
+    /// Reconciles the visible row cursor after a query or reference change.
+    pub fn sync_crate_query_selection(&mut self, deck: usize) {
+        let deck = self.crate_deck_target(deck);
+        let reference = self.crate_reference_for(deck);
+        let Self {
+            crate_a,
+            crate_b,
+            analysis_cache,
+            ..
+        } = self;
+        let list = if deck == 0 { crate_a } else { crate_b };
+        list.sync_selection_with(analysis_cache, reference);
+    }
+
+    pub fn set_crate_search_text(&mut self, deck: usize, text: String) {
+        let deck = self.crate_deck_target(deck);
+        if self.crate_for(deck).query.text != text {
+            self.crate_for_mut(deck).query.text = text;
+            self.sync_crate_query_selection(deck);
+        }
+    }
+
+    pub fn clear_crate_search(&mut self, deck: usize) {
+        let deck = self.crate_deck_target(deck);
+        self.crate_search_edits[deck] = TextEdit::default();
+        if !self.crate_for(deck).query.text.is_empty() {
+            self.crate_for_mut(deck).query.text.clear();
+            self.sync_crate_query_selection(deck);
+        }
+    }
+
+    pub fn toggle_crate_key_match(&mut self, deck: usize) {
+        let deck = self.crate_deck_target(deck);
+        let enabled = {
+            let query = &mut self.crate_for_mut(deck).query;
+            query.key_match_only = !query.key_match_only;
+            query.key_match_only
+        };
+        self.sync_crate_query_selection(deck);
+        let reference = self.crate_reference_for(deck);
+        self.status = match (enabled, reference.key) {
+            (true, Some(key)) => format!(
+                "Key match filter on: {} relative, compatible keys.",
+                key.notation(self.settings.key_notation)
+            ),
+            (true, None) => "Key match filter on; load a reference track with a key.".into(),
+            (false, _) => "Key match filter off.".into(),
+        };
+    }
+
+    pub fn toggle_crate_bpm_window(&mut self, deck: usize) {
+        let deck = self.crate_deck_target(deck);
+        let enabled = {
+            let query = &mut self.crate_for_mut(deck).query;
+            query.bpm_window_pct = match query.bpm_window_pct {
+                Some(_) => None,
+                None => Some(DEFAULT_BPM_WINDOW_PCT),
+            };
+            query.bpm_window_pct.is_some()
+        };
+        self.sync_crate_query_selection(deck);
+        let reference = self.crate_reference_for(deck);
+        self.status = match (enabled, reference.bpm) {
+            (true, Some(bpm)) => format!(
+                "BPM ±{DEFAULT_BPM_WINDOW_PCT:.0}% window on around {bpm:.1} BPM (half/double aware)."
+            ),
+            (true, None) => "BPM window on; load a reference track with a BPM.".into(),
+            (false, _) => "BPM window off.".into(),
+        };
+    }
+
+    pub fn cycle_crate_sort(&mut self, deck: usize) {
+        let deck = self.crate_deck_target(deck);
+        let sort = {
+            let query = &mut self.crate_for_mut(deck).query;
+            query.sort = query.sort.next();
+            query.sort
+        };
+        self.sync_crate_query_selection(deck);
+        self.status = format!("Crate sort: {}.", crate_sort_description(sort));
+    }
+
     pub fn crate_scanning_deck(&self, deck: usize) -> bool {
         self.crate_scanning[deck.min(1)]
     }
@@ -2282,9 +2435,43 @@ impl State {
         self.analysis_cache.get(path)
     }
 
+    /// Every path referenced by either crate or loaded on a deck.
+    pub fn referenced_analysis_paths(&self) -> Vec<PathBuf> {
+        referenced_paths_for_cache(&self.crate_a, &self.crate_b, &self.deck_track_paths)
+    }
+
+    /// Pure cache-pruning path. Removes entries not referenced by either crate's local entries,
+    /// either crate's virtual crates, or a deck's currently loaded file track. Also drops
+    /// manual-edit bookkeeping and queued/in-flight tracking for unreferenced paths so a late
+    /// worker result cannot resurrect an orphan.
+    pub fn prune_analysis_cache(&mut self) -> usize {
+        let (removed, keep) = prune_cache_for_references(
+            &mut self.analysis_cache,
+            &self.crate_a,
+            &self.crate_b,
+            &self.deck_track_paths,
+        );
+        self.manual_analysis_edits
+            .retain(|key, _| keep.contains(key));
+        self.analysis_backlog
+            .retain(|request| keep.contains(&path_cache_key(&request.path)));
+        let seen_before = self.analysis_seen.len();
+        self.analysis_seen.retain(|key, _| keep.contains(key));
+        let seen_changed = self.analysis_seen.len() != seen_before;
+        if removed > 0 || seen_changed {
+            self.analysis_cache_dirty = true;
+            for (deck, loaded) in self.deck_track_paths.iter().enumerate() {
+                if let Some(path) = loaded {
+                    self.publish_deck_analysis(deck, path);
+                }
+            }
+        }
+        removed
+    }
+
     /// Latest master-clock snapshot for the deck readouts.
     pub fn clock_frame(&self) -> ClockFrame {
-        self.engine.clock()
+        self.staged_clock.unwrap_or_else(|| self.engine.clock())
     }
 
     /// Tells the engine's clock which analysis belongs to a deck. Pure cache read + Arc clone.
@@ -2649,20 +2836,18 @@ impl State {
         crate_list: &'a CrateList,
         row: &CrateRow,
     ) -> Option<&'a TrackAnalysis> {
-        match &row.kind {
-            CrateRowKind::Track { index } => crate_list
-                .entries
-                .get(*index)
-                .and_then(|entry| self.analysis_cache.get(&entry.path)),
-            CrateRowKind::VirtualTrack { id } => self.analysis_for_virtual(crate_list, id),
-            _ => None,
-        }
+        crate_list.analysis_for_row_with(&self.analysis_cache, row)
     }
 
     /// Analysis for the drawer's selected row. Pure; safe during rendering.
     pub fn selected_analysis(&self, deck: usize) -> Option<&TrackAnalysis> {
+        let deck = self.crate_deck_target(deck);
         let list = self.crate_for(deck);
-        let row = list.visible_rows().get(list.selected_row)?.clone();
+        let reference = self.crate_reference_for(deck);
+        let row = list
+            .visible_rows_with(&self.analysis_cache, reference)
+            .get(list.selected_row)?
+            .clone();
         self.analysis_for_row(list, &row)
     }
 
@@ -2733,33 +2918,277 @@ impl State {
         };
     }
 
-    /// Drawer status line: import first, then analysis queue/worker state.
+    /// Drawer status line: import first, then bulk-analysis progress and queue/worker state.
     pub fn analysis_status_text(&self) -> String {
-        if self.import_busy {
-            return "IMPORTING…".to_owned();
-        }
-        let pending = self.analysis_seen.len();
-        if pending == 0 {
-            return String::new();
-        }
-        let worker_pending = self.analysis_worker.pending();
-        if self.analysis_worker.busy() {
-            format!("ANALYZING {worker_pending}/{pending}")
-        } else {
-            format!("QUEUED {pending}")
-        }
+        format_analysis_status(
+            self.import_busy,
+            self.bulk_analysis.as_ref(),
+            self.analysis_seen.len(),
+            self.analysis_worker.pending(),
+            self.analysis_worker.busy(),
+        )
     }
 
     pub fn crate_import_busy(&self) -> bool {
         self.import_busy
     }
 
+    pub fn relink_busy(&self) -> bool {
+        self.relink_job.is_some()
+    }
+
+    pub fn bulk_analysis_active(&self) -> bool {
+        self.bulk_analysis.is_some()
+    }
+
+    /// Drawer RELINK entry point: searches every virtual crate in the active deck's crate for
+    /// missing tracks below `root` on a worker thread, then applies results on the UI thread.
+    pub fn relink_active_crate_missing(&mut self, root: PathBuf) {
+        if self.relink_job.is_some() {
+            self.status = "Wait for the current relink to finish.".into();
+            return;
+        }
+        let deck = self.active_crate_deck();
+        if !self.crate_for(deck).has_missing_virtual_tracks() {
+            self.status = format!(
+                "Crate {} has no missing virtual tracks to relink.",
+                if deck == 0 { "A" } else { "B" }
+            );
+            return;
+        }
+        let snapshots = self.crate_for(deck).virtual_relink_snapshots();
+        let (sender, receiver) = mpsc::channel();
+        self.relink_job = Some(RelinkJob { deck, receiver });
+        self.crate_open = true;
+        self.crate_deck = deck;
+        self.status = format!("Relinking missing tracks below {}…", root.display());
+        let spawned = std::thread::Builder::new()
+            .name("slktr-relink".to_owned())
+            .spawn(move || {
+                let mut relinked = Vec::with_capacity(snapshots.len());
+                for (crate_id, mut imported) in snapshots {
+                    importers::relink_missing_tracks(&mut imported, Some(&root));
+                    relinked.push((crate_id, imported));
+                }
+                let _ = sender.send(Ok(relinked));
+            });
+        if spawned.is_err() {
+            self.relink_job = None;
+            self.status = "Could not start the relink worker.".into();
+        }
+    }
+
+    fn poll_relink(&mut self) -> bool {
+        let event = self
+            .relink_job
+            .as_ref()
+            .and_then(|job| match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("relink worker stopped unexpectedly".to_owned()))
+                }
+            });
+        let Some(result) = event else {
+            return false;
+        };
+        let job = self.relink_job.take().expect("relink job exists");
+        let deck = job.deck.min(1);
+        match result {
+            Ok(relinked) => {
+                let resolved = self
+                    .crate_for_mut(deck)
+                    .apply_relinked_virtual_crates(relinked);
+                let still_missing = self.crate_for(deck).missing_virtual_track_count();
+                let mut queued = 0;
+                for path in &resolved {
+                    if let Some(fingerprint) = FileFingerprint::from_path(path)
+                        && self.queue_analysis(path.clone(), fingerprint, None)
+                    {
+                        queued += 1;
+                    }
+                    self.republish_analysis_for_path(path);
+                }
+                if !resolved.is_empty() {
+                    self.save_crate();
+                }
+                let mut status = format!(
+                    "Relinked {} track(s); {} still missing.",
+                    resolved.len(),
+                    still_missing
+                );
+                if queued > 0 {
+                    status.push_str(&format!(" Queued {queued} for analysis."));
+                }
+                self.status = status;
+            }
+            Err(error) => self.status = format!("Relink failed: {error}"),
+        }
+        true
+    }
+
+    /// Drawer ANALYZE / CANCEL button: start a bounded crate analysis pass or cancel one.
+    pub fn toggle_crate_analysis(&mut self) {
+        if self.bulk_analysis.is_some() {
+            self.cancel_bulk_analysis();
+        } else {
+            self.start_crate_analysis();
+        }
+    }
+
+    pub fn cancel_bulk_analysis(&mut self) {
+        let Some(job) = self.bulk_analysis.take() else {
+            return;
+        };
+        trim_bulk_backlog(
+            &mut self.analysis_backlog,
+            &mut self.analysis_seen,
+            &job.pending,
+        );
+        self.status = "Bulk analysis cancelled; in-flight jobs will finish.".into();
+    }
+
+    fn start_crate_analysis(&mut self) {
+        let deck = self.active_crate_deck();
+        let mut seen = HashSet::new();
+        let paths = self
+            .crate_for(deck)
+            .analyzable_paths()
+            .into_iter()
+            .filter(|path| seen.insert(path_cache_key(path)))
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            self.status = format!(
+                "Crate {} has no tracks to analyze.",
+                if deck == 0 { "A" } else { "B" }
+            );
+            return;
+        }
+        let total_hint = paths.len();
+        let (sender, receiver) = mpsc::channel();
+        self.bulk_analysis = Some(BulkAnalysisJob {
+            deck,
+            receiver: Some(receiver),
+            candidates: VecDeque::new(),
+            total_hint,
+            total: 0,
+            completed: 0,
+            pending: HashSet::new(),
+            collector_done: false,
+        });
+        self.crate_open = true;
+        self.crate_deck = deck;
+        self.status = format!(
+            "Queuing analysis for crate {} ({} track(s))…",
+            if deck == 0 { "A" } else { "B" },
+            total_hint
+        );
+        let spawned = std::thread::Builder::new()
+            .name("slktr-analyze-scan".to_owned())
+            .spawn(move || {
+                let mut found = Vec::with_capacity(paths.len());
+                for path in paths {
+                    if let Some(fingerprint) = FileFingerprint::from_path(&path) {
+                        found.push((path, fingerprint));
+                    }
+                }
+                let _ = sender.send(found);
+            });
+        if spawned.is_err() {
+            self.bulk_analysis = None;
+            self.status = "Could not start the bulk analysis worker.".into();
+        }
+    }
+
+    fn poll_bulk_analysis(&mut self) -> bool {
+        let Some(mut job) = self.bulk_analysis.take() else {
+            return false;
+        };
+        let mut changed = false;
+        if !job.collector_done {
+            let collected = job
+                .receiver
+                .as_ref()
+                .and_then(|receiver| match receiver.try_recv() {
+                    Ok(found) => Some(Some(found)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(None),
+                });
+            if let Some(found) = collected {
+                job.receiver = None;
+                job.collector_done = true;
+                changed = true;
+                let needed = found
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(path, fingerprint)| {
+                        candidate_needs_analysis(&self.analysis_cache, path, *fingerprint)
+                    })
+                    .collect::<VecDeque<_>>();
+                job.total = needed.len();
+                job.candidates = needed;
+                if job.total == 0 && job.pending.is_empty() {
+                    self.status = format!(
+                        "Crate {} analysis is up to date.",
+                        if job.deck == 0 { "A" } else { "B" }
+                    );
+                    return true;
+                }
+            }
+        }
+        let window = AnalysisWorker::queue_capacity() + BULK_ANALYSIS_BACKLOG_WINDOW;
+        let mut admitted = 0;
+        while admitted < BULK_ANALYSIS_BATCH
+            && job.candidates.front().is_some()
+            && self.analysis_seen.len() < window
+        {
+            let (path, fingerprint) = job.candidates.pop_front().expect("front exists");
+            let key = path_cache_key(&path);
+            if job.pending.contains(&key) {
+                continue;
+            }
+            let queued = self.queue_analysis(path, fingerprint, None);
+            if queued || self.analysis_seen.contains_key(&key) {
+                job.pending.insert(key);
+            }
+            admitted += 1;
+        }
+        let done = job.collector_done && job.candidates.is_empty() && job.pending.is_empty();
+        if done {
+            if job.total > 0 {
+                self.status = format!(
+                    "Crate {} analysis complete: {}/{} track(s).",
+                    if job.deck == 0 { "A" } else { "B" },
+                    job.completed,
+                    job.total
+                );
+            }
+            changed = true;
+        } else {
+            self.bulk_analysis = Some(job);
+        }
+        changed
+    }
+
+    fn record_bulk_analysis_outcome(&mut self, key: &str) {
+        if let Some(job) = self.bulk_analysis.as_mut()
+            && job.pending.remove(key)
+        {
+            job.completed += 1;
+        }
+    }
+
     fn selected_crate_target(
         &self,
         deck: usize,
     ) -> Option<(PathBuf, Option<VirtualTrackId>, bool)> {
+        let deck = self.crate_deck_target(deck);
         let list = self.crate_for(deck);
-        let row = list.visible_rows().get(list.selected_row)?.clone();
+        let reference = self.crate_reference_for(deck);
+        let row = list
+            .visible_rows_with(&self.analysis_cache, reference)
+            .get(list.selected_row)?
+            .clone();
         match row.kind {
             CrateRowKind::Track { index } => list
                 .entries
@@ -2846,14 +3275,16 @@ impl State {
         }
     }
 
+    /// Queues one path for background analysis. Returns true when this call added a new
+    /// outstanding request; duplicates and already-complete cache entries return false.
     fn queue_analysis(
         &mut self,
         path: PathBuf,
         fingerprint: FileFingerprint,
         pcm: Option<Arc<[f32]>>,
-    ) {
+    ) -> bool {
         if fingerprint.is_empty() {
-            return;
+            return false;
         }
         let key = path_cache_key(&path);
         if self.analysis_cache.is_current(&path, fingerprint)
@@ -2862,11 +3293,11 @@ impl State {
                 .get(&path)
                 .is_some_and(|analysis| !analysis.needs_analysis())
         {
-            return;
+            return false;
         }
         if let Some(expected) = self.analysis_seen.get(&key) {
             if *expected == fingerprint {
-                return;
+                return false;
             }
             // A file changed while an older job was queued. Keep the newer fingerprint as the
             // only accepted result and drop any not-yet-submitted older backlog entry.
@@ -2882,6 +3313,7 @@ impl State {
         if !self.analysis_worker.submit(request.clone()) {
             self.analysis_backlog.push_back(request);
         }
+        true
     }
 
     fn drain_analysis_backlog(&mut self) {
@@ -2898,6 +3330,7 @@ impl State {
         while let Some(outcome) = self.analysis_worker.try_recv() {
             let key = path_cache_key(&outcome.path);
             let expected = self.analysis_seen.remove(&key);
+            self.record_bulk_analysis_outcome(&key);
             if expected != Some(outcome.fingerprint) {
                 // A newer queue entry superseded this result.
                 continue;
@@ -2928,6 +3361,9 @@ impl State {
             }
         }
         self.drain_analysis_backlog();
+        if self.poll_bulk_analysis() {
+            changed = true;
+        }
         if self.analysis_cache_dirty
             && (self.analysis_seen.is_empty() || time - self.last_analysis_save >= 2.0)
         {
@@ -3045,7 +3481,17 @@ impl State {
     ) {
         let deck = deck.min(1);
         self.validate_analysis_cache_for(&path);
-        self.crate_for_mut(deck).reveal_virtual_track(&id);
+        let reference = self.crate_reference_for(deck);
+        {
+            let Self {
+                crate_a,
+                crate_b,
+                analysis_cache,
+                ..
+            } = self;
+            let list = if deck == 0 { crate_a } else { crate_b };
+            list.reveal_virtual_track_with(&id, analysis_cache, reference);
+        }
         self.pending_crate_load[deck] = None;
         self.pending_virtual_load[deck] = Some(id);
         self.pending_analysis_path[deck] = Some(path.clone());
@@ -3107,6 +3553,7 @@ impl State {
         }
         self.crate_open = true;
         self.crate_deck = deck;
+        self.sync_crate_query_selection(deck);
         self.status = format!(
             "Crate {} open. Up/Down moves the tree, Enter opens folders or loads tracks, Tab closes.",
             if deck == 0 { "A" } else { "B" }
@@ -3117,6 +3564,7 @@ impl State {
         self.close_dropdown();
         self.crate_open = true;
         self.crate_deck = self.crate_deck_target(deck);
+        self.sync_crate_query_selection(self.crate_deck);
     }
 
     pub fn close_crate(&mut self) {
@@ -3129,6 +3577,7 @@ impl State {
         self.close_dropdown();
         self.crate_deck = self.crate_deck_target(deck);
         self.crate_open = true;
+        self.sync_crate_query_selection(self.crate_deck);
         self.status = format!(
             "Crate {} active. Loads go to {}.",
             if self.crate_deck == 0 { "A" } else { "B" },
@@ -3148,22 +3597,37 @@ impl State {
         self.active_crate_mut().select(index);
     }
 
-    /// Selects a visible tree row (folder or track) in the open deck crate.
+    /// Selects a visible row (folder or track) in the open deck crate.
     pub fn select_crate_row(&mut self, row: usize) {
         let deck = self.active_crate_deck();
-        self.crate_for_mut(deck).select_visible(row);
+        let reference = self.crate_reference_for(deck);
+        let Self {
+            crate_a,
+            crate_b,
+            analysis_cache,
+            ..
+        } = self;
+        let list = if deck == 0 { crate_a } else { crate_b };
+        list.select_visible_with(row, analysis_cache, reference);
     }
 
     pub fn crate_step(&mut self, delta: i8, tx: &mut Tx) {
         let deck = self.active_crate_deck();
         self.crate_open = true;
+        let reference = self.crate_reference_for(deck);
         let selected = {
-            let list = self.crate_for_mut(deck);
-            list.step_visible(if delta < 0 { -1 } else { 1 })
+            let Self {
+                crate_a,
+                crate_b,
+                analysis_cache,
+                ..
+            } = self;
+            let list = if deck == 0 { crate_a } else { crate_b };
+            list.step_visible_with(if delta < 0 { -1 } else { 1 }, analysis_cache, reference)
         };
         if let Some(row) = selected {
             tx.scroll_into_view(format!("crate-row-{deck}-{row}"));
-            if let Some(row) = self.crate_for(deck).visible_rows().get(row) {
+            if let Some(row) = self.crate_rows_for(deck).get(row) {
                 let name = if row.is_folder() {
                     format!("folder {} ({} tracks)", row.label, row.track_count)
                 } else {
@@ -3171,6 +3635,11 @@ impl State {
                 };
                 self.status = format!("Crate {} selected: {name}", deck_label(deck));
             }
+        } else if self.crate_for(deck).total_track_count() > 0 {
+            self.status = format!(
+                "No tracks match the crate {} filter.",
+                if deck == 0 { "A" } else { "B" }
+            );
         } else {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
         }
@@ -3179,13 +3648,25 @@ impl State {
     /// Enter / double-click on the selected row: toggle a folder or load a track.
     pub fn load_crate_selected(&mut self) {
         let deck = self.active_crate_deck();
+        self.sync_crate_query_selection(deck);
         self.activate_crate_row(deck, self.crate_for(deck).selected_row);
     }
 
     /// Returns true when the row produced an action (folder toggle or track load).
     pub fn activate_crate_row(&mut self, deck: usize, row: usize) -> bool {
         let deck = deck.min(1);
-        match self.crate_for_mut(deck).activate_visible(row) {
+        let reference = self.crate_reference_for(deck);
+        let activation = {
+            let Self {
+                crate_a,
+                crate_b,
+                analysis_cache,
+                ..
+            } = self;
+            let list = if deck == 0 { crate_a } else { crate_b };
+            list.activate_visible_with(row, analysis_cache, reference)
+        };
+        match activation {
             Some(CrateActivation::Folder { path, expanded }) => {
                 self.crate_open = true;
                 self.crate_deck = deck;
@@ -3309,7 +3790,17 @@ impl State {
         };
         self.validate_analysis_cache_for(&entry.path);
         // Reveal the row before loading so a track inside a closed folder is visible.
-        self.crate_for_mut(deck).reveal_entry(index);
+        let reference = self.crate_reference_for(deck);
+        {
+            let Self {
+                crate_a,
+                crate_b,
+                analysis_cache,
+                ..
+            } = self;
+            let list = if deck == 0 { crate_a } else { crate_b };
+            list.reveal_entry_with(index, analysis_cache, reference);
+        }
         self.pending_crate_load[deck] = Some((index, entry.path.clone()));
         self.pending_virtual_load[deck] = None;
         self.pending_analysis_path[deck] = Some(entry.path.clone());
@@ -3572,9 +4063,30 @@ impl State {
         self.crate_scan[deck] = None;
         self.crate_scan_queue[deck].clear();
         self.crate_scanning[deck] = false;
+        if self
+            .bulk_analysis
+            .as_ref()
+            .is_some_and(|job| job.deck == deck)
+        {
+            self.cancel_bulk_analysis();
+        }
+        if self.relink_job.as_ref().is_some_and(|job| job.deck == deck) {
+            self.relink_job = None;
+        }
         self.crate_for_mut(deck).clear();
+        self.crate_search_edits[deck] = TextEdit::default();
+        let pruned = self.prune_analysis_cache();
+        self.analysis_cache_dirty = false;
         self.save_crate();
-        self.status = format!("Crate {} cleared.", if deck == 0 { "A" } else { "B" });
+        self.status = if pruned > 0 {
+            format!(
+                "Crate {} cleared; pruned {pruned} unused analysis cache entr{}.",
+                if deck == 0 { "A" } else { "B" },
+                if pruned == 1 { "y" } else { "ies" }
+            )
+        } else {
+            format!("Crate {} cleared.", if deck == 0 { "A" } else { "B" })
+        };
     }
 
     pub fn toggle_crate_auto_next(&mut self) {
@@ -3829,7 +4341,16 @@ impl State {
         }
 
         changed |= self.poll_import();
-        changed |= self.poll_analysis(time);
+        let analysis_changed = self.poll_analysis(time);
+        changed |= analysis_changed;
+        if analysis_changed {
+            for deck in 0..2 {
+                if self.crate_for(deck).query.is_active() {
+                    self.sync_crate_query_selection(deck);
+                }
+            }
+        }
+        changed |= self.poll_relink();
 
         for deck in 0..2 {
             let scan_event =
@@ -4166,7 +4687,7 @@ impl State {
             }
         }
 
-        let clock = self.engine.clock();
+        let clock = self.clock_frame();
         for (deck, bpm) in clock.deck_bpm.into_iter().enumerate() {
             let text = if bpm.is_finite() && bpm > 0.0 {
                 format!("{bpm:.1} BPM")
@@ -4175,9 +4696,30 @@ impl State {
             };
             self.live_clock_bpm[deck].set(text);
         }
+        self.live_beat_phase.set(if clock.available {
+            clock.master_beat_phase.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
+        self.live_downbeat_pulse.set(downbeat_pulse_opacity(
+            clock.available,
+            clock.master_bar_phase,
+        ));
         if clock.phase_locked != self.last_phase_locked {
             self.last_phase_locked = clock.phase_locked;
             changed = true;
+        }
+        if clock.active_master != self.last_active_master {
+            self.last_active_master = clock.active_master;
+            changed = true;
+        }
+        for deck in 0..2 {
+            let reference = self.crate_reference_for(deck);
+            if reference != self.last_crate_references[deck] {
+                self.last_crate_references[deck] = reference;
+                self.sync_crate_query_selection(deck);
+                changed = true;
+            }
         }
 
         let block = self.engine.meters();
@@ -4356,11 +4898,133 @@ pub fn deck_label(deck: usize) -> &'static str {
     if deck == 0 { "Deck A" } else { "Deck B" }
 }
 
+fn crate_sort_description(sort: CrateSort) -> &'static str {
+    match sort {
+        CrateSort::CrateOrder => "Crate Order",
+        CrateSort::BpmAscending => "BPM ascending",
+        CrateSort::BpmDescending => "BPM descending",
+        CrateSort::KeyCamelot => "Camelot key order",
+    }
+}
+
+/// Picks the reference deck for crate highlights/filters. An elected master always wins;
+/// otherwise dual-deck mode uses the opposite crate deck and single-deck falls back to Deck A.
+fn crate_reference_deck(layout: LayoutMode, active_master: u8, crate_deck: usize) -> usize {
+    match active_master {
+        0 => 0,
+        1 => 1,
+        _ if layout == LayoutMode::SingleDeck => 0,
+        _ => 1 - crate_deck.min(1),
+    }
+}
+
 /// A persisted crate row belongs to the previous session; the deck starts on the generated
 /// demo, so clear the LOADED marker until this session loads a track.
 fn clear_session_crate_markers(crate_a: &mut CrateList, crate_b: &mut CrateList) {
     crate_a.loaded = None;
     crate_b.loaded = None;
+}
+
+/// Path set protected from shared analysis-cache pruning.
+fn referenced_paths_for_cache(
+    crate_a: &CrateList,
+    crate_b: &CrateList,
+    loaded: &[Option<PathBuf>; 2],
+) -> Vec<PathBuf> {
+    let mut paths = crate_a.referenced_analysis_paths();
+    paths.extend(crate_b.referenced_analysis_paths());
+    paths.extend(loaded.iter().flatten().cloned());
+    paths
+}
+
+/// Prunes shared-cache entries to the reference set and returns `(removed, keep_keys)`.
+fn prune_cache_for_references(
+    cache: &mut TrackAnalysisCache,
+    crate_a: &CrateList,
+    crate_b: &CrateList,
+    loaded: &[Option<PathBuf>; 2],
+) -> (usize, HashSet<String>) {
+    let referenced = referenced_paths_for_cache(crate_a, crate_b, loaded);
+    let keep = referenced
+        .iter()
+        .map(|path| path_cache_key(path))
+        .collect::<HashSet<_>>();
+    let removed = cache.prune_unreferenced(referenced.iter().map(PathBuf::as_path));
+    (removed, keep)
+}
+
+/// Brightness for the downbeat pulse dot in the phase-lock indicator. Keeps a visible resting
+/// level and flashes over the first ~18% of each master bar.
+fn downbeat_pulse_opacity(available: bool, master_bar_phase: f32) -> f32 {
+    if !available {
+        return 0.35;
+    }
+    let bar_phase = master_bar_phase.clamp(0.0, 1.0);
+    let flash = if bar_phase < 0.18 {
+        1.0 - bar_phase / 0.18
+    } else {
+        0.0
+    };
+    0.35 + 0.65 * flash
+}
+
+fn format_analysis_status(
+    import_busy: bool,
+    bulk: Option<&BulkAnalysisJob>,
+    pending: usize,
+    worker_pending: usize,
+    worker_busy: bool,
+) -> String {
+    if import_busy {
+        return "IMPORTING…".to_owned();
+    }
+    if let Some(job) = bulk {
+        if !job.collector_done {
+            return format!("QUEUED {}", job.total_hint);
+        }
+        if job.total > 0 {
+            return format!("ANALYZING {}/{}", job.completed, job.total);
+        }
+    }
+    if pending == 0 {
+        return String::new();
+    }
+    if worker_busy {
+        format!("ANALYZING {worker_pending}/{pending}")
+    } else {
+        format!("QUEUED {pending}")
+    }
+}
+
+fn candidate_needs_analysis(
+    cache: &TrackAnalysisCache,
+    path: &Path,
+    fingerprint: FileFingerprint,
+) -> bool {
+    match cache.get(path) {
+        Some(analysis) => !cache.is_current(path, fingerprint) || analysis.needs_analysis(),
+        None => true,
+    }
+}
+
+fn trim_bulk_backlog(
+    backlog: &mut VecDeque<AnalysisRequest>,
+    seen: &mut HashMap<String, FileFingerprint>,
+    pending: &HashSet<String>,
+) {
+    let mut removed_keys = HashSet::new();
+    backlog.retain(|request| {
+        let key = path_cache_key(&request.path);
+        if pending.contains(&key) {
+            removed_keys.insert(key);
+            false
+        } else {
+            true
+        }
+    });
+    for key in removed_keys {
+        seen.remove(&key);
+    }
 }
 
 fn apply_module_preset_to_store(
@@ -4638,10 +5302,427 @@ fn apply_phase3_stage_env(state: &mut State) {
     state.status = "Phase 3 staged: hot cues, beat grid and Echo CLK ready.".into();
 }
 
+/// Snapshot / verification hook: `SLKTR_PHASE4_STAGE=1` loads the demo on both decks and seeds
+/// beat grids, colored hot cues, a locked clock preview, bulk-analysis progress and a crate
+/// drawer with a missing virtual import. Headless only.
+fn apply_phase4_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_PHASE4_STAGE") else {
+        return;
+    };
+    let overlays_only = stage.eq_ignore_ascii_case("overlays");
+    let idle_crate = stage.eq_ignore_ascii_case("crate");
+    let _ = state.engine.load_demo_deck(1);
+    let duration = state.engine.duration_deck_seconds(0).max(1.0);
+    let fingerprint = FileFingerprint::default();
+
+    let path_a = PathBuf::from("staged://phase4-deck-a.wav");
+    let mut analysis_a = TrackAnalysis::new(fingerprint);
+    analysis_a.set_bpm(140.0, 0.92);
+    analysis_a.beat_grid = BeatGrid::constant(140.0, 0.36);
+    analysis_a.downbeat_offset = 0.36;
+    let cue_fractions = [0.12, 0.38, 0.66, 0.86];
+    let cue_colors = [0x22E55E, 0xFF2E2E, 0x3FA9FF, 0xFFB000];
+    let cue_labels = ["Intro", "Drop", "Break", "Outro"];
+    analysis_a.hot_cues = cue_fractions
+        .into_iter()
+        .zip(cue_colors)
+        .zip(cue_labels)
+        .enumerate()
+        .map(|(slot, ((fraction, color), label))| HotCue {
+            index: slot as u8,
+            position_seconds: duration * fraction,
+            label: Some(label.to_owned()),
+            color: Some(color),
+        })
+        .collect();
+    state
+        .analysis_cache
+        .insert(path_a.clone(), fingerprint, analysis_a);
+    state.deck_track_paths[0] = Some(path_a.clone());
+    state.publish_deck_analysis(0, &path_a);
+
+    let path_b = PathBuf::from("staged://phase4-deck-b.wav");
+    let mut analysis_b = TrackAnalysis::new(fingerprint);
+    analysis_b.set_bpm(140.0, 0.88);
+    let beat = 60.0 / 140.0;
+    let beat_times = (0..((duration / beat).ceil() as usize))
+        .map(|index| 0.28 + index as f64 * beat)
+        .filter(|time| *time <= duration)
+        .collect::<Vec<_>>();
+    let downbeats = beat_times
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % 4 == 0)
+        .map(|(_, time)| *time)
+        .collect::<Vec<_>>();
+    analysis_b.beat_grid = Some(BeatGrid::variable(
+        140.0,
+        0.28,
+        beat_times,
+        downbeats.clone(),
+        downbeats,
+    ));
+    analysis_b.downbeat_offset = 0.28;
+    analysis_b.hot_cues = vec![
+        HotCue {
+            index: 0,
+            position_seconds: duration * 0.24,
+            label: Some("Verse".into()),
+            color: Some(0x22E55E),
+        },
+        HotCue {
+            index: 2,
+            position_seconds: duration * 0.72,
+            label: Some("Dub".into()),
+            color: Some(0xB08CFF),
+        },
+    ];
+    state
+        .analysis_cache
+        .insert(path_b.clone(), fingerprint, analysis_b);
+    state.deck_track_paths[1] = Some(path_b.clone());
+
+    let mut crate_list = CrateList::new();
+    for (index, (title, bpm, duration, color)) in [
+        ("Yard Dub A", 140.0, duration, 0x22E55E),
+        ("Yard Dub B", 140.0, duration, 0xFF2E2E),
+        ("Steppers Roll", 140.0, duration, 0xFFB000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = PathBuf::from(format!("staged://phase4-library-{index}.wav"));
+        let mut entry = CrateEntry::from_path(path.clone()).expect("wav entry");
+        entry.title = title.to_owned();
+        entry.duration = Some(duration);
+        crate_list.entries.push(entry);
+        let mut analysis = TrackAnalysis::new(fingerprint);
+        analysis.set_bpm(bpm, 0.9);
+        analysis.beat_grid = BeatGrid::constant(bpm, 0.2);
+        state.analysis_cache.insert(path, fingerprint, analysis);
+        let _ = color;
+    }
+    crate_list.selected = 0;
+    crate_list.sync_selection();
+    let mut playlist = ImportedPlaylist::new("Moved Set");
+    for index in 0..3 {
+        let mut track =
+            ImportedTrack::new(PathBuf::from(format!("staged://moved/dub-{index}.wav")));
+        track.title = format!("Moved Dub {}", index + 1);
+        track.duration = Some(duration);
+        track.missing = true;
+        playlist.tracks.push(track);
+    }
+    let mut imported = ImportedCrate::new("Staged Import", ImportSource::M3u);
+    imported.playlists.push(playlist);
+    crate_list.add_imported_crate(imported);
+    crate_list.expand_all();
+    state.crate_a = crate_list;
+    state.crate_open = !overlays_only;
+    state.crate_deck = 0;
+
+    if !overlays_only {
+        if idle_crate {
+            for index in 0..5 {
+                state
+                    .analysis_seen
+                    .insert(format!("staged://bulk-queued-{index}.wav"), fingerprint);
+            }
+        } else {
+            let mut pending = HashSet::new();
+            pending.insert("staged://bulk-pending.wav".to_owned());
+            state.bulk_analysis = Some(BulkAnalysisJob {
+                deck: 0,
+                receiver: None,
+                candidates: VecDeque::new(),
+                total_hint: 5,
+                total: 5,
+                completed: 2,
+                pending,
+                collector_done: true,
+            });
+        }
+    }
+
+    let frame = ClockFrame {
+        available: true,
+        active_master: 0,
+        master_bpm: 140.0,
+        master_beat_phase: 0.38,
+        master_bar_phase: 0.06,
+        deck_bpm: [140.0, 140.0],
+        sync: [true, true],
+        key_lock: [false, true],
+        phase_locked: [true, true],
+        echo_clock_sync: true,
+    };
+    state.staged_clock = Some(frame);
+    state.last_active_master = 0;
+    state.last_phase_locked = [true, true];
+    state.live_beat_phase.set(0.38);
+    state.live_downbeat_pulse.set(0.75);
+    state.live_clock_bpm[0].set("140.0 BPM");
+    state.live_clock_bpm[1].set("140.0 BPM");
+    state.params.set_bool(ParamId::DECK_MASTERS[0], true);
+    state.params.set_bool(ParamId::DECK_SYNCS[0], true);
+    state.params.set_bool(ParamId::DECK_SYNCS[1], true);
+    state.params.set_bool(ParamId::DECK_KEY_LOCKS[1], true);
+    state.status = "Phase 4 staged: beatgrid, hot cues, phase lock and crate tools ready.".into();
+}
+
+/// Snapshot / verification hook: `SLKTR_PHASE5_STAGE=<highlight|search|key|bpm|sort|empty|compact>`
+/// seeds a 140 BPM / 8A master deck, local + virtual crate tracks across exact/relative/adjacent
+/// keys and straight/half/double/out-of-window BPMs, plus a selected drawer query scenario.
+/// Headless only; never runs in a normal window.
+fn apply_phase5_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_PHASE5_STAGE") else {
+        return;
+    };
+    let scenario = stage.trim().to_ascii_lowercase();
+    if scenario.is_empty() {
+        return;
+    }
+    let _ = state.engine.load_demo_deck(1);
+    let fingerprint = FileFingerprint::default();
+
+    let master_path = PathBuf::from("phase5-lib/master-reference.wav");
+    let mut master = TrackAnalysis::new(fingerprint);
+    master.set_bpm(140.0, 0.94);
+    if let Some(key) = MusicalKey::parse("8A") {
+        master.set_key(key, 0.91);
+    }
+    master.beat_grid = BeatGrid::constant(140.0, 0.12);
+    state
+        .analysis_cache
+        .insert(master_path.clone(), fingerprint, master);
+    state.deck_track_paths[0] = Some(master_path.clone());
+    state.publish_deck_analysis(0, &master_path);
+
+    let mut crate_list = CrateList::new();
+    let root = PathBuf::from("phase5-lib");
+    crate_list.folders.push(root.clone());
+    crate_list.expanded.insert(root.clone());
+    for folder in ["Roots", "Wheels", "Steppers"] {
+        crate_list.expanded.insert(root.join(folder));
+    }
+    let local_tracks: [(&str, &str, &str, Option<(f64, &str)>, f64); 9] = [
+        (
+            "Yard Dub A",
+            "Roots",
+            "yard-dub-a.wav",
+            Some((140.0, "8A")),
+            212.0,
+        ),
+        (
+            "C Major Stepper",
+            "Roots",
+            "c-major-stepper.wav",
+            Some((140.0, "8B")),
+            198.0,
+        ),
+        (
+            "Wheels of Fire",
+            "Wheels",
+            "wheels-of-fire.wav",
+            Some((132.0, "7A")),
+            226.0,
+        ),
+        (
+            "Nine Bar Dub",
+            "Roots",
+            "nine-bar-dub.wav",
+            Some((147.0, "9A")),
+            205.0,
+        ),
+        (
+            "Double Time Skank",
+            "Steppers",
+            "double-time-skank.wav",
+            Some((280.0, "8A")),
+            184.0,
+        ),
+        (
+            "Half Time Dubplate",
+            "Roots",
+            "half-time-dubplate.wav",
+            Some((70.0, "8A")),
+            240.0,
+        ),
+        (
+            "Distant Key",
+            "Wheels",
+            "distant-key.wav",
+            Some((140.0, "2B")),
+            215.0,
+        ),
+        (
+            "Out of Window",
+            "Steppers",
+            "out-of-window.wav",
+            Some((174.0, "8A")),
+            201.0,
+        ),
+        (
+            "Unanalyzed Dub",
+            "Wheels",
+            "unanalyzed-dub.mp3",
+            None,
+            187.0,
+        ),
+    ];
+    for (title, folder, filename, analysis_spec, duration) in local_tracks {
+        let path = root.join(folder).join(filename);
+        let Some(mut entry) = CrateEntry::from_path(path.clone()) else {
+            continue;
+        };
+        entry.title = title.to_owned();
+        entry.duration = Some(duration);
+        crate_list.entries.push(entry);
+        if let Some((bpm, key_text)) = analysis_spec {
+            let mut analysis = TrackAnalysis::new(fingerprint);
+            analysis.set_bpm(bpm, 0.90);
+            if let Some(key) = MusicalKey::parse(key_text) {
+                analysis.set_key(key, 0.85);
+            }
+            analysis.beat_grid = BeatGrid::constant(bpm, 0.2);
+            state.analysis_cache.insert(path, fingerprint, analysis);
+        }
+    }
+
+    let mut playlist = ImportedPlaylist::new("Roots Selection");
+    for (title, artist, filename, bpm, key_text, duration) in [
+        (
+            "Dubplate Special",
+            "King Tubby",
+            "dubplate-special.wav",
+            70.0,
+            "8B",
+            203.0,
+        ),
+        (
+            "Version Excursion",
+            "Scientist",
+            "version-excursion.wav",
+            140.0,
+            "9A",
+            188.0,
+        ),
+        (
+            "Off Key",
+            "Augustus Pablo",
+            "off-key.wav",
+            140.0,
+            "4B",
+            176.0,
+        ),
+    ] {
+        let mut track = ImportedTrack::new(PathBuf::from("staged://phase5-virtual").join(filename));
+        track.title = title.to_owned();
+        track.artist = artist.to_owned();
+        track.duration = Some(duration);
+        track.missing = false;
+        track.analysis.set_bpm(bpm, 0.84);
+        if let Some(key) = MusicalKey::parse(key_text) {
+            track.analysis.set_key(key, 0.80);
+        }
+        playlist.tracks.push(track);
+    }
+    let crate_id = "m3u:phase5-crate-cuts".to_owned();
+    crate_list.virtual_crates.push(VirtualCrate {
+        id: crate_id.clone(),
+        name: "Crate Cuts".to_owned(),
+        source: ImportSource::M3u,
+        origin: None,
+        playlists: vec![playlist],
+    });
+    crate_list
+        .expanded_virtual
+        .insert((crate_id.clone(), Vec::new()));
+    crate_list.expanded_virtual.insert((crate_id, vec![0]));
+
+    match scenario.as_str() {
+        "search" => {
+            crate_list.query.text = "dub".to_owned();
+            state.crate_search_edits[0] = TextEdit::new("dub");
+        }
+        "key" => {
+            crate_list.query.key_match_only = true;
+        }
+        "bpm" => {
+            crate_list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+        }
+        "sort" => {
+            crate_list.query.sort = CrateSort::KeyCamelot;
+        }
+        "empty" => {
+            crate_list.query.text = "zzzz".to_owned();
+            state.crate_search_edits[0] = TextEdit::new("zzzz");
+        }
+        "compact" => {
+            crate_list.query.text = "dub".to_owned();
+            crate_list.query.key_match_only = true;
+            crate_list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+            state.crate_search_edits[0] = TextEdit::new("dub");
+        }
+        _ => {}
+    }
+
+    state.crate_a = crate_list;
+    state.crate_open = true;
+    state.crate_deck = 0;
+    state.staged_clock = Some(ClockFrame {
+        available: true,
+        active_master: 0,
+        master_bpm: 140.0,
+        master_beat_phase: 0.38,
+        master_bar_phase: 0.06,
+        deck_bpm: [140.0, 140.0],
+        sync: [false, false],
+        key_lock: [false, false],
+        phase_locked: [false, false],
+        echo_clock_sync: false,
+    });
+    state.last_active_master = 0;
+    state.last_crate_references[0] = state.crate_reference_for(0);
+    state.params.set_bool(ParamId::DECK_MASTERS[0], true);
+    state.sync_crate_query_selection(0);
+    state.status = format!("Phase 5 staged: {scenario} (master 140 BPM / 8A).");
+}
+
 fn meter_px(amplitude: f32) -> f32 {
     let db = 20.0 * amplitude.max(1.0e-6).log10();
     let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
     normalized * 96.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextFocusedKeyAction {
+    CrateStep(i8),
+    LoadSelected,
+    BlurSearch,
+    PassThrough,
+}
+
+/// Routing for keys captured while an editable field has focus. Drawer row navigation and
+/// submit stay available, Escape blurs first, and everything else (typing, Backspace, arrows,
+/// Tab traversal, clipboard shortcuts) stays with the focused text field.
+fn text_focused_key_action(crate_open: bool, key: &Key) -> TextFocusedKeyAction {
+    if !crate_open {
+        return TextFocusedKeyAction::PassThrough;
+    }
+    match key {
+        Key::Up => TextFocusedKeyAction::CrateStep(-1),
+        Key::Down => TextFocusedKeyAction::CrateStep(1),
+        Key::Enter => TextFocusedKeyAction::LoadSelected,
+        Key::Escape => TextFocusedKeyAction::BlurSearch,
+        _ => TextFocusedKeyAction::PassThrough,
+    }
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -4650,6 +5731,23 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if state.dropdowns.dismiss_on_escape(&event.key) {
         return true;
+    }
+    if tx.text_focused() {
+        return match text_focused_key_action(state.crate_open, &event.key) {
+            TextFocusedKeyAction::CrateStep(delta) => {
+                state.crate_step(delta, tx);
+                true
+            }
+            TextFocusedKeyAction::LoadSelected => {
+                state.load_crate_selected();
+                true
+            }
+            TextFocusedKeyAction::BlurSearch => {
+                tx.blur();
+                true
+            }
+            TextFocusedKeyAction::PassThrough => false,
+        };
     }
     match &event.key {
         Key::Tab => {
@@ -4686,7 +5784,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if event.mods.ctrl || event.mods.cmd || event.mods.alt {
+    if event.mods.ctrl || event.mods.cmd || event.mods.alt || tx.text_focused() {
         return false;
     }
     match &event.key {
@@ -4833,8 +5931,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn on_key_up(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
-    if event.mods.ctrl || event.mods.cmd || event.mods.alt {
+fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.mods.ctrl || event.mods.cmd || event.mods.alt || tx.text_focused() {
         return false;
     }
     if let Key::Text(text) = &event.key
@@ -5225,5 +6323,233 @@ mod tests {
         for &(id, value) in ModuleKind::Echo.presets()[0].values {
             assert_eq!(store.get(id), id.spec().clamp(value));
         }
+    }
+
+    #[test]
+    fn cache_pruning_keeps_other_crate_virtual_and_loaded_tracks() {
+        let fingerprint = FileFingerprint {
+            size: 1,
+            modified_unix_ms: None,
+        };
+        let local_a = PathBuf::from("C:/Music/local-a.wav");
+        let virtual_path = PathBuf::from("C:/Music/virtual.wav");
+        let local_b = PathBuf::from("C:/Music/local-b.wav");
+        let loaded = PathBuf::from("C:/Music/currently-loaded.wav");
+        let orphan = PathBuf::from("C:/Music/orphan.wav");
+
+        let mut crate_a = CrateList::new();
+        crate_a
+            .entries
+            .push(CrateEntry::from_path(local_a.clone()).unwrap());
+        let mut playlist = ImportedPlaylist::new("Set");
+        let mut track = ImportedTrack::new(virtual_path.clone());
+        track.missing = true;
+        playlist.tracks.push(track);
+        let mut imported = ImportedCrate::new("Import", ImportSource::M3u);
+        imported.playlists.push(playlist);
+        crate_a.add_imported_crate(imported);
+        let mut crate_b = CrateList::new();
+        crate_b
+            .entries
+            .push(CrateEntry::from_path(local_b.clone()).unwrap());
+
+        let mut cache = TrackAnalysisCache::new();
+        for path in [&local_a, &virtual_path, &local_b, &loaded, &orphan] {
+            cache.insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
+        }
+
+        // Clearing Deck A's crate removes its local and virtual references; Deck B and the
+        // currently loaded track stay protected.
+        crate_a.clear();
+        let loaded_slots = [Some(loaded.clone()), None];
+        let (removed, keep) =
+            prune_cache_for_references(&mut cache, &crate_a, &crate_b, &loaded_slots);
+        assert_eq!(removed, 3);
+        assert!(cache.get(&local_a).is_none());
+        assert!(cache.get(&virtual_path).is_none());
+        assert!(cache.get(&orphan).is_none());
+        assert!(cache.get(&local_b).is_some());
+        assert!(cache.get(&loaded).is_some());
+        assert!(!keep.contains(&path_cache_key(&orphan)));
+    }
+
+    #[test]
+    fn bulk_analysis_status_candidate_filter_and_cancel_backlog() {
+        let mut job = BulkAnalysisJob {
+            deck: 0,
+            receiver: None,
+            candidates: VecDeque::new(),
+            total_hint: 7,
+            total: 0,
+            completed: 0,
+            pending: HashSet::new(),
+            collector_done: false,
+        };
+        assert_eq!(
+            format_analysis_status(false, Some(&job), 0, 0, false),
+            "QUEUED 7"
+        );
+        job.collector_done = true;
+        job.total = 5;
+        job.completed = 2;
+        assert_eq!(
+            format_analysis_status(false, Some(&job), 3, 1, true),
+            "ANALYZING 2/5"
+        );
+        assert_eq!(
+            format_analysis_status(true, Some(&job), 3, 1, true),
+            "IMPORTING…"
+        );
+        assert_eq!(
+            format_analysis_status(false, None, 3, 1, true),
+            "ANALYZING 1/3"
+        );
+        assert_eq!(format_analysis_status(false, None, 3, 0, false), "QUEUED 3");
+        assert_eq!(format_analysis_status(false, None, 0, 0, false), "");
+
+        let fingerprint = FileFingerprint {
+            size: 12,
+            modified_unix_ms: None,
+        };
+        let complete = TrackAnalysis {
+            bpm: Some(140.0),
+            key: Some(crate::track_meta::MusicalKey::minor(9)),
+            beat_grid: BeatGrid::constant(140.0, 0.0),
+            ..TrackAnalysis::default()
+        };
+        let mut cache = TrackAnalysisCache::new();
+        let current = PathBuf::from("C:/Music/current.wav");
+        cache.insert(current.clone(), fingerprint, complete);
+        assert!(!candidate_needs_analysis(&cache, &current, fingerprint));
+        assert!(candidate_needs_analysis(
+            &cache,
+            &current,
+            FileFingerprint {
+                size: 13,
+                ..fingerprint
+            }
+        ));
+        let incomplete = PathBuf::from("C:/Music/incomplete.wav");
+        let mut partial = TrackAnalysis::new(fingerprint);
+        partial.set_bpm(140.0, 0.9);
+        cache.insert(incomplete.clone(), fingerprint, partial);
+        assert!(candidate_needs_analysis(&cache, &incomplete, fingerprint));
+        assert!(candidate_needs_analysis(
+            &cache,
+            Path::new("C:/Music/missing.wav"),
+            fingerprint
+        ));
+
+        let request = |path: &str| AnalysisRequest {
+            path: PathBuf::from(path),
+            fingerprint,
+            pcm: None,
+        };
+        let mut backlog = VecDeque::from([
+            request("C:/Music/current.wav"),
+            request("C:/Music/complete.wav"),
+        ]);
+        let mut seen = HashMap::from([
+            (
+                path_cache_key(Path::new("C:/Music/current.wav")),
+                fingerprint,
+            ),
+            (
+                path_cache_key(Path::new("C:/Music/complete.wav")),
+                fingerprint,
+            ),
+        ]);
+        let pending = HashSet::from([path_cache_key(Path::new("C:/Music/current.wav"))]);
+        trim_bulk_backlog(&mut backlog, &mut seen, &pending);
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].path, PathBuf::from("C:/Music/complete.wav"));
+        assert!(!seen.contains_key(&path_cache_key(Path::new("C:/Music/current.wav"))));
+        assert!(seen.contains_key(&path_cache_key(Path::new("C:/Music/complete.wav"))));
+    }
+
+    #[test]
+    fn crate_reference_deck_honors_master_then_opposite_or_single_deck_a() {
+        use audio::clock::MASTER_NONE;
+
+        // Elected master wins in both layouts, independent of the browsed crate.
+        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 0, 0), 0);
+        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 0, 1), 0);
+        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 1, 0), 1);
+        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 1, 1), 1);
+
+        // No master: dual-deck falls back to the opposite deck.
+        assert_eq!(
+            crate_reference_deck(LayoutMode::DualDeck, MASTER_NONE, 0),
+            1
+        );
+        assert_eq!(
+            crate_reference_deck(LayoutMode::DualDeck, MASTER_NONE, 1),
+            0
+        );
+
+        // No master in single-deck mode: Deck A is the reference even if crate B is requested.
+        assert_eq!(
+            crate_reference_deck(LayoutMode::SingleDeck, MASTER_NONE, 0),
+            0
+        );
+        assert_eq!(
+            crate_reference_deck(LayoutMode::SingleDeck, MASTER_NONE, 1),
+            0
+        );
+        assert_eq!(crate_reference_deck(LayoutMode::SingleDeck, 0, 0), 0);
+        assert_eq!(crate_reference_deck(LayoutMode::SingleDeck, 1, 0), 1);
+
+        assert_eq!(crate_sort_description(CrateSort::CrateOrder), "Crate Order");
+        assert_eq!(
+            crate_sort_description(CrateSort::BpmAscending),
+            "BPM ascending"
+        );
+        assert_eq!(
+            crate_sort_description(CrateSort::BpmDescending),
+            "BPM descending"
+        );
+        assert_eq!(
+            crate_sort_description(CrateSort::KeyCamelot),
+            "Camelot key order"
+        );
+    }
+
+    #[test]
+    fn text_focused_keys_keep_drawer_navigation_without_triggering_shortcuts() {
+        use super::TextFocusedKeyAction::*;
+
+        assert_eq!(text_focused_key_action(true, &Key::Up), CrateStep(-1));
+        assert_eq!(text_focused_key_action(true, &Key::Down), CrateStep(1));
+        assert_eq!(text_focused_key_action(true, &Key::Enter), LoadSelected);
+        assert_eq!(text_focused_key_action(true, &Key::Escape), BlurSearch);
+
+        // Typing/editing, Tab traversal and deck/sampler shortcut keys fall through to the field.
+        for key in [
+            Key::Text("s".into()),
+            Key::Text(" ".into()),
+            Key::Backspace,
+            Key::Delete,
+            Key::Left,
+            Key::Right,
+            Key::Tab,
+        ] {
+            assert_eq!(
+                text_focused_key_action(true, &key),
+                PassThrough,
+                "{key:?} must not trigger a global shortcut"
+            );
+        }
+        // With the drawer closed, focused text fields own every key.
+        assert_eq!(text_focused_key_action(false, &Key::Escape), PassThrough);
+        assert_eq!(text_focused_key_action(false, &Key::Down), PassThrough);
+    }
+
+    #[test]
+    fn downbeat_pulse_tracks_master_bar_phase_with_a_visible_resting_level() {
+        assert!((downbeat_pulse_opacity(false, 0.0) - 0.35).abs() < 1.0e-6);
+        assert!((downbeat_pulse_opacity(true, 0.0) - 1.0).abs() < 1.0e-6);
+        assert!((downbeat_pulse_opacity(true, 0.09) - 0.675).abs() < 1.0e-5);
+        assert!((downbeat_pulse_opacity(true, 0.18) - 0.35).abs() < 1.0e-6);
+        assert!((downbeat_pulse_opacity(true, 0.75) - 0.35).abs() < 1.0e-6);
     }
 }
