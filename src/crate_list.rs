@@ -8,13 +8,16 @@
 use crate::preset::config_dir;
 use crate::track_meta::{
     AnalysisSource, FileFingerprint, ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack,
-    TrackAnalysis, TrackAnalysisCache, path_cache_key,
+    MusicalKey, TrackAnalysis, TrackAnalysisCache, bpm_matches_window, path_cache_key,
 };
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CRATE_SCHEMA_VERSION: u32 = 3;
+/// Default BPM match/filter window: ±6% around the straight, half and double reference tempo.
+pub const DEFAULT_BPM_WINDOW_PCT: f64 = 6.0;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
@@ -86,6 +89,94 @@ pub struct CrateScanResult {
     pub skipped: usize,
     /// The root folder itself could not be read, so `entries` is empty.
     pub root_error: Option<String>,
+}
+
+/// Runtime-only crate sort mode. Filtering/sorting never rewrites persisted entry order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrateSort {
+    #[default]
+    CrateOrder,
+    BpmAscending,
+    BpmDescending,
+    KeyCamelot,
+}
+
+impl CrateSort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::CrateOrder => Self::BpmAscending,
+            Self::BpmAscending => Self::BpmDescending,
+            Self::BpmDescending => Self::KeyCamelot,
+            Self::KeyCamelot => Self::CrateOrder,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CrateOrder => "CRATE",
+            Self::BpmAscending => "BPM+",
+            Self::BpmDescending => "BPM-",
+            Self::KeyCamelot => "KEY",
+        }
+    }
+}
+
+/// Runtime-only search, filter and sort state for one crate drawer. Never serialized.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrateQuery {
+    pub text: String,
+    pub key_match_only: bool,
+    pub bpm_window_pct: Option<f64>,
+    pub sort: CrateSort,
+}
+
+impl Default for CrateQuery {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            key_match_only: false,
+            bpm_window_pct: None,
+            sort: CrateSort::CrateOrder,
+        }
+    }
+}
+
+impl CrateQuery {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// True when rows should switch from the tree to a flat filtered/sorted track list.
+    pub fn is_active(&self) -> bool {
+        !self.text.trim().is_empty()
+            || self.key_match_only
+            || self.bpm_window_pct.is_some()
+            || self.sort != CrateSort::CrateOrder
+    }
+}
+
+/// Master-relative tempo/key reference supplied to pure query helpers. Runtime-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CrateReference {
+    pub key: Option<MusicalKey>,
+    pub bpm: Option<f64>,
+}
+
+impl CrateReference {
+    pub fn from_analysis(analysis: Option<&TrackAnalysis>) -> Self {
+        Self {
+            key: analysis.and_then(|analysis| analysis.key),
+            bpm: analysis.and_then(TrackAnalysis::effective_bpm),
+        }
+    }
+}
+
+/// One flat query candidate before sorting. `order` is the canonical Crate Order ordinal.
+struct QueryCandidate {
+    row: CrateRow,
+    order: usize,
+    bpm: Option<f64>,
+    key: Option<MusicalKey>,
 }
 
 /// One row in the expanded crate tree. Folders precede their children; local track rows carry
@@ -439,6 +530,8 @@ pub struct CrateList {
     pub selected_virtual: Option<VirtualTrackId>,
     /// Runtime load marker for a virtual track. `loaded` keeps the local entry.
     pub loaded_virtual: Option<VirtualTrackId>,
+    /// Runtime drawer search/filter/sort state. Intentionally not serialized.
+    pub query: CrateQuery,
 }
 
 impl Default for CrateList {
@@ -462,6 +555,7 @@ impl CrateList {
             expanded_virtual: HashSet::new(),
             selected_virtual: None,
             loaded_virtual: None,
+            query: CrateQuery::default(),
         }
     }
 
@@ -508,7 +602,7 @@ impl CrateList {
         let mut seen = HashSet::new();
         for mut entry in entries {
             entry.normalize();
-            if !is_supported_audio(&entry.path) || !seen.insert(path_key(&entry.path)) {
+            if !is_supported_audio(&entry.path) || !seen.insert(path_cache_key(&entry.path)) {
                 continue;
             }
             sanitized.push(entry);
@@ -533,6 +627,7 @@ impl CrateList {
             expanded_virtual: HashSet::new(),
             selected_virtual: None,
             loaded_virtual: None,
+            query: CrateQuery::default(),
         };
         list.sync_selection();
         list
@@ -603,11 +698,11 @@ impl CrateList {
         let mut seen = self
             .entries
             .iter()
-            .map(|entry| path_key(&entry.path))
+            .map(|entry| path_cache_key(&entry.path))
             .collect::<HashSet<_>>();
         let mut added = 0;
         for entry in entries {
-            if !seen.insert(path_key(&entry.path)) {
+            if !seen.insert(path_cache_key(&entry.path)) {
                 continue;
             }
             self.entries.push(entry);
@@ -638,6 +733,7 @@ impl CrateList {
         self.expanded_virtual.clear();
         self.selected_virtual = None;
         self.loaded_virtual = None;
+        self.query.clear();
     }
 
     pub fn select(&mut self, index: usize) {
@@ -688,6 +784,92 @@ impl CrateList {
         self.loaded_virtual = Some(id.clone());
         self.selected_virtual = Some(id);
         self.loaded = None;
+    }
+
+    /// True when at least one imported virtual track still points at a missing file.
+    pub fn has_missing_virtual_tracks(&self) -> bool {
+        self.virtual_crates
+            .iter()
+            .any(|virtual_crate| count_missing_tracks(&virtual_crate.playlists) > 0)
+    }
+
+    pub fn missing_virtual_track_count(&self) -> usize {
+        self.virtual_crates
+            .iter()
+            .map(|virtual_crate| count_missing_tracks(&virtual_crate.playlists))
+            .sum()
+    }
+
+    /// Every path referenced by this crate's local entries and imported virtual tracks.
+    pub fn referenced_analysis_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        for virtual_crate in &self.virtual_crates {
+            collect_playlist_paths(&virtual_crate.playlists, &mut paths);
+        }
+        paths
+    }
+
+    /// Local entries plus non-missing imported tracks that can be fingerprinted/analyzed.
+    pub fn analyzable_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        for virtual_crate in &self.virtual_crates {
+            collect_analyzable_playlist_paths(&virtual_crate.playlists, &mut paths);
+        }
+        paths
+    }
+
+    /// Off-UI-thread relink snapshots: one `ImportedCrate` view per virtual crate. Identity
+    /// (`crate_id`) is kept beside it so results can be applied only to the same crate.
+    pub fn virtual_relink_snapshots(&self) -> Vec<(String, ImportedCrate)> {
+        self.virtual_crates
+            .iter()
+            .map(|virtual_crate| {
+                (
+                    virtual_crate.id.clone(),
+                    ImportedCrate {
+                        name: virtual_crate.name.clone(),
+                        source: virtual_crate.source,
+                        origin: virtual_crate.origin.clone(),
+                        playlists: virtual_crate.playlists.clone(),
+                        warnings: Vec::new(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Applies completed relink results by crate id. Only previously-missing tracks that became
+    /// present are updated, preserving playlist structure and any analysis edits made meanwhile.
+    /// Returns the newly resolved paths.
+    pub fn apply_relinked_virtual_crates(
+        &mut self,
+        relinked: Vec<(String, ImportedCrate)>,
+    ) -> Vec<PathBuf> {
+        let mut resolved = Vec::new();
+        for (crate_id, imported) in relinked {
+            let Some(virtual_crate) = self
+                .virtual_crates
+                .iter_mut()
+                .find(|virtual_crate| virtual_crate.id == crate_id)
+            else {
+                continue;
+            };
+            apply_relink_playlists(
+                &mut virtual_crate.playlists,
+                &imported.playlists,
+                &mut resolved,
+            );
+        }
+        self.sync_selection();
+        resolved
     }
 
     // ── Folder tree ────────────────────────────────────────────────────────────────────────
@@ -746,6 +928,138 @@ impl CrateList {
         rows
     }
 
+    /// Returns the rows for the active drawer query. With no search/filter/sort active this is
+    /// exactly the expanded folder + virtual tree from [`Self::visible_rows`]. Otherwise it is a
+    /// flat track-only list containing local entries and virtual tracks in Crate Order or the
+    /// selected BPM/Camelot sort. Pure in-memory: no filesystem access or cache mutation.
+    pub fn visible_rows_with(
+        &self,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Vec<CrateRow> {
+        if !self.query.is_active() {
+            return self.visible_rows();
+        }
+        let query = &self.query;
+        let needle = query.text.trim().to_lowercase();
+        let roots = self.folder_roots();
+        let mut candidates = Vec::new();
+        let mut order = 0usize;
+
+        for (index, entry) in self.entries.iter().enumerate() {
+            if !needle.is_empty() {
+                let filename = entry
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let folder_names = local_folder_names(&roots, &entry.path);
+                let mut fields: Vec<&str> = Vec::with_capacity(2 + folder_names.len());
+                fields.push(entry.title.as_str());
+                fields.push(filename.as_str());
+                fields.extend(folder_names.iter().map(String::as_str));
+                if !fields
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&needle))
+                {
+                    continue;
+                }
+            }
+            let analysis = cache.get(&entry.path);
+            let bpm = analysis.and_then(TrackAnalysis::effective_bpm);
+            let key = analysis.and_then(|analysis| analysis.key);
+            if !query_matches_analysis(query, reference, bpm, key) {
+                continue;
+            }
+            candidates.push(QueryCandidate {
+                row: self.track_row(index, 0),
+                order,
+                bpm,
+                key,
+            });
+            order += 1;
+        }
+
+        let mut virtual_crates = self.virtual_crates.iter().collect::<Vec<_>>();
+        virtual_crates.sort_by_key(|virtual_crate| {
+            (virtual_crate.name.to_lowercase(), virtual_crate.id.clone())
+        });
+        for virtual_crate in virtual_crates {
+            let mut playlist_path = Vec::new();
+            let mut playlist_names = Vec::new();
+            for (index, playlist) in virtual_crate.playlists.iter().enumerate() {
+                playlist_path.push(index);
+                collect_virtual_candidates(
+                    &virtual_crate.id,
+                    &virtual_crate.name,
+                    playlist,
+                    &mut playlist_path,
+                    &mut playlist_names,
+                    cache,
+                    reference,
+                    query,
+                    &needle,
+                    &mut candidates,
+                    &mut order,
+                );
+                playlist_path.pop();
+            }
+        }
+
+        sort_candidates(&mut candidates, query.sort);
+        candidates
+            .into_iter()
+            .map(|candidate| candidate.row)
+            .collect()
+    }
+
+    /// Pure analysis lookup shared by filtering, sorting and the drawer: local rows use the
+    /// shared cache; virtual tracks prefer the cache and fall back to imported metadata.
+    pub fn analysis_for_row_with<'a>(
+        &'a self,
+        cache: &'a TrackAnalysisCache,
+        row: &CrateRow,
+    ) -> Option<&'a TrackAnalysis> {
+        match &row.kind {
+            CrateRowKind::Track { index } => cache.get(&self.entries.get(*index)?.path),
+            CrateRowKind::VirtualTrack { id } => {
+                let track = self.virtual_track(id)?;
+                cache.get(&track.path).or(Some(&track.analysis))
+            }
+            _ => None,
+        }
+    }
+
+    /// Total local + virtual tracks in this crate, independent of expansion/filter state.
+    pub fn total_track_count(&self) -> usize {
+        self.entries.len()
+            + self
+                .virtual_crates
+                .iter()
+                .map(|virtual_crate| {
+                    virtual_crate
+                        .playlists
+                        .iter()
+                        .map(ImportedPlaylist::track_count)
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    /// `(matched, total)` track counts across local and virtual tracks. With no active query
+    /// every track is matched even when the tree is collapsed.
+    pub fn match_counts_with(
+        &self,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> (usize, usize) {
+        let total = self.total_track_count();
+        if !self.query.is_active() {
+            return (total, total);
+        }
+        (self.visible_rows_with(cache, reference).len(), total)
+    }
+
     /// Appends one imported crate. The root row is always visible; its playlists only appear
     /// while the `(crate_id, [])` key is in `expanded_virtual`. Pure in-memory: virtual row
     /// generation never touches the filesystem.
@@ -789,6 +1103,16 @@ impl CrateList {
     /// selection after a tree edit.
     pub fn sync_selection(&mut self) {
         let rows = self.visible_rows();
+        self.sync_selection_to_rows(&rows, false);
+    }
+
+    /// Reconciles `selected_row` against the active query rows.
+    pub fn sync_selection_with(&mut self, cache: &TrackAnalysisCache, reference: CrateReference) {
+        let rows = self.visible_rows_with(cache, reference);
+        self.sync_selection_to_rows(&rows, self.query.is_active());
+    }
+
+    fn sync_selection_to_rows(&mut self, rows: &[CrateRow], flat_query: bool) {
         if rows.is_empty() {
             self.selected_row = 0;
             return;
@@ -799,6 +1123,12 @@ impl CrateList {
                 .position(|row| row.virtual_track_id() == Some(&id))
             {
                 self.selected_row = row;
+                return;
+            }
+            if flat_query {
+                // The selected virtual track was filtered out. Leave persisted markers alone
+                // and put the cursor on the first visible match.
+                self.selected_row = 0;
                 return;
             }
             // The virtual track is hidden inside a collapsed playlist. Keep a folder row
@@ -831,6 +1161,12 @@ impl CrateList {
             self.selected_row = row;
             return;
         }
+        if flat_query {
+            // The selected local track was filtered out. Keep the persisted marker and anchor
+            // the cursor on the first visible match.
+            self.selected_row = 0;
+            return;
+        }
         // The selected track is inside a collapsed folder. Keep a valid folder row the user
         // was already browsing; otherwise anchor on the closest visible ancestor folder so
         // the row never points at a different track than `selected`.
@@ -850,6 +1186,61 @@ impl CrateList {
 
     pub fn selected_visible(&self) -> Option<CrateRow> {
         self.visible_rows().get(self.selected_row).cloned()
+    }
+
+    pub fn selected_visible_with(
+        &self,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<CrateRow> {
+        self.visible_rows_with(cache, reference)
+            .get(self.selected_row)
+            .cloned()
+    }
+
+    fn apply_visible_selection(&mut self, row: usize, kind: &CrateRowKind) {
+        self.selected_row = row;
+        match kind {
+            CrateRowKind::Track { index } => {
+                self.selected = *index;
+                self.selected_virtual = None;
+            }
+            CrateRowKind::VirtualTrack { id } => {
+                self.selected_virtual = Some(id.clone());
+            }
+            CrateRowKind::Folder | CrateRowKind::VirtualFolder { .. } => {}
+        }
+    }
+
+    pub fn select_visible_with(
+        &mut self,
+        row: usize,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<usize> {
+        let rows = self.visible_rows_with(cache, reference);
+        let kind = rows.get(row)?.kind.clone();
+        self.apply_visible_selection(row, &kind);
+        Some(row)
+    }
+
+    pub fn step_visible_with(
+        &mut self,
+        delta: isize,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<usize> {
+        let rows = self.visible_rows_with(cache, reference);
+        let len = rows.len();
+        if len == 0 {
+            return None;
+        }
+        let current = self.selected_row.min(len - 1) as isize;
+        let offset = delta.rem_euclid(len as isize);
+        let next = (current + offset) as usize % len;
+        let kind = rows[next].kind.clone();
+        self.apply_visible_selection(next, &kind);
+        Some(next)
     }
 
     /// Selects a visible row. Local track rows update the persisted entry selection and
@@ -922,6 +1313,78 @@ impl CrateList {
                             playlist: playlist.clone(),
                         }
                 }) {
+                    self.selected_row = index;
+                }
+                Some(CrateActivation::VirtualFolder {
+                    crate_id,
+                    playlist,
+                    expanded,
+                })
+            }
+            CrateRowKind::VirtualTrack { id } => {
+                let track = self.virtual_track(&id)?;
+                let path = track.path.clone();
+                let title = imported_track_label(track);
+                let missing = track.missing;
+                self.selected_virtual = Some(id.clone());
+                Some(CrateActivation::VirtualTrack {
+                    id,
+                    path,
+                    title,
+                    missing,
+                })
+            }
+        }
+    }
+
+    /// Context-aware activation for the active query rows. In tree mode this behaves like
+    /// [`Self::activate_visible`]; in the flat filtered/sorted view rows are always local or
+    /// virtual tracks, so Enter/double-click/LOAD hand back the same activation payloads.
+    pub fn activate_visible_with(
+        &mut self,
+        row: usize,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<CrateActivation> {
+        let target = self.visible_rows_with(cache, reference).get(row)?.clone();
+        self.selected_row = row;
+        match target.kind {
+            CrateRowKind::Folder => {
+                let expanded = self.toggle_expanded_only(&target.path);
+                if let Some(index) = self
+                    .visible_rows_with(cache, reference)
+                    .iter()
+                    .position(|row| row.is_folder() && row.path == target.path)
+                {
+                    self.selected_row = index;
+                }
+                Some(CrateActivation::Folder {
+                    path: target.path,
+                    expanded,
+                })
+            }
+            CrateRowKind::Track { index } => {
+                let (path, title) = self
+                    .entries
+                    .get(index)
+                    .map(|entry| (entry.path.clone(), entry.title.clone()))?;
+                self.selected = index;
+                self.selected_virtual = None;
+                Some(CrateActivation::Track { index, path, title })
+            }
+            CrateRowKind::VirtualFolder { crate_id, playlist } => {
+                let expanded = self.toggle_virtual_expanded_only(&crate_id, &playlist);
+                if let Some(index) =
+                    self.visible_rows_with(cache, reference)
+                        .iter()
+                        .position(|row| {
+                            row.kind
+                                == CrateRowKind::VirtualFolder {
+                                    crate_id: crate_id.clone(),
+                                    playlist: playlist.clone(),
+                                }
+                        })
+                {
                     self.selected_row = index;
                 }
                 Some(CrateActivation::VirtualFolder {
@@ -1052,6 +1515,36 @@ impl CrateList {
         row
     }
 
+    /// Context-aware local-track reveal. In tree mode this expands ancestors exactly like
+    /// [`Self::reveal_entry`]; under an active query it selects the matching flat row without
+    /// modifying expansion state, or reports `None` when the filter hides that track.
+    pub fn reveal_entry_with(
+        &mut self,
+        index: usize,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<usize> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        if !self.query.is_active() {
+            return self.reveal_entry(index);
+        }
+        self.selected = index;
+        self.selected_virtual = None;
+        let row = self
+            .visible_rows_with(cache, reference)
+            .iter()
+            .position(|row| row.track_index() == Some(index));
+        if let Some(row) = row {
+            self.selected_row = row;
+            Some(row)
+        } else {
+            self.sync_selection_with(cache, reference);
+            None
+        }
+    }
+
     /// Expands the crate root and every ancestor playlist, then moves the cursor onto the
     /// virtual track. Returns its visible row index.
     pub fn reveal_virtual_track(&mut self, id: &VirtualTrackId) -> Option<usize> {
@@ -1070,6 +1563,33 @@ impl CrateList {
         self.selected_row = row;
         self.selected_virtual = Some(id.clone());
         Some(row)
+    }
+
+    /// Context-aware virtual-track reveal. Tree mode expands ancestors like
+    /// [`Self::reveal_virtual_track`]; under an active query it selects the visible flat row
+    /// without changing expansion, or reports `None` when the filter hides that track.
+    pub fn reveal_virtual_track_with(
+        &mut self,
+        id: &VirtualTrackId,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<usize> {
+        self.virtual_track(id)?;
+        if !self.query.is_active() {
+            return self.reveal_virtual_track(id);
+        }
+        let row = self
+            .visible_rows_with(cache, reference)
+            .iter()
+            .position(|row| row.virtual_track_id() == Some(id));
+        self.selected_virtual = Some(id.clone());
+        if let Some(row) = row {
+            self.selected_row = row;
+            Some(row)
+        } else {
+            self.sync_selection_with(cache, reference);
+            None
+        }
     }
 
     // ── Virtual crate lookups ─────────────────────────────────────────────────────────────
@@ -1322,6 +1842,151 @@ fn folder_label(path: &Path) -> String {
     )
 }
 
+fn local_folder_names(roots: &[PathBuf], path: &Path) -> Vec<String> {
+    let Some(root) = roots.iter().find(|root| path.starts_with(root)) else {
+        return Vec::new();
+    };
+    let mut names = vec![folder_label(root)];
+    if let Some(parent) = path.parent()
+        && let Ok(relative) = parent.strip_prefix(root)
+    {
+        for component in relative.components() {
+            names.push(component.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    names
+}
+
+fn query_matches_analysis(
+    query: &CrateQuery,
+    reference: CrateReference,
+    bpm: Option<f64>,
+    key: Option<MusicalKey>,
+) -> bool {
+    if query.key_match_only {
+        let Some(reference_key) = reference.key else {
+            return false;
+        };
+        if !key.is_some_and(|key| key.harmonic_match(reference_key).is_compatible()) {
+            return false;
+        }
+    }
+    if let Some(tolerance_pct) = query.bpm_window_pct {
+        let Some(reference_bpm) = reference.bpm else {
+            return false;
+        };
+        if !bpm.is_some_and(|bpm| bpm_matches_window(bpm, reference_bpm, tolerance_pct)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_virtual_candidates(
+    crate_id: &str,
+    crate_name: &str,
+    playlist: &ImportedPlaylist,
+    playlist_path: &mut Vec<usize>,
+    playlist_names: &mut Vec<String>,
+    cache: &TrackAnalysisCache,
+    reference: CrateReference,
+    query: &CrateQuery,
+    needle: &str,
+    candidates: &mut Vec<QueryCandidate>,
+    order: &mut usize,
+) {
+    playlist_names.push(playlist.name.clone());
+    for (track_index, track) in playlist.tracks.iter().enumerate() {
+        if !needle.is_empty() {
+            let filename = track
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let label = imported_track_label(track);
+            let mut fields: Vec<&str> = Vec::with_capacity(5 + playlist_names.len());
+            fields.push(track.title.as_str());
+            fields.push(track.artist.as_str());
+            fields.push(filename.as_str());
+            fields.push(crate_name);
+            fields.push(label.as_str());
+            fields.extend(playlist_names.iter().map(String::as_str));
+            if !fields
+                .iter()
+                .any(|field| field.to_lowercase().contains(needle))
+            {
+                continue;
+            }
+        }
+        let analysis = cache.get(&track.path).or(Some(&track.analysis));
+        let bpm = analysis.and_then(TrackAnalysis::effective_bpm);
+        let key = analysis.and_then(|analysis| analysis.key);
+        if !query_matches_analysis(query, reference, bpm, key) {
+            continue;
+        }
+        candidates.push(QueryCandidate {
+            row: virtual_track_row(crate_id, playlist_path, track_index, track, 0),
+            order: *order,
+            bpm,
+            key,
+        });
+        *order += 1;
+    }
+    for (child_index, child) in playlist.children.iter().enumerate() {
+        playlist_path.push(child_index);
+        collect_virtual_candidates(
+            crate_id,
+            crate_name,
+            child,
+            playlist_path,
+            playlist_names,
+            cache,
+            reference,
+            query,
+            needle,
+            candidates,
+            order,
+        );
+        playlist_path.pop();
+    }
+    playlist_names.pop();
+}
+
+fn camelot_sort_key(key: MusicalKey) -> (u8, u8) {
+    // A (minor) precedes B (major) at each wheel number so relative pairs sit together.
+    (key.camelot_number(), u8::from(!key.is_minor()))
+}
+
+fn sort_candidates(candidates: &mut [QueryCandidate], sort: CrateSort) {
+    match sort {
+        CrateSort::CrateOrder => {}
+        CrateSort::BpmAscending | CrateSort::BpmDescending => {
+            let descending = sort == CrateSort::BpmDescending;
+            candidates.sort_by(|left, right| match (left.bpm, right.bpm) {
+                (Some(left_bpm), Some(right_bpm)) => {
+                    let order = left_bpm.total_cmp(&right_bpm);
+                    let order = if descending { order.reverse() } else { order };
+                    order.then_with(|| left.order.cmp(&right.order))
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => left.order.cmp(&right.order),
+            });
+        }
+        CrateSort::KeyCamelot => {
+            candidates.sort_by(|left, right| match (left.key, right.key) {
+                (Some(left_key), Some(right_key)) => camelot_sort_key(left_key)
+                    .cmp(&camelot_sort_key(right_key))
+                    .then_with(|| left.order.cmp(&right.order)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => left.order.cmp(&right.order),
+            });
+        }
+    }
+}
+
 /// Adds `folder` and every intermediate directory between `root` and it to the tree.
 fn link_dir_chain(dirs: &mut BTreeMap<PathBuf, TreeDir>, root: &Path, folder: &Path) {
     let Ok(relative) = folder.strip_prefix(root) else {
@@ -1519,6 +2184,52 @@ fn count_missing_tracks(playlists: &[ImportedPlaylist]) -> usize {
         .sum()
 }
 
+fn collect_playlist_paths(playlists: &[ImportedPlaylist], paths: &mut Vec<PathBuf>) {
+    for playlist in playlists {
+        paths.extend(playlist.tracks.iter().map(|track| track.path.clone()));
+        collect_playlist_paths(&playlist.children, paths);
+    }
+}
+
+fn collect_analyzable_playlist_paths(playlists: &[ImportedPlaylist], paths: &mut Vec<PathBuf>) {
+    for playlist in playlists {
+        paths.extend(
+            playlist
+                .tracks
+                .iter()
+                .filter(|track| !track.missing)
+                .map(|track| track.path.clone()),
+        );
+        collect_analyzable_playlist_paths(&playlist.children, paths);
+    }
+}
+
+fn apply_relink_playlists(
+    current: &mut [ImportedPlaylist],
+    incoming: &[ImportedPlaylist],
+    resolved: &mut Vec<PathBuf>,
+) {
+    for (current_playlist, incoming_playlist) in current.iter_mut().zip(incoming) {
+        for (current_track, incoming_track) in current_playlist
+            .tracks
+            .iter_mut()
+            .zip(&incoming_playlist.tracks)
+        {
+            if current_track.missing && !incoming_track.missing {
+                current_track.path = incoming_track.path.clone();
+                current_track.missing = false;
+                current_track.analysis.fingerprint = incoming_track.analysis.fingerprint;
+                resolved.push(incoming_track.path.clone());
+            }
+        }
+        apply_relink_playlists(
+            &mut current_playlist.children,
+            &incoming_playlist.children,
+            resolved,
+        );
+    }
+}
+
 fn count_playlists(playlists: &[ImportedPlaylist]) -> usize {
     playlists
         .iter()
@@ -1653,10 +2364,6 @@ fn parse_crates_json(json: &str) -> Result<(CrateList, CrateList, TrackAnalysisC
         file.virtual_crates,
     );
     Ok((a, CrateList::new(), analysis))
-}
-
-fn path_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -3640,5 +4347,776 @@ mod tests {
         std::fs::write(&file, future.to_string()).unwrap();
         assert!(load_crates_with_cache(&file).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalized_path_keys_dedupe_local_entries_and_references() {
+        let mut list = CrateList::new();
+        let entries = [
+            PathBuf::from("C:/Music/Track.wav"),
+            PathBuf::from(r"C:\Music\Track.wav"),
+        ]
+        .into_iter()
+        .filter_map(CrateEntry::from_path)
+        .collect::<Vec<_>>();
+        assert_eq!(list.add_entries(entries), 1);
+        assert_eq!(list.entries.len(), 1);
+        assert!(
+            list.referenced_analysis_paths()
+                .iter()
+                .any(|path| path_cache_key(path) == path_cache_key(Path::new("C:/Music/Track.wav")))
+        );
+    }
+
+    #[test]
+    fn relink_updates_missing_virtual_tracks_in_place_and_preserves_ids_and_edits() {
+        let dir = temp_dir("relink-apply");
+        let present = dir.join("moved.wav");
+        write_file(&present);
+        let mut playlist = ImportedPlaylist::new("Set");
+        let mut missing = imported_track(dir.join("old").join("moved.wav"), "moved");
+        missing.missing = true;
+        missing.duration = Some(12.0);
+        playlist.tracks.push(missing);
+        let mut list = CrateList::new();
+        list.add_imported_crate(imported_crate(
+            "Relink Set",
+            ImportSource::M3u,
+            None,
+            vec![playlist],
+        ));
+        let crate_id = list.virtual_crates[0].id.clone();
+        let id = virtual_track_id(&crate_id, &[0], 0);
+        list.virtual_track_analysis_mut(&id)
+            .unwrap()
+            .set_bpm(145.0, 0.8);
+        assert!(list.has_missing_virtual_tracks());
+        assert_eq!(list.missing_virtual_track_count(), 1);
+
+        let snapshots = list.virtual_relink_snapshots();
+        assert_eq!(snapshots.len(), 1);
+        let (_, imported) = snapshots[0].clone();
+        let mut imported = imported;
+        assert_eq!(
+            crate::importers::relink_missing_tracks(&mut imported, Some(&dir)),
+            1
+        );
+        let resolved = list.apply_relinked_virtual_crates(vec![(crate_id.clone(), imported)]);
+        assert_eq!(resolved, vec![present.clone()]);
+        assert!(!list.has_missing_virtual_tracks());
+        assert_eq!(list.missing_virtual_track_count(), 0);
+        let track = list.virtual_track(&id).unwrap();
+        assert_eq!(track.path, present);
+        assert!(!track.missing);
+        assert_eq!(track.analysis.fingerprint.size, 5);
+        assert_eq!(
+            track.analysis.bpm,
+            Some(145.0),
+            "analysis edits are preserved"
+        );
+        assert_eq!(list.virtual_crates[0].id, crate_id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn query_track(bpm: Option<f64>, key_text: Option<&str>) -> TrackAnalysis {
+        let mut analysis = TrackAnalysis::default();
+        if let Some(bpm) = bpm {
+            analysis.set_bpm(bpm, 0.9);
+        }
+        if let Some(key) = key_text.and_then(MusicalKey::parse) {
+            analysis.set_key(key, 0.85);
+        }
+        analysis
+    }
+
+    fn push_local_query_track(
+        list: &mut CrateList,
+        cache: &mut TrackAnalysisCache,
+        relative: &str,
+        title: &str,
+        bpm: Option<f64>,
+        key_text: Option<&str>,
+    ) -> PathBuf {
+        let path = PathBuf::from(relative);
+        let mut entry = CrateEntry::from_path(path.clone()).expect("supported query path");
+        entry.title = title.to_owned();
+        list.entries.push(entry);
+        if bpm.is_some() || key_text.is_some() {
+            cache.insert(
+                path.clone(),
+                FileFingerprint::default(),
+                query_track(bpm, key_text),
+            );
+        }
+        path
+    }
+
+    fn add_virtual_query_crate(
+        list: &mut CrateList,
+        id: &str,
+        crate_name: &str,
+        playlist_name: &str,
+        tracks: &[(&str, &str, &str, Option<f64>, Option<&str>)],
+    ) -> Vec<VirtualTrackId> {
+        let mut playlist = ImportedPlaylist::new(playlist_name);
+        let mut ids = Vec::new();
+        for (index, (title, artist, filename, bpm, key_text)) in tracks.iter().enumerate() {
+            let mut track = ImportedTrack::new(PathBuf::from("virtual").join(filename));
+            track.title = (*title).to_owned();
+            track.artist = (*artist).to_owned();
+            track.missing = false;
+            track.analysis = query_track(*bpm, *key_text);
+            playlist.tracks.push(track);
+            ids.push(VirtualTrackId {
+                crate_id: id.to_owned(),
+                playlist: vec![0],
+                track: index,
+            });
+        }
+        list.virtual_crates.push(VirtualCrate {
+            id: id.to_owned(),
+            name: crate_name.to_owned(),
+            source: ImportSource::M3u,
+            origin: None,
+            playlists: vec![playlist],
+        });
+        list.expanded_virtual.insert((id.to_owned(), Vec::new()));
+        list.expanded_virtual.insert((id.to_owned(), vec![0]));
+        ids
+    }
+
+    fn row_labels(rows: &[CrateRow]) -> Vec<&str> {
+        rows.iter().map(|row| row.label.as_str()).collect()
+    }
+
+    fn reference(key_text: &str, bpm: f64) -> CrateReference {
+        CrateReference {
+            key: MusicalKey::parse(key_text),
+            bpm: Some(bpm),
+        }
+    }
+
+    #[test]
+    fn query_state_is_runtime_only_resets_on_load_and_clear() {
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/dub.wav",
+            "Dub",
+            Some(140.0),
+            Some("8A"),
+        );
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:runtime",
+            "Runtime",
+            "Set",
+            &[(
+                "Virtual Dub",
+                "Artist",
+                "virtual.wav",
+                Some(70.0),
+                Some("8B"),
+            )],
+        );
+        list.expanded.insert(PathBuf::from("Library"));
+
+        let before = list.to_json_pretty().unwrap();
+        list.query.text = "dub".to_owned();
+        list.query.key_match_only = true;
+        list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+        list.query.sort = CrateSort::KeyCamelot;
+        list.sync_selection_with(&cache, reference("8A", 140.0));
+        let after = list.to_json_pretty().unwrap();
+        assert_eq!(before, after, "query state and runtime sync never persist");
+        let value: serde_json::Value = serde_json::from_str(&after).unwrap();
+        assert!(value.get("query").is_none());
+        assert!(value.get("key_match_only").is_none());
+        assert!(value.get("bpm_window_pct").is_none());
+        assert!(value.get("sort").is_none());
+
+        let restored = CrateList::from_json(&after).unwrap();
+        assert_eq!(restored.query, CrateQuery::default());
+        assert_eq!(restored.entries, list.entries);
+        assert_eq!(restored.virtual_crates, list.virtual_crates);
+
+        list.clear();
+        assert_eq!(list.query, CrateQuery::default());
+        assert!(list.expanded.is_empty());
+    }
+
+    #[test]
+    fn default_query_returns_identical_tree_rows_and_counts_all_tracks() {
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        list.folders.push(PathBuf::from("Library"));
+        list.expanded.insert(PathBuf::from("Library"));
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/one.wav",
+            "One",
+            Some(140.0),
+            Some("8A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/two.wav",
+            "Two",
+            Some(120.0),
+            Some("4B"),
+        );
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:default",
+            "Virtual",
+            "Set",
+            &[("Virtual One", "Artist", "virtual.wav", Some(90.0), None)],
+        );
+        let tree = list.visible_rows();
+        assert_eq!(
+            list.visible_rows_with(&cache, CrateReference::default()),
+            tree
+        );
+        list.query.text = "   ".to_owned();
+        assert!(!list.query.is_active());
+        assert_eq!(
+            list.visible_rows_with(&cache, CrateReference::default()),
+            tree
+        );
+        assert_eq!(
+            list.match_counts_with(&cache, CrateReference::default()),
+            (3, 3)
+        );
+        assert_eq!(list.total_track_count(), 3);
+
+        // A collapsed tree still counts every local + virtual track.
+        list.collapse_all();
+        assert_eq!(
+            list.match_counts_with(&cache, CrateReference::default()),
+            (3, 3)
+        );
+        assert!(list.visible_rows().len() < tree.len());
+    }
+
+    #[test]
+    fn text_query_matches_case_insensitively_across_all_searchable_fields() {
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        list.folders.push(PathBuf::from("Library"));
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/Deep House/alpha-dub.wav",
+            "Alpha Dub",
+            Some(140.0),
+            Some("8A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/Ambient/beta.wav",
+            "Beta",
+            Some(120.0),
+            Some("4B"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Loose/gamma.mp3",
+            "Gamma",
+            Some(100.0),
+            None,
+        );
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:rare",
+            "Rare Cuts",
+            "Night Set",
+            &[(
+                "Stranger",
+                "King Tubby",
+                "trk-77.wav",
+                Some(140.0),
+                Some("8B"),
+            )],
+        );
+        let reference = reference("8A", 140.0);
+
+        for (query, expected) in [
+            ("ALPHA", vec!["Alpha Dub"]),
+            ("  alpha  ", vec!["Alpha Dub"]),
+            ("deep house", vec!["Alpha Dub"]),
+            ("ambient", vec!["Beta"]),
+            ("lib", vec!["Alpha Dub", "Beta"]),
+            ("gamma.mp3", vec!["Gamma"]),
+            ("tubby", vec!["Stranger"]),
+            ("night set", vec!["Stranger"]),
+            ("rare cuts", vec!["Stranger"]),
+            ("trk-77", vec!["Stranger"]),
+        ] {
+            list.query.text = query.to_owned();
+            let rows = list.visible_rows_with(&cache, reference);
+            assert_eq!(row_labels(&rows), expected, "query {query:?}");
+            assert!(
+                rows.iter()
+                    .all(|row| row.track_index().is_some() || row.virtual_track_id().is_some()),
+                "active text query renders flat track rows only"
+            );
+            assert!(rows.iter().all(|row| row.depth == 0 && !row.expanded));
+        }
+        list.query.text = "no-such-track".to_owned();
+        assert!(list.visible_rows_with(&cache, reference).is_empty());
+        assert_eq!(list.match_counts_with(&cache, reference), (0, 4));
+    }
+
+    #[test]
+    fn key_and_bpm_filters_combine_and_use_effective_tempo_octaves() {
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        list.folders.push(PathBuf::from("Library"));
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/exact.wav",
+            "Exact",
+            Some(140.0),
+            Some("8A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/relative.wav",
+            "Relative",
+            Some(140.0),
+            Some("8B"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/adjacent.wav",
+            "Adjacent",
+            Some(132.0),
+            Some("7A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/outkey.wav",
+            "Out Key",
+            Some(140.0),
+            Some("2B"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/half.wav",
+            "Half",
+            Some(70.0),
+            Some("9A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/double.wav",
+            "Double",
+            Some(280.0),
+            Some("8B"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/outbpm.wav",
+            "Out BPM",
+            Some(174.0),
+            Some("8A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/unanalyzed.wav",
+            "Unanalyzed",
+            None,
+            None,
+        );
+        let multiplier_path = push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/multiplier.wav",
+            "Multiplier",
+            Some(70.0),
+            Some("8A"),
+        );
+        cache
+            .get_mut(&multiplier_path)
+            .unwrap()
+            .cycle_bpm_multiplier(); // 70 × 2 = 140 effective BPM
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:virtual-filter",
+            "Virtual Filter",
+            "Roots",
+            &[(
+                "Virtual Half",
+                "Artist",
+                "virtual-half.wav",
+                Some(70.0),
+                Some("8B"),
+            )],
+        );
+        let reference = reference("8A", 140.0);
+
+        list.query.key_match_only = true;
+        assert_eq!(
+            row_labels(&list.visible_rows_with(&cache, reference)),
+            vec![
+                "Exact",
+                "Relative",
+                "Adjacent",
+                "Half",
+                "Double",
+                "Out BPM",
+                "Multiplier",
+                "Virtual Half",
+            ]
+        );
+        assert_eq!(list.match_counts_with(&cache, reference), (8, 10));
+
+        list.query.key_match_only = false;
+        list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+        assert_eq!(
+            row_labels(&list.visible_rows_with(&cache, reference)),
+            vec![
+                "Exact",
+                "Relative",
+                "Adjacent",
+                "Out Key",
+                "Half",
+                "Double",
+                "Multiplier",
+                "Virtual Half",
+            ],
+            "±6% matches straight, half and double time and the ×2 override"
+        );
+        assert_eq!(list.match_counts_with(&cache, reference), (8, 10));
+
+        // Custom windows stay supported.
+        list.query.bpm_window_pct = Some(30.0);
+        assert!(
+            row_labels(&list.visible_rows_with(&cache, reference)).contains(&"Out BPM"),
+            "174 BPM is within 30% of 140"
+        );
+
+        list.query.text = "virtual".to_owned();
+        list.query.key_match_only = true;
+        list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+        assert_eq!(
+            row_labels(&list.visible_rows_with(&cache, reference)),
+            vec!["Virtual Half"],
+            "text, key and BPM filters combine with AND"
+        );
+
+        list.query.text.clear();
+        let missing_reference = CrateReference::default();
+        list.query.bpm_window_pct = None;
+        assert!(list.visible_rows_with(&cache, missing_reference).is_empty());
+        list.query.key_match_only = false;
+        list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+        assert!(list.visible_rows_with(&cache, missing_reference).is_empty());
+
+        let mut precise_analysis = query_track(Some(70.0), Some("8A"));
+        precise_analysis.cycle_bpm_multiplier();
+        let derived = CrateReference::from_analysis(Some(&precise_analysis));
+        assert_eq!(derived.bpm, Some(140.0));
+        assert_eq!(derived.key, MusicalKey::parse("8A"));
+        assert_eq!(
+            CrateReference::from_analysis(None),
+            CrateReference::default()
+        );
+    }
+
+    #[test]
+    fn bpm_and_key_sorts_are_flat_deterministic_and_put_missing_fields_last() {
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        list.folders.push(PathBuf::from("Library"));
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/zeta.wav",
+            "Zeta",
+            Some(200.0),
+            Some("8B"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/alpha.wav",
+            "Alpha",
+            Some(100.0),
+            Some("2A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/nobpm.wav",
+            "NoBpm",
+            None,
+            Some("1A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/nokey.wav",
+            "NoKey",
+            Some(150.0),
+            None,
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/mid.wav",
+            "Mid",
+            Some(150.0),
+            Some("8A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/noboth.wav",
+            "NoBoth",
+            None,
+            None,
+        );
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:sort",
+            "Library Virtual",
+            "Set",
+            &[
+                ("V Low", "Artist", "v-low.wav", Some(50.0), Some("12B")),
+                ("V Missing", "Artist", "v-missing.wav", None, None),
+            ],
+        );
+        let original_entries = list.entries.clone();
+        let reference = reference("8A", 140.0);
+
+        // "library" matches the local root folder and the virtual crate name, keeping every
+        // candidate (including unanalyzed tracks) in a flat Crate Order list.
+        list.query.text = "library".to_owned();
+        list.query.sort = CrateSort::CrateOrder;
+        assert_eq!(
+            row_labels(&list.visible_rows_with(&cache, reference)),
+            vec![
+                "Zeta",
+                "Alpha",
+                "NoBpm",
+                "NoKey",
+                "Mid",
+                "NoBoth",
+                "V Low",
+                "V Missing",
+            ],
+            "Crate Order flattens local entries then virtual playlist order"
+        );
+
+        list.query.text.clear();
+        list.query.sort = CrateSort::BpmAscending;
+        let ascending = list.visible_rows_with(&cache, reference);
+        assert_eq!(
+            row_labels(&ascending),
+            vec![
+                "V Low",
+                "Alpha",
+                "NoKey",
+                "Mid",
+                "Zeta",
+                "NoBpm",
+                "NoBoth",
+                "V Missing",
+            ]
+        );
+        assert!(ascending.iter().all(|row| row.depth == 0));
+        assert!(ascending.iter().all(|row| !row.is_folder()));
+
+        list.query.sort = CrateSort::BpmDescending;
+        assert_eq!(
+            row_labels(&list.visible_rows_with(&cache, reference)),
+            vec![
+                "Zeta",
+                "NoKey",
+                "Mid",
+                "Alpha",
+                "V Low",
+                "NoBpm",
+                "NoBoth",
+                "V Missing",
+            ],
+            "missing BPM stays at the bottom and ties keep Crate Order"
+        );
+
+        list.query.sort = CrateSort::KeyCamelot;
+        assert_eq!(
+            row_labels(&list.visible_rows_with(&cache, reference)),
+            vec![
+                "NoBpm",
+                "Alpha",
+                "Mid",
+                "Zeta",
+                "V Low",
+                "NoKey",
+                "NoBoth",
+                "V Missing",
+            ],
+            "Camelot 1..12, A before B, missing keys last"
+        );
+
+        assert_eq!(list.entries, original_entries);
+        assert!(
+            list.query.is_active(),
+            "non-default sort keeps query active"
+        );
+
+        let mut sort = CrateSort::default();
+        assert_eq!(sort, CrateSort::CrateOrder);
+        sort = sort.next();
+        assert_eq!(sort, CrateSort::BpmAscending);
+        sort = sort.next();
+        assert_eq!(sort, CrateSort::BpmDescending);
+        sort = sort.next();
+        assert_eq!(sort, CrateSort::KeyCamelot);
+        sort = sort.next();
+        assert_eq!(sort, CrateSort::CrateOrder);
+    }
+
+    #[test]
+    fn filtered_navigation_activation_reveal_and_counts_round_trip_to_tree() {
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        list.folders.push(PathBuf::from("Library"));
+        list.expanded.insert(PathBuf::from("Library"));
+        let dub_one = push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/dub-one.wav",
+            "Dub One",
+            Some(140.0),
+            Some("8A"),
+        );
+        let other = push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/other.wav",
+            "Other",
+            Some(128.0),
+            Some("2B"),
+        );
+        let dub_two = push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/dub-two.wav",
+            "Dub Two",
+            Some(140.0),
+            Some("8B"),
+        );
+        let virtual_ids = add_virtual_query_crate(
+            &mut list,
+            "m3u:navigate",
+            "Virtual Navigation",
+            "Set",
+            &[(
+                "Dub Virtual",
+                "Artist",
+                "virtual.wav",
+                Some(70.0),
+                Some("8B"),
+            )],
+        );
+        let virtual_id = virtual_ids[0].clone();
+        let reference = reference("8A", 140.0);
+        let tree_rows = list.visible_rows();
+        let expanded_before = list.expanded.clone();
+        let expanded_virtual_before = list.expanded_virtual.clone();
+
+        // Selected track is hidden by the query: marker stays, cursor anchors to first match.
+        list.selected = 1;
+        list.selected_virtual = None;
+        list.query.text = "dub".to_owned();
+        list.sync_selection_with(&cache, reference);
+        let rows = list.visible_rows_with(&cache, reference);
+        assert_eq!(row_labels(&rows), vec!["Dub One", "Dub Two", "Dub Virtual"]);
+        assert_eq!(list.selected, 1);
+        assert_eq!(list.selected_row, 0);
+        assert_eq!(
+            list.selected_visible_with(&cache, reference).unwrap().label,
+            "Dub One"
+        );
+        assert_eq!(list.match_counts_with(&cache, reference), (3, 4));
+
+        // Stepping wraps through flat local + virtual rows and updates markers.
+        assert_eq!(list.step_visible_with(1, &cache, reference), Some(1));
+        assert_eq!(list.selected, 2);
+        assert_eq!(list.selected_virtual, None);
+        assert_eq!(list.step_visible_with(1, &cache, reference), Some(2));
+        assert_eq!(list.selected_virtual.as_ref(), Some(&virtual_id));
+        assert_eq!(list.step_visible_with(1, &cache, reference), Some(0));
+        assert_eq!(list.selected, 0);
+
+        // Activation preserves the exact local index and stable virtual id payloads.
+        assert_eq!(
+            list.activate_visible_with(0, &cache, reference),
+            Some(CrateActivation::Track {
+                index: 0,
+                path: dub_one.clone(),
+                title: "Dub One".to_owned(),
+            })
+        );
+        assert_eq!(list.selected, 0);
+        assert!(list.selected_virtual.is_none());
+        assert_eq!(
+            list.activate_visible_with(2, &cache, reference),
+            Some(CrateActivation::VirtualTrack {
+                id: virtual_id.clone(),
+                path: PathBuf::from("virtual").join("virtual.wav"),
+                title: "Dub Virtual".to_owned(),
+                missing: false,
+            })
+        );
+        assert_eq!(list.selected_virtual.as_ref(), Some(&virtual_id));
+
+        // Hidden reveal reports None and never changes expansion state.
+        list.query.text = "dub".to_owned();
+        assert_eq!(list.reveal_entry_with(1, &cache, reference), None);
+        assert_eq!(list.expanded, expanded_before);
+        assert_eq!(list.reveal_entry_with(2, &cache, reference), Some(1));
+        assert_eq!(list.selected, 2);
+        assert_eq!(
+            list.reveal_virtual_track_with(&virtual_id, &cache, reference),
+            Some(2)
+        );
+        list.query.text = "one".to_owned();
+        assert_eq!(
+            list.reveal_virtual_track_with(&virtual_id, &cache, reference),
+            None
+        );
+        assert_eq!(list.selected_virtual.as_ref(), Some(&virtual_id));
+        assert_eq!(list.expanded, expanded_before);
+        assert_eq!(list.expanded_virtual, expanded_virtual_before);
+        assert_eq!(list.match_counts_with(&cache, reference), (1, 4));
+
+        // Clearing the query restores the exact tree and expansion state.
+        list.query.clear();
+        list.sync_selection_with(&cache, reference);
+        assert_eq!(list.visible_rows_with(&cache, reference), tree_rows);
+        assert_eq!(list.expanded, expanded_before);
+        assert_eq!(list.expanded_virtual, expanded_virtual_before);
+        assert_eq!(list.match_counts_with(&cache, reference), (4, 4));
+        // Paths are retained by flat rows and activation.
+        assert_eq!(dub_one, PathBuf::from("Library/dub-one.wav"));
+        assert_eq!(other, PathBuf::from("Library/other.wav"));
+        assert_eq!(dub_two, PathBuf::from("Library/dub-two.wav"));
     }
 }
