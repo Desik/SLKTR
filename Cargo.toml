@@ -19,10 +19,14 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a
 arc-swap = "1.7"
 cpal = "0.18"
 hound = "3.5"
+lofty = "0.26"
 midir = "0.11"
+quick-xml = "0.42"
 rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+stratum-dsp = "2.2"
+timestretch = { version = "0.17", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
