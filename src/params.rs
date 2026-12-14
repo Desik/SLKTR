@@ -857,7 +857,17 @@ impl ParamStore {
 
     pub fn set(&self, id: ParamId, value: f32) {
         let value = id.spec().clamp(value);
+        // `CLK` selects the clock BPM source; without tempo sync it has no effect. Keep the
+        // invariant `ECHO_CLOCK_SYNC => ECHO_SYNC` at the store so UI, MIDI and presets cannot
+        // leave a lit CLK silently doing nothing. Turning CLK off leaves ECHO_SYNC untouched;
+        // turning tempo sync off clears CLK.
+        if id == ParamId::ECHO_CLOCK_SYNC && value >= 0.5 {
+            self.values[ParamId::ECHO_SYNC.index()].store(1.0_f32.to_bits(), ORDER);
+        }
         self.values[id.index()].store(value.to_bits(), ORDER);
+        if id == ParamId::ECHO_SYNC && value < 0.5 {
+            self.values[ParamId::ECHO_CLOCK_SYNC.index()].store(0.0_f32.to_bits(), ORDER);
+        }
     }
 
     pub fn get_bool(&self, id: ParamId) -> bool {
@@ -1187,6 +1197,41 @@ mod tests {
         assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
         store.apply_values(&values);
         assert_eq!(store.get(ParamId::MASTER_GAIN), 12.0);
+    }
+
+    #[test]
+    fn echo_clock_sync_requires_tempo_sync_and_never_clears_it_when_turned_off() {
+        let store = ParamStore::new();
+        assert!(!store.get_bool(ParamId::ECHO_SYNC));
+        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+
+        // Turning CLK on enables tempo sync first, so the audio thread cannot see CLK alone.
+        store.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
+        assert!(store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+        assert!(store.get_bool(ParamId::ECHO_SYNC));
+
+        // Turning CLK off leaves tempo sync alone.
+        store.set_bool(ParamId::ECHO_CLOCK_SYNC, false);
+        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+        assert!(store.get_bool(ParamId::ECHO_SYNC));
+
+        // Turning tempo sync off clears CLK so it cannot stay lit as a no-op.
+        store.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
+        store.set_bool(ParamId::ECHO_SYNC, false);
+        assert!(!store.get_bool(ParamId::ECHO_SYNC));
+        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+
+        // A preset applying SYNC=false before CLK=true still ends with both on.
+        let mut values = ParamStore::default_values();
+        values[ParamId::ECHO_SYNC.index()] = 0.0;
+        values[ParamId::ECHO_CLOCK_SYNC.index()] = 1.0;
+        store.apply_values(&values);
+        assert!(store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+        assert!(store.get_bool(ParamId::ECHO_SYNC));
+
+        store.reset();
+        assert!(!store.get_bool(ParamId::ECHO_SYNC));
+        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
     }
 
     #[test]
