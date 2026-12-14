@@ -16,7 +16,7 @@ use crate::midi::mapping::MidiAction;
 use crate::params::{ParamId, format_gain_db};
 use crate::preset::{LayoutMode, ModuleKind};
 use crate::{DropdownId, State};
-use rune::{Color, El, col, el, row};
+use rune::{Color, El, TextStyle, col, el, row, text};
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
@@ -208,17 +208,76 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
             .map(|band| band_strip(state, deck, band.index())),
     );
 
-    let title_group =
-        row()
-            .gap(8.0)
-            .items_center()
-            .child(label(&title, TYPE_SECTION_TITLE, 800.0, p.ink));
+    let title_group = row().grow(1.0).min_w(0.0).gap(8.0).items_center().child(
+        label(&title, TYPE_SECTION_TITLE, 800.0, p.ink)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
     // The single-deck header keeps its Deck A tag; the dual headers already name the deck.
     let title_group = if single {
         title_group.child(label(deck_caption, TYPE_META, 750.0, accent))
     } else {
         title_group
     };
+    let clock = state.clock_frame();
+    let bpm_color = if clock.phase_locked[deck.min(1)] {
+        p.green
+    } else {
+        p.muted
+    };
+    let bpm_readout = text(state.live_clock_bpm[deck.min(1)].get().to_string())
+        .font(TextStyle::new(TYPE_META, 700.0).mono().features("'tnum' 1"))
+        .color(bpm_color)
+        .live_text(&state.live_clock_bpm[deck.min(1)]);
+    let sync = state.params.get_bool(ParamId::DECK_SYNCS[deck]);
+    let master = state.params.get_bool(ParamId::DECK_MASTERS[deck]);
+    let key_lock = state.params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
+    let sync_controls = row()
+        .gap(3.0)
+        .items_center()
+        .shrink_by(0.0)
+        .child(bpm_readout.shrink_by(0.0))
+        .child(
+            tiny_button(
+                p,
+                format!("deck-{deck}-sync"),
+                "SYNC",
+                sync,
+                if clock.phase_locked[deck.min(1)] {
+                    p.green
+                } else {
+                    accent
+                },
+                move |state| state.toggle_param(ParamId::DECK_SYNCS[deck]),
+            )
+            .label("Tempo and phase sync")
+            .learn_press(state, ParamId::DECK_SYNCS[deck]),
+        )
+        .child(
+            tiny_button(
+                p,
+                format!("deck-{deck}-master"),
+                "MASTER",
+                master,
+                p.green,
+                move |state| state.toggle_deck_master(deck),
+            )
+            .label("Master clock")
+            .learn_press(state, ParamId::DECK_MASTERS[deck]),
+        )
+        .child(
+            tiny_button(
+                p,
+                format!("deck-{deck}-key-lock"),
+                "KEY",
+                key_lock,
+                p.amber,
+                move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
+            )
+            .label("Key lock")
+            .learn_press(state, ParamId::DECK_KEY_LOCKS[deck]),
+        );
 
     let panel = panel_col(p)
         .grow(1.0)
@@ -229,12 +288,12 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
         .child(
             row()
                 .w_full()
-                .h(18.0)
-                .min_h(18.0)
+                .h(24.0)
+                .min_h(24.0)
                 .justify_between()
                 .items_center()
                 .child(title_group)
-                .child(label("4 BAND", TYPE_META, 600.0, p.dim)),
+                .child(sync_controls),
         )
         .child(divider(p))
         .child(strips);
@@ -326,8 +385,14 @@ fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: 
 /// group and its millisecond readout, centred on the lower row.
 fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     let sync = state.params.get_bool(ParamId::ECHO_SYNC);
+    let clock_sync = state.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
     let division = state.params.get_choice(ParamId::ECHO_DIVISION);
-    let bpm = state.param(ParamId::TEMPO_BPM);
+    let clock = state.clock_frame();
+    let bpm = if clock_sync && clock.available {
+        clock.master_bpm
+    } else {
+        state.param(ParamId::TEMPO_BPM)
+    };
     let display_ms = if sync {
         division_seconds(bpm, division) * 1_000.0
     } else {
@@ -358,6 +423,13 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
                 |state| state.cycle_echo_division(),
             )
             .learn_press(state, ParamId::ECHO_DIVISION),
+        )
+        .child(
+            tiny_button(p, "echo-clock-sync", "CLK", clock_sync, p.green, |state| {
+                state.toggle_param(ParamId::ECHO_CLOCK_SYNC)
+            })
+            .label("Lock Tape Echo to the master clock")
+            .learn_press(state, ParamId::ECHO_CLOCK_SYNC),
         );
     let readout = mono(
         format!(
