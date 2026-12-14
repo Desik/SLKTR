@@ -220,7 +220,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                 .radius(HARDWARE_RADIUS)
                 .fill(p.panel_hi)
                 .border(1.0, p.line)
-                .child(label(PAD_KEYCAPS[index], 8.5, 700.0, p.dim)),
+                .child(label(PAD_KEYCAPS[index], 8.5, 700.0, p.muted)),
         );
 
     el().key(format!("sample-{index}"))
@@ -599,7 +599,7 @@ fn waveform(state: &State, p: &Palette) -> El {
                         "DROP OR CLICK TO LOAD SAMPLE",
                         9.0,
                         650.0,
-                        p.dim,
+                        p.muted,
                     ))),
             );
     }

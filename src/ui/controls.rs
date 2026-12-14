@@ -146,6 +146,8 @@ fn button_face(
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
 }
 
@@ -233,6 +235,8 @@ where
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| on_press(state))
         .child(button_label(p, caption, active, TYPE_BUTTON))
@@ -258,6 +262,8 @@ where
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| on_press(state))
         .child(button_label(p, caption, active, TYPE_BUTTON_SMALL))
@@ -283,6 +289,8 @@ where
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
         .child(button_label(p, caption, active, TYPE_BUTTON_SMALL))
@@ -309,6 +317,8 @@ where
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_drag(
             move |state: &mut State, drag: &mut Drag, _| match drag.phase {
@@ -434,7 +444,12 @@ where
     } else {
         TYPE_VALUE
     };
-    let value_el = super::theme::mono(format(value), value_size, 600.0, p.dim);
+    let value_color = if value_size < TYPE_VALUE {
+        p.muted
+    } else {
+        p.dim
+    };
+    let value_el = super::theme::mono(format(value), value_size, 600.0, value_color);
     let control = match layout {
         KnobLayout::Stacked(width) => col()
             .w(width)
@@ -1263,8 +1278,8 @@ pub(crate) fn dropdown_menu(state: &State) -> Option<DropdownMenu> {
         .h(height)
         .min_h(height)
         .padding(DROPDOWN_PAD)
-        .fill(p.panel)
-        .border(1.0, p.line)
+        .fill(p.panel_hi)
+        .border(1.0, accent)
         .radius(HARDWARE_RADIUS)
         .child(list);
 

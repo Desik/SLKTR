@@ -31,7 +31,11 @@ fn with_crate(state: &State, area: El) -> El {
                     .fill(p.bg.alpha(0.72))
                     .inert(),
             )
-            .child(crate_panel::crate_panel(state).pin(None, Some(0.0), Some(0.0), Some(0.0)))
+            .child(if state.active_crate_deck() == 0 {
+                crate_panel::crate_panel(state).pin(Some(0.0), Some(0.0), None, Some(0.0))
+            } else {
+                crate_panel::crate_panel(state).pin(None, Some(0.0), Some(0.0), Some(0.0))
+            })
     } else {
         area
     }
