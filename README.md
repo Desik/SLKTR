@@ -4,9 +4,27 @@
 
 [Windows releases](https://github.com/desik/slktr/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
-![SLKTR 0.1.3 with two decks, four isolator bands on each side and the Reggae kit loaded across 16 pads](docs/screenshots/slktr.png)
+## What’s new in 0.1.4
 
-[One deck](docs/screenshots/one-deck.png) · [ROOTS in one deck](docs/screenshots/roots-one-deck.png) · [ROOTS in two decks](docs/screenshots/roots-slktr.png) · [Four-band isolator](docs/screenshots/isolator.png) · [Sampler](docs/screenshots/sampler.png) · [Tape echo](docs/screenshots/echo.png) · [Dub siren](docs/screenshots/siren.png)
+- **Virtual crates and imports.** Import Rekordbox XML libraries, Serato `.crate` files and
+  M3U/M3U8 playlists alongside folder crates. Imported playlists support Previous/Next and
+  auto-next, and missing tracks can be relinked in place.
+- **Background track analysis.** Read embedded tags and analyze missing BPM, key and beat grids
+  in the background, cached once per file fingerprint across both decks. Choose Standard, Camelot
+  or Open Key notation and apply `x0.5`, `x1` or `x2` BPM overrides.
+- **Master Clock, Sync, Key-Lock and Tape Echo CLK.** Elect either deck as master, sync tempo and
+  beat phase on the other deck, lock pitch while changing speed with key-lock, and lock Tape Echo
+  repeats to the master clock with `CLK`.
+- **Hot cues, beat-grid editing and waveform overlays.** Four color-coded hot cues per deck
+  (also learnable as MIDI actions), `SET 1` downbeat placement and ±10 ms grid nudge, plus
+  beat-grid ticks, downbeat markers, hot-cue flags and a live beat/phase-lock indicator.
+- **Harmonic crate search and BPM filtering.** Search local and virtual crates by title, artist,
+  filename, folder or playlist; filter by compatible key or a ±6% window around 1×, ½× and 2×
+  tempo; sort by BPM or Camelot key; and highlight exact, relative and adjacent keys against the
+  master deck.
+- **Crate library polish.** Run `ANALYZE`/`CANCEL` bulk analysis with progress and `QUEUED`
+  readouts, relink missing imported tracks from a chosen folder, and type in search without
+  triggering deck or sampler keyboard shortcuts.
 
 ## Get started on Windows
 
@@ -15,6 +33,13 @@
 3. Open **slktr.exe**. Check **OUT** at the top, turn your speakers down and press **Space**. Deck A comes with a demo riddim.
 
 The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer. macOS and Linux users can build from source using the instructions at the bottom.
+
+## macOS (Experimental)
+
+The experimental packaging workflow targets Apple Silicon and macOS 14 or later.
+If a release includes `SLKTR-<version>-macos-arm64-experimental.zip`, extract it
+and keep `SLKTR.app` intact. The bundle is ad hoc signed without Apple notarization.
+Runtime testing on macOS is still pending.
 
 ## Try your first dub
 
@@ -27,13 +52,17 @@ The portable build is tested on Windows 11 x64. It’s unsigned and needs no ins
 
 **One deck or two.** Drag a track onto Deck A or choose **LIVE** for an audio input. Use **1 DECK** for a larger preamp, or switch to **2 DECK** to mix with the crossfader. Each deck has independent sub, bass, mids and tops controls. Both feed the same tape echo and spring or room reverb.
 
-**Build a crate.** Press **Tab**, choose **ADD FOLDER**, then use the arrow keys and **Enter** to load a track. Each deck remembers its own crate. You can play WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF. Pitch changes speed and key together. For longer sets, load individual tracks.
+**Build a crate.** Press **Tab**, choose **ADD FOLDER**, then use the arrow keys and **Enter** to load a track. Each deck remembers its own crate. You can play WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF. Pitch changes speed and key together unless **KEY** (key-lock) is enabled. For longer sets, load individual tracks.
+
+**Import, analyze and harmonize.** Use **IMPORT** in the crate drawer to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. Choose Standard, Camelot or Open Key notation and apply `x0.5`, `x1` or `x2` per track. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+
+**Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads plus **SET 1**, **-10** and **+10** to set the downbeat and nudge the beat grid by 10 ms, with beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator drawn over the waveform.
 
 **Cue the next tune.** Choose a second output under **PHONES OUT**, or use **Main Ch 3/4** on a four-channel interface. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
-**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. For the original Numark Party Mix, export your current mapping before importing the [starter profile](mappings/numark-party-mix.json).
+**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings.
 
 ## Keyboard shortcuts
 
@@ -60,7 +89,7 @@ The portable build is tested on Windows 11 x64. It’s unsigned and needs no ins
 SLKTR and its generated demo riddim are [MIT licensed](LICENSE). The bundled samples have [separate credits and terms](assets/presets/CREDITS.txt). The Sound Crate demo and Steppers kit include an edited excerpt of [FireAndBurn01Mushino.wav by mushino](https://freesound.org/people/mushino/sounds/399129/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 <details>
-<summary><strong>For developers · Build, package, audio routing, MIDI and website</strong></summary>
+<summary><strong>For developers · Build, package, audio routing and MIDI</strong></summary>
 
 SLKTR is written in Rust using [Rune](https://github.com/anomalyco/rune).
 
@@ -109,8 +138,10 @@ Install the Xcode command-line tools:
 xcode-select --install
 ```
 
-Then build with `cargo build --release --locked`. The current source tree has not received the same
-runtime audio/MIDI QA pass as Windows; please report device-specific issues.
+Build with `cargo build --release --locked`. On Apple Silicon, run
+`bash scripts/package-macos.sh` to create an experimental macOS 14+ bundle in `dist/`.
+The bundle uses an ad hoc signature and has no Apple notarization. Runtime audio and MIDI
+testing on macOS is still pending.
 
 ### Linux
 
@@ -178,13 +209,6 @@ Learned bindings include the MIDI channel (1–16) in mapping schema 2. Older pr
 load; entries without a channel match every channel. Relearn both sides of a dual-deck
 controller if an older mapping combined them.
 
-For the original **Numark Party Mix**, import [this starter profile](mappings/numark-party-mix.json)
-using **MIDI LEARN → IMP**. Export your current profile first. Play, cue, headphone cue,
-pitch, volume and treble are separate per deck. Bass knobs control each deck’s echo send.
-The pads trigger samples 1–4 and 5–8; pressing Browse toggles the crate. Master, crossfader,
-phones and cue mix use channel 16. Jog, browse rotation, load, gain trim, sync and pad modes
-are unassigned. MIDI addresses follow the [Mixxx Party Mix mapping](https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Numark-Party-Mix.midi.xml).
-
 ### MIDI parameter reference
 
 | Index | Key | Control |
@@ -202,13 +226,22 @@ are unassigned. MIDI addresses follow the [Mixxx Party Mix mapping](https://gith
 | 149–172 | Pad 9–16 gain, echo send, reverb send | Second sampler row |
 | 173–188 | Pad 1–16 play mode | OneShot / Loop, learnable per pad |
 | 189–204 | Pad 1–16 start | Normalized start ratio, rendered as a time readout |
+| 205 | `deck_a_sync` | Deck A tempo/phase sync to master clock |
+| 206 | `deck_b_sync` | Deck B tempo/phase sync to master clock |
+| 207 | `deck_a_master` | Deck A master clock |
+| 208 | `deck_b_master` | Deck B master clock |
+| 209 | `deck_a_key_lock` | Deck A key-lock (preserve pitch while changing tempo) |
+| 210 | `deck_b_key_lock` | Deck B key-lock (preserve pitch while changing tempo) |
+| 211 | `echo_clock_sync` | Tape Echo `CLK` lock to master clock (enabling it also enables tempo sync) |
 
 The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A FX HOLD and Deck B
 FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
-profile. They add no `ParamId` entries — `ParamId::COUNT` is 205 and preset schema v1 is
-unchanged. The built-in Akai profile maps the second pad row (pads 9–16) to notes 43–50; presets
-written before the 16-pad expansion load with the second row at its defaults.
+profile. Hot-cue pads are also MIDI **actions** (one per deck and slot), not parameters. They add
+no `ParamId` entries — `ParamId::COUNT` is 212 (including the sync, master, key-lock and
+echo-clock controls above) and preset schema v1 is unchanged. The built-in Akai profile maps the
+second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
+the second row at its defaults.
 
 Legacy `dub_drive_*` and `tremolo_*` keys still deserialize and round-trip for old presets and
 mapping profiles, but those inserts are inert and are not offered as active learn targets.
@@ -229,20 +262,8 @@ pads can land below target. FLAC preserves the resulting PCM without compressing
 In the source tree, `assets/presets` holds the rendered sounds and guide.
 Run `python scripts/build_yard_tapes.py` to build `dist/Sound-Crate.zip` and
 the offline audition page `dist/Sound-Crate.html` from the checked-in FLACs,
-manifests and demo. This requires only Python’s standard library.
-
-
-## Website
-
-The [Astro site](web/) uses the checked-in screenshots, 16 FLAC samples and sample credits. With Node 24 and npm installed, run the following from the repository root.
-
-```sh
-cd web
-npm ci
-npm run dev
-npm run build
-```
-
-The static build goes to `dist/site/`. Run the Windows packaging script before building the site to include the matching ZIP and checksum. Without the package, the page shows a release notice instead of a download. Set `SITE_PREVIEW=1` to omit downloads even when a package exists. The site builds without Rust or local production files.
+manifests and demo. The default page uses native audio controls for all 96 sounds.
+Pass `--template PATH` to use a custom sampler page. The build requires only
+Python’s standard library.
 
 </details>

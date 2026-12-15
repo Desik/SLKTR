@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.4 - 2026-12-14
+
+- **Virtual crates and imports.** Import Rekordbox XML libraries, Serato `.crate` files and
+  M3U/M3U8 playlists alongside folder crates. Imported playlists keep their tree, support
+  Previous/Next and auto-next, flag missing files, and can be relinked from a chosen folder.
+- **Background analysis and metadata.** Read embedded tags and analyze missing BPM, key and beat
+  grids in the background, cached once per file fingerprint and shared across both decks.
+  Choose Standard, Camelot or Open Key notation and apply per-track `x0.5`, `x1` or `x2` BPM
+  overrides. Added bounded bulk `ANALYZE`/`CANCEL` with `QUEUED`/`ANALYZING` progress and
+  analysis-cache pruning/cleanup.
+- **Master Clock, Sync, Key-Lock and Tape Echo CLK.** Elect either deck as master clock,
+  tempo/phase-sync the other deck, lock pitch while changing tempo with key-lock, and lock Tape
+  Echo repeats to the master clock with `CLK` (enabling `CLK` automatically enables tempo sync).
+- **Hot cues, beat-grid editing and waveform overlays.** Four color-coded hot cues per deck with
+  optional imported labels, learnable as MIDI actions, plus `SET 1` downbeat placement and
+  ±10 ms grid nudge. Waveforms now draw beat-grid ticks, downbeat markers, hot-cue flags and a
+  live beat-phase/downbeat/phase-lock indicator.
+- **Harmonic crate search and tempo filtering.** Search local and virtual crates by title,
+  artist, filename, folder or playlist; filter by harmonic key compatibility or a ±6% BPM window
+  around 1×, ½× and 2× tempo; sort by BPM ascending/descending or Camelot key; and highlight
+  exact, relative and adjacent key matches against the master deck. Typing in the search field
+  no longer triggers deck or sampler shortcuts.
+- **Interactive relinking.** Added `RELINK` with missing-track counts to resolve moved files in
+  imported virtual crates in place, preserving crate/playlist order, IDs and manual edits.
+- **MIDI profiles.** Removed the bundled Numark Party Mix starter profile. Existing saved
+  mappings still load, and MIDI Learn remains available for custom bindings.
+- **Distribution.** Added experimental Apple Silicon packaging and separated the website
+  from the app build. The offline Sound Crate builder accepts a custom sampler template.
+
 ## 0.1.3 - 2026-12-12
 
 - Expanded the sampler to 16 pads across two rows with bundled preset banks, loop modes, start

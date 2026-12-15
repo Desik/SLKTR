@@ -141,10 +141,12 @@ try {
     $previousKit = $env:SLKTR_SAMPLE_KIT
     try {
         $env:APPDATA = $smokeAppData
+        # Release-smoke exception: SLKTR_SAMPLE_KIT is the one staging hook kept in release
+        # builds (see apply_sample_stage_env in src/main.rs) so this proves Library/Presets load.
         $env:SLKTR_SAMPLE_KIT = '1'
         $stagedExe = Join-Path $stageDir 'slktr.exe'
         $arguments = "--snap `"$smokePng`" --size 1600x960 --scale 1"
-        $process = Start-Process -FilePath $stagedExe -ArgumentList $arguments -WorkingDirectory $stageDir -PassThru
+        $process = Start-Process -FilePath $stagedExe -ArgumentList $arguments -WorkingDirectory $stageDir -WindowStyle Hidden -PassThru
         if (-not $process.WaitForExit(120000)) {
             $process.Kill()
             throw 'Isolation smoke test timed out after 120 seconds'
