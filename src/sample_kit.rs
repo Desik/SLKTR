@@ -295,6 +295,7 @@ mod tests {
         let contents = base.join("SLKTR.app").join("Contents");
         let exe_dir = contents.join("MacOS");
         let resources = contents.join("Resources").join("Library").join("Presets");
+        std::fs::create_dir_all(&exe_dir).unwrap();
         std::fs::create_dir_all(&resources).unwrap();
         std::fs::create_dir_all(base.join("cwd").join("assets").join("presets")).unwrap();
         let candidates =
