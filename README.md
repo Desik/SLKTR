@@ -66,7 +66,7 @@ Runtime testing on macOS is still pending.
 
 - **Make some space.** Hold **X** to take the bass out of Deck A. Release it on the first beat of the next bar. Try **Z** and **X** together to cut the sub too.
 - **Catch a snare.** Tap **B** in time with the tune, choose **SYNC** on Tape Echo, then hold **D** just for the snare hit. Let go and listen to the repeats.
-- **Answer the echo.** Choose **Reggae** in the sample player and tap **R** for melodica. Hold **S** for a short burst of dub siren.
+- **Answer the echo.** Choose **Reggae** in the sample player and tap **T** for melodica. Hold **S** for a short burst of dub siren.
 - **Play it back.** Press **M** to start and stop recording the master. Each take is a stereo WAV of up to three minutes.
 
 ## Bring your own music
