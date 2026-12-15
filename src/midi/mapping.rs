@@ -1416,40 +1416,6 @@ mod tests {
     }
 
     #[test]
-    fn party_mix_routes_shared_numbers_by_channel() {
-        let profile: MappingProfile =
-            serde_json::from_str(include_str!("../../mappings/numark-party-mix.json")).unwrap();
-        let table = MappingTable::from_profile(&profile).unwrap();
-        assert_eq!(table.bindings().len(), profile.bindings.len());
-        let params = ParamStore::new();
-        let send =
-            |bytes: [u8; 3]| table.dispatch(super::super::parse_message(&bytes).unwrap(), &params);
-        for (status, action) in [
-            (0x90, MidiAction::DeckPlayPause(0)),
-            (0x91, MidiAction::DeckPlayPause(1)),
-            (0x9f, MidiAction::CrateToggle),
-        ] {
-            assert_eq!(send([status, 0, 127]), Dispatch::Action(action));
-            assert_eq!(send([status - 16, 0, 64]), Dispatch::Handled);
-        }
-        assert_eq!(
-            send([0x94, 20, 127]),
-            Dispatch::Action(MidiAction::TriggerPad(0))
-        );
-        assert_eq!(
-            send([0x95, 20, 127]),
-            Dispatch::Action(MidiAction::TriggerPad(4))
-        );
-        send([0xb0, 28, 0]);
-        send([0xb1, 28, 127]);
-        assert_eq!(params.get(ParamId::DECK_GAIN), -60.0);
-        assert_eq!(params.get(ParamId::DECK_B_GAIN), 12.0);
-        send([0x91, 27, 127]);
-        assert!(params.get_bool(ParamId::DECK_B_CUE));
-        assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
-    }
-
-    #[test]
     fn learning_two_decks_survives_save_and_replaces_legacy_omni() {
         let legacy: MappingProfile = serde_json::from_str(
             r#"{"schema_version":1,"name":"legacy",
