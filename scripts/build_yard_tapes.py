@@ -1,6 +1,8 @@
 """Package the Sound Crate audition page for offline use with no local server."""
+import argparse
 import base64
 import hashlib
+import html
 import json
 import zipfile
 from pathlib import Path
@@ -15,13 +17,36 @@ def encode(path):
     return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
-def main():
-    page = (ASSETS / "yard-tapes.html").read_text(encoding="utf-8")
+def audition_page(data, template):
+    if template is None:
+        # A source checkout can audition every sample without the design template.
+        parts = [
+            '<!doctype html><meta charset="utf-8"><title>SLKTR Sound Crate</title>',
+            '<h1>SLKTR Sound Crate</h1>',
+            f'<audio controls src="data:audio/mpeg;base64,{data["sample-kits/demo.mp3"]}"></audio>',
+        ]
+        for path, audio in data.items():
+            if path.endswith(".flac"):
+                parts.append(f'<p>{html.escape(path[8:])}<br>'
+                             f'<audio controls preload="none" src="data:audio/flac;base64,{audio}"></audio></p>')
+        parts.append(f'<pre>{html.escape(data["credits"])}</pre>')
+        return "\n".join(parts)
+
+    page = template.read_text(encoding="utf-8")
+    if page.count("const embedded = null;") != 1:
+        raise ValueError("Expected one embedded data placeholder in the sampler template")
     for font in (ASSETS / "fonts").glob("*.ttf"):
         name = f"fonts/{font.name}"
         if name in page:
             page = page.replace(name, "data:font/ttf;base64," + encode(font))
     page = page.replace("slktr-icon.png", "data:image/png;base64," + encode(ASSETS / "slktr-icon.png"))
+    return page.replace("const embedded = null;", "const embedded = " + json.dumps(data) + ";")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--template", type=Path, help="Custom offline sampler HTML template")
+    args = parser.parse_args()
     data = {"credits": (PACK / "CREDITS.txt").read_text(encoding="utf-8")}
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
@@ -50,7 +75,7 @@ def main():
             archive.write(PACK / file, file)
         archive.write(ROOT / "LICENSE", "LICENSE")
     data["sample-kits/demo.mp3"] = encode(KITS / "demo.mp3")
-    page = page.replace("const embedded = null;", "const embedded = " + json.dumps(data) + ";")
+    page = audition_page(data, args.template)
     out = dist / "Sound-Crate.html"
     out.write_text(page, encoding="utf-8")
     print(out)
