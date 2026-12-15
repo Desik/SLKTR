@@ -90,30 +90,66 @@ pub(crate) fn decode(root: &Path, preset: &str) -> Result<SampleBank, String> {
     decode_with_paths(root, preset).map(|(bank, _)| bank)
 }
 
+#[cfg(target_os = "macos")]
+const INCLUDE_APP_BUNDLE_RESOURCES: bool = true;
+#[cfg(not(target_os = "macos"))]
+const INCLUDE_APP_BUNDLE_RESOURCES: bool = false;
+
+fn preset_root_candidates(
+    exe_dir: &Path,
+    include_app_bundle_resources: bool,
+    current_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+    candidates.push(exe_dir.join("Library").join("Presets"));
+    if include_app_bundle_resources {
+        candidates.push(
+            exe_dir
+                .join("..")
+                .join("Resources")
+                .join("Library")
+                .join("Presets"),
+        );
+    }
+    if let Some(dir) = current_dir {
+        candidates.push(dir.join("assets").join("presets"));
+    }
+    if let Some(dir) = manifest_dir {
+        candidates.push(dir.join("assets").join("presets"));
+    }
+    candidates
+}
+
+fn resolve_preset_root(candidates: &[PathBuf]) -> PathBuf {
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_dir())
+        .cloned()
+        .unwrap_or_else(|| candidates.first().cloned().unwrap_or_default())
+}
+
 /// Releases must load their own presets, even when run on the build machine.
 pub(crate) fn bundled_root() -> PathBuf {
-    let mut root = std::env::current_exe().map_or_else(
-        |_| PathBuf::new(),
-        |path| {
-            let mut root = path;
-            root.pop();
-            root
-        },
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    #[cfg(debug_assertions)]
+    let current_dir = std::env::current_dir().ok();
+    #[cfg(not(debug_assertions))]
+    let current_dir: Option<PathBuf> = None;
+    #[cfg(debug_assertions)]
+    let manifest_dir: Option<&Path> = Some(Path::new(env!("CARGO_MANIFEST_DIR")));
+    #[cfg(not(debug_assertions))]
+    let manifest_dir: Option<&Path> = None;
+    let candidates = preset_root_candidates(
+        &exe_dir,
+        INCLUDE_APP_BUNDLE_RESOURCES,
+        current_dir.as_deref(),
+        manifest_dir,
     );
-    root.push("Library/Presets");
-    if cfg!(debug_assertions) && !root.is_dir() {
-        // `cargo run` and `cargo test` start in the package root. Prefer it so moving the
-        // checkout does not leave a stale compile-time path in cached test binaries.
-        let local = std::env::current_dir()
-            .map(|dir| dir.join("assets/presets"))
-            .unwrap_or_default();
-        root = if local.is_dir() {
-            local
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/presets")
-        };
-    }
-    root
+    resolve_preset_root(&candidates)
 }
 
 pub fn load(index: usize) -> Result<PendingKit, String> {
@@ -215,6 +251,61 @@ pub fn load_file(path: PathBuf) -> Result<PendingKit, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_root_lookup_order_prefers_portable_then_macos_resources_then_debug_fallback() {
+        let exe_dir = Path::new("/Applications/SLKTR.app/Contents/MacOS");
+        let cwd = Path::new("/tmp/slktr-cwd");
+        let manifest_dir = Path::new("/tmp/slktr-manifest");
+        let candidates = preset_root_candidates(exe_dir, true, Some(cwd), Some(manifest_dir));
+        assert_eq!(
+            candidates,
+            vec![
+                exe_dir.join("Library").join("Presets"),
+                exe_dir
+                    .join("..")
+                    .join("Resources")
+                    .join("Library")
+                    .join("Presets"),
+                cwd.join("assets").join("presets"),
+                manifest_dir.join("assets").join("presets"),
+            ]
+        );
+        let release_candidates = preset_root_candidates(exe_dir, true, None, None);
+        assert_eq!(
+            release_candidates,
+            vec![
+                exe_dir.join("Library").join("Presets"),
+                exe_dir
+                    .join("..")
+                    .join("Resources")
+                    .join("Library")
+                    .join("Presets"),
+            ]
+        );
+    }
+
+    #[test]
+    fn preset_root_selection_uses_first_existing_directory() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let base =
+            std::env::temp_dir().join(format!("slktr-kit-root-{}-{stamp}", std::process::id()));
+        let contents = base.join("SLKTR.app").join("Contents");
+        let exe_dir = contents.join("MacOS");
+        let resources = contents.join("Resources").join("Library").join("Presets");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::create_dir_all(base.join("cwd").join("assets").join("presets")).unwrap();
+        let candidates =
+            preset_root_candidates(&exe_dir, true, Some(&base.join("cwd")), Some(&base));
+        assert_eq!(resolve_preset_root(&candidates), candidates[1]);
+
+        let portable = candidates[0].clone();
+        std::fs::create_dir_all(&portable).unwrap();
+        assert_eq!(resolve_preset_root(&candidates), portable);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn bundled_presets_decode_in_pad_order() {

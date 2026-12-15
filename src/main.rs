@@ -19,17 +19,20 @@ mod verification_tests;
 
 use crate::analysis::{AnalysisRequest, AnalysisWorker};
 use crate::crate_list::{
-    CrateActivation, CrateEntry, CrateList, CrateReference, CrateRow, CrateRowKind,
-    CrateScanResult, CrateSort, DEFAULT_BPM_WINDOW_PCT, VirtualCrate, VirtualTrackId, scan_folder,
+    CrateActivation, CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
+    DEFAULT_BPM_WINDOW_PCT, VirtualTrackId, scan_folder,
 };
+#[cfg(any(debug_assertions, test))]
+use crate::crate_list::{CrateEntry, VirtualCrate};
 use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
     summarize_paths, target_label,
 };
+#[cfg(any(debug_assertions, test))]
+use crate::track_meta::{BeatGrid, ImportSource, ImportedPlaylist, ImportedTrack, MusicalKey};
 use crate::track_meta::{
-    BeatGrid, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
-    ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack, MusicalKey, TrackAnalysis,
-    TrackAnalysisCache, path_cache_key,
+    BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue, ImportedCrate,
+    TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
 use audio::clock::{ClockFrame, MASTER_NONE};
 use audio::sampler::{PAD_COUNT, PadPlayMode};
@@ -543,18 +546,23 @@ pub struct State {
 impl State {
     fn new() -> Self {
         let params = Arc::new(ParamStore::new());
-        let mut settings = settings_from_env(match preset::load_settings() {
+        let mut settings = match preset::load_settings() {
             Ok(Some(settings)) => settings,
             Ok(None) => AppSettings::default(),
             Err(error) => {
                 eprintln!("slktr settings: {error}");
                 AppSettings::default()
             }
-        });
+        };
+        #[cfg(debug_assertions)]
+        {
+            settings = settings_from_env(settings);
+        }
         params.set_bool(
             ParamId::SINGLE_DECK_MODE,
             settings.layout == LayoutMode::SingleDeck,
         );
+        #[cfg(debug_assertions)]
         apply_transport_stage(&params);
         let initial_output = settings.output_device.clone();
         let initial_phones = settings.phones_output.clone();
@@ -572,11 +580,17 @@ impl State {
             settings.deck_a_input_device.clone(),
             settings.deck_b_input_device.clone(),
         ]);
-        let source_env = apply_source_env(&params);
-        let source_override = source_env && rune::is_headless();
-        if source_env && !source_override {
-            engine.sync_deck_sources();
-        }
+        #[cfg(debug_assertions)]
+        let source_override = {
+            let source_env = apply_source_env(&params);
+            let headless_override = source_env && rune::is_headless();
+            if source_env && !headless_override {
+                engine.sync_deck_sources();
+            }
+            headless_override
+        };
+        #[cfg(not(debug_assertions))]
+        let source_override = false;
         let deck_names = std::array::from_fn(|deck| engine.track_deck_name(deck));
         let deck_durations = std::array::from_fn(|deck| engine.duration_deck_seconds(deck));
         let deck_generations = std::array::from_fn(|deck| engine.deck_load_generation(deck));
@@ -767,12 +781,18 @@ impl State {
             state.engine.play_deck(0);
             state.deck_playing[0] = true;
         }
-        apply_crate_stage_env(&mut state);
-        apply_learn_stage_env(&mut state);
+        #[cfg(debug_assertions)]
+        {
+            apply_crate_stage_env(&mut state);
+            apply_learn_stage_env(&mut state);
+        }
         apply_sample_stage_env(&mut state);
-        apply_phase3_stage_env(&mut state);
-        apply_phase4_stage_env(&mut state);
-        apply_phase5_stage_env(&mut state);
+        #[cfg(debug_assertions)]
+        {
+            apply_phase3_stage_env(&mut state);
+            apply_phase4_stage_env(&mut state);
+            apply_phase5_stage_env(&mut state);
+        }
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.
         if settings_normalized {
@@ -4522,11 +4542,11 @@ impl State {
                     self.crate_for_mut(deck).mark_loaded_virtual(id);
                     self.save_crate();
                 }
-                if let Some(path) = self.pending_analysis_path[deck].take() {
-                    if let Some(fingerprint) = FileFingerprint::from_path(&path) {
-                        let pcm = self.engine.track_deck_samples(deck);
-                        self.queue_analysis(path, fingerprint, pcm);
-                    }
+                if let Some(path) = self.pending_analysis_path[deck].take()
+                    && let Some(fingerprint) = FileFingerprint::from_path(&path)
+                {
+                    let pcm = self.engine.track_deck_samples(deck);
+                    self.queue_analysis(path, fingerprint, pcm);
                 }
                 if let Some(path) = self.deck_track_paths[deck].clone() {
                     self.publish_deck_analysis(deck, &path);
@@ -5070,7 +5090,8 @@ fn action_label(action: MidiAction) -> &'static str {
 
 /// Snapshot / verification hook: stage a cue marker, an A/B loop band and Loop-off playback so
 /// the waveform markers and remaining-time warning can be captured headlessly. Never runs in a
-/// real window.
+/// real window. Debug builds only.
+#[cfg(debug_assertions)]
 fn apply_transport_stage(params: &ParamStore) {
     if !rune::is_headless() || std::env::var("SLKTR_STAGE_TRANSPORT").is_err() {
         return;
@@ -5084,6 +5105,8 @@ fn apply_transport_stage(params: &ParamStore) {
 
 /// Snapshot / verification hook: `SLKTR_DECK_A_SOURCE` and `SLKTR_DECK_B_SOURCE`
 /// accept `file` or `live`. Capture is intentionally not opened for this UI-only override.
+/// Debug builds only.
+#[cfg(debug_assertions)]
 fn apply_source_env(params: &ParamStore) -> bool {
     let mut overridden = false;
     for (deck, variable) in ["SLKTR_DECK_A_SOURCE", "SLKTR_DECK_B_SOURCE"]
@@ -5104,6 +5127,7 @@ fn apply_source_env(params: &ParamStore) -> bool {
     overridden
 }
 
+#[cfg(debug_assertions)]
 fn settings_from_env(mut settings: AppSettings) -> AppSettings {
     if let Ok(layout) = std::env::var("SLKTR_LAYOUT") {
         settings.layout = match layout.to_ascii_lowercase().as_str() {
@@ -5125,7 +5149,9 @@ fn settings_from_env(mut settings: AppSettings) -> AppSettings {
 }
 
 /// Snapshot / verification hook: `SLKTR_LEARN_STAGE=mapped` opens Learn with Deck B play
-/// pause selected and a successful channel-2 Note confirmation. Headless runs only.
+/// pause selected and a successful channel-2 Note confirmation. Headless runs only. Debug builds
+/// only.
+#[cfg(debug_assertions)]
 fn apply_learn_stage_env(state: &mut State) {
     if !rune::is_headless() {
         return;
@@ -5151,7 +5177,9 @@ fn apply_learn_stage_env(state: &mut State) {
 
 /// Snapshot / verification hook: `SLKTR_CRATE_ROOT` scans a folder synchronously and opens
 /// the drawer with the whole tree expanded. `SLKTR_CRATE_DECK` chooses `a` (default) or
-/// `b`. Headless runs only, so a normal window never touches the user's crate on launch.
+/// `b`. Headless runs only, so a normal window never touches the user's crate on launch. Debug
+/// builds only.
+#[cfg(debug_assertions)]
 fn apply_crate_stage_env(state: &mut State) {
     if !rune::is_headless() {
         return;
@@ -5192,9 +5220,13 @@ fn apply_crate_stage_env(state: &mut State) {
 }
 
 /// Snapshot / verification hook: `SLKTR_SAMPLE_KIT=<0..5>` decodes and installs a bundled
-/// sample kit synchronously at boot. `SLKTR_PAD_STAGE=edit` marks pad 02 as looping with a
-/// 35% start so snapshots show the loop badge, START readout and waveform marker. Headless runs
-/// only, so a normal window never decodes audio or stages pads on launch.
+/// sample kit synchronously at boot. This is the single staging hook compiled into release
+/// builds: `scripts/package-release.ps1` uses it to verify the staged `Library/Presets` load
+/// under an isolated APPDATA. Headless runs only, so a normal window never decodes audio or
+/// stages pads on launch.
+///
+/// `SLKTR_PAD_STAGE=edit` marks pad 02 as looping with a 35% start so snapshots show the loop
+/// badge, START readout and waveform marker. Debug builds only.
 fn apply_sample_stage_env(state: &mut State) {
     if !rune::is_headless() {
         return;
@@ -5220,16 +5252,19 @@ fn apply_sample_stage_env(state: &mut State) {
             Err(error) => state.status = format!("Could not load sample preset: {error}"),
         }
     }
-    let pad_stage = std::env::var("SLKTR_PAD_STAGE").unwrap_or_default();
-    if pad_stage.eq_ignore_ascii_case("edit") {
-        // Write the atomics directly: `set_param` would arm MIDI Learn when the
-        // `SLKTR_LEARN_STAGE` hook is also active, replacing the staged confirmation.
-        state.params.set(
-            ParamId::SAMPLE_PLAY_MODE[1],
-            PadPlayMode::Loop as usize as f32,
-        );
-        state.params.set(ParamId::SAMPLE_START[1], 0.35);
-        state.select_pad_only(1);
+    #[cfg(debug_assertions)]
+    {
+        let pad_stage = std::env::var("SLKTR_PAD_STAGE").unwrap_or_default();
+        if pad_stage.eq_ignore_ascii_case("edit") {
+            // Write the atomics directly: `set_param` would arm MIDI Learn when the
+            // `SLKTR_LEARN_STAGE` hook is also active, replacing the staged confirmation.
+            state.params.set(
+                ParamId::SAMPLE_PLAY_MODE[1],
+                PadPlayMode::Loop as usize as f32,
+            );
+            state.params.set(ParamId::SAMPLE_START[1], 0.35);
+            state.select_pad_only(1);
+        }
     }
 }
 
@@ -5261,6 +5296,8 @@ fn merge_analysis_preserving_manual_edits(
 
 /// Snapshot / verification hook: `SLKTR_PHASE3_STAGE=1` seeds the demo deck's cache entry with
 /// a constant beat grid, imported-style labeled/colored hot cues and CLK on. Headless only.
+/// Debug builds only.
+#[cfg(debug_assertions)]
 fn apply_phase3_stage_env(state: &mut State) {
     if !rune::is_headless() || std::env::var("SLKTR_PHASE3_STAGE").is_err() {
         return;
@@ -5304,7 +5341,8 @@ fn apply_phase3_stage_env(state: &mut State) {
 
 /// Snapshot / verification hook: `SLKTR_PHASE4_STAGE=1` loads the demo on both decks and seeds
 /// beat grids, colored hot cues, a locked clock preview, bulk-analysis progress and a crate
-/// drawer with a missing virtual import. Headless only.
+/// drawer with a missing virtual import. Headless only. Debug builds only.
+#[cfg(debug_assertions)]
 fn apply_phase4_stage_env(state: &mut State) {
     if !rune::is_headless() {
         return;
@@ -5476,7 +5514,8 @@ fn apply_phase4_stage_env(state: &mut State) {
 /// Snapshot / verification hook: `SLKTR_PHASE5_STAGE=<highlight|search|key|bpm|sort|empty|compact>`
 /// seeds a 140 BPM / 8A master deck, local + virtual crate tracks across exact/relative/adjacent
 /// keys and straight/half/double/out-of-window BPMs, plus a selected drawer query scenario.
-/// Headless only; never runs in a normal window.
+/// Headless only; never runs in a normal window. Debug builds only.
+#[cfg(debug_assertions)]
 fn apply_phase5_stage_env(state: &mut State) {
     if !rune::is_headless() {
         return;
@@ -5511,7 +5550,14 @@ fn apply_phase5_stage_env(state: &mut State) {
     for folder in ["Roots", "Wheels", "Steppers"] {
         crate_list.expanded.insert(root.join(folder));
     }
-    let local_tracks: [(&str, &str, &str, Option<(f64, &str)>, f64); 9] = [
+    type StagedTrack = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<(f64, &'static str)>,
+        f64,
+    );
+    let local_tracks: [StagedTrack; 9] = [
         (
             "Yard Dub A",
             "Roots",

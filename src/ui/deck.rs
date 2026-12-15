@@ -1212,7 +1212,7 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
 }
 
 fn deck_readout(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
-    let accent = deck_accent(&palette(state.settings.theme), deck);
+    let accent = deck_accent(palette(state.settings.theme), deck);
     if state.deck_source_live(deck) {
         live_input_row(state, deck, accent, compact, wave_height)
     } else {
@@ -1454,7 +1454,7 @@ mod tests {
         let resolved = resolve_grid_markers(&analysis, 10.0);
         assert!(!resolved.markers.is_empty());
         let first = resolved.markers[0].seconds;
-        assert!(first >= 0.0 && first < 0.5, "intro beat at {first}s");
+        assert!((0.0..0.5).contains(&first), "intro beat at {first}s");
         let downbeats = resolved
             .markers
             .iter()
@@ -1501,15 +1501,17 @@ mod tests {
 
     #[test]
     fn variable_grid_uses_explicit_beats_and_anchors_bars_to_downbeat_offset() {
-        let mut analysis = TrackAnalysis::default();
-        analysis.beat_grid = Some(BeatGrid::variable(
-            120.0,
-            0.25,
-            vec![0.25, 0.75, 1.25, 1.75, 2.25, 2.75],
-            vec![0.25, 2.25],
-            vec![0.25],
-        ));
-        analysis.downbeat_offset = 0.25;
+        let mut analysis = TrackAnalysis {
+            beat_grid: Some(BeatGrid::variable(
+                120.0,
+                0.25,
+                vec![0.25, 0.75, 1.25, 1.75, 2.25, 2.75],
+                vec![0.25, 2.25],
+                vec![0.25],
+            )),
+            downbeat_offset: 0.25,
+            ..Default::default()
+        };
         let resolved = resolve_grid_markers(&analysis, 4.0);
         let bars = resolved
             .markers
@@ -1583,21 +1585,23 @@ mod tests {
 
     #[test]
     fn hot_cue_overlays_use_exact_fractions_packed_colors_and_slot_numbers() {
-        let mut analysis = TrackAnalysis::default();
-        analysis.hot_cues = vec![
-            HotCue {
-                index: 0,
-                position_seconds: 2.5,
-                label: None,
-                color: Some(0x22E55E),
-            },
-            HotCue {
-                index: 3,
-                position_seconds: 7.5,
-                label: None,
-                color: None,
-            },
-        ];
+        let analysis = TrackAnalysis {
+            hot_cues: vec![
+                HotCue {
+                    index: 0,
+                    position_seconds: 2.5,
+                    label: None,
+                    color: Some(0x22E55E),
+                },
+                HotCue {
+                    index: 3,
+                    position_seconds: 7.5,
+                    label: None,
+                    color: None,
+                },
+            ],
+            ..Default::default()
+        };
         let accent = packed_cue_color(0x3FA9FF).unwrap();
         let cues = cue_overlays(&analysis, 10.0, accent);
         assert_eq!(cues.len(), 2);

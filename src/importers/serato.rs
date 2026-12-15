@@ -146,11 +146,13 @@ fn walk_records<'a>(
 /// Decodes a `ptrk` payload as UTF-16BE. Trailing NUL padding is dropped; odd lengths and empty
 /// paths are rejected.
 fn decode_ptrk(payload: &[u8]) -> Result<String, ()> {
-    if payload.is_empty() || payload.len() % 2 != 0 {
+    if payload.is_empty() || !payload.len().is_multiple_of(2) {
         return Err(());
     }
     let units: Vec<u16> = payload
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
         .collect();
     let text = String::from_utf16_lossy(&units);

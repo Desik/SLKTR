@@ -4451,12 +4451,14 @@ mod tests {
         path
     }
 
+    type QueryTrack<'a> = (&'a str, &'a str, &'a str, Option<f64>, Option<&'a str>);
+
     fn add_virtual_query_crate(
         list: &mut CrateList,
         id: &str,
         crate_name: &str,
         playlist_name: &str,
-        tracks: &[(&str, &str, &str, Option<f64>, Option<&str>)],
+        tracks: &[QueryTrack<'_>],
     ) -> Vec<VirtualTrackId> {
         let mut playlist = ImportedPlaylist::new(playlist_name);
         let mut ids = Vec::new();

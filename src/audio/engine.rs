@@ -2223,63 +2223,61 @@ impl Dsp {
             });
             let mut using = false;
             let mut owns_loop = false;
-            if !live_sources[deck] {
-                if let Some(slot) = keylock_slots[deck].as_mut() {
-                    if let Some(adapter) = slot.as_mut() {
-                        if key_lock != state.enabled {
-                            if key_lock {
-                                adapter.set_position(self.decks[deck].position_frames());
-                                adapter.set_rate(speed);
-                                adapter.set_enabled(true);
-                            } else {
-                                adapter.set_enabled(false);
-                            }
-                            state.enabled = key_lock;
-                        }
-                        if backspinning != state.backspin {
-                            if backspinning {
-                                adapter.set_backspin(true);
-                            } else {
-                                adapter.set_position(self.decks[deck].position_frames());
-                                adapter.set_rate(speed);
-                                adapter.set_backspin(false);
-                            }
-                            state.backspin = backspinning;
-                        }
-                        if key_lock && !backspinning {
-                            let mut reanchor_ok = true;
-                            let target = clock_seek[deck].or(smoothed_seek[deck]).or_else(|| {
-                                hard_seek[deck].then(|| self.decks[deck].position_frames())
-                            });
-                            if let Some(target) = target
-                                && !adapter.set_position(target)
-                            {
-                                reanchor_ok = false;
-                            }
-                            adapter.set_rate(speed);
-                            let mut loop_ok = true;
-                            if state.loop_region != loop_region {
-                                if adapter.set_loop(loop_region) {
-                                    state.loop_region = loop_region;
-                                } else {
-                                    loop_ok = false;
-                                }
-                            }
-                            using = reanchor_ok
-                                && loop_ok
-                                && adapter.fault().is_none()
-                                && !self.decks[deck].is_seek_ramping();
-                            owns_loop = using && loop_region.is_some();
-                        } else if !backspinning && adapter.mix() > 0.0 {
-                            // Key-lock was just released: keep pulling the adapter through its
-                            // fade-out before handing the deck back to varispeed.
-                            using =
-                                adapter.fault().is_none() && !self.decks[deck].is_seek_ramping();
-                            state.loop_region = None;
+            if !live_sources[deck]
+                && let Some(slot) = keylock_slots[deck].as_mut()
+                && let Some(adapter) = slot.as_mut()
+            {
+                if key_lock != state.enabled {
+                    if key_lock {
+                        adapter.set_position(self.decks[deck].position_frames());
+                        adapter.set_rate(speed);
+                        adapter.set_enabled(true);
+                    } else {
+                        adapter.set_enabled(false);
+                    }
+                    state.enabled = key_lock;
+                }
+                if backspinning != state.backspin {
+                    if backspinning {
+                        adapter.set_backspin(true);
+                    } else {
+                        adapter.set_position(self.decks[deck].position_frames());
+                        adapter.set_rate(speed);
+                        adapter.set_backspin(false);
+                    }
+                    state.backspin = backspinning;
+                }
+                if key_lock && !backspinning {
+                    let mut reanchor_ok = true;
+                    let target = clock_seek[deck]
+                        .or(smoothed_seek[deck])
+                        .or_else(|| hard_seek[deck].then(|| self.decks[deck].position_frames()));
+                    if let Some(target) = target
+                        && !adapter.set_position(target)
+                    {
+                        reanchor_ok = false;
+                    }
+                    adapter.set_rate(speed);
+                    let mut loop_ok = true;
+                    if state.loop_region != loop_region {
+                        if adapter.set_loop(loop_region) {
+                            state.loop_region = loop_region;
                         } else {
-                            state.loop_region = None;
+                            loop_ok = false;
                         }
                     }
+                    using = reanchor_ok
+                        && loop_ok
+                        && adapter.fault().is_none()
+                        && !self.decks[deck].is_seek_ramping();
+                    owns_loop = using && loop_region.is_some();
+                } else if !backspinning && adapter.mix() > 0.0 {
+                    // Key-lock was just released: keep pulling the adapter through its
+                    // fade-out before handing the deck back to varispeed.
+                    using = adapter.fault().is_none() && !self.decks[deck].is_seek_ramping();
+                    state.loop_region = None;
+                } else {
+                    state.loop_region = None;
                 }
             }
             keylock_using[deck] = using;
@@ -2592,13 +2590,13 @@ impl Dsp {
                 let Some(track) = transport.track else {
                     continue;
                 };
-                if keylock_owns_loop[deck] && keylock_using[deck] {
-                    if let Some(adapter) =
+                if keylock_owns_loop[deck]
+                    && keylock_using[deck]
+                    && let Some(adapter) =
                         keylock_slots[deck].as_mut().and_then(|slot| slot.as_mut())
-                    {
-                        deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
-                        continue;
-                    }
+                {
+                    deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
+                    continue;
                 }
                 let past_loop_end =
                     transport.loop_ab && self.decks[deck].position() >= transport.loop_end;
@@ -2612,13 +2610,12 @@ impl Dsp {
                         continue;
                     }
                 }
-                if keylock_using[deck] {
-                    if let Some(adapter) =
+                if keylock_using[deck]
+                    && let Some(adapter) =
                         keylock_slots[deck].as_mut().and_then(|slot| slot.as_mut())
-                    {
-                        deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
-                        continue;
-                    }
+                {
+                    deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
+                    continue;
                 }
                 deck_output[deck] = self.decks[deck].next_sample(track);
             }

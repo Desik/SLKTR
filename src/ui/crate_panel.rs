@@ -224,18 +224,30 @@ fn folder_row(state: &State, deck: usize, row_index: usize, node: &CrateRow) -> 
         )
 }
 
+struct TrackRowDetails<'a> {
+    title: &'a str,
+    number: &'a str,
+    duration: Option<String>,
+    analysis: Option<RowAnalysis>,
+    loaded: bool,
+    missing: bool,
+}
+
 fn track_row_visual(
     state: &State,
     deck: usize,
     row_index: usize,
     node: &CrateRow,
-    title: &str,
-    number: &str,
-    duration: Option<String>,
-    analysis: Option<RowAnalysis>,
-    loaded: bool,
-    missing: bool,
+    details: TrackRowDetails<'_>,
 ) -> El {
+    let TrackRowDetails {
+        title,
+        number,
+        duration,
+        analysis,
+        loaded,
+        missing,
+    } = details;
     let p = palette(state.settings.theme);
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let crate_list = state.active_crate();
@@ -361,7 +373,18 @@ fn track_row(
     let duration = entry.map(duration_text);
     let analysis = analysis_for_row(state, crate_list, node, reference);
     track_row_visual(
-        state, deck, row_index, node, title, &number, duration, analysis, loaded, false,
+        state,
+        deck,
+        row_index,
+        node,
+        TrackRowDetails {
+            title,
+            number: &number,
+            duration,
+            analysis,
+            loaded,
+            missing: false,
+        },
     )
 }
 
@@ -391,12 +414,14 @@ fn virtual_track_row(
         deck,
         row_index,
         node,
-        title,
-        &number,
-        duration,
-        analysis,
-        loaded,
-        node.missing,
+        TrackRowDetails {
+            title,
+            number: &number,
+            duration,
+            analysis,
+            loaded,
+            missing: node.missing,
+        },
     )
 }
 

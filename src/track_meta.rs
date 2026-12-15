@@ -1643,9 +1643,11 @@ mod tests {
         assert!((constant.downbeat_offset - 0.51).abs() < 1.0e-9);
 
         // A shift that would push a marker before track start is reduced to land on 0 s.
-        let mut edge = TrackAnalysis::default();
-        edge.beat_grid = BeatGrid::constant(120.0, 0.006);
-        edge.downbeat_offset = 0.006;
+        let mut edge = TrackAnalysis {
+            beat_grid: BeatGrid::constant(120.0, 0.006),
+            downbeat_offset: 0.006,
+            ..Default::default()
+        };
         assert_eq!(edge.nudge_beat_grid(-0.010), Some(-0.006));
         assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
         assert_eq!(edge.downbeat_offset, 0.0);

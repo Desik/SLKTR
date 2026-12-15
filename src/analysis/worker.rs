@@ -14,7 +14,7 @@ use crate::track_meta::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, sync_channel};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use stratum_dsp::{AnalysisConfig, AnalysisResult};
 
@@ -118,10 +118,7 @@ impl AnalysisWorker {
 
     /// Take one finished job, if any. Never blocks.
     pub fn try_recv(&mut self) -> Option<AnalysisOutcome> {
-        match self.outcomes.try_recv() {
-            Ok(outcome) => Some(outcome),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-        }
+        self.outcomes.try_recv().ok()
     }
 
     /// Bounded request channel capacity. Callers that queue many paths can use this to pace

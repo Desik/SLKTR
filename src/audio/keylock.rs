@@ -537,7 +537,7 @@ impl KeylockAdapter {
             {
                 break;
             }
-            let quota = (stages - used).min(16).max(1);
+            let quota = (stages - used).clamp(1, 16);
             let report = self.session.advance(quota);
             used += report.work_done;
             match report.status {

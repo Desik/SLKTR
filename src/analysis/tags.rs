@@ -164,7 +164,7 @@ fn find_tag_string(tagged: &TaggedFile, read: impl Fn(&Tag) -> Option<String>) -
     tagged
         .primary_tag()
         .and_then(&read)
-        .or_else(|| tagged.tags().iter().find_map(|tag| read(tag)))
+        .or_else(|| tagged.tags().iter().find_map(read))
 }
 
 fn find_tag_value<T>(

@@ -97,7 +97,8 @@ pub(crate) fn edit_bay_width(layout: LayoutMode, window_width: f32) -> f32 {
 }
 
 /// Opt-in layout telemetry for headless verification: prints each probed element's window rect
-/// when `SLKTR_LAYOUT_PROBE` is set, and costs nothing otherwise.
+/// when `SLKTR_LAYOUT_PROBE` is set. Debug builds only.
+#[cfg(debug_assertions)]
 pub(crate) fn probe(el: El, name: &'static str) -> El {
     if std::env::var_os("SLKTR_LAYOUT_PROBE").is_none() {
         return el;
@@ -108,6 +109,12 @@ pub(crate) fn probe(el: El, name: &'static str) -> El {
             r[2], r[3], r[0], r[1]
         );
     })
+}
+
+/// Layout probing is compiled out of release builds.
+#[cfg(not(debug_assertions))]
+pub(crate) fn probe(el: El, _name: &'static str) -> El {
+    el
 }
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {

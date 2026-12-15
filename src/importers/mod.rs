@@ -19,12 +19,7 @@ use std::path::{Path, PathBuf};
 
 pub use m3u::parse_m3u;
 pub use rekordbox::parse_rekordbox_xml;
-// Step 3 wires these importers into the store; keep the convenience re-exports until then.
-#[allow(unused_imports)]
-pub use rekordbox::rekordbox_location_to_path;
 pub use serato::parse_serato_crate;
-#[allow(unused_imports)]
-pub use serato::serato_ptrk_to_path;
 
 /// Directory levels [`relink_missing_tracks`] descends below its search root.
 const MAX_SEARCH_DEPTH: usize = 8;
