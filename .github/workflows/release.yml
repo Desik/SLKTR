@@ -1,0 +1,203 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Verify release metadata and package
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/release/slktr.exe).VersionInfo
+          if ($v.ProductName -ne 'SLKTR') { throw "ProductName was $($v.ProductName)" }
+          $expected = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          if ($v.FileVersion -ne $expected) { throw "FileVersion was $($v.FileVersion), expected $expected" }
+          if ($v.CompanyName -ne 'SLKTR') { throw "CompanyName was $($v.CompanyName)" }
+          ./scripts/package-release.ps1 -SkipBuild
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: slktr-windows-x64
+          path: |
+            dist/SLKTR-*-win-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  macos-arm64:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify source invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          grep -q '#!\[forbid(unsafe_code)\]' src/main.rs
+          grep -q 'pub const COUNT: usize = 212' src/params.rs
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Package macOS app bundle
+        shell: bash
+        run: bash scripts/package-macos.sh --skip-build
+
+      - name: Upload experimental macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: slktr-macos-arm64-experimental
+          path: |
+            dist/SLKTR-*-macos-arm64-experimental.zip
+            dist/SHA256SUMS-macos-arm64.txt
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs:
+      - windows-x64
+      - macos-arm64
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: slktr-windows-x64
+          path: release-assets
+
+      - name: Download experimental macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: slktr-macos-arm64-experimental
+          path: release-assets
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+
+          mapfile -t win_zips < <(find release-assets -type f -name 'SLKTR-*-win-x64.zip' | sort)
+          mapfile -t win_sums < <(find release-assets -type f -name 'SHA256SUMS.txt' | sort)
+          mapfile -t mac_zips < <(find release-assets -type f -name 'SLKTR-*-macos-arm64-experimental.zip' | sort)
+          mapfile -t mac_sums < <(find release-assets -type f -name 'SHA256SUMS-macos-arm64.txt' | sort)
+
+          if [[ ${#win_zips[@]} -ne 1 || ${#win_sums[@]} -ne 1 || ${#mac_zips[@]} -ne 1 || ${#mac_sums[@]} -ne 1 ]]; then
+            echo "Expected 4 release assets (Windows ZIP + SHA256SUMS.txt, macOS ZIP + SHA256SUMS-macos-arm64.txt)" >&2
+            find release-assets -type f | sort >&2 || true
+            exit 1
+          fi
+
+          assets=(
+            "${win_zips[0]}"
+            "${win_sums[0]}"
+            "${mac_zips[0]}"
+            "${mac_sums[0]}"
+          )
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            notes_file="$(mktemp)"
+            python3 - "$version" "$notes_file" <<'PY'
+          import pathlib, re, sys
+
+          version = sys.argv[1]
+          out_path = pathlib.Path(sys.argv[2])
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^##\s+{re.escape(version)}(?:\s|$).*?\n(.*?)(?=^##\s+|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(text)
+              if match:
+                  notes = match.group(1).strip()
+
+          if not notes:
+              notes = (
+                  f"SLKTR {version} release with Windows x64 portable build "
+                  "and experimental Apple Silicon (arm64) macOS build."
+              )
+
+          out_path.write_text(notes + "\n", encoding="utf-8")
+          PY
+
+            create_args=(
+              gh release create "$tag" "${assets[@]}"
+              --title "SLKTR ${version}"
+              --notes-file "$notes_file"
+            )
+            if [[ "$tag" == *-* ]]; then
+              create_args+=(--prerelease)
+            fi
+            "${create_args[@]}"
+          fi
+
+      - name: Trigger website rebuild
+        env:
+          CF_DEPLOY_HOOK: ${{ secrets.CF_DEPLOY_HOOK }}
+        shell: bash
+        run: |
+          if [[ -z "$CF_DEPLOY_HOOK" ]]; then
+            echo "::notice::CF_DEPLOY_HOOK is unset. Skipping website rebuild."
+            exit 0
+          fi
+          curl -fsS -X POST "$CF_DEPLOY_HOOK"

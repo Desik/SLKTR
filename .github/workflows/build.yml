@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Headless UI smoke test (debug)
+        shell: pwsh
+        run: |
+          cargo build --locked
+          $exe = 'target/debug/slktr.exe'
+          $smoke = 'target/slktr-smoke.png'
+          if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Force }
+          $env:SLKTR_LAYOUT = '2deck'
+          $env:SLKTR_THEME = 'matte'
+          & $exe --snap $smoke --size 1600x960 --scale 1
+          if (-not (Test-Path -LiteralPath $smoke -PathType Leaf)) {
+            throw "Headless UI smoke test did not create $smoke"
+          }
+          $size = (Get-Item -LiteralPath $smoke).Length
+          if ($size -le 0) {
+            throw "Headless UI smoke test wrote an empty file ($size bytes): $smoke"
+          }
+          Write-Host "Headless UI smoke test passed ($size bytes): $smoke"

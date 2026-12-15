@@ -1,0 +1,22 @@
+name: Notify website
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trigger Cloudflare Workers Builds
+        env:
+          CF_DEPLOY_HOOK: ${{ secrets.CF_DEPLOY_HOOK }}
+        shell: bash
+        run: |
+          if [[ -z "$CF_DEPLOY_HOOK" ]]; then
+            echo "::notice::CF_DEPLOY_HOOK is unset. Skipping website rebuild."
+            exit 0
+          fi
+          curl -fsS -X POST "$CF_DEPLOY_HOOK"
