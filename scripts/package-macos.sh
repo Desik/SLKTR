@@ -165,18 +165,30 @@ for index in "${!preset_ids[@]}"; do
     name="${preset_names[$index]}"
     manifest="$repo_root/assets/sample-kits/manifests/$id.json"
     [[ -f "$manifest" ]] || fail "Missing preset manifest: $manifest"
-    plist="$temp_root/$id.plist"
-    plutil -convert xml1 -o "$plist" "$manifest" 2>/dev/null \
-        || fail "Could not convert preset manifest to plist: $manifest"
-    manifest_id="$(/usr/libexec/PlistBuddy -c 'Print :id' "$plist")"
-    manifest_name="$(/usr/libexec/PlistBuddy -c 'Print :name' "$plist")"
-    [[ "$manifest_id" == "$id" && "$manifest_name" == "$name" ]] \
-        || fail "Invalid preset manifest identity: $id"
+    parsed_pads="$temp_root/$id-pads.tsv"
+    python3 - "$manifest" "$id" "$name" "$parsed_pads" <<'PY' || fail "Invalid preset manifest: $manifest"
+import json, pathlib, sys
+
+manifest_path, expected_id, expected_name, out_path = sys.argv[1:5]
+data = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+if data.get("id") != expected_id or data.get("name") != expected_name:
+    sys.exit(f"Invalid preset manifest identity: {expected_id}")
+pads = data.get("pads")
+if not isinstance(pads, list) or len(pads) != 16:
+    sys.exit(f"Expected 16 pads in {manifest_path}")
+lines = []
+for idx, pad in enumerate(pads):
+    slot = pad.get("slot")
+    file_name = pad.get("file", "")
+    sha = str(pad.get("sha256", "")).lower()
+    if slot != idx or not isinstance(file_name, str) or "\t" in file_name or "\n" in file_name:
+        sys.exit(f"Invalid pad entry at index {idx} in {manifest_path}")
+    lines.append(f"{slot}\t{file_name}\t{sha}")
+pathlib.Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
     mkdir -p "$presets_dir/$name"
-    for ((slot = 0; slot < 16; slot++)); do
-        manifest_slot="$(/usr/libexec/PlistBuddy -c "Print :pads:$slot:slot" "$plist")"
-        file_name="$(/usr/libexec/PlistBuddy -c "Print :pads:$slot:file" "$plist")"
-        expected_sha="$(/usr/libexec/PlistBuddy -c "Print :pads:$slot:sha256" "$plist" | tr '[:upper:]' '[:lower:]')"
+    slot=0
+    while IFS=$'\t' read -r manifest_slot file_name expected_sha; do
         prefix="$(printf '%02d - ' $((slot + 1)))"
         [[ "$manifest_slot" == "$slot" ]] || fail "Invalid slot in $manifest at index $slot"
         case "$file_name" in
@@ -198,7 +210,9 @@ for index in "${!preset_ids[@]}"; do
         fi
         printf '%s\n' "$actual_sha" >> "$hashes_file"
         hashes_count=$((hashes_count + 1))
-    done
+        slot=$((slot + 1))
+    done < "$parsed_pads"
+    [[ "$slot" -eq 16 ]] || fail "Expected 16 pads in $manifest, read $slot"
 done
 [[ "$hashes_count" -eq 96 ]] || fail "Expected 96 verified preset FLACs, found $hashes_count"
 
