@@ -1,8 +1,29 @@
 # SLKTR
 
-**A free, open-source dub station for Windows.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR gives you a sound system preamp, two decks and a sampler in one window. Start with a keyboard and headphones, or plug in a MIDI controller.
+**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, with an experimental Apple Silicon macOS build.
 
-[Windows releases](https://github.com/desik/slktr/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
+[Website](https://slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
+
+<p align="center">
+  <a href="https://slktr.app">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://slktr.app/slktr.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://slktr.app/roots-slktr.png">
+      <img alt="SLKTR two-deck dub console" src="https://slktr.app/roots-slktr.png" width="100%">
+    </picture>
+  </a>
+</p>
+
+<details>
+<summary>1-Deck Preamp View</summary>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://slktr.app/one-deck.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://slktr.app/roots-one-deck.png">
+    <img alt="SLKTR single-deck preamp view" src="https://slktr.app/roots-one-deck.png" width="100%">
+  </picture>
+</p>
+</details>
 
 ## What’s new in 0.1.4
 
@@ -28,7 +49,7 @@
 
 ## Get started on Windows
 
-1. Under **Assets** on the [releases page](https://github.com/desik/slktr/releases), choose the ZIP ending in `win-x64.zip`.
+1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `win-x64.zip`.
 2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**.
 3. Open **slktr.exe**. Check **OUT** at the top, turn your speakers down and press **Space**. Deck A comes with a demo riddim.
 
@@ -64,7 +85,9 @@ Runtime testing on macOS is still pending.
 
 **Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings.
 
-## Keyboard shortcuts
+<a id="keyboard-shortcuts"></a>
+<details>
+<summary><strong>Keyboard shortcuts · Deck A, Deck B and shared controls</strong></summary>
 
 | Action | Deck A | Deck B |
 | --- | --- | --- |
@@ -84,9 +107,11 @@ Runtime testing on macOS is still pending.
 | Record / open crate | `M` / `Tab` |
 | Switch deck layout / cycle skins | `\` / `/` |
 
+</details>
+
 ## Credits and license
 
-SLKTR and its generated demo riddim are [MIT licensed](LICENSE). The bundled samples have [separate credits and terms](assets/presets/CREDITS.txt). The Sound Crate demo and Steppers kit include an edited excerpt of [FireAndBurn01Mushino.wav by mushino](https://freesound.org/people/mushino/sounds/399129/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+SLKTR and its generated demo riddim are [MIT licensed](LICENSE). The bundled samples have [separate credits and terms](assets/presets/CREDITS.txt).
 
 <details>
 <summary><strong>For developers · Build, package, audio routing and MIDI</strong></summary>
