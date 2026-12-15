@@ -170,7 +170,12 @@ def build_font(
     """)
     font.font.recalcTimestamp = False
     font.font["head"].created = font.font["head"].modified = 3879648000
-    font.save(Path(__file__).with_name(f"{postscript_name}.ttf"))
+    font.save(
+        Path(__file__).resolve().parents[1]
+        / "assets"
+        / "fonts"
+        / f"{postscript_name}.ttf"
+    )
 
 
 def main():

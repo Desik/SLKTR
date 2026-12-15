@@ -7,7 +7,7 @@ from struct import pack
 from PIL import Image
 from resvg_py import svg_to_bytes
 
-ICONS = Path(__file__).resolve().parent
+ICONS = Path(__file__).resolve().parents[1] / "assets" / "icons"
 APP_ICON = "dub-stripes-color-black"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 

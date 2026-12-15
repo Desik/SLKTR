@@ -1,22 +1,37 @@
-/target
+# Cargo and release packages
+/target/
+/dist/
+**/*.rs.bk
+
+# Local instructions, scratch work and raw audio
+/AGENTS.md
+/EXPLORATION.md
 /dev/
-__pycache__/
 *.wav
-/assets/sample-kits/free-src/
-/assets/sample-kits/recordings/
-/assets/sample-kits/masters/
-/assets/sample-kits/yard-instrumentals/
+
+# Only published PNG screenshots belong in app documentation
 /docs/*
 !/docs/screenshots/
 /docs/screenshots/*
 !/docs/screenshots/*.png
-/dist
-/AGENTS.md
-/EXPLORATION.md
+
+# Python tools
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+
+# Local environment and machine files
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.template
 *.log
 *.tmp
-Thumbs.db
 .DS_Store
-/web/node_modules/
-/web/.astro/
-/web/dist/
+Thumbs.db
+Desktop.ini
