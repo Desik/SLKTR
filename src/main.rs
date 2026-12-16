@@ -613,6 +613,7 @@ pub struct State {
     pub live_pad_playhead: Live<f32>,
     pub pad_playhead_visible: bool,
     pub midi: MidiHub,
+    midi_batch: Vec<MidiEvent>,
     pub mapping: MappingTable,
     pub learn: LearnSession,
     pub module_presets: [Option<usize>; 4],
@@ -878,6 +879,7 @@ impl State {
             live_pad_playhead: Live::new(0.0),
             pad_playhead_visible: false,
             midi: MidiHub::new(),
+            midi_batch: Vec::with_capacity(128),
             mapping,
             learn: LearnSession::new(),
             module_presets: [None; 4],
@@ -4811,7 +4813,9 @@ impl State {
         let midi_health_changed = self.midi.poll_health();
         let crossfader_before_midi = self.params.get(ParamId::CROSSFADER);
         let mut midi_changed = false;
-        for event in self.midi.drain() {
+        self.midi.drain_into(&mut self.midi_batch);
+        for index in 0..self.midi_batch.len() {
+            let event = self.midi_batch[index];
             midi_changed |= self.handle_midi(event, tx);
         }
         // A handled CC requests a redraw, but must not consume the housekeeping tick.
@@ -5118,7 +5122,7 @@ impl State {
             changed = true;
         }
         let mut sample_messages = Vec::new();
-        for completion in self.engine.take_sample_results() {
+        for completion in self.engine.take_sample_results().into_iter().flatten() {
             let slot = completion.slot;
             if self.pending_sample_load[slot] != Some(completion.request) {
                 continue;

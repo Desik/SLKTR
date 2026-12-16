@@ -481,7 +481,7 @@ pub struct Shared {
     pcm: PcmRetirement,
     sample_generation: AtomicU64,
     sample_loading: [AtomicBool; PAD_COUNT],
-    sample_results: Mutex<Vec<SampleResult>>,
+    sample_results: Mutex<std::collections::VecDeque<SampleResult>>,
     sample_request: AtomicU64,
     triggers: [AtomicU64; PAD_COUNT],
     sampler_stop_all: AtomicU64,
@@ -519,7 +519,7 @@ impl Shared {
             pcm: PcmRetirement::new(),
             sample_generation: AtomicU64::new(0),
             sample_loading: std::array::from_fn(|_| AtomicBool::new(false)),
-            sample_results: Mutex::new(Vec::new()),
+            sample_results: Mutex::new(std::collections::VecDeque::with_capacity(PAD_COUNT)),
             sample_request: AtomicU64::new(0),
             triggers: std::array::from_fn(|_| AtomicU64::new(0)),
             sampler_stop_all: AtomicU64::new(0),
@@ -620,7 +620,7 @@ impl Shared {
         self.sample_results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(SampleResult {
+            .push_back(SampleResult {
                 slot,
                 request,
                 result,
@@ -1804,14 +1804,13 @@ impl Engine {
         (value.is_finite() && value >= 0.0).then_some(value.clamp(0.0, 1.0))
     }
 
-    pub(crate) fn take_sample_results(&self) -> Vec<SampleResult> {
-        std::mem::take(
-            &mut *self
-                .shared
-                .sample_results
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+    pub(crate) fn take_sample_results(&self) -> [Option<SampleResult>; PAD_COUNT] {
+        let mut results = self
+            .shared
+            .sample_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::array::from_fn(|_| results.pop_front())
     }
 
     pub(crate) fn drain_retired_pcm(&self) {
@@ -3730,7 +3729,7 @@ mod tests {
             bank.slots[7].as_ref().unwrap()
         ));
         let mut results = shared.sample_results.lock().unwrap();
-        results.sort_by_key(|event| event.request);
+        results.make_contiguous().sort_by_key(|event| event.request);
         assert_eq!(results.len(), 3);
         assert_eq!(results[2].slot, 3);
         assert_eq!(results[2].result.as_deref(), Err(&"decode".to_owned()));
@@ -3785,7 +3784,7 @@ mod tests {
         );
 
         let mut results = shared.sample_results.lock().unwrap();
-        results.sort_by_key(|event| event.request);
+        results.make_contiguous().sort_by_key(|event| event.request);
         assert_eq!(results.len(), PAD_COUNT - 1);
         for (index, event) in results.iter().enumerate() {
             let slot = index + 1;

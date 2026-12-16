@@ -101,7 +101,7 @@ impl Cc14Filter {
 }
 
 pub struct MidiHub {
-    events: Arc<Mutex<Vec<MidiEvent>>>,
+    events: Arc<Mutex<std::collections::VecDeque<MidiEvent>>>,
     connection: Option<MidiInputConnection<()>>,
     port: Option<String>,
     status: String,
@@ -111,7 +111,7 @@ pub struct MidiHub {
 impl MidiHub {
     pub fn new() -> Self {
         let mut hub = Self {
-            events: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(128))),
             connection: None,
             port: None,
             status: "No MIDI input".into(),
@@ -167,7 +167,7 @@ impl MidiHub {
                     let mut queue = events
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    queue.push(event);
+                    queue.push_back(event);
                 }
             },
             (),
@@ -241,12 +241,16 @@ impl MidiHub {
         self.port.as_deref()
     }
 
-    pub fn drain(&self) -> Vec<MidiEvent> {
+    pub fn drain_into(&self, batch: &mut Vec<MidiEvent>) {
+        const LIMIT: usize = 128;
+        batch.clear();
+        batch.reserve(LIMIT);
         let mut queue = self
             .events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *queue)
+        let count = queue.len().min(LIMIT);
+        batch.extend(queue.drain(..count));
     }
 }
 
