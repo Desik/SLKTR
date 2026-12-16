@@ -1327,6 +1327,16 @@ impl Engine {
             .to_owned()
     }
 
+    pub fn refresh_input_status(&self, deck: usize, text: &mut String) -> bool {
+        let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        let status = input.status(deck);
+        if status == text {
+            return false;
+        }
+        status.clone_into(text);
+        true
+    }
+
     pub fn deck_input_stats(&self, deck: usize) -> (u64, u64) {
         let stats = self
             .input

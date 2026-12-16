@@ -630,23 +630,23 @@ pub(crate) fn crate_panel(state: &State) -> El {
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let title = if deck == 0 { "CRATE A" } else { "CRATE B" };
     let imported_count = crate_list.virtual_crates.len();
-    let mut count_line = if folder_count > 0 {
-        format!(
-            "{track_count} TRACK{} · {folder_count} FOLDER{}",
-            if track_count == 1 { "" } else { "S" },
-            if folder_count == 1 { "" } else { "S" },
-        )
-    } else {
-        format!(
-            "{track_count} TRACK{}",
-            if track_count == 1 { "" } else { "S" }
-        )
-    };
-    if imported_count > 0 {
-        count_line.push_str(&format!(
-            " · {imported_count} IMPORT{}",
-            if imported_count == 1 { "" } else { "S" }
-        ));
+    use std::fmt::Write as _;
+    let mut count_line = String::with_capacity(64);
+    write!(
+        count_line,
+        "{track_count} TRACK{}",
+        if track_count == 1 { "" } else { "S" }
+    )
+    .ok();
+    for (count, label) in [(folder_count, "FOLDER"), (imported_count, "IMPORT")] {
+        if count > 0 {
+            write!(
+                count_line,
+                " · {count} {label}{}",
+                if count == 1 { "" } else { "S" }
+            )
+            .ok();
+        }
     }
     let analysis_status = state.analysis_status_text();
     let reference = state.crate_reference_for(deck);

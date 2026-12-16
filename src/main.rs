@@ -614,6 +614,7 @@ pub struct State {
     pub pad_playhead_visible: bool,
     pub midi: MidiHub,
     midi_batch: Vec<MidiEvent>,
+    live_text_buffer: String,
     pub mapping: MappingTable,
     pub learn: LearnSession,
     pub module_presets: [Option<usize>; 4],
@@ -880,6 +881,7 @@ impl State {
             pad_playhead_visible: false,
             midi: MidiHub::new(),
             midi_batch: Vec::with_capacity(128),
+            live_text_buffer: String::with_capacity(48),
             mapping,
             learn: LearnSession::new(),
             module_presets: [None; 4],
@@ -4797,6 +4799,7 @@ impl State {
     }
 
     fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
+        use std::fmt::Write as _;
         // A shown window only runs `poll` again when a wake is armed. Re-arm at ~30 Hz to match
         // the meter/housekeeping cadence without spinning at full display refresh rate.
         tx.wake_after(Duration::from_millis(33));
@@ -5178,11 +5181,9 @@ impl State {
                     self.deck_input_status[deck] = message;
                     changed = true;
                 } else {
-                    let input_status = self.engine.deck_input_status(deck);
-                    if input_status != self.deck_input_status[deck] {
-                        self.deck_input_status[deck] = input_status;
-                        changed = true;
-                    }
+                    changed |= self
+                        .engine
+                        .refresh_input_status(deck, &mut self.deck_input_status[deck]);
                 }
                 let live = self.deck_source_live(deck) && !lost;
                 if !live && self.deck_input_muted[deck] {
@@ -5197,7 +5198,10 @@ impl State {
                 {
                     self.deck_input_underruns[deck] = underruns;
                     self.deck_input_overruns[deck] = overruns;
-                    self.live_input_stats[deck].set(format!("UR {underruns} · OR {overruns}"));
+                    let text = &mut self.live_text_buffer;
+                    text.clear();
+                    write!(text, "UR {underruns} · OR {overruns}").ok();
+                    self.live_input_stats[deck].set(text.as_str());
                     changed = true;
                 }
                 let (peak_l, peak_r, clipped) = self.engine.deck_input_meter(deck);
@@ -5263,12 +5267,17 @@ impl State {
 
         let clock = self.clock_frame();
         for (deck, bpm) in clock.deck_bpm.into_iter().enumerate() {
-            let text = if bpm.is_finite() && bpm > 0.0 {
-                format!("{bpm:.1} BPM")
+            let text = &mut self.live_text_buffer;
+            text.clear();
+            if bpm.is_finite() && bpm > 0.0 {
+                write!(text, "{bpm:.1} BPM").ok();
             } else {
-                "— BPM".to_owned()
-            };
-            self.live_clock_bpm[deck].set(text);
+                text.push_str("— BPM");
+            }
+            let label = &self.live_clock_bpm[deck];
+            if label.get().as_ref() != text.as_str() {
+                label.set(text.as_str());
+            }
         }
         self.live_beat_phase.set(if clock.available {
             clock.master_beat_phase.clamp(0.0, 1.0)
@@ -5365,8 +5374,10 @@ impl State {
         let gr_tenths = (block.gain_reduction_db * 10.0).round() as i32;
         if gr_tenths != self.last_gr_tenths {
             self.last_gr_tenths = gr_tenths;
-            self.live_gr
-                .set(format!("GR {:.1} dB", block.gain_reduction_db));
+            let text = &mut self.live_text_buffer;
+            text.clear();
+            write!(text, "GR {:.1} dB", block.gain_reduction_db).ok();
+            self.live_gr.set(text.as_str());
         }
 
         let mut clip_changed = false;
@@ -5397,13 +5408,20 @@ impl State {
             let elapsed_sec = position.max(0.0).floor() as i64;
             if elapsed_sec != self.last_elapsed_secs[deck] {
                 self.last_elapsed_secs[deck] = elapsed_sec;
-                self.live_elapsed[deck].set(format_time(position));
+                let text = &mut self.live_text_buffer;
+                text.clear();
+                write_time(text, position);
+                self.live_elapsed[deck].set(text.as_str());
             }
             let remaining = (duration - position).max(0.0);
             let remaining_sec = remaining.floor() as i64;
             if remaining_sec != self.last_remaining_secs[deck] {
                 self.last_remaining_secs[deck] = remaining_sec;
-                self.live_remaining[deck].set(format!("-{}", format_time(remaining)));
+                let text = &mut self.live_text_buffer;
+                text.clear();
+                text.push('-');
+                write_time(text, remaining);
+                self.live_remaining[deck].set(text.as_str());
             }
 
             let playing = self.engine.is_playing_deck(deck);
@@ -5462,10 +5480,17 @@ pub(crate) fn decay_meter(hold: f32, value: f32, decay: f32) -> f32 {
 }
 
 pub fn format_time(seconds: f64) -> String {
+    let mut text = String::with_capacity(8);
+    write_time(&mut text, seconds);
+    text
+}
+
+fn write_time(out: &mut String, seconds: f64) {
+    use std::fmt::Write as _;
     let seconds = seconds.max(0.0);
     let minutes = (seconds / 60.0).floor();
     let remainder = seconds - minutes * 60.0;
-    format!("{minutes:.0}:{remainder:02.0}")
+    write!(out, "{minutes:.0}:{remainder:02.0}").ok();
 }
 
 pub fn deck_label(deck: usize) -> &'static str {
