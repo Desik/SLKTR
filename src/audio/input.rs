@@ -1759,7 +1759,7 @@ mod tests {
     }
 
     #[test]
-    fn excessive_backlog_is_trimmed_without_clicks_and_stays_bounded() {
+    fn burst_backlog_is_trimmed_near_target_without_clicks() {
         let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
         let mut phase = 0.0f32;
         push_sine(&mut producer, PREFILL_FRAMES + 480, 440.0, 0.4, &mut phase);
@@ -1773,7 +1773,7 @@ mod tests {
             max_delta = max_delta.max(step);
             previous = last;
         }
-        assert_eq!(stats.underruns(), 0);
+        assert_eq!(stats.underruns(), 0, "steady blocks must not underrun");
 
         // A 500 ms burst is far above the trim threshold and must be discarded gracefully.
         push_sine(&mut producer, 24_000, 440.0, 0.4, &mut phase);
@@ -1782,12 +1782,19 @@ mod tests {
         max_delta = max_delta.max(step);
         previous = last;
         let fill = stats.buffer_ms();
-        assert_eq!(stats.underruns(), 0);
+        assert_eq!(
+            stats.underruns(),
+            0,
+            "500 ms burst trim must not starve the renderer"
+        );
         assert!(
             (5.0..35.0).contains(&fill),
             "excess backlog should be trimmed near target, got {fill} ms"
         );
-        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
+        assert!(
+            out.iter().any(|frame| frame[0].abs() > 0.05),
+            "trimmed 500 ms burst output stayed silent"
+        );
 
         for _ in 0..20 {
             push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
@@ -1801,50 +1808,14 @@ mod tests {
                 stats.buffer_ms()
             );
         }
-        assert_eq!(stats.underruns(), 0);
+        assert_eq!(stats.underruns(), 0, "recovery must not underrun");
         assert!(
             max_delta < 0.08,
             "backlog trim introduced a click: delta {max_delta}"
         );
-    }
 
-    #[test]
-    fn servo_direction_and_buffer_ms_units_are_correct() {
-        let target = PREFILL_FRAMES;
-        // Deadband holds zero drift near the target.
-        assert_eq!(servo_wanted_drift(target, target), 0.0);
-        // Above target: positive drift -> step = 1 + drift > 1.0 consumes faster (drains).
-        let high = servo_wanted_drift(target + target / 2, target);
-        assert!(
-            high > 0.0,
-            "high fill must request positive drift, got {high}"
-        );
-        assert!(high <= MAX_DRIFT, "drift must stay gentle, got {high}");
-        // Below target: negative drift -> step = 1 + drift < 1.0 consumes slower (refills).
-        let low = servo_wanted_drift(target - target / 2, target);
-        assert!(low < 0.0, "low fill must request negative drift, got {low}");
-        assert!(low >= -MAX_DRIFT, "drift must stay gentle, got {low}");
-        assert!(1.0 + high > 1.0, "high-fill step ratio consumes faster");
-        assert!(1.0 + low < 1.0, "low-fill step ratio consumes slower");
-
-        // buffer_ms takes normalized frames, not raw interleaved stereo samples.
-        assert!((frames_to_ms(PREFILL_FRAMES) - 25.0).abs() < 1.0e-4);
-        let raw_stereo_samples = PREFILL_FRAMES * INPUT_CHANNELS;
-        assert!((frames_to_ms(raw_stereo_samples / INPUT_CHANNELS) - 25.0).abs() < 1.0e-4);
-        // Soft trim ceiling stays in the ~80-90 ms live-mixing budget, not 175 ms.
-        let trim_high = trim_high_frames(PREFILL_FRAMES);
-        assert!(
-            trim_high >= PREFILL_FRAMES + (ENGINE_RATE as usize * 50) / 1000,
-            "trim ceiling must leave a small burst cushion above target"
-        );
-        assert!(
-            trim_high <= (ENGINE_RATE as usize * 90) / 1000,
-            "trim ceiling must stay <= 90 ms"
-        );
-    }
-
-    #[test]
-    fn hundred_ms_burst_is_trimmed_back_near_target_not_stalled_above_70ms() {
+        // 100 ms burst against the default 25 ms target must trim back near target and never
+        // stall above 70 ms (the earlier regression).
         let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
         let mut phase = 0.0f32;
         let block = 240usize; // 5 ms blocks; post-block buffer_ms should sit near 20-25 ms.
@@ -1912,6 +1883,96 @@ mod tests {
         assert!(
             max_delta < 0.08,
             "trim and recovery introduced a click: delta {max_delta}"
+        );
+
+        // 45 ms custom target: a 100 ms burst trims at the 100 ms ceiling without clicks.
+        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+        let mut phase = 0.0f32;
+        let block = 240usize; // 5 ms.
+        bus.set_buffer_target_ms(45.0);
+        let target = target_frames_for_ms(45.0);
+        assert_eq!(target, 2160);
+        assert_eq!(trim_high_frames(target), 4800); // 45 + 55 = 100 ms.
+        push_sine(&mut producer, target, 440.0, 0.4, &mut phase);
+        let mut previous = [0.0f32, 0.0f32];
+        let mut max_delta = 0.0f32;
+        for _ in 0..8 {
+            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, last) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            previous = last;
+        }
+        let steady = stats.buffer_ms();
+        assert!(
+            (35.0..47.0).contains(&steady),
+            "steady 45 ms target fill should be ~40 ms post-block, got {steady}"
+        );
+
+        // A 100 ms burst pushes total backlog well above the 100 ms ceiling.
+        push_sine(&mut producer, 4_800, 440.0, 0.4, &mut phase);
+        let out = render_block(&mut bus, block);
+        let (step, last) = max_step(previous, &out);
+        max_delta = max_delta.max(step);
+        previous = last;
+        assert_eq!(stats.underruns(), 0, "trim must not starve the renderer");
+        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
+        let after_burst = stats.buffer_ms();
+        assert!(
+            (25.0..50.0).contains(&after_burst),
+            "45 ms target should trim burst back near 40 ms post-block, got {after_burst}"
+        );
+        for _ in 0..20 {
+            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, last) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            previous = last;
+            let fill = stats.buffer_ms();
+            assert!(
+                fill < 60.0 && fill > 20.0,
+                "post-trim fill should stay near the 45 ms target: {fill}"
+            );
+        }
+        assert_eq!(stats.underruns(), 0);
+        assert!(
+            max_delta < 0.08,
+            "45 ms target trim introduced a click: delta {max_delta}"
+        );
+    }
+
+    #[test]
+    fn servo_direction_and_buffer_ms_units_are_correct() {
+        let target = PREFILL_FRAMES;
+        // Deadband holds zero drift near the target.
+        assert_eq!(servo_wanted_drift(target, target), 0.0);
+        // Above target: positive drift -> step = 1 + drift > 1.0 consumes faster (drains).
+        let high = servo_wanted_drift(target + target / 2, target);
+        assert!(
+            high > 0.0,
+            "high fill must request positive drift, got {high}"
+        );
+        assert!(high <= MAX_DRIFT, "drift must stay gentle, got {high}");
+        // Below target: negative drift -> step = 1 + drift < 1.0 consumes slower (refills).
+        let low = servo_wanted_drift(target - target / 2, target);
+        assert!(low < 0.0, "low fill must request negative drift, got {low}");
+        assert!(low >= -MAX_DRIFT, "drift must stay gentle, got {low}");
+        assert!(1.0 + high > 1.0, "high-fill step ratio consumes faster");
+        assert!(1.0 + low < 1.0, "low-fill step ratio consumes slower");
+
+        // buffer_ms takes normalized frames, not raw interleaved stereo samples.
+        assert!((frames_to_ms(PREFILL_FRAMES) - 25.0).abs() < 1.0e-4);
+        let raw_stereo_samples = PREFILL_FRAMES * INPUT_CHANNELS;
+        assert!((frames_to_ms(raw_stereo_samples / INPUT_CHANNELS) - 25.0).abs() < 1.0e-4);
+        // Soft trim ceiling stays in the ~80-90 ms live-mixing budget, not 175 ms.
+        let trim_high = trim_high_frames(PREFILL_FRAMES);
+        assert!(
+            trim_high >= PREFILL_FRAMES + (ENGINE_RATE as usize * 50) / 1000,
+            "trim ceiling must leave a small burst cushion above target"
+        );
+        assert!(
+            trim_high <= (ENGINE_RATE as usize * 90) / 1000,
+            "trim ceiling must stay <= 90 ms"
         );
     }
 
@@ -2448,63 +2509,6 @@ mod tests {
     }
 
     #[test]
-    fn forty_five_ms_target_trims_burst_at_100ms_ceiling_without_clicks() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        let block = 240usize; // 5 ms.
-        bus.set_buffer_target_ms(45.0);
-        let target = target_frames_for_ms(45.0);
-        assert_eq!(target, 2160);
-        assert_eq!(trim_high_frames(target), 4800); // 45 + 55 = 100 ms.
-        push_sine(&mut producer, target, 440.0, 0.4, &mut phase);
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for _ in 0..8 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-        let steady = stats.buffer_ms();
-        assert!(
-            (35.0..47.0).contains(&steady),
-            "steady 45 ms target fill should be ~40 ms post-block, got {steady}"
-        );
-
-        // A 100 ms burst pushes total backlog well above the 100 ms ceiling.
-        push_sine(&mut producer, 4_800, 440.0, 0.4, &mut phase);
-        let out = render_block(&mut bus, block);
-        let (step, last) = max_step(previous, &out);
-        max_delta = max_delta.max(step);
-        previous = last;
-        assert_eq!(stats.underruns(), 0, "trim must not starve the renderer");
-        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
-        let after_burst = stats.buffer_ms();
-        assert!(
-            (25.0..50.0).contains(&after_burst),
-            "45 ms target should trim burst back near 40 ms post-block, got {after_burst}"
-        );
-        for _ in 0..20 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-            let fill = stats.buffer_ms();
-            assert!(
-                fill < 60.0 && fill > 20.0,
-                "post-trim fill should stay near the 45 ms target: {fill}"
-            );
-        }
-        assert_eq!(stats.underruns(), 0);
-        assert!(
-            max_delta < 0.08,
-            "45 ms target trim introduced a click: delta {max_delta}"
-        );
-    }
-
-    #[test]
     fn hpf_off_bypass_matches_unfiltered_reference_exactly() {
         let (mut producer_ref, mut bus_ref, _) = test_bus(INPUT_RING_SAMPLES);
         let (mut producer_test, mut bus_test, _) = test_bus(INPUT_RING_SAMPLES);
@@ -2681,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    fn width_mono_sum_half_width_and_full_stereo_bypass() {
+    fn width_mid_side_math_and_mute_gating() {
         let left = 0.6f32;
         let right = 0.2f32;
         let mid = (left + right) * 0.5;
@@ -2744,6 +2748,46 @@ mod tests {
             tail.iter().all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
             "mute should reach exact silence with width active"
         );
+
+        let (mut producer_full, mut bus_full, _) = test_bus(INPUT_RING_SAMPLES);
+        let (mut producer_half, mut bus_half, _) = test_bus(INPUT_RING_SAMPLES);
+        bus_half.set_width_pct(50.0);
+        let block = 480usize;
+        let mut phase_full = 0.0f32;
+        let mut phase_half = 0.0f32;
+        let push_stereo_sine = |producer: &mut Producer<f32>, phase: &mut f32, frames: usize| {
+            for _ in 0..frames {
+                let value = phase.sin() * 0.4;
+                producer.push(value).unwrap();
+                producer.push(value * 0.25).unwrap();
+                *phase += TAU * 330.0 / RATE;
+                if *phase >= TAU {
+                    *phase -= TAU;
+                }
+            }
+        };
+        push_stereo_sine(&mut producer_full, &mut phase_full, PREFILL_FRAMES);
+        push_stereo_sine(&mut producer_half, &mut phase_half, PREFILL_FRAMES);
+        for _ in 0..4 {
+            push_stereo_sine(&mut producer_full, &mut phase_full, block);
+            push_stereo_sine(&mut producer_half, &mut phase_half, block);
+        }
+        let full = render_block(&mut bus_full, block);
+        let half = render_block(&mut bus_half, block);
+        for index in 0..block {
+            let full_mid = (full[index][0] + full[index][1]) * 0.5;
+            let full_side = (full[index][0] - full[index][1]) * 0.5;
+            let half_mid = (half[index][0] + half[index][1]) * 0.5;
+            let half_side = (half[index][0] - half[index][1]) * 0.5;
+            assert!(
+                (half_mid - full_mid).abs() < 1.0e-5,
+                "mid changed at {index}"
+            );
+            assert!(
+                (half_side - full_side * 0.5).abs() < 1.0e-5,
+                "side not halved at {index}"
+            );
+        }
     }
 
     fn test_source_frame_count(source_rate: u32, seconds: f32) -> usize {
@@ -3065,49 +3109,6 @@ mod tests {
             assert!(
                 (frame[1] + 0.5).abs() < 1.0e-4,
                 "frame {index} right mismatch"
-            );
-        }
-    }
-
-    #[test]
-    fn width_fifty_percent_with_stereo_sine_halves_side_only() {
-        let (mut producer_full, mut bus_full, _) = test_bus(INPUT_RING_SAMPLES);
-        let (mut producer_half, mut bus_half, _) = test_bus(INPUT_RING_SAMPLES);
-        bus_half.set_width_pct(50.0);
-        let block = 480usize;
-        let mut phase_full = 0.0f32;
-        let mut phase_half = 0.0f32;
-        let push_stereo_sine = |producer: &mut Producer<f32>, phase: &mut f32, frames: usize| {
-            for _ in 0..frames {
-                let value = phase.sin() * 0.4;
-                producer.push(value).unwrap();
-                producer.push(value * 0.25).unwrap();
-                *phase += TAU * 330.0 / RATE;
-                if *phase >= TAU {
-                    *phase -= TAU;
-                }
-            }
-        };
-        push_stereo_sine(&mut producer_full, &mut phase_full, PREFILL_FRAMES);
-        push_stereo_sine(&mut producer_half, &mut phase_half, PREFILL_FRAMES);
-        for _ in 0..4 {
-            push_stereo_sine(&mut producer_full, &mut phase_full, block);
-            push_stereo_sine(&mut producer_half, &mut phase_half, block);
-        }
-        let full = render_block(&mut bus_full, block);
-        let half = render_block(&mut bus_half, block);
-        for index in 0..block {
-            let full_mid = (full[index][0] + full[index][1]) * 0.5;
-            let full_side = (full[index][0] - full[index][1]) * 0.5;
-            let half_mid = (half[index][0] + half[index][1]) * 0.5;
-            let half_side = (half[index][0] - half[index][1]) * 0.5;
-            assert!(
-                (half_mid - full_mid).abs() < 1.0e-5,
-                "mid changed at {index}"
-            );
-            assert!(
-                (half_side - full_side * 0.5).abs() < 1.0e-5,
-                "side not halved at {index}"
             );
         }
     }

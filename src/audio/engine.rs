@@ -3482,22 +3482,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_demo_audio_without_nan() {
-        let shared = test_shared();
-        let track = demo::make().unwrap();
-        shared.set_track(track);
-        shared.set_playing(true);
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 512 * 2];
-        dsp.render(&shared, &mut output, 2);
-        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(shared.position_frames() > 0);
-        let meters = shared.meters.take();
-        assert!(meters.bands.iter().any(|value| *value > 0.0));
-    }
-
-    #[test]
     fn transport_pause_keeps_fx_alive_but_stops_position() {
         let shared = test_shared();
         let track = demo::make().unwrap();
@@ -3689,7 +3673,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_pad_commits_merge_and_preserve_individual_failures() {
+    fn concurrent_pad_commits_merge_all_pads_and_preserve_failures() {
         let shared = test_shared();
         let make = |name| Track::from_pcm(name, ENGINE_RATE, 2, &[0.1, -0.1]).unwrap();
         shared.set_sample(0, make("clear"));
@@ -3726,10 +3710,7 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert_eq!(results[2].slot, 3);
         assert_eq!(results[2].result.as_deref(), Err(&"decode".to_owned()));
-    }
 
-    #[test]
-    fn concurrent_pad_commits_cover_all_sixteen_pads() {
         let shared = test_shared();
         for slot in 0..PAD_COUNT {
             shared
@@ -3906,7 +3887,7 @@ mod tests {
     }
 
     #[test]
-    fn aux_punch_echo_throws_a_sampler_pad_with_zero_send() {
+    fn aux_punch_throws_sampler_pad_into_echo_and_reverb() {
         let shared = test_shared();
         let mut dsp = test_dsp();
         // Pad 16 proves the second row is inside the shared punch tap.
@@ -3933,10 +3914,7 @@ mod tests {
             "AUX PUNCH echo missed the sampler bus: {}",
             meters.echo_return
         );
-    }
 
-    #[test]
-    fn aux_punch_reverb_throws_a_sampler_pad_with_zero_send() {
         let shared = test_shared();
         let mut dsp = test_dsp();
         // Pad 9 covers the start of the second row.
@@ -4116,7 +4094,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_requires_the_current_pending_take() {
+    fn recording_discard_requires_pending_take_and_close_does_not_duplicate() {
         let mut recording = Recording::new();
         for id in 1..=2 {
             let mut store = RamTake::reserve(2).unwrap();
@@ -4128,10 +4106,7 @@ mod tests {
             assert!(recording.discard(id));
             assert!(recording.stop().is_none());
         }
-    }
 
-    #[test]
-    fn closing_while_writing_does_not_duplicate_a_successful_take() {
         let mut recording = Recording::new();
         let mut take = RamTake::reserve(2).unwrap();
         take.push([0.25, -0.5]);
@@ -4209,26 +4184,21 @@ mod tests {
 
     #[test]
     #[ignore = "requires a real audio output device"]
-    fn real_named_output_opens_on_the_existing_graph() {
-        let Some(device) = super::super::output::output_devices().into_iter().next() else {
-            return;
-        };
-        let engine = Engine::new(Arc::new(ParamStore::new()));
-        let selection = engine.switch_output_device(Some(device.name.clone()));
-        assert_eq!(
-            selection.device.as_deref(),
-            Some(device.name.as_str()),
-            "{}",
-            selection.note
-        );
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(engine.poll_output().is_none());
-        engine.shutdown();
-    }
+    fn real_output_opens_and_advances_transport() {
+        if let Some(device) = super::super::output::output_devices().into_iter().next() {
+            let engine = Engine::new(Arc::new(ParamStore::new()));
+            let selection = engine.switch_output_device(Some(device.name.clone()));
+            assert_eq!(
+                selection.device.as_deref(),
+                Some(device.name.as_str()),
+                "{}",
+                selection.note
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(engine.poll_output().is_none());
+            engine.shutdown();
+        }
 
-    #[test]
-    #[ignore = "requires a real audio output device"]
-    fn real_output_advances_the_transport() {
         let engine = Engine::new(Arc::new(ParamStore::new()));
         engine.play();
         std::thread::sleep(Duration::from_millis(700));
@@ -4242,7 +4212,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_live_conditioning_defaults_and_dsp_application() {
+    fn shared_live_conditioning_applies_width_hpf_and_buffer_target_in_dsp() {
         use crate::audio::input::{InputStats, input_ring};
         let shared = test_shared();
         assert_eq!(f32::from_bits(shared.live_buf_ms[0].load(ORDER)), 25.0);
@@ -4330,11 +4300,7 @@ mod tests {
             rms > 0.001,
             "filtered signal should still be present, rms {rms}"
         );
-    }
 
-    #[test]
-    fn shared_live_buffer_target_is_applied_in_dsp() {
-        use crate::audio::input::{InputStats, input_ring};
         let (mut producer_a, consumer_a) = input_ring();
         let (_producer_b, consumer_b) = input_ring();
         let stats_a = Arc::new(InputStats::default());

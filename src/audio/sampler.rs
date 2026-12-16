@@ -649,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn pad_gain_and_sends_scale_the_voice() {
+    fn pad_gain_and_sends_scale_and_route_independently() {
         let mut sampler = Sampler::new(ENGINE_RATE as f32);
         let bank = bank_with(0, dc_sample(0.5));
         let mut triggers = [0; PAD_COUNT];
@@ -678,11 +678,11 @@ mod tests {
             "reverb {}",
             output.reverb[0]
         );
-        assert!(sampler.take_peaks()[0] > 0.4);
-    }
+        assert!(
+            sampler.take_peaks()[0] > 0.4,
+            "pad voice peak should follow its gain"
+        );
 
-    #[test]
-    fn pad_sends_are_independent() {
         let mut sampler = Sampler::new(ENGINE_RATE as f32);
         let mut bank = SampleBank::empty();
         bank.slots[0] = Some(dc_sample(0.5));
@@ -703,15 +703,19 @@ mod tests {
         for _ in 0..2_000 {
             output = sampler.next_frame();
         }
-        assert!((output.dry[0] - 1.0).abs() < 0.03, "dry {}", output.dry[0]);
+        assert!(
+            (output.dry[0] - 1.0).abs() < 0.03,
+            "two pads sum dry: {}",
+            output.dry[0]
+        );
         assert!(
             (output.echo[0] - 0.5).abs() < 0.03,
-            "echo {}",
+            "pad 1 echo only: {}",
             output.echo[0]
         );
         assert!(
             (output.reverb[0] - 0.5).abs() < 0.03,
-            "reverb {}",
+            "pad 0 reverb only: {}",
             output.reverb[0]
         );
     }

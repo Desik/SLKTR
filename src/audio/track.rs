@@ -364,24 +364,74 @@ mod tests {
     }
 
     #[test]
-    fn resamples_mono_to_stereo_48k() {
+    fn from_pcm_normalizes_48k_channel_layouts() {
         let source = vec![0.5f32; 441];
         let track = Track::from_pcm("test", 44_100, 1, &source).unwrap();
-        assert_eq!(track.frames(), 480);
-        assert_eq!(track.frame(0), [0.5, 0.5]);
-        assert!((track.duration() - 0.01).abs() < 0.0001);
-    }
+        assert_eq!(
+            track.frames(),
+            480,
+            "44.1 kHz mono should resample to 48 kHz"
+        );
+        assert_eq!(
+            track.frame(0),
+            [0.5, 0.5],
+            "mono should duplicate to stereo"
+        );
+        assert!(
+            (track.duration() - 0.01).abs() < 0.0001,
+            "duration should be 10 ms, got {}",
+            track.duration()
+        );
 
-    #[test]
-    fn overview_is_zero_for_silence() {
-        let source = vec![0.0f32; 64];
-        let track = Track::from_pcm("short", 48_000, 2, &source).unwrap();
+        let frames = 1_000usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let left = (frame as f32 * 0.017).sin() * 0.9;
+            let right = (frame as f32 * 0.011).cos() * 0.7;
+            source.push(left);
+            source.push(right);
+        }
+        let track = Track::from_pcm("stereo", 48_000, 2, &source).unwrap();
+        assert_eq!(track.frames(), frames as u64);
+        for frame in 0..frames {
+            assert_eq!(
+                track.frame(frame as u64),
+                [source[frame * 2], source[frame * 2 + 1]],
+                "48 kHz stereo frame {frame} should pass through unchanged"
+            );
+        }
         assert_overview_invariants(track.overview());
-        assert!(track.overview().iter().all(|peak| *peak == 0.0));
+
+        let source: Vec<f32> = (0..777).map(|frame| frame as f32 * 0.001).collect();
+        let track = Track::from_pcm("mono", 48_000, 1, &source).unwrap();
+        assert_eq!(track.frames(), source.len() as u64);
+        for (frame, sample) in source.iter().enumerate() {
+            assert_eq!(
+                track.frame(frame as u64),
+                [*sample, *sample],
+                "48 kHz mono frame {frame} should duplicate"
+            );
+        }
+
+        let source = [0.1f32, 0.2, 0.9, 0.3, 0.4, 0.8, 0.5, 0.6, 0.7];
+        let track = Track::from_pcm("wide", 48_000, 3, &source).unwrap();
+        assert_eq!(track.frames(), 3);
+        assert_eq!(track.frame(0), [0.1, 0.2]);
+        assert_eq!(track.frame(1), [0.3, 0.4]);
+        assert_eq!(track.frame(2), [0.5, 0.6]);
+
+        // Resampled wide sources keep the same first-two-channel mapping.
+        let wide = [
+            0.1f32, 0.2, 0.9, 0.3, 0.4, 0.8, 0.5, 0.6, 0.7, 0.7, 0.6, 0.5,
+        ];
+        let track = Track::from_pcm("wide resampled", 96_000, 3, &wide).unwrap();
+        assert_eq!(track.frames(), 2);
+        assert_eq!(track.frame(0), [0.1, 0.2]);
+        assert_eq!(track.frame(1), [0.5, 0.6]);
     }
 
     #[test]
-    fn overview_is_zero_for_empty_or_truncated_buffers() {
+    fn overview_handles_empty_truncated_and_short_tracks() {
         for (samples, frames) in [
             (&[][..], 0),
             (&[0.5f32][..], 1),
@@ -390,12 +440,12 @@ mod tests {
         ] {
             let overview = peak_overview(samples, frames);
             assert_overview_invariants(&overview);
-            assert!(overview.iter().all(|peak| *peak == 0.0));
+            assert!(
+                overview.iter().all(|peak| *peak == 0.0),
+                "empty or truncated buffer must give a zero overview"
+            );
         }
-    }
 
-    #[test]
-    fn overview_stretches_short_tracks_across_all_buckets() {
         // Tracks shorter than the overview must not leave most buckets empty or exceed range.
         for frames in [1usize, 2, 3, 17, 64, 100, 191, 255, 383] {
             let source = vec![0.25f32; frames * 2];
@@ -413,7 +463,15 @@ mod tests {
     }
 
     #[test]
-    fn overview_tracks_local_peaks() {
+    fn overview_peaks_track_silence_local_peaks_impulses_and_sine() {
+        let source = vec![0.0f32; 64];
+        let track = Track::from_pcm("short", 48_000, 2, &source).unwrap();
+        assert_overview_invariants(track.overview());
+        assert!(
+            track.overview().iter().all(|peak| *peak == 0.0),
+            "silent track overview must be all zero"
+        );
+
         let mut source = vec![0.0f32; 48_000 * 2];
         for sample in &mut source[24_000 * 2..36_000 * 2] {
             *sample = 0.75;
@@ -421,12 +479,15 @@ mod tests {
         let track = Track::from_pcm("peaks", 48_000, 2, &source).unwrap();
         let overview = track.overview();
         assert_overview_invariants(overview);
-        assert!(overview.iter().any(|peak| (*peak - 0.75).abs() < 1.0e-5));
-        assert!(overview.iter().take(20).all(|peak| *peak == 0.0));
-    }
+        assert!(
+            overview.iter().any(|peak| (*peak - 0.75).abs() < 1.0e-5),
+            "local peak region should appear in the overview"
+        );
+        assert!(
+            overview.iter().take(20).all(|peak| *peak == 0.0),
+            "leading silence should stay zero"
+        );
 
-    #[test]
-    fn overview_places_impulse_in_correct_bucket() {
         let mut source = vec![0.0f32; 48_000 * 2];
         source[24_000 * 2] = 1.0;
         source[24_000 * 2 + 1] = -1.0;
@@ -434,17 +495,15 @@ mod tests {
         let overview = track.overview();
         assert_overview_invariants(overview);
         // 24_000 / 48_000 * 384 == 192 exactly.
-        assert_eq!(overview[192], 1.0);
+        assert_eq!(overview[192], 1.0, "impulse should land in bucket 192");
         assert!(
             overview
                 .iter()
                 .enumerate()
-                .all(|(bucket, peak)| { bucket == 192 || *peak == 0.0 })
+                .all(|(bucket, peak)| { bucket == 192 || *peak == 0.0 }),
+            "impulse overview should only light bucket 192"
         );
-    }
 
-    #[test]
-    fn overview_tracks_sine_without_non_finite_values() {
         let frames = 48_000usize;
         let mut source = Vec::with_capacity(frames * 2);
         for frame in 0..frames {
@@ -455,8 +514,14 @@ mod tests {
         let track = Track::from_pcm("sine", 48_000, 2, &source).unwrap();
         let overview = track.overview();
         assert_overview_invariants(overview);
-        assert!(overview.iter().all(|peak| *peak >= 0.85));
-        assert!(overview.iter().all(|peak| *peak <= 0.9 + 1.0e-5));
+        assert!(
+            overview.iter().all(|peak| *peak >= 0.85),
+            "sine peaks should stay near 0.9"
+        );
+        assert!(
+            overview.iter().all(|peak| *peak <= 0.9 + 1.0e-5),
+            "sine peaks should not exceed 0.9 + epsilon"
+        );
     }
 
     #[test]
@@ -532,58 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_48k_stereo_passes_samples_through() {
-        let frames = 1_000usize;
-        let mut source = Vec::with_capacity(frames * 2);
-        for frame in 0..frames {
-            let left = (frame as f32 * 0.017).sin() * 0.9;
-            let right = (frame as f32 * 0.011).cos() * 0.7;
-            source.push(left);
-            source.push(right);
-        }
-
-        let track = Track::from_pcm("stereo", 48_000, 2, &source).unwrap();
-        assert_eq!(track.frames(), frames as u64);
-        for frame in 0..frames {
-            assert_eq!(
-                track.frame(frame as u64),
-                [source[frame * 2], source[frame * 2 + 1]]
-            );
-        }
-        assert_overview_invariants(track.overview());
-    }
-
-    #[test]
-    fn exact_48k_mono_duplicates_to_stereo() {
-        let source: Vec<f32> = (0..777).map(|frame| frame as f32 * 0.001).collect();
-        let track = Track::from_pcm("mono", 48_000, 1, &source).unwrap();
-        assert_eq!(track.frames(), source.len() as u64);
-        for (frame, sample) in source.iter().enumerate() {
-            assert_eq!(track.frame(frame as u64), [*sample, *sample]);
-        }
-    }
-
-    #[test]
-    fn exact_48k_multichannel_keeps_first_two_channels() {
-        let source = [0.1f32, 0.2, 0.9, 0.3, 0.4, 0.8, 0.5, 0.6, 0.7];
-        let track = Track::from_pcm("wide", 48_000, 3, &source).unwrap();
-        assert_eq!(track.frames(), 3);
-        assert_eq!(track.frame(0), [0.1, 0.2]);
-        assert_eq!(track.frame(1), [0.3, 0.4]);
-        assert_eq!(track.frame(2), [0.5, 0.6]);
-
-        // Resampled wide sources keep the same first-two-channel mapping.
-        let wide = [
-            0.1f32, 0.2, 0.9, 0.3, 0.4, 0.8, 0.5, 0.6, 0.7, 0.7, 0.6, 0.5,
-        ];
-        let track = Track::from_pcm("wide resampled", 96_000, 3, &wide).unwrap();
-        assert_eq!(track.frames(), 2);
-        assert_eq!(track.frame(0), [0.1, 0.2]);
-        assert_eq!(track.frame(1), [0.5, 0.6]);
-    }
-
-    #[test]
-    fn resamples_44_1k_to_48k_frame_count_and_duration() {
+    fn from_pcm_resamples_rates_duration_and_frame_alignment() {
         let source_frames = 44_100usize;
         let mut source = Vec::with_capacity(source_frames * 2);
         for _ in 0..source_frames {
@@ -591,18 +605,29 @@ mod tests {
             source.push(-0.75);
         }
         let track = Track::from_pcm("cd", 44_100, 2, &source).unwrap();
-        assert_eq!(track.frames(), 48_000);
-        assert!((track.duration() - 1.0).abs() < 1.0e-9);
+        assert_eq!(
+            track.frames(),
+            48_000,
+            "1 s at 44.1 kHz should be 48k frames"
+        );
+        assert!(
+            (track.duration() - 1.0).abs() < 1.0e-9,
+            "duration should stay 1 s, got {}",
+            track.duration()
+        );
         for frame in [0u64, 1, 12_345, 47_999] {
             let sample = track.frame(frame);
-            assert!((sample[0] - 0.25).abs() < 1.0e-6, "{frame}: {sample:?}");
-            assert!((sample[1] + 0.75).abs() < 1.0e-6, "{frame}: {sample:?}");
+            assert!(
+                (sample[0] - 0.25).abs() < 1.0e-6,
+                "44.1 kHz -> 48 kHz frame {frame}: {sample:?}"
+            );
+            assert!(
+                (sample[1] + 0.75).abs() < 1.0e-6,
+                "44.1 kHz -> 48 kHz frame {frame}: {sample:?}"
+            );
         }
         assert_overview_invariants(track.overview());
-    }
 
-    #[test]
-    fn downsamples_96k_by_two() {
         let source_frames = 9_600usize;
         let mut source = Vec::with_capacity(source_frames * 2);
         for frame in 0..source_frames {
@@ -611,8 +636,12 @@ mod tests {
             source.push(-left);
         }
         let track = Track::from_pcm("96k", 96_000, 2, &source).unwrap();
-        assert_eq!(track.frames(), 4_800);
-        assert!((track.duration() - 0.1).abs() < 1.0e-9);
+        assert_eq!(track.frames(), 4_800, "96 kHz should downsample by two");
+        assert!(
+            (track.duration() - 0.1).abs() < 1.0e-9,
+            "96 kHz duration should stay 0.1 s, got {}",
+            track.duration()
+        );
         for output_frame in [0usize, 1, 100, 4_799] {
             let source_frame = output_frame * 2;
             let sample = track.frame(output_frame as u64);
@@ -626,10 +655,7 @@ mod tests {
             );
         }
         assert_overview_invariants(track.overview());
-    }
 
-    #[test]
-    fn upsamples_24k_with_linear_interpolation() {
         let source_frames = 2_400usize;
         let mut source = Vec::with_capacity(source_frames * 2);
         for frame in 0..source_frames {
@@ -637,8 +663,12 @@ mod tests {
             source.push(-0.5 * frame as f32);
         }
         let track = Track::from_pcm("24k", 24_000, 2, &source).unwrap();
-        assert_eq!(track.frames(), 4_800);
-        assert!((track.duration() - 0.1).abs() < 1.0e-9);
+        assert_eq!(track.frames(), 4_800, "24 kHz should upsample by two");
+        assert!(
+            (track.duration() - 0.1).abs() < 1.0e-9,
+            "24 kHz duration should stay 0.1 s, got {}",
+            track.duration()
+        );
 
         // 24 kHz -> 48 kHz has a half-frame step, so odd outputs sit midway between frames.
         for (output_frame, first, second, frac) in [
@@ -661,10 +691,7 @@ mod tests {
             );
         }
         assert_overview_invariants(track.overview());
-    }
 
-    #[test]
-    fn one_frame_sources_and_extreme_rates_stay_in_bounds() {
         for sample_rate in [44_100u32, 48_000, 96_000, 192_000] {
             let track = Track::from_pcm("one", sample_rate, 2, &[0.25, -0.5]).unwrap();
             assert!(
@@ -725,198 +752,5 @@ mod tests {
             samples.push(fundamental * 0.8 - overtone);
         }
         samples
-    }
-
-    #[test]
-    fn benchmark_decode_throughput() {
-        use std::time::Instant;
-
-        // The task asks for real numbers from both a short dub/sample and a multi-minute track.
-        // Correctness only is asserted so the test never fails on a slow or shared machine.
-        for (label, seconds, sample_rate) in [
-            ("short 6 s 48 kHz stereo", 6.0, 48_000u32),
-            ("short 6 s 44.1 kHz stereo", 6.0, 44_100u32),
-            ("long 180 s 44.1 kHz stereo", 180.0, 44_100u32),
-        ] {
-            let source = benchmark_source(seconds, sample_rate);
-            let source_frames = source.len() / 2;
-            let expected_frames = ((source_frames as f64) * f64::from(ENGINE_RATE)
-                / f64::from(sample_rate))
-            .round() as u64;
-
-            let started = Instant::now();
-            let track = Track::from_pcm(label, sample_rate, 2, &source).unwrap();
-            let elapsed = started.elapsed();
-
-            let output_frames = track.frames();
-            let output_samples = output_frames * 2;
-            let elapsed_seconds = elapsed.as_secs_f64();
-            let throughput = output_samples as f64 / elapsed_seconds / 1.0e6;
-            let realtime = if elapsed_seconds > 0.0 {
-                seconds / elapsed_seconds
-            } else {
-                f64::INFINITY
-            };
-            eprintln!(
-                "decode benchmark [{label}]: {output_frames} frames in {:.2} ms \
-                 ({throughput:.1} M output samples/s, {realtime:.0}x realtime)",
-                elapsed_seconds * 1.0e3
-            );
-
-            assert_eq!(output_frames, expected_frames);
-            assert!((track.duration() - seconds).abs() < 1.0e-3);
-            assert_eq!(track.overview().len(), TRACK_OVERVIEW_BUCKETS);
-            assert!(
-                track
-                    .overview()
-                    .iter()
-                    .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak))
-            );
-            let first = track.frame(0);
-            assert!(first[0].is_finite() && first[1].is_finite());
-        }
-    }
-
-    #[test]
-    #[ignore = "release-mode full-file load benchmark; run with --ignored --nocapture"]
-    fn benchmark_full_track_load_4min_release() {
-        use std::path::PathBuf;
-
-        const SECONDS: u32 = 240;
-        const RATE: u32 = 44_100;
-        let dir = PathBuf::from("target/tmp-bench");
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("slktr-4min-44.1k-stereo.wav");
-        write_bench_wav(&wav, SECONDS, RATE);
-
-        let wav_size = std::fs::metadata(&wav).map_or(0, |meta| meta.len());
-        eprintln!(
-            "\nfull track load benchmark [{SECONDS} s, {RATE} Hz stereo, 16-bit WAV, \
-             {:.1} MB, {} profile]",
-            wav_size as f64 / 1.0e6,
-            if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            }
-        );
-        let _ = bench_one_file("WAV", &wav, SECONDS);
-
-        // Optional container coverage. ffmpeg is only used by this ignored benchmark; if it
-        // is not installed the format is skipped and the WAV results stay authoritative.
-        for (label, extension, args) in [
-            ("FLAC", "flac", &["-c:a", "flac"][..]),
-            (
-                "MP3 320k",
-                "mp3",
-                &["-c:a", "libmp3lame", "-b:a", "320k"][..],
-            ),
-        ] {
-            let encoded = dir.join(format!("slktr-4min-44.1k-stereo.{extension}"));
-            if !encoded.exists() && !ffmpeg_encode(&wav, &encoded, args) {
-                eprintln!("{label}: skipped (ffmpeg encoder unavailable)");
-                continue;
-            }
-            let _ = bench_one_file(label, &encoded, SECONDS);
-        }
-    }
-
-    fn write_bench_wav(path: &Path, seconds: u32, sample_rate: u32) {
-        let expected_samples = u64::from(seconds) * u64::from(sample_rate) * 2;
-        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > expected_samples * 2) {
-            return; // Reuse the fixture across runs.
-        }
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(path, spec).unwrap();
-        let frames = seconds * sample_rate;
-        let step = std::f32::consts::TAU * 220.0 / sample_rate as f32;
-        let started = std::time::Instant::now();
-        for frame in 0..frames {
-            let fundamental = (step * frame as f32).sin();
-            let overtone = (step * 3.0 * frame as f32).sin() * 0.2;
-            let left = ((fundamental * 0.4 + overtone * 0.1) * 32_767.0) as i16;
-            let right = ((fundamental * 0.32 - overtone * 0.12) * 32_767.0) as i16;
-            writer.write_sample(left).unwrap();
-            writer.write_sample(right).unwrap();
-        }
-        writer.finalize().unwrap();
-        eprintln!(
-            "generated benchmark WAV in {:.0} ms",
-            started.elapsed().as_secs_f64() * 1.0e3
-        );
-    }
-
-    fn ffmpeg_encode(input: &Path, output: &Path, codec_args: &[&str]) -> bool {
-        let status = std::process::Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-i"])
-            .arg(input)
-            .args(codec_args)
-            .arg(output)
-            .status();
-        status.is_ok_and(|status| status.success()) && output.exists()
-    }
-
-    fn bench_one_file(label: &str, path: &Path, seconds: u32) -> Track {
-        use rune::AudioTrim;
-        use std::time::Instant;
-
-        let started = Instant::now();
-        let bytes = std::fs::read(path).unwrap();
-        let read = started.elapsed();
-
-        let started = Instant::now();
-        let clip = AudioClip::decode_with_hint(
-            bytes,
-            path.extension().and_then(|extension| extension.to_str()),
-            AudioTrim::Auto,
-        )
-        .unwrap();
-        let decode = started.elapsed();
-        let source_frames = clip.total_frames();
-        let source_rate = clip.sample_rate();
-        let source_channels = clip.channels();
-
-        let started = Instant::now();
-        let track = Track::from_pcm(label, source_rate, source_channels, clip.samples()).unwrap();
-        let convert = started.elapsed();
-
-        let started = Instant::now();
-        let full = Track::from_file(path).unwrap();
-        let total = started.elapsed();
-
-        assert_eq!(full.frames(), track.frames());
-        assert_eq!(track.overview().len(), TRACK_OVERVIEW_BUCKETS);
-        assert!(
-            track
-                .overview()
-                .iter()
-                .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak))
-        );
-
-        let total_seconds = total.as_secs_f64().max(1.0e-9);
-        let output_samples = track.frames() * 2;
-        let throughput = output_samples as f64 / total_seconds / 1.0e6;
-        let realtime = f64::from(seconds) / total_seconds;
-        eprintln!(
-            "{label}: {source_frames} source frames @ {source_rate} Hz x{source_channels} \
-             -> {} output frames\n  file read: {:.1} ms\n  \
-             Symphonia decode + f32 PCM: {:.1} ms\n  \
-             resample + 384-bucket overview: {:.1} ms\n  staged total: {:.1} ms\n  \
-             Track::from_file total (full path): {:.1} ms\n  throughput: {:.1} M output \
-             samples/s, {realtime:.0}x realtime",
-            track.frames(),
-            read.as_secs_f64() * 1.0e3,
-            decode.as_secs_f64() * 1.0e3,
-            convert.as_secs_f64() * 1.0e3,
-            (read + decode + convert).as_secs_f64() * 1.0e3,
-            total_seconds * 1.0e3,
-            throughput,
-        );
-        track
     }
 }

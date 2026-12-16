@@ -343,7 +343,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pitch_ratio_advances_the_playhead() {
+    fn deck_speed_combines_pitch_sync_and_nudge() {
         let mut deck = Deck::new();
         let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 4_800]).unwrap();
         deck.set_position(0);
@@ -351,11 +351,12 @@ mod tests {
         for _ in 0..4_800 {
             let _ = deck.next_sample(&track);
         }
-        assert!(deck.position_frames() > 5_000);
-    }
+        assert!(
+            deck.position_frames() > 5_000,
+            "12% pitch should advance the playhead faster than unity, got {}",
+            deck.position_frames()
+        );
 
-    #[test]
-    fn nudge_bends_on_top_of_varispeed_and_releases() {
         let mut deck = Deck::new();
         let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000]).unwrap();
         deck.set_pitch_percent(6.0);
@@ -363,17 +364,48 @@ mod tests {
         for _ in 0..20_000 {
             let _ = deck.next_sample(&track);
         }
-        assert!((deck.speed() - 1.095).abs() < 0.001, "{}", deck.speed());
+        assert!(
+            (deck.speed() - 1.095).abs() < 0.001,
+            "nudge should add on top of varispeed: {}",
+            deck.speed()
+        );
 
         deck.set_nudge_percent(0.0);
         for _ in 0..20_000 {
             let _ = deck.next_sample(&track);
         }
-        assert!((deck.speed() - 1.06).abs() < 0.001, "{}", deck.speed());
+        assert!(
+            (deck.speed() - 1.06).abs() < 0.001,
+            "nudge release should return to varispeed: {}",
+            deck.speed()
+        );
+
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
+        deck.set_pitch_percent(10.0);
+        deck.set_sync(true, 0.8);
+        deck.set_nudge_percent(3.5);
+        for _ in 0..40_000 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            (deck.speed() - 0.835).abs() < 0.002,
+            "sync should replace the pitch fader while keeping nudge additive: {}",
+            deck.speed()
+        );
+        deck.set_sync(false, 1.0);
+        for _ in 0..40_000 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            (deck.speed() - 1.135).abs() < 0.002,
+            "disabling sync should restore the pitch fader plus nudge: {}",
+            deck.speed()
+        );
     }
 
     #[test]
-    fn backspin_reverses_the_playhead_and_finishes() {
+    fn backspin_handles_landing_underflow_and_cancel() {
         let mut deck = Deck::new();
         let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
         deck.set_position(48_000);
@@ -386,29 +418,40 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ended, Some(BackspinEnd::Landed));
-        assert!(deck.position_frames() < 48_000);
-        assert!(!deck.is_backspinning());
-    }
+        assert_eq!(
+            ended,
+            Some(BackspinEnd::Landed),
+            "backspin from a mid-track position should land on cue"
+        );
+        assert!(
+            deck.position_frames() < 48_000,
+            "backspin should move the playhead backward"
+        );
+        assert!(
+            !deck.is_backspinning(),
+            "backspin should stop once it lands"
+        );
 
-    #[test]
-    fn backspin_at_frame_zero_never_underflows() {
         let mut deck = Deck::new();
         let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.2; 48_000]).unwrap();
         deck.set_position(0);
         deck.start_backspin();
         for _ in 0..(BACKSPIN_TOTAL_SECONDS * ENGINE_RATE as f32 + 2.0) as usize {
             let (sample, end) = deck.next_backspin(&track);
-            assert!(sample[0].is_finite() && sample[1].is_finite());
+            assert!(
+                sample[0].is_finite() && sample[1].is_finite(),
+                "backspin at frame zero must stay finite"
+            );
             if end.is_some() {
                 break;
             }
         }
-        assert_eq!(deck.position_frames(), 0);
-    }
+        assert_eq!(
+            deck.position_frames(),
+            0,
+            "backspin at frame zero must not underflow"
+        );
 
-    #[test]
-    fn cancel_ramps_back_to_forward_speed() {
         let mut deck = Deck::new();
         let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
         deck.set_position(48_000);
@@ -420,32 +463,17 @@ mod tests {
         let mut cancelled = false;
         for _ in 0..1_000 {
             let (sample, end) = deck.next_backspin(&track);
-            assert!(sample[0].is_finite() && sample[1].is_finite());
+            assert!(
+                sample[0].is_finite() && sample[1].is_finite(),
+                "cancelled backspin should stay finite"
+            );
             if end == Some(BackspinEnd::Cancelled) {
                 cancelled = true;
                 break;
             }
         }
-        assert!(cancelled);
-        assert!(!deck.is_backspinning());
-    }
-
-    #[test]
-    fn sync_replaces_the_pitch_fader_and_keeps_nudge_additive() {
-        let mut deck = Deck::new();
-        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
-        deck.set_pitch_percent(10.0);
-        deck.set_sync(true, 0.8);
-        deck.set_nudge_percent(3.5);
-        for _ in 0..40_000 {
-            let _ = deck.next_sample(&track);
-        }
-        assert!((deck.speed() - 0.835).abs() < 0.002, "{}", deck.speed());
-        deck.set_sync(false, 1.0);
-        for _ in 0..40_000 {
-            let _ = deck.next_sample(&track);
-        }
-        assert!((deck.speed() - 1.135).abs() < 0.002, "{}", deck.speed());
+        assert!(cancelled, "cancel should ramp back and report Cancelled");
+        assert!(!deck.is_backspinning(), "cancel should stop the backspin");
     }
 
     #[test]
