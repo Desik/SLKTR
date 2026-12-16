@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.5 - 2026-12-16
+
+- **Live input audio overhaul.** Rebuilt the live-input capture pipeline with a 25 ms jitter-buffer
+  prefill, drift-compensated fractional resampling (±0.5% bounded fill servo), click-free 4 ms
+  underrun fade/recovery, backlog trimming, stereo extraction from multichannel virtual buses
+  (such as Voicemeeter and VB-Audio Cable), and a 5 ms ramped warm `MUTE` that keeps the capture
+  stream alive for instant unmuting.
+- **Redesigned LIVE deck console.** Added a dedicated LIVE strip with device selector, `OK`/`DROPS`
+  health badge (click to reset counters/clip), `MUTE` toggle, stacked stereo L/R meters with
+  latched `CLIP` indicator, stream format and buffer readout, `GAIN`/`HPF`/`WIDTH`/`BUF` knobs
+  with flat `RESET`, and four skin-matched LIVE preset pads with `SAVE` overwrite. File-only deck
+  controls dim and disable cleanly in LIVE mode.
+- **Waveform clarity and skin-matched hot-cue colors.** Switched waveform beat/bar overlays to
+  short edge-anchored ticks with lower opacity and earlier density thinning so the waveform,
+  playhead and cue flags stay dominant. Added distinct skin-matched default hot-cue colors for
+  slots 1–4 while preserving imported Serato and Rekordbox cue colors.
+- **FX-only Sound Presets.** Loading a Sound Preset now updates only FX modules and Master Inserts
+  (Tape Echo, Reverb, Dub Filter, Dub Siren, Colour Filter, Bus Glue and their sends/switches),
+  leaving isolators, deck source, transport, cues, loops, pitch/sync/key-lock, crossfader, master
+  gain, limiter and headphone monitoring untouched.
+- **Global Stop / Panic and in-app exit modal.** Added a header `PANIC` control (`Shift+Backspace`,
+  MIDI action `global_stop`) that pauses both decks, stops all sampler voices and cue audition,
+  mutes active LIVE inputs, releases FX holds and siren latch, and clears echo/reverb tails.
+  Replaced the native OS close dialog with an in-app `EXIT SLKTR?` modal that lists active audio
+  or recording and supports `Esc`/`Enter`.
+- **Engine, UI and library performance.** Added slice-based PCM processing and output rendering,
+  moved retired PCM cleanup outside the consumer lock, shortened recording/output lock scopes,
+  bounded MIDI/sample/analysis UI drain batches, reused live text buffers, reduced allocations
+  during folder scans/sorting, and streamed JSON library saves.
+
 ## 0.1.4 - 2026-12-14
 
 - **Virtual crates and imports.** Import Rekordbox XML libraries, Serato `.crate` files and

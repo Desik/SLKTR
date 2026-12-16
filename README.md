@@ -25,27 +25,23 @@
 </p>
 </details>
 
-## What’s new in 0.1.4
+## What’s new in 0.1.5
 
-- **Virtual crates and imports.** Import Rekordbox XML libraries, Serato `.crate` files and
-  M3U/M3U8 playlists alongside folder crates. Imported playlists support Previous/Next and
-  auto-next, and missing tracks can be relinked in place.
-- **Background track analysis.** Read embedded tags and analyze missing BPM, key and beat grids
-  in the background, cached once per file fingerprint across both decks. Choose Standard, Camelot
-  or Open Key notation and apply `x0.5`, `x1` or `x2` BPM overrides.
-- **Master Clock, Sync, Key-Lock and Tape Echo CLK.** Elect either deck as master, sync tempo and
-  beat phase on the other deck, lock pitch while changing speed with key-lock, and lock Tape Echo
-  repeats to the master clock with `CLK`.
-- **Hot cues, beat-grid editing and waveform overlays.** Four color-coded hot cues per deck
-  (also learnable as MIDI actions), `SET 1` downbeat placement and ±10 ms grid nudge, plus
-  beat-grid ticks, downbeat markers, hot-cue flags and a live beat/phase-lock indicator.
-- **Harmonic crate search and BPM filtering.** Search local and virtual crates by title, artist,
-  filename, folder or playlist; filter by compatible key or a ±6% window around 1×, ½× and 2×
-  tempo; sort by BPM or Camelot key; and highlight exact, relative and adjacent keys against the
-  master deck.
-- **Crate library polish.** Run `ANALYZE`/`CANCEL` bulk analysis with progress and `QUEUED`
-  readouts, relink missing imported tracks from a chosen folder, and type in search without
-  triggering deck or sampler keyboard shortcuts.
+- **Live input audio & LIVE console overhaul.** Rebuilt live capture with jitter-buffer prefill,
+  drift-compensated resampling, click-free underrun recovery, multichannel virtual-bus support and
+  warm ramped `MUTE`, paired with a redesigned LIVE deck strip (`GAIN`, `HPF`, `WIDTH`, `BUF`,
+  stereo meters, health badge and four skin-matched LIVE preset pads).
+- **Waveform clarity & skin-matched hot-cue colors.** Short edge-anchored beat/bar grid ticks keep
+  waveforms and playheads dominant, and hot-cue slots 1–4 use distinct skin-matched defaults while
+  preserving imported Serato/Rekordbox cue colors.
+- **FX-only Sound Presets.** Loading a Sound Preset now updates only FX modules, Master Inserts and
+  their sends/switches—leaving isolators, transport, cues, pitch/sync, crossfader, master level and
+  headphone monitoring untouched.
+- **Global Stop / Panic & in-app exit modal.** Added a header `PANIC` button (`Shift+Backspace`,
+  learnable as MIDI action `global_stop`) to stop decks, sampler, live inputs and FX tails in one
+  hit, plus an in-app `EXIT SLKTR?` confirmation modal.
+- **Engine, UI & library performance.** Faster slice-based PCM rendering, shorter audio lock scopes,
+  bounded UI/MIDI/analysis batch drains, lower scan/sort allocations and streamed JSON saves.
 
 ## Get started on Windows
 
@@ -106,6 +102,7 @@ Runtime testing on macOS is still pending.
 | Pads 1–8 / 9–16 | `Q W E R T Y U I` / hold `Shift` for row two |
 | Record / open crate | `M` / `Tab` |
 | Switch deck layout / cycle skins | `\` / `/` |
+| Global stop / panic | `Shift` + `Backspace` |
 
 </details>
 
@@ -275,7 +272,7 @@ controller if an older mapping combined them.
 The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A FX HOLD and Deck B
 FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
-profile. Hot-cue pads are also MIDI **actions** (one per deck and slot), not parameters. They add
+profile. Hot-cue pads and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
 no `ParamId` entries — `ParamId::COUNT` is 212 (including the sync, master, key-lock and
 echo-clock controls above) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
