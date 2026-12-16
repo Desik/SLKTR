@@ -2438,7 +2438,23 @@ impl State {
         self.sampler_drawer = snapshot.sampler_drawer;
         self.crate_open = snapshot.crate_open;
         self.crate_deck = snapshot.crate_deck.min(1);
-        self.apply_preset(&snapshot.preset);
+        match restore_dev_preset(&self.params, &snapshot.preset) {
+            Ok(()) => {
+                self.module_presets = [None; 4];
+                // The persisted layout owns the unseen-crossfader override.
+                self.params.set_bool(
+                    ParamId::SINGLE_DECK_MODE,
+                    self.settings.layout == LayoutMode::SingleDeck,
+                );
+                self.engine.sync_deck_sources();
+                self.sync_live_input_mutes();
+                for deck in 0..2 {
+                    self.deck_input_status[deck] = self.engine.deck_input_status(deck);
+                }
+                self.status = format!("Preset loaded: {}", snapshot.preset.name);
+            }
+            Err(error) => self.status = format!("Could not apply preset: {error}"),
+        }
         if let Some(kit_index) = snapshot.sample_kit
             && let Ok(kit) = sample_kit::load(kit_index)
         {
@@ -2468,12 +2484,8 @@ impl State {
 
     pub fn apply_factory_preset(&mut self, index: usize) {
         if let Some(preset) = factory_presets().into_iter().nth(index) {
-            // A global recall is a full-console write, but the headphone trim is a monitoring
-            // preference rather than a sound: auditioning factory presets must not jump the cue
-            // level. Serialization still round-trips all parameters through `SoundPreset`.
-            let phones = self.params.get(ParamId::PHONES_LEVEL);
+            // Sound preset recall is FX-scoped, so monitoring and deck controls stay untouched.
             self.apply_preset(&preset);
-            self.params.set(ParamId::PHONES_LEVEL, phones);
             self.sound_preset_active = Some(SoundPresetChoice::Factory(index));
         }
     }
@@ -2542,9 +2554,7 @@ impl State {
             .unwrap_or("New Preset")
             .to_owned();
         if let Some(default_preset) = factory_presets().into_iter().next() {
-            let phones = self.params.get(ParamId::PHONES_LEVEL);
             self.apply_preset(&default_preset);
-            self.params.set(ParamId::PHONES_LEVEL, phones);
         }
         let preset = SoundPreset::from_store(&self.params, &name);
         match preset::export_preset(path, &preset) {
@@ -5730,6 +5740,11 @@ fn live_input_info_text(
         text.push_str(&format!(" · {:.0} ms", buffer_ms));
     }
     text
+}
+
+#[cfg(any(debug_assertions, test))]
+fn restore_dev_preset(params: &ParamStore, preset: &SoundPreset) -> Result<(), String> {
+    preset.apply_full(params)
 }
 
 fn action_label(action: MidiAction) -> &'static str {

@@ -620,8 +620,32 @@ fn sixteen_pad_preset_round_trip_preserves_loop_and_start() {
         );
     }
 
+    // FX-only user preset recall leaves pad gains, start positions and play modes alone while
+    // still applying the pad FX sends and master insert parameters.
+    let fx_only = ParamStore::new();
+    parsed
+        .apply(&fx_only)
+        .expect("apply parsed preset (FX only)");
+    for &(slot, _, gain, _, _, start, mode) in &STAGED {
+        assert_eq!(fx_only.get(ParamId::SAMPLE_GAIN[slot]), 0.75);
+        assert_eq!(fx_only.get(ParamId::SAMPLE_START[slot]), 0.0);
+        assert_eq!(fx_only.get(ParamId::SAMPLE_PLAY_MODE[slot]), 0.0);
+        assert_eq!(fx_only.get(ParamId::MASTER_GAIN), 0.0);
+        assert_ne!(fx_only.get(ParamId::SAMPLE_GAIN[slot]), gain);
+        assert_eq!(fx_only.get(ParamId::SAMPLE_START[slot]), 0.0);
+        let _ = (start, mode);
+    }
+    for &(slot, _, _, echo, reverb, _, _) in &STAGED {
+        assert!((fx_only.get(ParamId::SAMPLE_ECHO_SEND[slot]) - echo).abs() <= 1.0e-6);
+        assert!((fx_only.get(ParamId::SAMPLE_REVERB_SEND[slot]) - reverb).abs() <= 1.0e-6);
+    }
+    assert_eq!(fx_only.get(ParamId::FILTER_CUTOFF_HZ), 4_321.0);
+
+    // The debug snapshot restore path still round-trips every stored parameter.
     let fresh = ParamStore::new();
-    parsed.apply(&fresh).expect("apply parsed preset");
+    parsed
+        .apply_full(&fresh)
+        .expect("apply parsed preset (full)");
 
     for &(slot, pad, gain, echo, reverb, start, mode) in &STAGED {
         for (id, expected, label) in [

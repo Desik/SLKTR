@@ -2149,7 +2149,11 @@ mod tests {
 
         preset.apply(&store).unwrap();
         assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), -6.0);
+        assert_eq!(
+            store.get(ParamId::MASTER_GAIN),
+            6.0,
+            "FX-only sound preset recall must leave master gain untouched"
+        );
         assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), 440.0);
         assert_eq!(store.get_choice(ParamId::SIREN_WAVEFORM), 1);
         assert_eq!(
@@ -2158,6 +2162,14 @@ mod tests {
             "legacy presets must load the historical Sine shape"
         );
         assert_eq!(store.get(ParamId::SIREN_LFO_SHAPE), 0.0);
+
+        // The debug snapshot path still restores the full legacy snapshot, including non-FX keys.
+        preset.apply_full(&store).unwrap();
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
+        assert_eq!(store.get(ParamId::MASTER_GAIN), -6.0);
+        assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), 440.0);
+        assert_eq!(store.get_choice(ParamId::SIREN_WAVEFORM), 1);
+        assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 0);
     }
 
     #[test]
@@ -2184,11 +2196,11 @@ mod tests {
 
         let parsed = SoundPreset::from_json(&json).unwrap();
         let target = ParamStore::new();
-        parsed.apply(&target).unwrap();
+        parsed.apply_full(&target).unwrap();
         assert_eq!(
             target.snapshot(),
             store.snapshot(),
-            "all parameters must round-trip through preset JSON"
+            "all parameters must round-trip through preset JSON via apply_full"
         );
     }
 
