@@ -181,11 +181,24 @@ current source tree has not received the same runtime audio/MIDI QA pass as Wind
 
 ### Development
 
-```sh
-rune dev          # live UI edits where Rune can hot-patch
+```powershell
+# Windows x64: fast watch-and-restart with dev_state save/restore and lld-link relinking
+powershell -ExecutionPolicy Bypass -File scripts/dev-hot.ps1
+
+# Other platforms / plain CLI
+rune dev
 cargo test --locked
 cargo run -- --snap target/slktr.png --size 1600x960 --scale 1
 ```
+
+`scripts/dev-hot.ps1` runs Rune's watch-and-restart dev loop. Windows builds use rustup's
+bundled `rust-lld` in `lld-link` mode through `.cargo/config.toml` and
+`scripts/lld-link.cmd`, with incremental debug builds tuned for fast UI relinks. Edits under
+`src/ui/` trigger a clean incremental rebuild and relaunch while Rune's `dev_state` handoff
+saves and restores UI/preset state automatically. In-place patching remains available with
+`scripts/dev-hot.ps1 -Hot` (behind the development-only `hot` Cargo feature, rejected in
+release builds), but requires a patched/newer Dioxus CLI via `RUNE_DX`/`RUNE_DX_UNPINNED=1`:
+stock `dx` 0.7.10 has a Windows patch-stub bug that clobbers `__chkstk`.
 
 The first build is large because Rune pulls its GPU, text and media stack. A debug build is fine
 for development, but the demo loop takes noticeably longer to generate. If the audio device cannot
