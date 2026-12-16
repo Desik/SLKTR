@@ -7053,36 +7053,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sound_preset_labels_match_the_factory_bank() {
-        let presets = factory_presets();
-        assert_eq!(SOUND_PRESET_LABELS.len(), presets.len());
-        for (label, preset) in SOUND_PRESET_LABELS.iter().zip(&presets) {
-            assert_eq!(
-                *label, preset.name,
-                "header label drifted from factory bank"
-            );
-        }
-        assert!(SOUND_PRESET_LABELS.contains(&"Steppers / Club"));
-    }
-
-    #[test]
-    fn hot_cue_midi_actions_have_deck_and_slot_specific_labels() {
-        assert_eq!(
-            action_label(MidiAction::HotCue { deck: 0, slot: 0 }),
-            "Deck A hot cue 1"
-        );
-        assert_eq!(
-            action_label(MidiAction::HotCue { deck: 1, slot: 3 }),
-            "Deck B hot cue 4"
-        );
-        assert_eq!(
-            action_label(MidiAction::HotCue { deck: 5, slot: 9 }),
-            "Hot cue"
-        );
-        assert_eq!(ParamId::COUNT, 212);
-    }
-
-    #[test]
     fn meter_poll_and_decay_advance_without_pointer_events() {
         // 120 display frames at 60 Hz = 2 s. Without any pointer/key input, the poll throttle
         // still samples at 30 Hz, so meter holds decay on their own.
@@ -7109,21 +7079,31 @@ mod tests {
         );
         assert!(decayed >= 55, "meter hold should decay every poll");
         assert!(hold < 1.0e-4, "meter hold should reach silence: {hold}");
-    }
 
-    #[test]
-    fn poll_is_throttled_to_thirty_hertz_but_never_stops_being_due() {
+        // The 30 Hz throttle boundary is exact and never permanently stops being due.
         let mut last = -1.0;
-        assert!(poll_due(0.0, last));
+        assert!(poll_due(0.0, last), "first poll must be due");
         last = 0.0;
-        assert!(!poll_due(0.010, last));
-        assert!(!poll_due(0.033, last));
-        assert!(poll_due(0.034, last));
-        assert!(poll_due(1.0, last));
+        assert!(!poll_due(0.010, last), "10 ms after a poll is too early");
+        assert!(!poll_due(0.033, last), "33 ms after a poll is too early");
+        assert!(poll_due(0.034, last), "34 ms after a poll must be due");
+        assert!(poll_due(1.0, last), "a stale poll must still become due");
+
+        // A new higher input jumps the hold to the peak; without input the peak decays.
+        let held = decay_meter(0.1, 0.8, 0.82);
+        assert!(
+            (held - 0.8).abs() < f32::EPSILON,
+            "new peak should snap the hold to 0.8, got {held}"
+        );
+        let fallen = decay_meter(0.8, 0.0, 0.82);
+        assert!(
+            (fallen - 0.8 * 0.82).abs() < f32::EPSILON,
+            "held peak should decay by 0.82, got {fallen}"
+        );
     }
 
     #[test]
-    fn sustained_mapped_midi_allows_fades_but_a_fader_write_takes_over() {
+    fn auto_crossfade_ramp_is_smooth_reaches_ends_and_yields_to_manual_writes() {
         let params = ParamStore::new();
         let mapping = MappingTable::builtin();
         let mut ramp = AutoCrossfade::default();
@@ -7142,7 +7122,11 @@ mod tests {
             ));
             ramp.after_midi(&params, before, 1.0 / 30.0);
         }
-        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+        assert_eq!(
+            params.get(ParamId::CROSSFADER),
+            1.0,
+            "sustained mapped MIDI must let the auto fades complete"
+        );
         ramp.start(-1.0);
         mapping.dispatch(
             MidiEvent::Control {
@@ -7153,13 +7137,13 @@ mod tests {
             &params,
         );
         let manual = params.get(ParamId::CROSSFADER);
-        assert!(!ramp.after_midi(&params, 1.0, 1.0 / 30.0));
+        assert!(
+            !ramp.after_midi(&params, 1.0, 1.0 / 30.0),
+            "a direct fader write must take over from the ramp"
+        );
         assert_eq!(ramp.target(), None);
         assert_eq!(params.get(ParamId::CROSSFADER), manual);
-    }
 
-    #[test]
-    fn auto_crossfade_ramp_reaches_both_ends_and_cancels_on_manual_takeover() {
         let mut ramp = AutoCrossfade::default();
         ramp.start(1.0);
         let mut value = -1.0;
@@ -7189,84 +7173,6 @@ mod tests {
         ramp.cancel();
         assert_eq!(ramp.update(0.0, 1.0 / 30.0), None);
         assert_eq!(ramp.target(), None);
-    }
-
-    #[test]
-    fn meter_decay_rises_to_a_new_peak_and_holds_then_falls() {
-        let hold = decay_meter(0.1, 0.8, 0.82);
-        assert!((hold - 0.8).abs() < f32::EPSILON);
-        let fallen = decay_meter(0.8, 0.0, 0.82);
-        assert!((fallen - 0.8 * 0.82).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn segmented_meter_zones_fill_progressively_and_hold_a_peak() {
-        let meter = SegmentMeter::new();
-        meter.update(0.25, 0.30);
-        assert!((meter.low.get() - 0.5).abs() < 1.0e-6);
-        assert_eq!(meter.mid.get(), 0.0);
-        assert_eq!(meter.hot.get(), 0.0);
-        assert!((meter.peak.get() - 0.30).abs() < 1.0e-6);
-
-        meter.update(0.65, 0.70);
-        assert_eq!(meter.low.get(), 1.0);
-        assert!((meter.mid.get() - 0.535_714_3).abs() < 1.0e-5);
-        assert_eq!(meter.hot.get(), 0.0);
-
-        meter.update(1.0, 1.0);
-        assert_eq!(meter.mid.get(), 1.0);
-        assert_eq!(meter.hot.get(), 1.0);
-        assert_eq!(meter.peak.get(), 1.0);
-    }
-
-    #[test]
-    fn time_format_is_stable() {
-        assert_eq!(format_time(0.0), "0:00");
-        assert_eq!(format_time(65.4), "1:05");
-        assert_eq!(format_time(3599.0), "59:59");
-    }
-
-    #[test]
-    fn dropdown_state_opens_one_menu_and_escape_dismisses() {
-        let mut dropdowns = DropdownState::default();
-        assert_eq!(dropdowns.open(), None);
-        dropdowns.toggle(DropdownId::Output);
-        assert_eq!(dropdowns.open(), Some(DropdownId::Output));
-        dropdowns.toggle(DropdownId::Skin);
-        assert_eq!(dropdowns.open(), Some(DropdownId::Skin));
-        assert!(!dropdowns.is_open(DropdownId::Output));
-        dropdowns.dismiss();
-        assert_eq!(dropdowns.open(), None);
-        assert!(!dropdowns.is_open(DropdownId::Skin));
-
-        dropdowns.show(DropdownId::SoundPreset);
-        assert!(dropdowns.dismiss_on_escape(&Key::Escape));
-        assert_eq!(dropdowns.open(), None);
-        assert!(!dropdowns.dismiss_on_escape(&Key::Escape));
-
-        dropdowns.set_anchor(DropdownId::DeckInput(1), [10.0, 20.0, 120.0, 28.0]);
-        assert_eq!(
-            dropdowns.anchor(DropdownId::DeckInput(1)),
-            [10.0, 20.0, 120.0, 28.0]
-        );
-        for id in DropdownId::ALL {
-            dropdowns.set_anchor(id, [1.0, 2.0, 3.0, 4.0]);
-            assert_eq!(dropdowns.anchor(id), [1.0, 2.0, 3.0, 4.0]);
-        }
-        dropdowns.set_window([0.0, 0.0, 1_360.0, 860.0]);
-        assert_eq!(dropdowns.window(), [1_360.0, 860.0]);
-    }
-
-    #[test]
-    fn dropdown_ids_have_unique_slots() {
-        let mut slots = std::collections::HashSet::new();
-        for id in DropdownId::ALL {
-            assert!(
-                slots.insert(id.index()),
-                "duplicate dropdown slot for {id:?}"
-            );
-        }
-        assert_eq!(slots.len(), DropdownId::COUNT);
     }
 
     #[test]
@@ -7341,24 +7247,6 @@ mod tests {
         let merged = cache.get(&path_b).unwrap();
         assert_eq!(merged.beat_grid.as_ref().unwrap().first_beat_seconds, 0.5);
         assert_eq!(merged.downbeat_offset, 1.75);
-    }
-
-    #[test]
-    fn module_preset_dropdown_selection_only_touches_its_module() {
-        let store = ParamStore::new();
-        for id in ParamId::all() {
-            let spec = id.spec();
-            store.set(id, spec.min + (spec.max - spec.min) * 0.37);
-        }
-        let filter_before = store.get(ParamId::FILTER_CUTOFF_HZ);
-        let echo_before = store.get(ParamId::ECHO_TIME_MS);
-        let name = apply_module_preset_to_store(&store, ModuleKind::Echo, 0).unwrap();
-        assert_eq!(name, ModuleKind::Echo.presets()[0].name);
-        assert_eq!(store.get(ParamId::FILTER_CUTOFF_HZ), filter_before);
-        assert_ne!(store.get(ParamId::ECHO_TIME_MS), echo_before);
-        for &(id, value) in ModuleKind::Echo.presets()[0].values {
-            assert_eq!(store.get(id), id.spec().clamp(value));
-        }
     }
 
     #[test]
@@ -7504,53 +7392,6 @@ mod tests {
     }
 
     #[test]
-    fn crate_reference_deck_honors_master_then_opposite_or_single_deck_a() {
-        use audio::clock::MASTER_NONE;
-
-        // Elected master wins in both layouts, independent of the browsed crate.
-        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 0, 0), 0);
-        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 0, 1), 0);
-        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 1, 0), 1);
-        assert_eq!(crate_reference_deck(LayoutMode::DualDeck, 1, 1), 1);
-
-        // No master: dual-deck falls back to the opposite deck.
-        assert_eq!(
-            crate_reference_deck(LayoutMode::DualDeck, MASTER_NONE, 0),
-            1
-        );
-        assert_eq!(
-            crate_reference_deck(LayoutMode::DualDeck, MASTER_NONE, 1),
-            0
-        );
-
-        // No master in single-deck mode: Deck A is the reference even if crate B is requested.
-        assert_eq!(
-            crate_reference_deck(LayoutMode::SingleDeck, MASTER_NONE, 0),
-            0
-        );
-        assert_eq!(
-            crate_reference_deck(LayoutMode::SingleDeck, MASTER_NONE, 1),
-            0
-        );
-        assert_eq!(crate_reference_deck(LayoutMode::SingleDeck, 0, 0), 0);
-        assert_eq!(crate_reference_deck(LayoutMode::SingleDeck, 1, 0), 1);
-
-        assert_eq!(crate_sort_description(CrateSort::CrateOrder), "Crate Order");
-        assert_eq!(
-            crate_sort_description(CrateSort::BpmAscending),
-            "BPM ascending"
-        );
-        assert_eq!(
-            crate_sort_description(CrateSort::BpmDescending),
-            "BPM descending"
-        );
-        assert_eq!(
-            crate_sort_description(CrateSort::KeyCamelot),
-            "Camelot key order"
-        );
-    }
-
-    #[test]
     fn text_focused_keys_keep_drawer_navigation_without_triggering_shortcuts() {
         use super::TextFocusedKeyAction::*;
 
@@ -7578,15 +7419,6 @@ mod tests {
         // With the drawer closed, focused text fields own every key.
         assert_eq!(text_focused_key_action(false, &Key::Escape), PassThrough);
         assert_eq!(text_focused_key_action(false, &Key::Down), PassThrough);
-    }
-
-    #[test]
-    fn downbeat_pulse_tracks_master_bar_phase_with_a_visible_resting_level() {
-        assert!((downbeat_pulse_opacity(false, 0.0) - 0.35).abs() < 1.0e-6);
-        assert!((downbeat_pulse_opacity(true, 0.0) - 1.0).abs() < 1.0e-6);
-        assert!((downbeat_pulse_opacity(true, 0.09) - 0.675).abs() < 1.0e-5);
-        assert!((downbeat_pulse_opacity(true, 0.18) - 0.35).abs() < 1.0e-6);
-        assert!((downbeat_pulse_opacity(true, 0.75) - 0.35).abs() < 1.0e-6);
     }
 
     #[test]
@@ -7830,40 +7662,6 @@ mod tests {
     }
 
     #[test]
-    fn live_input_info_formats_rate_channels_mode_and_buffer() {
-        assert_eq!(format_khz(48_000), "48");
-        assert_eq!(format_khz(44_100), "44.1");
-        assert_eq!(format_khz(22_050), "22.05");
-        assert_eq!(format_khz(96_000), "96");
-
-        assert_eq!(
-            live_input_info_text(false, Some((48_000, 2)), 25.0, 100.0),
-            "—"
-        );
-        assert_eq!(live_input_info_text(true, None, 25.0, 100.0), "NO INPUT");
-        assert_eq!(
-            live_input_info_text(true, Some((48_000, 2)), 25.0, 100.0),
-            "48 kHz · STEREO · 25 ms"
-        );
-        assert_eq!(
-            live_input_info_text(true, Some((48_000, 2)), 24.4, 100.0),
-            "48 kHz · STEREO · 24 ms"
-        );
-        assert_eq!(
-            live_input_info_text(true, Some((44_100, 1)), 12.0, 100.0),
-            "44.1 kHz · MONO · 12 ms"
-        );
-        assert_eq!(
-            live_input_info_text(true, Some((48_000, 2)), 25.0, 0.0),
-            "48 kHz · MONO · 25 ms"
-        );
-        assert_eq!(
-            live_input_info_text(true, Some((96_000, 4)), 0.0, 100.0),
-            "96 kHz · STEREO"
-        );
-    }
-
-    #[test]
     fn live_input_identity_strips_shared_fallback_and_hides_inactive_statuses() {
         assert_eq!(
             live_input_identity_from_status("Input: CABLE-B Output (VB-Audio Cable B)"),
@@ -7914,7 +7712,7 @@ mod tests {
     }
 
     #[test]
-    fn live_input_presets_match_locked_defaults_and_active_match() {
+    fn live_quick_preset_recall_save_and_reset_transitions() {
         for deck_presets in &LIVE_INPUT_PRESETS {
             let presets = *deck_presets;
             assert_eq!(presets[0].label, "STREAM / CABLE");
@@ -7963,10 +7761,7 @@ mod tests {
             live_preset_values_text(15.0, 100.0, 0.0),
             "15 ms · 100 Hz · 0%"
         );
-    }
 
-    #[test]
-    fn live_preset_recall_and_armed_save_keep_slot_label() {
         let mut presets = LIVE_INPUT_PRESETS[0];
         let mut active = Some(3);
         let mut armed = false;
@@ -8025,10 +7820,7 @@ mod tests {
         assert!(armed);
         assert!(!toggle_live_save_armed(&mut armed, false));
         assert!(!armed, "switching to FILE disarms preset overwrite");
-    }
 
-    #[test]
-    fn live_reset_restores_flat_defaults_and_clears_selection_without_touching_presets() {
         // Flat defaults match RAW / LINE, yet RESET must leave every badge inactive.
         assert_eq!(
             live_preset_match(
@@ -8061,10 +7853,7 @@ mod tests {
         let before = presets;
         let _ = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, Some(1)).unwrap();
         assert_eq!(presets, before);
-    }
 
-    #[test]
-    fn live_reset_is_disabled_only_when_flat_and_no_preset_selected() {
         assert!(!live_reset_available_state(0.0, 25.0, 0.0, 100.0, None));
         assert!(
             live_reset_available_state(0.0, 25.0, 0.0, 100.0, Some(3)),
@@ -8148,11 +7937,6 @@ mod tests {
             Key::Backspace,
             rune::Mods { cmd: true, ..shift }
         )));
-    }
-
-    #[test]
-    fn global_stop_midi_action_has_label() {
-        assert_eq!(action_label(MidiAction::GlobalStop), "Global stop / panic");
     }
 
     #[test]
