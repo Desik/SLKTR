@@ -7588,4 +7588,596 @@ mod tests {
         assert!((downbeat_pulse_opacity(true, 0.18) - 0.35).abs() < 1.0e-6);
         assert!((downbeat_pulse_opacity(true, 0.75) - 0.35).abs() < 1.0e-6);
     }
+
+    #[test]
+    fn file_controls_available_keeps_file_mode_cues_enabled_and_gates_only_live_or_missing() {
+        assert!(file_controls_available(false, false, 180.0, true));
+        assert!(!file_controls_available(true, false, 180.0, true));
+        assert!(!file_controls_available(false, true, 180.0, true));
+        assert!(!file_controls_available(false, false, 0.0, true));
+        assert!(!file_controls_available(false, false, 180.0, false));
+    }
+
+    #[test]
+    fn global_stop_clears_runaway_fx_and_mutes_only_live_decks() {
+        let store = ParamStore::new();
+        for id in [
+            ParamId::SIREN_TRIGGER,
+            ParamId::SIREN_LATCH,
+            ParamId::ECHO_PUNCH,
+            ParamId::REVERB_PUNCH,
+        ] {
+            store.set_bool(id, true);
+        }
+        store.set(ParamId::CROSSFADER, 0.25);
+        store.set(ParamId::MASTER_GAIN, 3.5);
+        store.set(ParamId::DECK_B_GAIN, -4.0);
+        store.set(ParamId::SIREN_PITCH_HZ, 640.0);
+        let pitch = store.get(ParamId::SIREN_PITCH_HZ);
+
+        // Only the LIVE deck is muted; the FILE deck stays untouched.
+        let muted = global_stop_params_and_mutes(&store, [false, true], [false, false]);
+        assert_eq!(muted, [false, true]);
+        for id in [
+            ParamId::SIREN_TRIGGER,
+            ParamId::SIREN_LATCH,
+            ParamId::ECHO_PUNCH,
+            ParamId::REVERB_PUNCH,
+        ] {
+            assert!(!store.get_bool(id), "{} must be cleared", id.name());
+        }
+        // User settings, gains and FX tuning are preserved.
+        assert_eq!(store.get(ParamId::CROSSFADER), 0.25);
+        assert_eq!(store.get(ParamId::MASTER_GAIN), 3.5);
+        assert_eq!(store.get(ParamId::DECK_B_GAIN), -4.0);
+        assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), pitch);
+
+        // Idempotent: a second Global Stop keeps the same mute mask and leaves everything off.
+        let again = global_stop_params_and_mutes(&store, [false, true], muted);
+        assert_eq!(again, [false, true]);
+        for id in [
+            ParamId::SIREN_TRIGGER,
+            ParamId::SIREN_LATCH,
+            ParamId::ECHO_PUNCH,
+            ParamId::REVERB_PUNCH,
+        ] {
+            assert!(!store.get_bool(id));
+        }
+        assert_eq!(store.get(ParamId::CROSSFADER), 0.25);
+
+        // With no LIVE decks, Global Stop never mutes a FILE deck.
+        assert_eq!(
+            global_stop_params_and_mutes(&store, [false, false], [false, false]),
+            [false, false]
+        );
+    }
+
+    #[test]
+    fn close_guard_is_quiet_when_idle_and_lists_every_active_source() {
+        let idle =
+            close_activity_reasons_for([false; 2], [false; 2], false, CloseRecordingState::Idle);
+        assert!(idle.is_empty());
+        assert_eq!(exit_confirm_detail(&idle), EXIT_CONFIRM_CLEAN);
+
+        let cases = [
+            (
+                [true, false],
+                [false; 2],
+                false,
+                CloseRecordingState::Idle,
+                "Deck A is playing.",
+            ),
+            (
+                [false, true],
+                [false; 2],
+                false,
+                CloseRecordingState::Idle,
+                "Deck B is playing.",
+            ),
+            (
+                [false; 2],
+                [true, false],
+                false,
+                CloseRecordingState::Idle,
+                "Deck A live input is active.",
+            ),
+            (
+                [false; 2],
+                [false, true],
+                false,
+                CloseRecordingState::Idle,
+                "Deck B live input is active.",
+            ),
+            (
+                [false; 2],
+                [false; 2],
+                true,
+                CloseRecordingState::Idle,
+                "Sampler loops are playing.",
+            ),
+        ];
+        for (playing, live, loops, recording, expected) in cases {
+            let reasons = close_activity_reasons_for(playing, live, loops, recording);
+            assert_eq!(reasons, vec![expected]);
+            let detail = exit_confirm_detail(&reasons);
+            assert_eq!(detail, expected);
+            assert_ne!(detail, EXIT_CONFIRM_CLEAN);
+        }
+
+        // Recording wording is explicit and distinct between active capture and unsaved take.
+        let capturing = close_activity_reasons_for(
+            [false; 2],
+            [false; 2],
+            false,
+            CloseRecordingState::Capturing,
+        );
+        assert_eq!(capturing.len(), 1);
+        assert!(capturing[0].contains("actively capturing"));
+        assert!(capturing[0].contains("will be stopped"));
+        assert!(!capturing[0].contains("unsaved"));
+        let unsaved =
+            close_activity_reasons_for([false; 2], [false; 2], false, CloseRecordingState::Unsaved);
+        assert_eq!(unsaved.len(), 1);
+        assert!(unsaved[0].contains("unsaved"));
+        assert!(unsaved[0].contains("will be lost"));
+        assert!(!unsaved[0].contains("capturing"));
+
+        // Every non-idle recording UI state maps to the right warning class.
+        assert_eq!(
+            CloseRecordingState::from_ui(&RecordingUi::Idle),
+            CloseRecordingState::Idle
+        );
+        assert_eq!(
+            CloseRecordingState::from_ui(&RecordingUi::Capturing(7)),
+            CloseRecordingState::Capturing
+        );
+        for ui in [
+            RecordingUi::Pending(1),
+            RecordingUi::ChoosingPath(2),
+            RecordingUi::Writing(3),
+        ] {
+            let state = CloseRecordingState::from_ui(&ui);
+            assert_eq!(state, CloseRecordingState::Unsaved);
+            let reasons = close_activity_reasons_for([false; 2], [false; 2], false, state);
+            assert_eq!(reasons, vec!["A recording is unsaved and will be lost."]);
+        }
+
+        // Combined: every active reason appears in one dialog body.
+        let combined = close_activity_reasons_for(
+            [true, true],
+            [true, true],
+            true,
+            CloseRecordingState::Capturing,
+        );
+        assert_eq!(combined.len(), 6);
+        for expected in [
+            "Deck A is playing.",
+            "Deck B is playing.",
+            "Deck A live input is active.",
+            "Deck B live input is active.",
+            "Sampler loops are playing.",
+            "A recording is actively capturing and will be stopped.",
+        ] {
+            assert!(
+                combined.contains(&expected),
+                "missing {expected}: {combined:?}"
+            );
+        }
+        let detail = exit_confirm_detail(&combined);
+        assert_eq!(detail.lines().count(), 6);
+        assert!(detail.contains("actively capturing"));
+        assert_eq!(EXIT_CONFIRM_TITLE, "EXIT SLKTR?");
+        assert_eq!(EXIT_CONFIRM_CLEAN, "Close SLKTR and stop the audio engine?");
+    }
+
+    #[test]
+    fn close_and_quit_requests_defer_to_exit_modal_until_confirmed() {
+        let mut show_exit_confirm = false;
+        assert_eq!(
+            close_request_response(false, &mut show_exit_confirm),
+            CloseResponse::Defer
+        );
+        assert!(show_exit_confirm, "window close must open the in-app modal");
+
+        // Repeated close requests while the modal is open stay deferred and keep it open.
+        assert_eq!(
+            close_request_response(false, &mut show_exit_confirm),
+            CloseResponse::Defer
+        );
+        assert!(show_exit_confirm);
+
+        // Once the user confirmed EXIT, the close proceeds without prompting again.
+        show_exit_confirm = false;
+        assert_eq!(
+            close_request_response(true, &mut show_exit_confirm),
+            CloseResponse::Close
+        );
+        assert!(!show_exit_confirm);
+
+        let mut show_exit_confirm = false;
+        assert_eq!(
+            quit_request_response(false, &mut show_exit_confirm),
+            QuitResponse::Defer
+        );
+        assert!(show_exit_confirm);
+        show_exit_confirm = false;
+        assert_eq!(
+            quit_request_response(true, &mut show_exit_confirm),
+            QuitResponse::Quit
+        );
+        assert!(!show_exit_confirm);
+    }
+
+    #[test]
+    fn live_input_toggle_requires_live_source_and_reset_zeroes_health() {
+        let mut muted = false;
+        assert_eq!(
+            toggle_live_mute_state(false, &mut muted),
+            Err("LIVE input only.")
+        );
+        assert!(!muted, "FILE decks must not flip the runtime mute flag");
+
+        assert_eq!(toggle_live_mute_state(true, &mut muted), Ok(true));
+        assert!(muted);
+        assert_eq!(toggle_live_mute_state(true, &mut muted), Ok(false));
+        assert!(!muted);
+
+        let mut underruns = 7;
+        let mut overruns = 3;
+        let mut clip = true;
+        reset_live_input_counters(&mut underruns, &mut overruns, &mut clip);
+        assert_eq!((underruns, overruns, clip), (0, 0, false));
+    }
+
+    #[test]
+    fn live_input_info_formats_rate_channels_mode_and_buffer() {
+        assert_eq!(format_khz(48_000), "48");
+        assert_eq!(format_khz(44_100), "44.1");
+        assert_eq!(format_khz(22_050), "22.05");
+        assert_eq!(format_khz(96_000), "96");
+
+        assert_eq!(
+            live_input_info_text(false, Some((48_000, 2)), 25.0, 100.0),
+            "—"
+        );
+        assert_eq!(live_input_info_text(true, None, 25.0, 100.0), "NO INPUT");
+        assert_eq!(
+            live_input_info_text(true, Some((48_000, 2)), 25.0, 100.0),
+            "48 kHz · STEREO · 25 ms"
+        );
+        assert_eq!(
+            live_input_info_text(true, Some((48_000, 2)), 24.4, 100.0),
+            "48 kHz · STEREO · 24 ms"
+        );
+        assert_eq!(
+            live_input_info_text(true, Some((44_100, 1)), 12.0, 100.0),
+            "44.1 kHz · MONO · 12 ms"
+        );
+        assert_eq!(
+            live_input_info_text(true, Some((48_000, 2)), 25.0, 0.0),
+            "48 kHz · MONO · 25 ms"
+        );
+        assert_eq!(
+            live_input_info_text(true, Some((96_000, 4)), 0.0, 100.0),
+            "96 kHz · STEREO"
+        );
+    }
+
+    #[test]
+    fn live_input_identity_strips_shared_fallback_and_hides_inactive_statuses() {
+        assert_eq!(
+            live_input_identity_from_status("Input: CABLE-B Output (VB-Audio Cable B)"),
+            Some("CABLE-B Output (VB-Audio Cable B)")
+        );
+        assert_eq!(
+            live_input_identity_from_status("Input: Mic (shared)"),
+            Some("Mic")
+        );
+        assert_eq!(
+            live_input_identity_from_status("Input: Mic (fallback)"),
+            Some("Mic")
+        );
+        assert_eq!(
+            live_input_identity_from_status("Input: Mic (shared) (fallback)"),
+            Some("Mic")
+        );
+        assert_eq!(
+            live_input_identity_from_status("Input: Mic (fallback) (shared)"),
+            Some("Mic")
+        );
+        for inactive in [
+            "Input off",
+            "Input error: denied",
+            "Input lost: unplugged",
+            "Input stopped",
+            "Input unavailable",
+            "No audio input devices",
+            "Input: ",
+            "",
+        ] {
+            assert_eq!(
+                live_input_identity_from_status(inactive),
+                None,
+                "{inactive}"
+            );
+        }
+        assert_eq!(
+            live_input_identity_from_status("Input off")
+                .map_or_else(|| "IN: NO INPUT".to_owned(), |name| format!("IN: {name}")),
+            "IN: NO INPUT"
+        );
+        assert_eq!(
+            live_input_identity_from_status("Input: Line In (shared)")
+                .map_or_else(|| "IN: NO INPUT".to_owned(), |name| format!("IN: {name}")),
+            "IN: Line In"
+        );
+    }
+
+    #[test]
+    fn live_input_presets_match_locked_defaults_and_active_match() {
+        for deck_presets in &LIVE_INPUT_PRESETS {
+            let presets = *deck_presets;
+            assert_eq!(presets[0].label, "STREAM / CABLE");
+            assert_eq!(
+                (presets[0].buf_ms, presets[0].hpf_hz, presets[0].width_pct),
+                (45.0, 0.0, 100.0)
+            );
+            assert_eq!(presets[1].label, "VINYL / DECK");
+            assert_eq!(
+                (presets[1].buf_ms, presets[1].hpf_hz, presets[1].width_pct),
+                (20.0, 35.0, 100.0)
+            );
+            assert_eq!(presets[2].label, "MIC / MC");
+            assert_eq!(
+                (presets[2].buf_ms, presets[2].hpf_hz, presets[2].width_pct),
+                (15.0, 100.0, 0.0)
+            );
+            assert_eq!(presets[3].label, "RAW / LINE");
+            assert_eq!(
+                (presets[3].buf_ms, presets[3].hpf_hz, presets[3].width_pct),
+                (25.0, 0.0, 100.0)
+            );
+            for (slot, preset) in presets.iter().enumerate() {
+                assert_eq!(
+                    live_preset_match(&presets, preset.buf_ms, preset.hpf_hz, preset.width_pct),
+                    Some(slot)
+                );
+            }
+            assert_eq!(
+                live_preset_match(&presets, 25.0, 0.0, 100.0),
+                Some(3),
+                "the default settings activate RAW / LINE"
+            );
+            assert_eq!(live_preset_match(&presets, 45.0, 35.0, 100.0), None);
+            assert_eq!(live_preset_match(&presets, 45.0, 0.0, 0.0), None);
+        }
+        assert_eq!(
+            live_preset_values_text(45.0, 0.0, 100.0),
+            "45 ms · OFF · 100%"
+        );
+        assert_eq!(
+            live_preset_values_text(20.0, 35.0, 100.0),
+            "20 ms · 35 Hz · 100%"
+        );
+        assert_eq!(
+            live_preset_values_text(15.0, 100.0, 0.0),
+            "15 ms · 100 Hz · 0%"
+        );
+    }
+
+    #[test]
+    fn live_preset_recall_and_armed_save_keep_slot_label() {
+        let mut presets = LIVE_INPUT_PRESETS[0];
+        let mut active = Some(3);
+        let mut armed = false;
+        let recalled =
+            press_live_preset_state(&mut presets, &mut active, &mut armed, 1, (25.0, 0.0, 100.0))
+                .unwrap();
+        assert_eq!(
+            recalled,
+            LivePresetPress::Recalled(LiveInputPreset {
+                label: "VINYL / DECK",
+                buf_ms: 20.0,
+                hpf_hz: 35.0,
+                width_pct: 100.0,
+            })
+        );
+        assert_eq!(active, Some(1));
+        assert!(!armed);
+
+        assert!(toggle_live_save_armed(&mut armed, true));
+        assert!(armed);
+        let stored =
+            press_live_preset_state(&mut presets, &mut active, &mut armed, 0, (70.0, 120.0, 0.0))
+                .unwrap();
+        assert_eq!(
+            stored,
+            LivePresetPress::Stored(LiveInputPreset {
+                label: "STREAM / CABLE",
+                buf_ms: 70.0,
+                hpf_hz: 120.0,
+                width_pct: 0.0,
+            })
+        );
+        assert_eq!(presets[0].label, "STREAM / CABLE");
+        assert_eq!(active, Some(0));
+        assert!(!armed, "saving disarms overwrite mode");
+        assert_eq!(live_preset_match(&presets, 70.0, 120.0, 0.0), Some(0));
+
+        assert!(toggle_live_save_armed(&mut armed, true));
+        let sanitized =
+            press_live_preset_state(&mut presets, &mut active, &mut armed, 2, (5.0, 5.0, 999.0))
+                .unwrap();
+        assert_eq!(
+            sanitized,
+            LivePresetPress::Stored(LiveInputPreset {
+                label: "MIC / MC",
+                buf_ms: 15.0,
+                hpf_hz: 20.0,
+                width_pct: 100.0,
+            })
+        );
+        assert_eq!(
+            press_live_preset_state(&mut presets, &mut active, &mut armed, 4, (25.0, 0.0, 100.0)),
+            None
+        );
+        assert!(toggle_live_save_armed(&mut armed, true));
+        assert!(armed);
+        assert!(!toggle_live_save_armed(&mut armed, false));
+        assert!(!armed, "switching to FILE disarms preset overwrite");
+    }
+
+    #[test]
+    fn live_reset_restores_flat_defaults_and_clears_selection_without_touching_presets() {
+        // Flat defaults match RAW / LINE, yet RESET must leave every badge inactive.
+        assert_eq!(
+            live_preset_match(
+                &LIVE_INPUT_PRESETS[0],
+                LIVE_FLAT_BUF_MS,
+                LIVE_FLAT_HPF_HZ,
+                LIVE_FLAT_WIDTH_PCT
+            ),
+            Some(3)
+        );
+        let resolved = reset_live_controls_state(0.0, 25.0, 0.0, 100.0, Some(3)).unwrap();
+        assert_eq!(resolved, (0.0, 25.0, 0.0, 100.0, None));
+        assert_eq!(
+            resolved.4, None,
+            "RESET must not auto-reselect the matching RAW / LINE preset"
+        );
+
+        // Any non-flat knob also resets back to flat defaults and clears selection.
+        let custom = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, Some(0)).unwrap();
+        assert_eq!(custom, (0.0, 25.0, 0.0, 100.0, None));
+
+        // RESET never mutates stored preset slots.
+        let mut presets = LIVE_INPUT_PRESETS[0];
+        presets[1] = LiveInputPreset {
+            label: "VINYL / DECK",
+            buf_ms: 33.0,
+            hpf_hz: 50.0,
+            width_pct: 65.0,
+        };
+        let before = presets;
+        let _ = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, Some(1)).unwrap();
+        assert_eq!(presets, before);
+    }
+
+    #[test]
+    fn live_reset_is_disabled_only_when_flat_and_no_preset_selected() {
+        assert!(!live_reset_available_state(0.0, 25.0, 0.0, 100.0, None));
+        assert!(
+            live_reset_available_state(0.0, 25.0, 0.0, 100.0, Some(3)),
+            "a selected preset enables RESET even at flat knob values"
+        );
+        for (gain, buf, hpf, width) in [
+            (1.0, 25.0, 0.0, 100.0),
+            (0.0, 30.0, 0.0, 100.0),
+            (0.0, 25.0, 35.0, 100.0),
+            (0.0, 25.0, 0.0, 50.0),
+        ] {
+            assert!(live_reset_available_state(gain, buf, hpf, width, None));
+            assert_eq!(
+                reset_live_controls_state(gain, buf, hpf, width, None),
+                Some((0.0, 25.0, 0.0, 100.0, None))
+            );
+        }
+        assert_eq!(reset_live_controls_state(0.0, 25.0, 0.0, 100.0, None), None);
+        assert_eq!(
+            reset_live_controls_state(0.0, 25.0, 0.0, 100.0, Some(3)),
+            Some((0.0, 25.0, 0.0, 100.0, None))
+        );
+    }
+
+    #[test]
+    fn live_parameter_sanitizers_clamp_ranges() {
+        assert_eq!(sanitize_live_buf_ms(0.0), 15.0);
+        assert_eq!(sanitize_live_buf_ms(200.0), 80.0);
+        assert_eq!(sanitize_live_buf_ms(f32::NAN), 25.0);
+        assert_eq!(sanitize_live_hpf_hz(-5.0), 0.0);
+        assert_eq!(sanitize_live_hpf_hz(f32::NAN), 0.0);
+        assert_eq!(sanitize_live_hpf_hz(5.0), 20.0);
+        assert_eq!(sanitize_live_hpf_hz(500.0), 150.0);
+        assert_eq!(sanitize_live_width_pct(-1.0), 0.0);
+        assert_eq!(sanitize_live_width_pct(101.0), 100.0);
+        assert_eq!(sanitize_live_width_pct(f32::INFINITY), 100.0);
+        assert_eq!(live_hpf_text(0.0), "OFF");
+        assert_eq!(live_hpf_text(35.0), "35 Hz");
+        assert_eq!(INPUT_WAVEFORM_BINS, 192);
+    }
+
+    #[test]
+    fn live_input_meter_decay_clamps_and_holds() {
+        assert_eq!(live_input_meter_decay(0.0, 1.8), 1.0);
+        assert!((live_input_meter_decay(1.0, 0.0) - 0.82).abs() < 1.0e-6);
+        assert!((live_input_meter_decay(0.5, f32::NAN) - 0.41).abs() < 1.0e-6);
+        assert!((live_input_meter_decay(0.5, -1.0) - 0.41).abs() < 1.0e-6);
+        assert_eq!(live_input_meter_decay(0.2, 0.75), 0.75);
+    }
+
+    #[test]
+    fn global_stop_shortcut_requires_shift_and_plain_backspace_is_free() {
+        assert_eq!(GLOBAL_STOP_SHORTCUT, "Shift+Backspace");
+        let event = |key: Key, mods: rune::Mods| KeyEvent { key, mods };
+        let shift = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(global_stop_shortcut(&event(Key::Backspace, shift)));
+        assert!(!global_stop_shortcut(&event(
+            Key::Backspace,
+            rune::Mods::default()
+        )));
+        assert!(!global_stop_shortcut(&event(Key::Delete, shift)));
+        assert!(!global_stop_shortcut(&event(
+            Key::Delete,
+            rune::Mods::default()
+        )));
+        assert!(!global_stop_shortcut(&event(
+            Key::Backspace,
+            rune::Mods {
+                ctrl: true,
+                ..shift
+            }
+        )));
+        assert!(!global_stop_shortcut(&event(
+            Key::Backspace,
+            rune::Mods { alt: true, ..shift }
+        )));
+        assert!(!global_stop_shortcut(&event(
+            Key::Backspace,
+            rune::Mods { cmd: true, ..shift }
+        )));
+    }
+
+    #[test]
+    fn global_stop_midi_action_has_label() {
+        assert_eq!(action_label(MidiAction::GlobalStop), "Global stop / panic");
+    }
+
+    #[test]
+    fn dev_state_restore_applies_full_preset_including_deck_sources() {
+        let saved = ParamStore::new();
+        saved.set(ParamId::DECK_SOURCES[0], 1.0);
+        saved.set(ParamId::MASTER_GAIN, 6.0);
+        saved.set(ParamId::SIREN_PITCH_HZ, 640.0);
+        let pitch = saved.get(ParamId::SIREN_PITCH_HZ);
+        let preset = SoundPreset::from_store(&saved, "DevState");
+
+        let target = ParamStore::new();
+        target.set(ParamId::DECK_SOURCES[0], 0.0);
+        target.set(ParamId::DECK_SOURCES[1], 1.0);
+        restore_dev_preset(&target, &preset).unwrap();
+        assert_eq!(target.get_choice(ParamId::DECK_SOURCES[0]), 1);
+        assert_eq!(target.get_choice(ParamId::DECK_SOURCES[1]), 0);
+        assert!((target.get(ParamId::MASTER_GAIN) - 6.0).abs() < 1.0e-4);
+        assert_eq!(target.get(ParamId::SIREN_PITCH_HZ), pitch);
+
+        // User-facing FX-only recall leaves deck sources alone; only dev_state uses apply_full.
+        target.set(ParamId::DECK_SOURCES[1], 1.0);
+        target.set(ParamId::DECK_SOURCES[0], 0.0);
+        preset.apply(&target).unwrap();
+        assert_eq!(target.get_choice(ParamId::DECK_SOURCES[1]), 1);
+        assert_eq!(target.get_choice(ParamId::DECK_SOURCES[0]), 0);
+    }
 }
