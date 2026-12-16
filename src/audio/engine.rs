@@ -2132,6 +2132,8 @@ pub(crate) struct Dsp {
     /// Retired cue producers returned to the UI thread so drops never happen on the RT thread.
     cue_retire_tx: Producer<Producer<f32>>,
     cue_retire_rx: Option<Consumer<Producer<f32>>>,
+    /// Last Global Stop generation whose effect tails were flushed.
+    fx_tail_clear_seen: u64,
 }
 
 struct DeckTransport<'a> {
@@ -2221,6 +2223,7 @@ impl Dsp {
             cue_cmd_tx: Some(cue_cmd_tx),
             cue_retire_tx,
             cue_retire_rx: Some(cue_retire_rx),
+            fx_tail_clear_seen: 0,
         };
         dsp.echo.set_time(0.321);
         dsp.echo.set_feedback(0.55);
@@ -2256,6 +2259,17 @@ impl Dsp {
         }
         let frames = output.len() / channels.max(1);
         let params = shared.params.as_ref();
+        // Global Stop flushes effect memories before this block renders. The delay lines and
+        // filters are reset in place; the UI has already cleared siren/punch triggers.
+        let tail_clear = shared.fx_tail_clear.load(Ordering::Acquire);
+        if tail_clear != self.fx_tail_clear_seen {
+            self.fx_tail_clear_seen = tail_clear;
+            self.echo.clear();
+            self.reverb.clear();
+            self.spring.clear();
+            self.dub_filter_music.reset_if_active();
+            self.dub_filter_master.reset_if_active();
+        }
         // Non-blocking adapter access. If a control thread is replacing an adapter, this block
         // runs varispeed instead of waiting. Guards are held for the block so the adapter cannot
         // be dropped while the frame loop is using it.

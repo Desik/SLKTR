@@ -100,6 +100,9 @@ pub const SOUND_PRESET_LABELS: [&str; 5] = [
 
 /// A full two-unit throw (Deck A to Deck B) takes this long at the UI poll rate.
 const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
+/// Keyboard shortcut for Global Stop / Panic. Requires Shift so plain Backspace remains
+/// available for MIDI learn editing.
+pub const GLOBAL_STOP_SHORTCUT: &str = "Shift+Backspace";
 /// Bulk analysis admits a small batch each poll and keeps only a short backlog beyond the
 /// worker's own bounded request queue.
 const BULK_ANALYSIS_BATCH: usize = 4;
@@ -1072,6 +1075,45 @@ impl State {
         } else {
             format!("{label} paused. The echo and reverb tails keep running.")
         };
+    }
+
+    /// Global Stop / Panic: pauses both decks, stops the sampler, silences active live inputs,
+    /// releases FX holds and clears runaway echo/reverb tails. User settings, presets, gains,
+    /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
+    /// during MIDI learn (it writes parameters directly and never arms learn).
+    pub fn global_stop(&mut self) {
+        for deck in 0..2 {
+            if self.engine.is_backspinning(deck) || self.deck_backspinning[deck] {
+                // play_deck is the engine's public path that requests backspin cancellation;
+                // pause immediately after so the deck does not start playing.
+                self.engine.play_deck(deck);
+            }
+            self.engine.pause_deck(deck);
+            self.deck_playing[deck] = false;
+            self.deck_backspinning[deck] = false;
+        }
+        self.engine.stop_all_samples();
+        self.engine.stop_cue_sample();
+        self.pad_cue_active = None;
+        self.pad_loop_mask = 0;
+        self.last_hit_pad = None;
+        let live = [
+            self.deck_source_live(0) || self.engine.deck_source_live(0),
+            self.deck_source_live(1) || self.engine.deck_source_live(1),
+        ];
+        let next_muted = global_stop_params_and_mutes(&self.params, live, self.deck_input_muted);
+        for deck in 0..2 {
+            if next_muted[deck] != self.deck_input_muted[deck] || live[deck] {
+                self.deck_input_muted[deck] = next_muted[deck];
+                self.engine.set_deck_live_muted(deck, next_muted[deck]);
+            }
+            self.engine.set_deck_fx_hold(deck, false);
+            self.fx_hold[deck] = false;
+        }
+        self.engine.clear_fx_tails();
+        self.status =
+            "GLOBAL STOP — decks paused, sampler stopped, live inputs muted, FX tails cleared."
+                .into();
     }
 
     pub fn toggle_kill(&mut self, index: usize) {
@@ -4560,6 +4602,7 @@ impl State {
             MidiAction::CrateNext => self.crate_step(1, tx),
             MidiAction::CrateLoadSelected => self.load_crate_selected(),
             MidiAction::CrateToggle => self.toggle_crate(self.active_crate_deck()),
+            MidiAction::GlobalStop => self.global_stop(),
             // Momentary actions normally arrive through `Dispatch::ActionHold`; a one-shot
             // press here still punches the hold on so a legacy/odd controller cannot stick off.
             MidiAction::DeckFxHold(deck) => self.set_fx_hold(deck, true),
@@ -5742,6 +5785,31 @@ fn live_input_info_text(
     text
 }
 
+/// Applies the parameter and mute part of Global Stop. Returns the next runtime mute flags:
+/// live decks become muted; FILE decks keep whatever flag they already had.
+fn global_stop_params_and_mutes(
+    params: &ParamStore,
+    live: [bool; 2],
+    muted: [bool; 2],
+) -> [bool; 2] {
+    params.set_bool(ParamId::SIREN_TRIGGER, false);
+    params.set_bool(ParamId::SIREN_LATCH, false);
+    params.set_bool(ParamId::ECHO_PUNCH, false);
+    params.set_bool(ParamId::REVERB_PUNCH, false);
+    [muted[0] || live[0], muted[1] || live[1]]
+}
+
+/// Whether a key event is the modified Global Stop chord. Plain Backspace/Delete must not
+/// trigger panic, and Ctrl/Cmd/Alt combinations belong to other shortcuts.
+fn global_stop_shortcut(event: &KeyEvent) -> bool {
+    matches!(&event.key, Key::Backspace)
+        && event.mods.shift
+        && !event.mods.ctrl
+        && !event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.logo
+}
+
 #[cfg(any(debug_assertions, test))]
 fn restore_dev_preset(params: &ParamStore, preset: &SoundPreset) -> Result<(), String> {
     preset.apply_full(params)
@@ -5764,6 +5832,7 @@ fn action_label(action: MidiAction) -> &'static str {
         MidiAction::CrateNext => "Crate next",
         MidiAction::CrateLoadSelected => "Load crate selection",
         MidiAction::CrateToggle => "Crate toggle",
+        MidiAction::GlobalStop => "Global stop / panic",
         MidiAction::DeckFxHold(0) => "Deck A FX hold",
         MidiAction::DeckFxHold(_) => "Deck B FX hold",
         MidiAction::HotCue { deck: 0, slot: 0 } => "Deck A hot cue 1",
@@ -6590,7 +6659,11 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Backspace | Key::Delete => {
             if state.learn.active() {
+                // MIDI learn keeps plain/Shift Backspace for clearing the armed mapping.
                 state.clear_armed_mapping();
+                true
+            } else if global_stop_shortcut(event) {
+                state.global_stop();
                 true
             } else {
                 false

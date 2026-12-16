@@ -117,6 +117,23 @@ fn rule(p: &Palette) -> El {
     el().w(1.0).h(24.0).fill(p.line)
 }
 
+/// Global Stop / Panic sits at the far right, separated by a rule from the routine header
+/// utilities. It pauses both decks, stops sampler loops, mutes live inputs and clears FX tails.
+fn global_stop_control(state: &State, p: &Palette) -> El {
+    let stop = labeled_icon_button(p, "global-stop", "PANIC", &STOP, false, p.red)
+        .fill(p.red.alpha(0.14))
+        .border(1.0, p.red.alpha(0.8))
+        .hover_fill(p.red.alpha(0.28))
+        .hover_border(p.red)
+        .label("Global stop / panic")
+        .help(format!(
+            "Global stop: pause both decks, stop sampler loops, mute live inputs, clear FX tails. Shortcut: {}",
+            crate::GLOBAL_STOP_SHORTCUT
+        ))
+        .on_press(|state: &mut State| state.global_stop());
+    header_button(stop, 62.0).learn_press(state, MidiAction::GlobalStop)
+}
+
 fn recording_controls(state: &State, p: &Palette) -> El {
     let active = match state.recording {
         RecordingUi::Pending(id) => {
@@ -173,6 +190,8 @@ pub(crate) fn header(state: &State) -> El {
             .child(label("SKIN", TYPE_META, 800.0, p.dim))
             .child(header_selector(state, p, DropdownId::Skin, p.violet, 59.0))
             .child(header_button(super::learn::learn_toggle(state), 80.0))
-            .child(recording_controls(state, p)),
+            .child(recording_controls(state, p))
+            .child(rule(p))
+            .child(global_stop_control(state, p)),
     )
 }

@@ -47,6 +47,8 @@ pub enum MidiAction {
     CrateNext,
     CrateLoadSelected,
     CrateToggle,
+    /// Global Stop / Panic: pause decks, stop sampler, mute live inputs, clear FX tails.
+    GlobalStop,
     /// Runtime-only per-deck FX HOLD paddle. Note On / CC >= 64 presses; release lets go.
     DeckFxHold(usize),
     /// Trigger one of a deck's four hot-cue pads. Cues live in `TrackAnalysisCache`, not in
@@ -712,6 +714,8 @@ fn akai_profile() -> MappingProfile {
         action_spec(40, MidiAction::DeckCue(1)),
         action_spec(41, MidiAction::DeckARewind),
         action_spec(42, MidiAction::DeckBRewind),
+        // Note 14 is the first free note in the built-in map; bind it to Global Stop / Panic.
+        action_spec(14, MidiAction::GlobalStop),
         // Pads 9-16 use the unused note numbers above the rewind buttons.
         action_spec(43, MidiAction::TriggerPad(8)),
         action_spec(44, MidiAction::TriggerPad(9)),
@@ -1158,6 +1162,46 @@ mod tests {
         assert!(learn.arm_action(action));
         assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
         assert_eq!(ParamId::COUNT, 212, "hot cues use MidiAction, not ParamId");
+    }
+
+    #[test]
+    fn global_stop_action_dispatches_and_round_trips() {
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        assert_eq!(
+            table.dispatch(note(14, 127), &params),
+            Dispatch::Action(MidiAction::GlobalStop)
+        );
+        assert_eq!(table.dispatch(note(14, 0), &params), Dispatch::Handled);
+        assert!(!MidiAction::GlobalStop.is_momentary());
+
+        let mut learned = MappingTable::builtin();
+        learned.clear_action(MidiAction::GlobalStop);
+        learned.learn_action_binding(MidiAction::GlobalStop, cc(104, 127));
+        assert_eq!(
+            learned.dispatch(cc(104, 127), &params),
+            Dispatch::Action(MidiAction::GlobalStop)
+        );
+        let profile = learned.to_profile("global-stop");
+        let json = serde_json::to_string(&profile).unwrap();
+        assert!(
+            json.contains("\"global_stop\""),
+            "serialized action: {json}"
+        );
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        assert_eq!(
+            restored.dispatch(cc(104, 127), &params),
+            Dispatch::Action(MidiAction::GlobalStop)
+        );
+
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(learn.arm_action(MidiAction::GlobalStop));
+        assert_eq!(
+            learn.armed(),
+            Some(LearnTarget::Action(MidiAction::GlobalStop))
+        );
     }
 
     #[test]
