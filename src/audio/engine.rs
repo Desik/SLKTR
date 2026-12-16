@@ -2751,7 +2751,7 @@ impl Dsp {
         let dedicated_cue = cue_route != CUE_ROUTE_OFF;
         let separate_cue = cue_route == CUE_ROUTE_SEPARATE;
 
-        for frame in 0..frames {
+        for (frame, out) in output.chunks_exact_mut(channels.max(1)).enumerate() {
             let sample_output = self.sampler.next_frame();
             let sample_direct = sample_output.dry;
             let sampler_routing = self.sampler_routing.next();
@@ -3111,53 +3111,30 @@ impl Dsp {
                 store.push([master_left, master_right]);
             }
 
-            if dedicated_cue {
-                match channels {
-                    0 => {}
-                    1 => output[frame] = (left + right) * 0.5,
-                    _ => {
-                        output[frame * channels] = left;
-                        output[frame * channels + 1] = right;
-                        if channels >= 4 {
-                            // Main Ch 3/4: one hardware clock, master on 1/2 and stereo cue on
-                            // 3/4. Any further channels stay silent.
-                            output[frame * channels + 2] = cue_left;
-                            output[frame * channels + 3] = cue_right;
-                            for channel in 4..channels {
-                                output[frame * channels + channel] = 0.0;
-                            }
-                        } else {
-                            for channel in 2..channels {
-                                output[frame * channels + channel] = 0.0;
-                            }
-                        }
-                    }
+            match out {
+                [mono] if channels == 1 => *mono = (left + right) * 0.5,
+                [l, r, cl, cr, rest @ ..] if dedicated_cue => {
+                    *l = left;
+                    *r = right;
+                    *cl = cue_left;
+                    *cr = cue_right;
+                    rest.fill(0.0);
                 }
-                if separate_cue
-                    && let Some(producer) = self.cue_producer.as_mut()
-                    && producer.slots() >= 2
-                {
-                    // The producer never waits and the consumer never waits on it. A full ring
-                    // drops the newest frame; the receiver's fill servo absorbs the slip.
-                    let _ = producer.push(cue_left);
-                    let _ = producer.push(cue_right);
+                [l, r, rest @ ..] => {
+                    *l = left;
+                    *r = right;
+                    rest.fill(0.0);
                 }
-            } else {
-                match channels {
-                    0 => {}
-                    1 => output[frame] = (left + right) * 0.5,
-                    2 => {
-                        output[frame * 2] = left;
-                        output[frame * 2 + 1] = right;
-                    }
-                    _ => {
-                        output[frame * channels] = left;
-                        output[frame * channels + 1] = right;
-                        for channel in 2..channels {
-                            output[frame * channels + channel] = 0.0;
-                        }
-                    }
-                }
+                _ => {}
+            }
+            if separate_cue
+                && let Some(producer) = self.cue_producer.as_mut()
+                && producer.slots() >= 2
+            {
+                // The producer never waits and the consumer never waits on it. A full ring
+                // drops the newest frame; the receiver's fill servo absorbs the slip.
+                let _ = producer.push(cue_left);
+                let _ = producer.push(cue_right);
             }
         }
 

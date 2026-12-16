@@ -295,14 +295,11 @@ fn analyze_audio(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
 /// sample is incomplete and is ignored. The ten-minute cap is applied here so decoding a long
 /// track never allocates more than [`MAX_MONO_SAMPLES`] mono values.
 fn downmix_stereo(interleaved: &[f32]) -> Vec<f32> {
-    let frames = (interleaved.len() / 2).min(MAX_MONO_SAMPLES);
-    let mut mono = Vec::with_capacity(frames);
-    for frame in 0..frames {
-        let left = sanitize_sample(interleaved[frame * 2]);
-        let right = sanitize_sample(interleaved[frame * 2 + 1]);
-        mono.push((left + right) * 0.5);
-    }
-    mono
+    let stereo = interleaved.as_chunks::<2>().0;
+    stereo[..stereo.len().min(MAX_MONO_SAMPLES)]
+        .iter()
+        .map(|&[left, right]| (sanitize_sample(left) + sanitize_sample(right)) * 0.5)
+        .collect()
 }
 
 fn sanitize_sample(sample: f32) -> f32 {

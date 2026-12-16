@@ -175,15 +175,13 @@ fn copy_at_engine_rate(
 ) -> Result<(Vec<f32>, Arc<[f32]>), String> {
     let mut output = output_buffer(frames)?;
     let mut overview = PeakOverview::new(frames);
-    for frame in 0..frames {
-        let offset = frame * channel_count;
-        let left = sanitize_pcm(source[offset]);
-        // Mono duplicates; wider sources keep the first stereo pair.
-        let right = if channel_count > 1 {
-            sanitize_pcm(source[offset + 1])
-        } else {
-            left
-        };
+    for (frame, samples) in source[..frames * channel_count]
+        .chunks_exact(channel_count)
+        .enumerate()
+    {
+        let left = sanitize_pcm(samples[0]);
+        // Mono duplicates, wider sources keep the first stereo pair.
+        let right = samples.get(1).copied().map_or(left, sanitize_pcm);
         output.push(left);
         output.push(right);
         overview.observe(frame, left, right);

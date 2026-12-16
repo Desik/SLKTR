@@ -914,21 +914,15 @@ impl FeedState {
         }
         self.configure_format(source_rate, channels);
         let channels = usize::from(channels.max(1));
-        let frame_count = samples.len() / channels;
         // Capture-to-output resampling ratio. step > 1.0 (e.g. 96 kHz -> 48 kHz) consumes more
         // source frames per output frame; step < 1.0 (44.1 kHz -> 48 kHz) emits more output
         // frames per source frame. The InputBus then sees a ring already at ENGINE_RATE.
         let step = source_rate as f32 / ENGINE_RATE as f32;
         let mut overrun_recorded = false;
 
-        for frame in 0..frame_count {
-            let offset = frame * channels;
-            let left = sanitize_sample(samples[offset]);
-            let right = if channels > 1 {
-                sanitize_sample(samples[offset + 1])
-            } else {
-                left
-            };
+        for frame in samples.chunks_exact(channels) {
+            let left = sanitize_sample(frame[0]);
+            let right = frame.get(1).copied().map_or(left, sanitize_sample);
 
             if !self.primed {
                 self.last = [left, right];

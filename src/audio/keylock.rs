@@ -596,13 +596,12 @@ impl KeylockAdapter {
                     self.served = 0;
                 }
                 self.collected = stamp.start_frame + stamp.frames as u64;
-                for index in 0..stamp.frames {
+                for &[left, right] in slice[..stamp.frames * 2].as_chunks::<2>().0 {
                     if self.ring.len() == self.ring.capacity() {
                         self.fail();
                         return;
                     }
-                    self.ring
-                        .push_back([sanitize(slice[index * 2]), sanitize(slice[index * 2 + 1])]);
+                    self.ring.push_back([sanitize(left), sanitize(right)]);
                 }
             }
             Err(_) => self.fail(),
