@@ -261,14 +261,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cc_and_note_on() {
+    fn parse_message_decodes_cc_notes_and_releases() {
         assert_eq!(
             parse_message(&[0xB0, 19, 127]),
             Some(MidiEvent::Control {
                 channel: 1,
                 controller: 19,
                 value: 127
-            })
+            }),
+            "CC message should parse"
         );
         assert_eq!(
             parse_message(&[0x90, 13, 100]),
@@ -276,19 +277,17 @@ mod tests {
                 channel: 1,
                 note: 13,
                 velocity: 100
-            })
+            }),
+            "note-on message should parse"
         );
-    }
-
-    #[test]
-    fn treats_note_off_and_velocity_zero_as_release() {
         assert_eq!(
             parse_message(&[0x80, 13, 0]),
             Some(MidiEvent::Note {
                 channel: 1,
                 note: 13,
                 velocity: 0
-            })
+            }),
+            "note-off should parse as a zero-velocity release"
         );
         assert_eq!(
             parse_message(&[0x90, 13, 0]),
@@ -296,7 +295,8 @@ mod tests {
                 channel: 1,
                 note: 13,
                 velocity: 0
-            })
+            }),
+            "note-on with velocity zero should parse as a release"
         );
     }
 

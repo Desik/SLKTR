@@ -772,13 +772,40 @@ mod tests {
     }
 
     #[test]
-    fn default_cc_uses_the_fader_law_and_note_momentaries_release() {
+    fn builtin_map_covers_faders_master_law_and_momentaries() {
         let table = MappingTable::builtin();
         let params = ParamStore::new();
         assert_eq!(table.dispatch(cc(19, 127), &params), Dispatch::Handled);
         assert!((params.get(ParamId::BAND_GAIN[0]) - 12.0).abs() < 1.0e-5);
         table.dispatch(cc(19, 0), &params);
         assert_eq!(params.get(ParamId::BAND_GAIN[0]), -60.0);
+
+        let faders = [
+            (19, ParamId::BAND_GAIN[0]),
+            (23, ParamId::BAND_GAIN[1]),
+            (27, ParamId::BAND_GAIN[2]),
+            (31, ParamId::BAND_GAIN[3]),
+            (35, ParamId::BAND_GAIN_B[0]),
+            (39, ParamId::BAND_GAIN_B[1]),
+            (43, ParamId::BAND_GAIN_B[2]),
+            (47, ParamId::BAND_GAIN_B[3]),
+            (51, ParamId::MASTER_GAIN),
+        ];
+        for (controller, id) in faders {
+            table.dispatch(cc(controller, 127), &params);
+            assert!(
+                (params.get(id) - 12.0).abs() < 1.0e-5,
+                "CC {controller} did not reach {}",
+                id.name()
+            );
+            table.dispatch(cc(controller, 0), &params);
+            assert!(
+                (params.get(id) + 60.0).abs() < 1.0e-5,
+                "CC {controller} did not reach -60 dB"
+            );
+        }
+        assert_eq!(params.get(ParamId::DECK_A_GAIN), 0.0);
+        assert_eq!(params.get(ParamId::DECK_B_GAIN), 0.0);
 
         table.dispatch(note(13, 127), &params);
         assert!(params.get_bool(ParamId::BAND_KILL_MOMENTARY[0]));
@@ -802,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn note_toggles_latch_and_actions_are_returned() {
+    fn note_bindings_toggle_booleans_choices_and_return_actions() {
         let table = MappingTable::builtin();
         let params = ParamStore::new();
         table.dispatch(note(1, 127), &params);
@@ -817,10 +844,41 @@ mod tests {
             table.dispatch(note(25, 127), &params),
             Dispatch::Action(MidiAction::PlayPause)
         );
+
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            table.learn_binding(id, note(80 + offset as u8, 127));
+        }
+
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            let number = 80 + offset as u8;
+            if id.spec().kind != ParamKind::Boolean {
+                continue;
+            }
+            params.set_bool(id, false);
+            table.dispatch(note(number, 127), &params);
+            assert!(params.get_bool(id), "{} did not toggle ON", id.name());
+            // Note-off is ignored by a Toggle binding; the next Note-On flips again.
+            table.dispatch(note(number, 0), &params);
+            table.dispatch(note(number, 127), &params);
+            assert!(!params.get_bool(id), "{} did not toggle OFF", id.name());
+        }
+
+        let shape_note = 80
+            + PHASE5_PARAMS
+                .iter()
+                .position(|id| *id == ParamId::SIREN_LFO_SHAPE)
+                .unwrap() as u8;
+        params.set(ParamId::SIREN_LFO_SHAPE, 0.0);
+        table.dispatch(note(shape_note, 127), &params);
+        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 1);
+        table.dispatch(note(shape_note, 127), &params);
+        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 2);
     }
 
     #[test]
-    fn relative_cc_moves_from_the_current_value() {
+    fn relative_encoders_move_parameters_and_toggles() {
         let profile = MappingProfile {
             schema_version: MAPPING_SCHEMA_VERSION,
             name: "test".to_owned(),
@@ -839,10 +897,69 @@ mod tests {
         let up = params.get(ParamId::MASTER_GAIN);
         table.dispatch(cc(99, 127), &params);
         assert!(params.get(ParamId::MASTER_GAIN) < up);
+
+        let bindings = PHASE5_PARAMS
+            .into_iter()
+            .enumerate()
+            .map(|(offset, id)| BindingSpec {
+                channel: None,
+                kind: BindingKind::Cc,
+                number: 90 + offset as u8,
+                mode: BindingMode::Relative,
+                param: Some(id.key()),
+                law: Some(ParamLaw::Curve),
+                action: None,
+            })
+            .collect();
+        let profile = MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: "phase5-encoders".to_owned(),
+            bindings,
+        };
+        let table = MappingTable::from_profile(&profile).unwrap();
+        let params = ParamStore::new();
+
+        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+            let number = 90 + offset as u8;
+            let spec = id.spec();
+            if spec.kind == ParamKind::Boolean {
+                params.set_bool(id, false);
+                table.dispatch(cc(number, 1), &params);
+                assert!(params.get_bool(id), "{} encoder up was not ON", id.name());
+                table.dispatch(cc(number, 127), &params);
+                assert!(
+                    !params.get_bool(id),
+                    "{} encoder down was not OFF",
+                    id.name()
+                );
+            } else {
+                params.set(id, spec.denormalize(0.5));
+                let before = params.get(id);
+                let up_delta = if spec.kind == ParamKind::Choice {
+                    10
+                } else {
+                    1
+                };
+                table.dispatch(cc(number, up_delta), &params);
+                let up = params.get(id);
+                assert!(up > before, "{} encoder up did not rise", id.name());
+                let down_delta = if spec.kind == ParamKind::Choice {
+                    118
+                } else {
+                    127
+                };
+                table.dispatch(cc(number, down_delta), &params);
+                assert!(
+                    params.get(id) < up,
+                    "{} encoder down did not fall",
+                    id.name()
+                );
+            }
+        }
     }
 
     #[test]
-    fn learn_binding_and_clearing_use_the_same_dispatch() {
+    fn learn_bindings_dispatch_clear_and_replace_duplicate_messages() {
         let mut table = MappingTable::builtin();
         let params = ParamStore::new();
         table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
@@ -850,32 +967,25 @@ mod tests {
         assert!((params.get(ParamId::MASTER_GAIN) - 12.0).abs() < 1.0e-5);
         table.clear_param(ParamId::MASTER_GAIN);
         assert_eq!(table.dispatch(cc(99, 127), &params), Dispatch::Unhandled);
-    }
 
-    #[test]
-    fn note_learn_uses_momentary_for_the_siren() {
         let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
         table.learn_binding(ParamId::SIREN_TRIGGER, note(40, 127));
         table.dispatch(note(40, 127), &params);
         assert!(params.get_bool(ParamId::SIREN_TRIGGER));
         table.dispatch(note(40, 0), &params);
         assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
-    }
 
-    #[test]
-    fn learning_the_same_message_replaces_the_previous_target() {
         let mut table = MappingTable::builtin();
         let params = ParamStore::new();
         table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
         table.learn_binding(ParamId::ECHO_FEEDBACK, cc(99, 0));
         table.dispatch(cc(99, 127), &params);
-        assert!((params.get(ParamId::ECHO_FEEDBACK) - 1.05).abs() < 1.0e-5);
+        assert!(
+            (params.get(ParamId::ECHO_FEEDBACK) - 1.05).abs() < 1.0e-5,
+            "duplicate message should replace the previous target"
+        );
         assert_eq!(params.get(ParamId::MASTER_GAIN), 0.0);
-    }
 
-    #[test]
-    fn learn_session_arms_and_clears() {
         let mut learn = LearnSession::new();
         assert!(!learn.arm(ParamId::MASTER_GAIN));
         learn.toggle();
@@ -943,103 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn phase5_boolean_and_choice_notes_toggle() {
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            table.learn_binding(id, note(80 + offset as u8, 127));
-        }
-
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            let number = 80 + offset as u8;
-            if id.spec().kind != ParamKind::Boolean {
-                continue;
-            }
-            params.set_bool(id, false);
-            table.dispatch(note(number, 127), &params);
-            assert!(params.get_bool(id), "{} did not toggle ON", id.name());
-            // Note-off is ignored by a Toggle binding; the next Note-On flips again.
-            table.dispatch(note(number, 0), &params);
-            table.dispatch(note(number, 127), &params);
-            assert!(!params.get_bool(id), "{} did not toggle OFF", id.name());
-        }
-
-        let shape_note = 80
-            + PHASE5_PARAMS
-                .iter()
-                .position(|id| *id == ParamId::SIREN_LFO_SHAPE)
-                .unwrap() as u8;
-        params.set(ParamId::SIREN_LFO_SHAPE, 0.0);
-        table.dispatch(note(shape_note, 127), &params);
-        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 1);
-        table.dispatch(note(shape_note, 127), &params);
-        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 2);
-    }
-
-    #[test]
-    fn phase5_parameters_respond_to_relative_encoders() {
-        let bindings = PHASE5_PARAMS
-            .into_iter()
-            .enumerate()
-            .map(|(offset, id)| BindingSpec {
-                channel: None,
-                kind: BindingKind::Cc,
-                number: 90 + offset as u8,
-                mode: BindingMode::Relative,
-                param: Some(id.key()),
-                law: Some(ParamLaw::Curve),
-                action: None,
-            })
-            .collect();
-        let profile = MappingProfile {
-            schema_version: MAPPING_SCHEMA_VERSION,
-            name: "phase5-encoders".to_owned(),
-            bindings,
-        };
-        let table = MappingTable::from_profile(&profile).unwrap();
-        let params = ParamStore::new();
-
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            let number = 90 + offset as u8;
-            let spec = id.spec();
-            if spec.kind == ParamKind::Boolean {
-                params.set_bool(id, false);
-                table.dispatch(cc(number, 1), &params);
-                assert!(params.get_bool(id), "{} encoder up was not ON", id.name());
-                table.dispatch(cc(number, 127), &params);
-                assert!(
-                    !params.get_bool(id),
-                    "{} encoder down was not OFF",
-                    id.name()
-                );
-            } else {
-                params.set(id, spec.denormalize(0.5));
-                let before = params.get(id);
-                let up_delta = if spec.kind == ParamKind::Choice {
-                    10
-                } else {
-                    1
-                };
-                table.dispatch(cc(number, up_delta), &params);
-                let up = params.get(id);
-                assert!(up > before, "{} encoder up did not rise", id.name());
-                let down_delta = if spec.kind == ParamKind::Choice {
-                    118
-                } else {
-                    127
-                };
-                table.dispatch(cc(number, down_delta), &params);
-                assert!(
-                    params.get(id) < up,
-                    "{} encoder down did not fall",
-                    id.name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn phase5_learn_bindings_round_trip_through_json() {
+    fn mapping_profiles_round_trip_and_ignore_unknown_keys() {
         let mut table = MappingTable::builtin();
         for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
             table.learn_binding(id, cc(100 + offset as u8, 0));
@@ -1075,10 +1089,38 @@ mod tests {
                 );
             }
         }
+
+        let table = MappingTable::builtin();
+        let profile = table.to_profile("test");
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        let params = ParamStore::new();
+        assert_eq!(
+            restored.dispatch(note(3, 127), &params),
+            Dispatch::Action(MidiAction::TriggerPad(0))
+        );
+
+        let mut with_unknown = profile.clone();
+        with_unknown.bindings.push(BindingSpec {
+            channel: None,
+            kind: BindingKind::Cc,
+            number: 100,
+            mode: BindingMode::Absolute,
+            param: Some("future_parameter".into()),
+            law: None,
+            action: None,
+        });
+        let restored = MappingTable::from_profile(&with_unknown).unwrap();
+        assert_eq!(
+            restored.dispatch(cc(100, 127), &params),
+            Dispatch::Unhandled,
+            "unknown parameter keys should be ignored"
+        );
     }
 
     #[test]
-    fn deck_fx_hold_actions_are_momentary_and_round_trip() {
+    fn learned_actions_dispatch_hold_round_trip_and_clear() {
         let mut table = MappingTable::builtin();
         let params = ParamStore::new();
         table.learn_action_binding(MidiAction::DeckFxHold(0), note(71, 127));
@@ -1121,10 +1163,7 @@ mod tests {
             learn.armed(),
             Some(LearnTarget::Action(MidiAction::DeckFxHold(1)))
         );
-    }
 
-    #[test]
-    fn hot_cue_actions_dispatch_and_round_trip_through_learn_profiles() {
         let mut table = MappingTable::builtin();
         let params = ParamStore::new();
         let action = MidiAction::HotCue { deck: 1, slot: 3 };
@@ -1162,10 +1201,7 @@ mod tests {
         assert!(learn.arm_action(action));
         assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
         assert_eq!(ParamId::COUNT, 212, "hot cues use MidiAction, not ParamId");
-    }
 
-    #[test]
-    fn global_stop_action_dispatches_and_round_trips() {
         let table = MappingTable::builtin();
         let params = ParamStore::new();
         assert_eq!(
@@ -1202,10 +1238,46 @@ mod tests {
             learn.armed(),
             Some(LearnTarget::Action(MidiAction::GlobalStop))
         );
+
+        let table = MappingTable::builtin();
+        let params = ParamStore::new();
+        assert_eq!(
+            table.dispatch(note(41, 127), &params),
+            Dispatch::Action(MidiAction::DeckARewind)
+        );
+        assert_eq!(
+            table.dispatch(note(42, 127), &params),
+            Dispatch::Action(MidiAction::DeckBRewind)
+        );
+
+        let mut learned = MappingTable::builtin();
+        learned.clear_action(MidiAction::DeckARewind);
+        assert_eq!(
+            learned.dispatch(note(41, 127), &params),
+            Dispatch::Unhandled
+        );
+        learned.learn_action_binding(MidiAction::DeckARewind, note(70, 127));
+        assert_eq!(
+            learned.dispatch(note(70, 127), &params),
+            Dispatch::Action(MidiAction::DeckARewind)
+        );
+        learned.clear_action(MidiAction::DeckARewind);
+        assert_eq!(
+            learned.dispatch(note(70, 127), &params),
+            Dispatch::Unhandled
+        );
+
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(learn.arm_action(MidiAction::DeckBRewind));
+        assert_eq!(
+            learn.armed(),
+            Some(LearnTarget::Action(MidiAction::DeckBRewind))
+        );
     }
 
     #[test]
-    fn inert_legacy_inserts_deserialize_but_are_not_learn_targets() {
+    fn mapping_profile_load_validates_schema_and_keeps_legacy_inserts_inert() {
         let profile = MappingProfile {
             schema_version: MAPPING_SCHEMA_VERSION,
             name: "legacy-inserts".to_owned(),
@@ -1248,65 +1320,18 @@ mod tests {
                     Target::Action(_) => true,
                 })
         );
-    }
 
-    #[test]
-    fn profile_json_round_trip_and_unknown_keys() {
-        let table = MappingTable::builtin();
-        let profile = table.to_profile("test");
-        let json = serde_json::to_string(&profile).unwrap();
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        let restored = MappingTable::from_profile(&parsed).unwrap();
-        let params = ParamStore::new();
-        assert_eq!(
-            restored.dispatch(note(3, 127), &params),
-            Dispatch::Action(MidiAction::TriggerPad(0))
+        let mut profile = akai_profile();
+        profile.schema_version = MAPPING_SCHEMA_VERSION + 1;
+        assert!(
+            MappingTable::from_profile(&profile).is_err(),
+            "future schema version should be rejected"
         );
-
-        let mut with_unknown = profile.clone();
-        with_unknown.bindings.push(BindingSpec {
-            channel: None,
-            kind: BindingKind::Cc,
-            number: 100,
-            mode: BindingMode::Absolute,
-            param: Some("future_parameter".into()),
-            law: None,
-            action: None,
-        });
-        let restored = MappingTable::from_profile(&with_unknown).unwrap();
-        assert_eq!(
-            restored.dispatch(cc(100, 127), &params),
-            Dispatch::Unhandled
+        profile.schema_version = 0;
+        assert!(
+            MappingTable::from_profile(&profile).is_err(),
+            "zero schema version should be rejected"
         );
-    }
-
-    #[test]
-    fn builtin_eight_fader_map_covers_both_deck_isolators_and_master() {
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        let faders = [
-            (19, ParamId::BAND_GAIN[0]),
-            (23, ParamId::BAND_GAIN[1]),
-            (27, ParamId::BAND_GAIN[2]),
-            (31, ParamId::BAND_GAIN[3]),
-            (35, ParamId::BAND_GAIN_B[0]),
-            (39, ParamId::BAND_GAIN_B[1]),
-            (43, ParamId::BAND_GAIN_B[2]),
-            (47, ParamId::BAND_GAIN_B[3]),
-            (51, ParamId::MASTER_GAIN),
-        ];
-        for (controller, id) in faders {
-            table.dispatch(cc(controller, 127), &params);
-            assert!(
-                (params.get(id) - 12.0).abs() < 1.0e-5,
-                "CC {controller} did not reach {}",
-                id.name()
-            );
-            table.dispatch(cc(controller, 0), &params);
-            assert!((params.get(id) + 60.0).abs() < 1.0e-5);
-        }
-        assert_eq!(params.get(ParamId::DECK_A_GAIN), 0.0);
-        assert_eq!(params.get(ParamId::DECK_B_GAIN), 0.0);
     }
 
     #[test]
@@ -1396,45 +1421,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_rewind_actions_and_action_learn() {
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        assert_eq!(
-            table.dispatch(note(41, 127), &params),
-            Dispatch::Action(MidiAction::DeckARewind)
-        );
-        assert_eq!(
-            table.dispatch(note(42, 127), &params),
-            Dispatch::Action(MidiAction::DeckBRewind)
-        );
-
-        let mut learned = MappingTable::builtin();
-        learned.clear_action(MidiAction::DeckARewind);
-        assert_eq!(
-            learned.dispatch(note(41, 127), &params),
-            Dispatch::Unhandled
-        );
-        learned.learn_action_binding(MidiAction::DeckARewind, note(70, 127));
-        assert_eq!(
-            learned.dispatch(note(70, 127), &params),
-            Dispatch::Action(MidiAction::DeckARewind)
-        );
-        learned.clear_action(MidiAction::DeckARewind);
-        assert_eq!(
-            learned.dispatch(note(70, 127), &params),
-            Dispatch::Unhandled
-        );
-
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(learn.arm_action(MidiAction::DeckBRewind));
-        assert_eq!(
-            learn.armed(),
-            Some(LearnTarget::Action(MidiAction::DeckBRewind))
-        );
-    }
-
-    #[test]
     fn second_pad_row_parameters_and_notes_are_mapped() {
         let start = ParamId::SAMPLE_START[15].key();
         assert_eq!(start, "pad_16_start");
@@ -1486,14 +1472,5 @@ mod tests {
             Dispatch::Action(MidiAction::DeckCue(1))
         );
         assert_eq!(restored.dispatch(cue(0x92), &params), Dispatch::Unhandled);
-    }
-
-    #[test]
-    fn schema_version_is_validated() {
-        let mut profile = akai_profile();
-        profile.schema_version = MAPPING_SCHEMA_VERSION + 1;
-        assert!(MappingTable::from_profile(&profile).is_err());
-        profile.schema_version = 0;
-        assert!(MappingTable::from_profile(&profile).is_err());
     }
 }
