@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(all(feature = "hot", not(debug_assertions)))]
+compile_error!(
+    "the `hot` feature is for development builds only; do not enable it in release builds"
+);
+
 mod analysis;
 mod audio;
 mod crate_list;
