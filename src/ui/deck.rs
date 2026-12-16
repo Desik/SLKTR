@@ -15,7 +15,7 @@ use super::theme::{
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
-use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis};
+use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis, default_hot_cue_color};
 use crate::{DropdownId, State};
 use rune::{
     Color, Cursor, Drag, El, LoopSpec, Shape, TextStyle, canvas_with, col, el, icon, row, text,
@@ -26,9 +26,13 @@ use std::path::PathBuf;
 const WAVE_COLUMNS: usize = 128;
 const WAVE_HEIGHT: f32 = 64.0;
 const WAVE_INDICATOR_BAND: f32 = 18.0;
-/// Readability thresholds for beat-grid overlay density.
-const BEAT_TICK_MIN_PX: f32 = 5.0;
-const BAR_PHRASE_MIN_PX: f32 = 6.0;
+/// Readability thresholds for beat-grid overlay density. Beats step out earlier and very long
+/// mixes keep every fourth bar as a phrase tick.
+const BEAT_TICK_MIN_PX: f32 = 8.0;
+const BAR_PHRASE_MIN_PX: f32 = 10.0;
+/// Beat/bar grid markers are edge-anchored ticks so the waveform itself stays dominant.
+const GRID_BEAT_TICK_H: f32 = 4.0;
+const GRID_BAR_TICK_H: f32 = 7.0;
 const MAX_GRID_MARKERS: usize = 20_000;
 const HOT_CUE_FLAG_SIZE: f32 = 12.0;
 const HOT_CUE_DIGITS: [[&str; 5]; 4] = [
@@ -355,14 +359,21 @@ fn draw_wave_overlay(overlay: &WaveOverlay, width: f32, height: f32) -> Shape {
         return shape;
     }
     let markers = visible_grid_markers(&overlay.grid, overlay.duration, width);
+    let half_h = height * 0.5;
+    let beat_tick_h = GRID_BEAT_TICK_H.min(half_h);
+    let bar_tick_h = GRID_BAR_TICK_H.min(half_h);
     for marker in markers {
         let fraction = (marker.seconds / overlay.duration).clamp(0.0, 1.0) as f32;
         let x = fraction * width;
-        if marker.downbeat {
-            shape = shape.rect([(x - 0.85).max(0.0), 0.0, 1.7, height], overlay.bar_color);
+        // Subtle edge-anchored ticks: full-height columns turn dense grids into visual bars.
+        let (half_w, tick_h, color) = if marker.downbeat {
+            (0.8, bar_tick_h, overlay.bar_color)
         } else {
-            shape = shape.rect([(x - 0.45).max(0.0), 0.0, 0.9, height], overlay.beat_color);
-        }
+            (0.45, beat_tick_h, overlay.beat_color)
+        };
+        let left = (x - half_w).clamp(0.0, (width - 2.0 * half_w).max(0.0));
+        shape = shape.rect([left, 0.0, 2.0 * half_w, tick_h], color);
+        shape = shape.rect([left, height - tick_h, 2.0 * half_w, tick_h], color);
     }
     for cue in &overlay.cues {
         let x = cue.fraction.clamp(0.0, 1.0) * width;
@@ -397,7 +408,11 @@ fn cue_overlays(analysis: &TrackAnalysis, duration: f64, accent: Color) -> Vec<C
         if !cue.position_seconds.is_finite() {
             continue;
         }
-        let color = cue.color.and_then(packed_cue_color).unwrap_or(accent);
+        let color = cue
+            .color
+            .and_then(packed_cue_color)
+            .or_else(|| packed_cue_color(default_hot_cue_color(slot)))
+            .unwrap_or(accent);
         cues.push(CueOverlay {
             fraction: (cue.position_seconds / duration).clamp(0.0, 1.0) as f32,
             color,
@@ -422,8 +437,8 @@ fn wave_overlay(state: &State, deck: usize, accent: Color, duration: f64) -> Opt
         duration,
         grid,
         cues,
-        beat_color: p.ink.alpha(0.24),
-        bar_color: p.ink.alpha(0.58),
+        beat_color: p.ink.alpha(0.13),
+        bar_color: p.ink.alpha(0.34),
         badge_text_color: p.bg,
     })
 }
@@ -781,6 +796,7 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
         let cue_color = cue
             .and_then(|cue| cue.color)
             .and_then(packed_cue_color)
+            .or_else(|| packed_cue_color(default_hot_cue_color(slot)))
             .unwrap_or(accent);
         let caption = match cue {
             Some(cue) => cue
