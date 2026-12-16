@@ -2400,12 +2400,19 @@ mod tests {
     }
 
     #[test]
-    fn long_track_thins_beats_and_phrase_thins_bars() {
+    fn grid_marker_thinning_scales_with_track_length_and_width() {
         let analysis = constant_analysis(140.0, 0.2, 0.2);
         let short = resolve_grid_markers(&analysis, 30.0);
         let short_visible = visible_grid_markers(&short, 30.0, 600.0);
-        assert_eq!(short_visible.len(), short.markers.len());
-        assert!(short_visible.iter().filter(|m| m.downbeat).count() >= 6);
+        assert_eq!(
+            short_visible.len(),
+            short.markers.len(),
+            "short tracks show every beat and bar"
+        );
+        assert!(
+            short_visible.iter().filter(|m| m.downbeat).count() >= 6,
+            "short tracks keep readable bars"
+        );
 
         let long = resolve_grid_markers(&analysis, 900.0);
         let long_bars = long.markers.iter().filter(|m| m.downbeat).count();
@@ -2413,8 +2420,8 @@ mod tests {
         let visible = visible_grid_markers(&long, 900.0, 600.0);
         let visible_bars = visible.iter().filter(|m| m.downbeat).count();
         let visible_beats = visible.iter().filter(|m| !m.downbeat).count();
-        assert!(long_bars > 100);
-        assert!(long_beats > 100);
+        assert!(long_bars > 100, "long fixture resolves enough bars");
+        assert!(long_beats > 100, "long fixture resolves enough beats");
         assert!(visible_bars > 0, "phrase bars stay visible");
         assert!(
             visible_bars <= long_bars / 3 + 2,
@@ -2423,17 +2430,49 @@ mod tests {
         );
         assert!(
             visible_beats < long_beats / 4,
-            "sub-bar beats are thinned on long tracks"
+            "sub-bar beats are thinned on long tracks: {} of {long_beats}",
+            visible_beats
         );
         assert!(
             visible.len() < 250,
             "thinned overlay stays legible: {}",
             visible.len()
         );
+
+        let dense_analysis = constant_analysis(140.0, 0.0, 0.0);
+        // 45 s at 600 px: beats are too dense, so keep every other one; bars stay readable.
+        let medium = resolve_grid_markers(&dense_analysis, 45.0);
+        let medium_visible = visible_grid_markers(&medium, 45.0, 600.0);
+        let medium_beats = medium.markers.iter().filter(|m| !m.downbeat).count();
+        let medium_visible_beats = medium_visible.iter().filter(|m| !m.downbeat).count();
+        assert_eq!(
+            medium_visible_beats,
+            medium_beats.div_ceil(2),
+            "dense beats are thinned by half at medium zoom"
+        );
+        assert_eq!(
+            medium_visible.iter().filter(|m| m.downbeat).count(),
+            medium.markers.iter().filter(|m| m.downbeat).count(),
+            "readable bars are not phrased yet"
+        );
+
+        // 120 s at 400 px: bars become dense too and keep every fourth phrase mark.
+        let dense = resolve_grid_markers(&dense_analysis, 120.0);
+        let dense_visible = visible_grid_markers(&dense, 120.0, 400.0);
+        let dense_bars = dense.markers.iter().filter(|m| m.downbeat).count();
+        let dense_visible_bars = dense_visible.iter().filter(|m| m.downbeat).count();
+        assert!(
+            dense_visible_bars <= dense_bars.div_ceil(4),
+            "dense bars thin to every fourth phrase mark: {dense_visible_bars} of {dense_bars}"
+        );
+        assert!(
+            dense_visible.iter().filter(|m| !m.downbeat).count() > 0,
+            "dense tracks still show some beats"
+        );
     }
 
     #[test]
-    fn hot_cue_overlays_use_exact_fractions_packed_colors_and_slot_numbers() {
+    fn hot_cue_overlays_map_positions_and_resolve_colors() {
         let analysis = TrackAnalysis {
             hot_cues: vec![
                 HotCue {
@@ -2468,42 +2507,16 @@ mod tests {
             cues[1].color, accent,
             "default cue color stays distinct from the deck accent"
         );
-    }
 
-    #[test]
-    fn raised_thresholds_step_beats_and_bars_out_earlier() {
-        assert_eq!(BEAT_TICK_MIN_PX, 8.0);
-        assert_eq!(BAR_PHRASE_MIN_PX, 10.0);
-        let analysis = constant_analysis(140.0, 0.0, 0.0);
-        // 45 s at 600 px: beats are ~5.7 px apart (kept before, thinned now); bars are ~22.9 px.
-        let medium = resolve_grid_markers(&analysis, 45.0);
-        let medium_visible = visible_grid_markers(&medium, 45.0, 600.0);
-        let medium_beats = medium.markers.iter().filter(|m| !m.downbeat).count();
-        let medium_visible_beats = medium_visible.iter().filter(|m| !m.downbeat).count();
-        assert_eq!(medium_visible_beats, medium_beats.div_ceil(2));
-        assert_eq!(
-            medium_visible.iter().filter(|m| m.downbeat).count(),
-            medium.markers.iter().filter(|m| m.downbeat).count(),
-            "readable bars are not phrased yet"
-        );
-        // 120 s at 400 px: bars fall under 10 px and keep every fourth phrase mark.
-        let dense = resolve_grid_markers(&analysis, 120.0);
-        let dense_visible = visible_grid_markers(&dense, 120.0, 400.0);
-        let dense_bars = dense.markers.iter().filter(|m| m.downbeat).count();
-        let dense_visible_bars = dense_visible.iter().filter(|m| m.downbeat).count();
-        assert!(dense_visible_bars <= dense_bars.div_ceil(4));
-        assert!(dense_visible.iter().filter(|m| !m.downbeat).count() > 0);
-    }
-
-    #[test]
-    fn default_cue_colors_are_distinct_per_slot_and_imported_colors_win() {
+        // Every slot fills: imported colors win and empty slots use unique default palette colors.
         let mut analysis = TrackAnalysis::default();
         for slot in 0..HOT_CUE_SLOTS {
-            assert!(analysis.place_hot_cue(slot, f64::from(slot) + 1.0));
+            assert!(
+                analysis.place_hot_cue(slot, f64::from(slot) + 1.0),
+                "slot {slot} accepts a cue"
+            );
         }
-        // Imported colors stay on the cue; empty slots still resolve to the default palette.
         analysis.hot_cues[1].color = Some(0x112233);
-        let accent = packed_cue_color(0x3FA9FF).unwrap();
         let cues = cue_overlays(&analysis, 10.0, accent);
         assert_eq!(cues.len(), HOT_CUE_SLOTS as usize);
         let mut defaults = Vec::new();

@@ -265,36 +265,45 @@ mod tests {
     use super::dropdown_position;
 
     #[test]
-    fn dropdowns_flip_up_near_the_bottom_half() {
+    fn dropdowns_flip_and_clamp_inside_the_window() {
+        // Near the bottom half, open above the trigger without leaving the top edge.
         let anchor = [100.0, 700.0, 160.0, 28.0];
         let menu = [220.0, 150.0];
         let window = [1360.0, 860.0];
         let [x, y] = dropdown_position(anchor, menu, window);
-        assert_eq!(x, 100.0);
+        assert_eq!(x, 100.0, "flipped menu keeps the trigger's left edge");
         assert!(
             y + menu[1] <= anchor[1],
-            "menu should open above the trigger"
+            "menu near the bottom should open above the trigger, got y={y}"
         );
-        assert!(y >= 6.0);
-    }
+        assert!(
+            y >= 6.0,
+            "flipped menu must stay below the top margin, got y={y}"
+        );
 
-    #[test]
-    fn dropdowns_open_below_and_clamp_to_the_window() {
+        // In the top half, open below and clamp the right edge inside the window.
         let anchor = [1_280.0, 200.0, 160.0, 28.0];
         let menu = [220.0, 120.0];
-        let window = [1360.0, 860.0];
         let [x, y] = dropdown_position(anchor, menu, window);
-        assert_eq!(y, 230.0);
-        assert_eq!(x, 1_360.0 - 220.0 - 6.0);
-    }
+        assert_eq!(y, 230.0, "menu in the top half opens below the trigger");
+        assert_eq!(
+            x,
+            1_360.0 - 220.0 - 6.0,
+            "menu clamps to the right window margin"
+        );
 
-    #[test]
-    fn dropdowns_never_draw_past_a_short_window() {
+        // A tall menu near the bottom stays contained inside a short window.
         let anchor = [40.0, 760.0, 120.0, 24.0];
         let menu = [220.0, 190.0];
-        let window = [1360.0, 860.0];
         let [_, y] = dropdown_position(anchor, menu, window);
-        assert!(y >= 6.0);
-        assert!(y + menu[1] <= window[1] - 6.0);
+        assert!(
+            y >= 6.0,
+            "short-window menu must not cross the top margin, got y={y}"
+        );
+        assert!(
+            y + menu[1] <= window[1] - 6.0,
+            "short-window menu must not cross the bottom margin: y={y}, height={}",
+            menu[1]
+        );
     }
 }
