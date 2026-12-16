@@ -1124,26 +1124,32 @@ pub fn import_mapping(path: &Path) -> Result<MappingTable, String> {
     MappingTable::from_profile(&profile)
 }
 
-fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+pub(crate) fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
-    let json = serde_json::to_string_pretty(value).map_err(|error| format!("{error}"))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp_path = PathBuf::from(tmp);
-    std::fs::write(&tmp_path, json)
-        .map_err(|error| format!("could not write {}: {error}", tmp_path.display()))?;
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        // On Windows, `rename` may fail if the destination is momentarily locked; fall back cleanly.
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp_path, path).map_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("could not replace {}: {error}", path.display())
-        })?;
+    let file = std::fs::File::create(&tmp_path)
+        .map_err(|error| format!("could not create {}: {error}", tmp_path.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut out = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, value).map_err(std::io::Error::other)?;
+        out.flush()?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("could not write {}: {error}", tmp_path.display()));
     }
-    Ok(())
+    std::fs::rename(&tmp_path, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("could not replace {}: {error}", path.display())
+    })
 }
 
 fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
@@ -2402,6 +2408,13 @@ mod tests {
                 assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
             }
         }
+
+        // A serialization failure after writing starts must leave the last save intact.
+        let previous = std::fs::read(&path).unwrap();
+        let invalid_keys = std::collections::BTreeMap::from([((1, 2), true)]);
+        assert!(save_json(&path, &invalid_keys).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert!(!dir.join("settings.json.tmp").exists());
 
         std::fs::write(&path, "{\"schema_version\":1,\"theme\":\"neon\"}").unwrap();
         assert!(load_settings_file(&path).is_err());

@@ -176,26 +176,7 @@ pub fn load(index: usize) -> Result<PendingKit, String> {
 }
 
 pub fn save_file(path: &Path, kit: &SampleKitFile) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(kit).map_err(|e| format!("{e}"))?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp_path = PathBuf::from(tmp);
-    std::fs::write(&tmp_path, json)
-        .map_err(|e| format!("could not write {}: {e}", tmp_path.display()))?;
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp_path, path).map_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("could not replace {}: {error}", path.display())
-        })?;
-    }
-    Ok(())
+    crate::preset::save_json(path, kit)
 }
 
 pub fn load_file(path: PathBuf) -> Result<PendingKit, String> {

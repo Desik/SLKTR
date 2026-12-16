@@ -466,17 +466,6 @@ struct DeckCrateFile {
 }
 
 impl DeckCrateFile {
-    fn from_list(list: &CrateList) -> Self {
-        Self {
-            entries: list.entries.clone(),
-            folders: list.folders.clone(),
-            selected: list.selected,
-            loaded: list.loaded,
-            auto_next: list.auto_next,
-            virtual_crates: list.virtual_crates.clone(),
-        }
-    }
-
     fn into_list(self) -> CrateList {
         CrateList::from_parts_with_virtual_crates(
             self.entries,
@@ -1818,11 +1807,7 @@ impl CrateList {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-        }
-        atomic_write_string(path, &self.to_json_pretty()?)
+        crate::preset::save_json(path, &self.to_file())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
@@ -2275,26 +2260,53 @@ pub fn save_crates_with_cache(
     cache: &TrackAnalysisCache,
     path: &Path,
 ) -> Result<(), String> {
-    let file = CratesFile {
-        schema_version: CRATE_SCHEMA_VERSION,
-        decks: Some(DeckCratesFile {
-            a: DeckCrateFile::from_list(a),
-            b: DeckCrateFile::from_list(b),
-        }),
-        entries: Vec::new(),
-        folders: Vec::new(),
-        selected: 0,
-        loaded: None,
-        auto_next: false,
-        virtual_crates: Vec::new(),
-        analysis: cache.clone(),
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    // Borrow the libraries and cache for the duration of the write. The owned
+    // reader also accepts legacy single-deck fields that new files omit.
+    #[derive(Serialize)]
+    struct Deck<'a> {
+        entries: &'a [CrateEntry],
+        folders: &'a [PathBuf],
+        selected: usize,
+        loaded: Option<usize>,
+        auto_next: bool,
+        #[serde(skip_serializing_if = "<[VirtualCrate]>::is_empty")]
+        virtual_crates: &'a [VirtualCrate],
     }
-    let json = serde_json::to_string_pretty(&file).map_err(|error| format!("{error}"))?;
-    atomic_write_string(path, &json)
+    impl<'a> From<&'a CrateList> for Deck<'a> {
+        fn from(list: &'a CrateList) -> Self {
+            Self {
+                entries: &list.entries,
+                folders: &list.folders,
+                selected: list.selected,
+                loaded: list.loaded,
+                auto_next: list.auto_next,
+                virtual_crates: &list.virtual_crates,
+            }
+        }
+    }
+    #[derive(Serialize)]
+    struct Decks<'a> {
+        a: Deck<'a>,
+        b: Deck<'a>,
+    }
+    #[derive(Serialize)]
+    struct Library<'a> {
+        schema_version: u32,
+        decks: Decks<'a>,
+        #[serde(skip_serializing_if = "TrackAnalysisCache::is_empty")]
+        analysis: &'a TrackAnalysisCache,
+    }
+    crate::preset::save_json(
+        path,
+        &Library {
+            schema_version: CRATE_SCHEMA_VERSION,
+            decks: Decks {
+                a: a.into(),
+                b: b.into(),
+            },
+            analysis: cache,
+        },
+    )
 }
 
 /// Loads both deck crates and the shared analysis cache. Legacy v1 single-crate files
@@ -2332,22 +2344,6 @@ pub fn save_crates_to_path(a: &CrateList, b: &CrateList, path: &Path) -> Result<
         .flatten()
         .map_or_else(TrackAnalysisCache::new, |(_, _, cache)| cache);
     save_crates_with_cache(a, b, &cache, path)
-}
-
-fn atomic_write_string(path: &Path, content: &str) -> Result<(), String> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp_path = PathBuf::from(tmp);
-    std::fs::write(&tmp_path, content)
-        .map_err(|error| format!("could not write {}: {error}", tmp_path.display()))?;
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp_path, path).map_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("could not replace {}: {error}", path.display())
-        })?;
-    }
-    Ok(())
 }
 
 /// Compatibility loader used by test fixtures. Production `State` calls
