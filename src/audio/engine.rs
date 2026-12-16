@@ -91,7 +91,7 @@ impl RetiredAsset {
 
 struct PcmRetirement {
     sender: SyncSender<RetiredAsset>,
-    consumer: Mutex<PcmConsumer>,
+    consumer: Mutex<Option<PcmConsumer>>,
 }
 
 struct PcmConsumer {
@@ -104,10 +104,10 @@ impl PcmRetirement {
         let (sender, incoming) = mpsc::sync_channel(PCM_SLOTS);
         Self {
             sender,
-            consumer: Mutex::new(PcmConsumer {
+            consumer: Mutex::new(Some(PcmConsumer {
                 incoming,
                 pinned: Vec::with_capacity(PCM_SLOTS),
-            }),
+            })),
         }
     }
 
@@ -130,8 +130,15 @@ impl PcmRetirement {
     }
 
     fn drain(&self) {
-        let mut consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
-        let PcmConsumer { incoming, pinned } = &mut *consumer;
+        // Lend the entire consumer to one drain at a time. Releasing PCM and
+        // keylock buffers can be expensive and must happen outside the lock.
+        let consumer = self
+            .consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(mut consumer) = consumer else { return };
+        let PcmConsumer { incoming, pinned } = &mut consumer;
         // Only release an exclusive handle. Releasing a retired SampleBank can drop the last
         // reference to its Tracks, so iterate until the pinned set stabilizes.
         loop {
@@ -141,7 +148,10 @@ impl PcmRetirement {
                 break;
             }
         }
-        while pinned.len() < PCM_SLOTS {
+        for _ in 0..PCM_SLOTS {
+            if pinned.len() == PCM_SLOTS {
+                break;
+            }
             let Ok(asset) = incoming.try_recv() else {
                 break;
             };
@@ -149,6 +159,7 @@ impl PcmRetirement {
                 pinned.push(asset);
             }
         }
+        *self.consumer.lock().unwrap_or_else(|e| e.into_inner()) = Some(consumer);
     }
 }
 
@@ -3620,7 +3631,17 @@ mod tests {
         ));
         shared.pcm.drain();
         shared.pcm.drain();
-        let pins = || shared.pcm.consumer.lock().unwrap().pinned.len();
+        let pins = || {
+            shared
+                .pcm
+                .consumer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pinned
+                .len()
+        };
         assert_eq!(pins(), 2);
         std::thread::spawn(move || drop(guard)).join().unwrap();
         assert_eq!(pins(), 2, "retiring the render guard must not free PCM");
@@ -3640,13 +3661,34 @@ mod tests {
         shared.replace_sample(0, None).unwrap();
         shared.pcm.drain();
         shared.pcm.drain();
-        assert_eq!(shared.pcm.consumer.lock().unwrap().pinned.len(), 1);
+        assert_eq!(
+            shared
+                .pcm
+                .consumer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pinned
+                .len(),
+            1
+        );
         dsp.render(&shared, &mut [0.0; 8192], 2);
         let pins = shared.pcm.consumer.lock().unwrap();
-        assert_eq!(pins.pinned[0].strong_count(), 1);
+        assert_eq!(pins.as_ref().unwrap().pinned[0].strong_count(), 1);
         drop(pins);
         shared.pcm.drain();
-        assert!(shared.pcm.consumer.lock().unwrap().pinned.is_empty());
+        assert!(
+            shared
+                .pcm
+                .consumer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pinned
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3777,7 +3819,8 @@ mod tests {
         shared.pcm.drain();
         shared.pcm.drain();
         {
-            let consumer = shared.pcm.consumer.lock().unwrap();
+            let guard = shared.pcm.consumer.lock().unwrap();
+            let consumer = guard.as_ref().unwrap();
             assert!(consumer.pinned.len() <= PCM_SLOTS);
             assert!(consumer.pinned.len() >= PAD_COUNT);
             assert!(
@@ -3788,11 +3831,32 @@ mod tests {
 
         drop(guard);
         shared.pcm.drain();
-        assert_eq!(shared.pcm.consumer.lock().unwrap().pinned.len(), 1);
+        assert_eq!(
+            shared
+                .pcm
+                .consumer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pinned
+                .len(),
+            1
+        );
         // Only pad 1's voice still holds its PCM. The rest must have been released.
         dsp.render(&shared, &mut [0.0; 8_192], 2);
         shared.pcm.drain();
-        assert!(shared.pcm.consumer.lock().unwrap().pinned.is_empty());
+        assert!(
+            shared
+                .pcm
+                .consumer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pinned
+                .is_empty()
+        );
     }
 
     fn test_dc(frames: usize, value: f32) -> Track {
