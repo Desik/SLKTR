@@ -354,12 +354,15 @@ impl<S: CaptureStore> Recording<S> {
         })
     }
 
-    fn discard(&mut self, id: u64) -> bool {
+    fn discard(&mut self, id: u64) -> Option<S> {
         if id != self.id || !matches!(self.state, TakeState::PendingSave(_)) {
-            return false;
+            return None;
         }
-        self.state = TakeState::Idle;
-        true
+        let TakeState::PendingSave(store) = std::mem::replace(&mut self.state, TakeState::Idle)
+        else {
+            unreachable!()
+        };
+        Some(store)
     }
 
     fn write(&mut self, id: u64, path: std::path::PathBuf) -> Result<(), String> {
@@ -1838,11 +1841,13 @@ impl Engine {
     }
 
     pub(crate) fn discard_recording(&self, id: u64) -> bool {
-        self.shared
+        let discarded = self
+            .shared
             .recording
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .discard(id)
+            .discard(id);
+        discarded.is_some()
     }
 
     pub(crate) fn stop_recording(&self) -> Option<TakeInfo> {
@@ -1963,13 +1968,13 @@ impl Engine {
             .disable_all();
 
         self.output.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        if let Some(result) = self
+        let recovery = self
             .shared
             .recording
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .recover(&crate::preset::config_dir())
-        {
+            .recover(&crate::preset::config_dir());
+        if let Some(result) = recovery {
             match result {
                 Ok(path) => eprintln!("slktr audio: recovered recording to {}", path.display()),
                 Err(error) => eprintln!("slktr audio: could not recover recording: {error}"),
@@ -4122,7 +4127,7 @@ mod tests {
             assert!(recording.write(info.id - 1, dir.join("stale.wav")).is_err());
             // The destination is a directory: final rename fails after WAV encoding.
             recording.write(info.id, dir.clone()).unwrap();
-            assert!(!recording.discard(info.id));
+            assert!(recording.discard(info.id).is_none());
             assert!(recording.finish_write(true).unwrap().is_err());
             assert_eq!(recording.stop().unwrap().id, info.id);
             let path = recording.recover(&dir).unwrap().unwrap();
@@ -4141,10 +4146,10 @@ mod tests {
             let mut store = RamTake::reserve(2).unwrap();
             store.push([0.5, -0.5]);
             recording.start(store).unwrap();
-            assert!(!recording.discard(id));
+            assert!(recording.discard(id).is_none());
             assert_eq!(recording.stop().unwrap().id, id);
-            assert!(!recording.discard(id - 1));
-            assert!(recording.discard(id));
+            assert!(recording.discard(id - 1).is_none());
+            assert!(recording.discard(id).is_some());
             assert!(recording.stop().is_none());
         }
 

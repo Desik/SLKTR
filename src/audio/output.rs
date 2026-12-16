@@ -669,9 +669,11 @@ impl OutputController {
     // Each backend owns a fresh mailbox. Poll it together with its binding
     // under the controller lock; callbacks never look up the current key.
     fn failure(&self) -> Option<(StreamKey, OutputFailure)> {
-        if let Some(lost) = &self.lost
-            && let Some((key, message)) = lost.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
+        let failure = self
+            .lost
+            .as_ref()
+            .and_then(|lost| lost.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some((key, message)) = failure {
             return Some((key, OutputFailure::MainLost(message)));
         }
         if let (Some(key), Some(Backend::Rune(output))) = (self.streams.main, &self.backend) {
