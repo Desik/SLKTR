@@ -3640,11 +3640,10 @@ impl State {
             }
         }
         let window = AnalysisWorker::queue_capacity() + BULK_ANALYSIS_BACKLOG_WINDOW;
-        let mut admitted = 0;
-        while admitted < BULK_ANALYSIS_BATCH
-            && job.candidates.front().is_some()
-            && self.analysis_seen.len() < window
-        {
+        for _ in 0..BULK_ANALYSIS_BATCH {
+            if job.candidates.is_empty() || self.analysis_seen.len() >= window {
+                break;
+            }
             let (path, fingerprint) = job.candidates.pop_front().expect("front exists");
             let key = path_cache_key(&path);
             if job.pending.contains(&key) {
@@ -3654,7 +3653,6 @@ impl State {
             if queued || self.analysis_seen.contains_key(&key) {
                 job.pending.insert(key);
             }
-            admitted += 1;
         }
         let done = job.collector_done && job.candidates.is_empty() && job.pending.is_empty();
         if done {
@@ -3813,38 +3811,41 @@ impl State {
             fingerprint,
             pcm,
         };
-        if !self.analysis_worker.submit(request.clone()) {
+        if let Err(request) = self.analysis_worker.submit(request) {
             self.analysis_backlog.push_back(request);
         }
         true
     }
 
     fn drain_analysis_backlog(&mut self) {
-        while let Some(request) = self.analysis_backlog.front().cloned() {
-            if !self.analysis_worker.submit(request) {
+        for _ in 0..AnalysisWorker::queue_capacity() {
+            let Some(request) = self.analysis_backlog.pop_front() else {
+                break;
+            };
+            if let Err(request) = self.analysis_worker.submit(request) {
+                self.analysis_backlog.push_front(request);
                 break;
             }
-            self.analysis_backlog.pop_front();
         }
     }
 
     fn poll_analysis(&mut self, time: f64) -> bool {
         let mut changed = false;
-        while let Some(outcome) = self.analysis_worker.try_recv() {
+        for _ in 0..AnalysisWorker::queue_capacity() {
+            let Some(outcome) = self.analysis_worker.try_recv() else {
+                break;
+            };
             let key = path_cache_key(&outcome.path);
-            let expected = self.analysis_seen.remove(&key);
-            self.record_bulk_analysis_outcome(&key);
-            if expected != Some(outcome.fingerprint) {
-                // A newer queue entry superseded this result.
+            if self.analysis_seen.get(&key) != Some(&outcome.fingerprint) {
+                // A stale result must not consume the newer request's pending entry.
                 continue;
             }
+            self.analysis_seen.remove(&key);
+            self.record_bulk_analysis_outcome(&key);
             match outcome.result {
                 Ok(analysis) => {
                     let path = outcome.path.clone();
-                    let edits = self
-                        .manual_analysis_edits
-                        .get(&path_cache_key(&path))
-                        .copied();
+                    let edits = self.manual_analysis_edits.get(&key).copied();
                     merge_analysis_preserving_manual_edits(
                         &mut self.analysis_cache,
                         outcome.path,

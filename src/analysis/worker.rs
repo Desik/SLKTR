@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use stratum_dsp::{AnalysisConfig, AnalysisResult};
 
 /// Bounded job queue. One in-flight job plus this many queued jobs is the most the worker can
-/// track; `submit` reports `false` once the queue is full instead of blocking the UI.
+/// track; `submit` returns the request once the queue is full instead of blocking the UI.
 const QUEUE_CAPACITY: usize = 8;
 
 /// Analysis is capped at ten minutes of mono audio (28.8 million samples, about 115 MB) so a
@@ -100,18 +100,18 @@ impl AnalysisWorker {
         }
     }
 
-    /// Queue one job without blocking. `false` means the queue is full or the worker is gone.
-    pub fn submit(&mut self, request: AnalysisRequest) -> bool {
+    /// Return the original request for retry if the queue is full or disconnected.
+    pub fn submit(&mut self, request: AnalysisRequest) -> Result<(), AnalysisRequest> {
         let Some(sender) = self.requests.as_ref() else {
-            return false;
+            return Err(request);
         };
         // Count before sending so a fast worker cannot decrement below zero.
         self.pending.fetch_add(1, Ordering::SeqCst);
         match sender.try_send(request) {
-            Ok(()) => true,
-            Err(_) => {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request)) => {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
-                false
+                Err(request)
             }
         }
     }
@@ -583,11 +583,15 @@ mod tests {
         let mut worker = AnalysisWorker::new();
         let path = temp_wav("synthetic-120-bpm");
         let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
-        assert!(worker.submit(AnalysisRequest {
-            path: path.clone(),
-            fingerprint: fingerprint(),
-            pcm: Some(pcm),
-        }));
+        assert!(
+            worker
+                .submit(AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                })
+                .is_ok()
+        );
         assert_eq!(worker.pending(), 1);
 
         let outcome = worker
@@ -642,11 +646,15 @@ mod tests {
         let mut worker = AnalysisWorker::new();
         let path = temp_wav("silent-buffer");
         let pcm: Arc<[f32]> = Arc::from(vec![0.0f32; 2_048].into_boxed_slice());
-        assert!(worker.submit(AnalysisRequest {
-            path: path.clone(),
-            fingerprint: fingerprint(),
-            pcm: Some(pcm),
-        }));
+        assert!(
+            worker
+                .submit(AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                })
+                .is_ok()
+        );
         assert_eq!(worker.pending(), 1);
 
         let outcome = worker
@@ -745,11 +753,15 @@ mod tests {
         // Valid 120 BPM PCM. If the worker incorrectly ran audio analysis, the measured BPM
         // (and its confidence/source) would replace the tagged 128 BPM.
         let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
-        assert!(worker.submit(AnalysisRequest {
-            path: path.clone(),
-            fingerprint: fingerprint(),
-            pcm: Some(pcm),
-        }));
+        assert!(
+            worker
+                .submit(AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                })
+                .is_ok()
+        );
         let outcome = worker
             .outcomes
             .recv_timeout(Duration::from_secs(30))
@@ -791,11 +803,15 @@ mod tests {
 
         let mut worker = AnalysisWorker::new();
         let pcm: Arc<[f32]> = Arc::from(Vec::<f32>::new().into_boxed_slice());
-        assert!(worker.submit(AnalysisRequest {
-            path: path.clone(),
-            fingerprint: fingerprint(),
-            pcm: Some(pcm),
-        }));
+        assert!(
+            worker
+                .submit(AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                })
+                .is_ok()
+        );
         let outcome = worker
             .outcomes
             .recv_timeout(Duration::from_secs(30))
