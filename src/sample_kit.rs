@@ -56,7 +56,11 @@ pub(crate) fn decode_with_paths(
     let folder = root.join(preset);
     let mut files = Vec::with_capacity(PAD_COUNT);
     for entry in std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
+        let path = entry.path();
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))

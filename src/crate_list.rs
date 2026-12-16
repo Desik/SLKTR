@@ -41,18 +41,19 @@ pub struct CrateEntry {
 
 impl CrateEntry {
     pub fn from_path(path: PathBuf) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        if !SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
+        let extension = path.extension()?.to_str()?;
+        if !supported_extension(extension) {
             return None;
         }
         let title = path.file_stem().map_or_else(
             || path.to_string_lossy().into_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
+        let format = extension.to_ascii_uppercase();
         Some(Self {
             path,
             title,
-            format: extension.to_ascii_uppercase(),
+            format,
             duration: None,
         })
     }
@@ -300,12 +301,24 @@ struct TreeDir {
     tracks: Vec<usize>,
 }
 
+fn compare_entries(a: &CrateEntry, b: &CrateEntry) -> std::cmp::Ordering {
+    a.title
+        .bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.title.bytes().map(|c| c.to_ascii_lowercase()))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+fn supported_extension(extension: &str) -> bool {
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .any(|ext| ext.eq_ignore_ascii_case(extension))
+}
+
 pub fn is_supported_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            SUPPORTED_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        })
+        .is_some_and(supported_extension)
 }
 
 /// Recursively scans a folder on the caller's thread. Callers that can block start this from a
@@ -321,7 +334,7 @@ fn scan_folder_with_limits(folder: &Path, max_depth: usize, max_entries: usize) 
         Ok(read_dir) => scan_into(read_dir, &mut entries, &mut scan, 0),
         Err(error) => scan.root_error = Some(error.to_string()),
     }
-    entries.sort_by_key(|entry| (entry.title.to_ascii_lowercase(), entry.path.clone()));
+    entries.sort_by(compare_entries);
     CrateScanResult {
         folder: folder.to_path_buf(),
         entries,
@@ -607,7 +620,7 @@ impl CrateList {
             }
             sanitized.push(entry);
         }
-        sanitized.sort_by_key(|entry| (entry.title.to_ascii_lowercase(), entry.path.clone()));
+        sanitized.sort_by(compare_entries);
         let selected = if sanitized.is_empty() {
             0
         } else {
@@ -709,8 +722,7 @@ impl CrateList {
             added += 1;
         }
         if added > 0 {
-            self.entries
-                .sort_by_key(|entry| (entry.title.to_ascii_lowercase(), entry.path.clone()));
+            self.entries.sort_by(compare_entries);
             self.selected = selected_path
                 .and_then(|path| self.entries.iter().position(|entry| entry.path == path))
                 .unwrap_or(0);
