@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn bandpass_mode_passes_its_center_frequency() {
+    fn dub_filter_bandpass_center_and_stability() {
         let mut filter = DubFilter::new(48_000.0);
         filter.set_targets(1_000.0, 2.0, FilterMode::Band, true);
         let mut energy = 0.0f32;
@@ -214,12 +214,12 @@ mod tests {
                 energy += output[0] * output[0];
             }
         }
-        let rms = (energy / (48_000.0 - 9_600.0)).sqrt();
-        assert!(rms > 0.1, "band-pass output RMS was only {rms}");
-    }
+        let center_rms = (energy / (48_000.0 - 9_600.0)).sqrt();
+        assert!(
+            center_rms > 0.1,
+            "band-pass output RMS was only {center_rms}"
+        );
 
-    #[test]
-    fn dub_filter_lowpass_and_bandpass_are_finite() {
         let mut filter = DubFilter::new(48_000.0);
         filter.set_targets(120.0, 8.0, FilterMode::Band, true);
         let mut output = Vec::new();
@@ -227,8 +227,14 @@ mod tests {
             let x = (TAU * 1_000.0 * index as f32 / 48_000.0).sin() * 0.5;
             output.push(filter.process([x, x])[0]);
         }
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(rms(&output[24_000..]) > 0.001);
+        assert!(
+            output.iter().all(|sample| sample.is_finite()),
+            "low-passed resonant band output must stay finite"
+        );
+        assert!(
+            rms(&output[24_000..]) > 0.001,
+            "band-pass at 120 Hz with Q 8 should pass some signal"
+        );
     }
 
     #[test]

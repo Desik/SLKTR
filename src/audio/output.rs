@@ -925,28 +925,21 @@ mod tests {
     }
 
     #[test]
-    fn phones_devices_exclude_the_main_endpoint_when_it_is_known() {
+    fn phones_devices_exclude_main_and_default_endpoints() {
         let devices = output_devices();
-        let Some(main) = devices.iter().find(|device| !device.is_default()) else {
-            return;
-        };
-        let phones = phones_output_devices(Some(&main.name));
-        assert!(
-            phones.iter().all(|device| device.name != main.name),
-            "the main OUT endpoint must not also be offered as a second stereo stream"
-        );
-    }
-
-    #[test]
-    fn phones_devices_exclude_the_system_default_when_main_is_default() {
-        let devices = output_devices();
-        let Some(default) = devices.iter().find(|device| device.is_default()) else {
-            return;
-        };
-        let phones = phones_output_devices(None);
-        assert!(
-            phones.iter().all(|device| device.name != default.name),
-            "System Default is already open as the main stereo endpoint"
-        );
+        if let Some(main) = devices.iter().find(|device| !device.is_default()) {
+            let phones = phones_output_devices(Some(&main.name));
+            assert!(
+                phones.iter().all(|device| device.name != main.name),
+                "the main OUT endpoint must not also be offered as a second stereo stream"
+            );
+        }
+        if let Some(default) = devices.iter().find(|device| device.is_default()) {
+            let phones = phones_output_devices(None);
+            assert!(
+                phones.iter().all(|device| device.name != default.name),
+                "System Default is already open as the main stereo endpoint"
+            );
+        }
     }
 }

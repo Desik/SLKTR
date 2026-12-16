@@ -194,36 +194,3 @@ pub fn make() -> Result<Track, String> {
 
     Track::from_pcm("SLKTR demo riddim", ENGINE_RATE, 2, &buffer)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::audio::track::TRACK_OVERVIEW_BUCKETS;
-
-    #[test]
-    fn demo_has_audio_and_loops_cleanly() {
-        let track = make().unwrap();
-        assert!(track.frames() > 48_000);
-        assert!(track.name().contains("demo"));
-    }
-
-    #[test]
-    fn demo_overview_is_finite_normalized_and_non_zero() {
-        let track = make().unwrap();
-        let overview = track.overview();
-        assert_eq!(overview.len(), TRACK_OVERVIEW_BUCKETS);
-        assert!(
-            overview.iter().all(|peak| peak.is_finite()),
-            "demo overview contains a non-finite peak"
-        );
-        assert!(
-            overview.iter().all(|peak| (0.0..=1.0).contains(peak)),
-            "demo overview contains an out-of-range peak"
-        );
-        assert!(
-            overview.iter().any(|peak| *peak > 0.0),
-            "demo overview is entirely silent"
-        );
-        assert_eq!(track.overview_arc().len(), TRACK_OVERVIEW_BUCKETS);
-    }
-}

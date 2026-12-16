@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_device_channels_are_kept_silent() {
+    fn cue_receiver_channel_layout_handles_mono_and_extra_channels() {
         let (mut producer, consumer) = cue_ring();
         fill(&mut producer, ENGINE_RATE as usize / 10);
         let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
@@ -212,10 +212,35 @@ mod tests {
         receiver.render(&mut output, 6);
         for frame in 0..256 {
             for channel in 2..6 {
-                assert_eq!(output[frame * 6 + channel], 0.0);
+                assert_eq!(
+                    output[frame * 6 + channel],
+                    0.0,
+                    "extra device channel {channel} must stay silent"
+                );
             }
         }
-        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
+        assert!(
+            output.iter().any(|sample| sample.abs() > 0.0001),
+            "extra-channel render should still carry cue audio"
+        );
+
+        let (mut producer, consumer) = cue_ring();
+        for frame in 0..ENGINE_RATE as usize / 10 {
+            let value = (frame as f32 * 0.01).sin() * 0.5;
+            producer.push(value).unwrap();
+            producer.push(value).unwrap();
+        }
+        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
+        let mut output = vec![0.0f32; 256];
+        receiver.render(&mut output, 1);
+        assert!(
+            output.iter().all(|sample| sample.is_finite()),
+            "mono cue render must stay finite"
+        );
+        assert!(
+            output.iter().any(|sample| sample.abs() > 0.0001),
+            "mono device should receive a centred cue mix"
+        );
     }
 
     #[test]
@@ -230,20 +255,5 @@ mod tests {
             remaining <= receiver.target_frames + 480,
             "the receiver should discard the startup backlog, left {remaining}"
         );
-    }
-
-    #[test]
-    fn mono_devices_receive_a_centred_cue_mix() {
-        let (mut producer, consumer) = cue_ring();
-        for frame in 0..ENGINE_RATE as usize / 10 {
-            let value = (frame as f32 * 0.01).sin() * 0.5;
-            producer.push(value).unwrap();
-            producer.push(value).unwrap();
-        }
-        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
-        let mut output = vec![0.0f32; 256];
-        receiver.render(&mut output, 1);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
     }
 }

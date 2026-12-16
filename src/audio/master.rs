@@ -156,6 +156,11 @@ mod tests {
     #[test]
     fn hot_input_is_brickwalled_and_reports_reduction() {
         let mut limiter = LookaheadLimiter::new(48_000);
+        assert_eq!(
+            limiter.lookahead_samples(),
+            144,
+            "limiter lookahead must stay at 144 samples (3 ms at 48 kHz) for latency alignment"
+        );
         let mut peak = 0.0f32;
         let mut reduction = 0.0f32;
         for frame in 0..48_000 {
@@ -166,11 +171,5 @@ mod tests {
         }
         assert!(peak <= 0.966 + 1.0e-6, "peak {peak}");
         assert!(reduction > 0.0);
-    }
-
-    #[test]
-    fn lookahead_is_short() {
-        let limiter = LookaheadLimiter::new(48_000);
-        assert_eq!(limiter.lookahead_samples(), 144);
     }
 }

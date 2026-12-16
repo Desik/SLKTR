@@ -229,14 +229,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sweep_maps_to_the_documented_corners() {
+    fn colour_filter_sweep_mapping_and_wet_ramp() {
         let (low, high) = color_cutoffs(0.0);
-        assert!((low - COLOR_LP_MAX_HZ).abs() < 0.01);
-        assert!((high - COLOR_HP_MIN_HZ).abs() < 0.01);
+        assert!(
+            (low - COLOR_LP_MAX_HZ).abs() < 0.01,
+            "centre low-pass should park at {COLOR_LP_MAX_HZ} Hz, got {low}"
+        );
+        assert!(
+            (high - COLOR_HP_MIN_HZ).abs() < 0.01,
+            "centre high-pass should park at {COLOR_HP_MIN_HZ} Hz, got {high}"
+        );
         let (low, _) = color_cutoffs(-1.0);
-        assert!((low - COLOR_MIN_HZ).abs() < 0.01);
+        assert!(
+            (low - COLOR_MIN_HZ).abs() < 0.01,
+            "full low sweep should reach {COLOR_MIN_HZ} Hz, got {low}"
+        );
         let (_, high) = color_cutoffs(1.0);
-        assert!((high - COLOR_HP_MAX_HZ).abs() < 0.01);
+        assert!(
+            (high - COLOR_HP_MAX_HZ).abs() < 0.01,
+            "full high sweep should reach {COLOR_HP_MAX_HZ} Hz, got {high}"
+        );
+
+        assert_eq!(settled_blend(0.0), 0.0, "centre should be exactly dry");
+        assert_eq!(settled_blend(0.03), 0.0, "3% stays inside the deadzone");
+        let edge = settled_blend(0.04);
+        assert!(
+            (0.35..=0.65).contains(&edge),
+            "the ramp should be mid-way at 4% travel, got {edge}"
+        );
+        for sweep in [-0.05, -0.2, -0.5, -1.0, 0.05, 0.5, 1.0] {
+            let blend = settled_blend(sweep);
+            assert!(
+                blend > 0.999,
+                "sweep {sweep} should be fully wet, got {blend}"
+            );
+        }
     }
 
     #[test]
@@ -249,22 +276,6 @@ mod tests {
             let output = inserts.process([0.25, -0.25]);
             assert_eq!(output, [0.25, -0.25]);
         }
-    }
-
-    #[test]
-    fn bus_glue_reduces_a_hot_signal_when_engaged() {
-        let params = ParamStore::new();
-        params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-        params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
-        params.set(ParamId::BUS_GLUE_MIX, 1.0);
-        let mut inserts = Inserts::new();
-        inserts.set_targets(&params);
-        let mut output = [0.0; 2];
-        for _ in 0..48_000 {
-            output = inserts.process([0.7, 0.7]);
-        }
-        assert!(output[0] < 0.65, "glue should pull a hot DC signal down");
-        assert!(output[0] > 0.0);
     }
 
     fn settled_blend(sweep: f32) -> f32 {
@@ -280,21 +291,26 @@ mod tests {
     }
 
     #[test]
-    fn colour_wet_ramp_is_dry_at_centre_and_full_wet_off_centre() {
-        assert_eq!(settled_blend(0.0), 0.0);
-        assert_eq!(settled_blend(0.03), 0.0, "3% stays inside the deadzone");
-        let edge = settled_blend(0.04);
-        assert!(
-            (0.35..=0.65).contains(&edge),
-            "the ramp should be mid-way at 4% travel, got {edge}"
-        );
-        for sweep in [-0.05, -0.2, -0.5, -1.0, 0.05, 0.5, 1.0] {
-            let blend = settled_blend(sweep);
-            assert!(
-                blend > 0.999,
-                "sweep {sweep} should be fully wet, got {blend}"
-            );
+    fn bus_glue_reduces_hot_signal_and_reports_gain_reduction() {
+        let params = ParamStore::new();
+        params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
+        params.set(ParamId::BUS_GLUE_MIX, 1.0);
+        let mut inserts = Inserts::new();
+        inserts.set_targets(&params);
+        let mut output = [0.0; 2];
+        let mut reduction = 0.0f32;
+        for _ in 0..48_000 {
+            let (frame, gr) = inserts.process_glue([0.7, 0.7]);
+            output = frame;
+            reduction = reduction.max(gr);
         }
+        assert!(output[0] < 0.65, "glue should pull a hot DC signal down");
+        assert!(output[0] > 0.0, "glue output should stay non-silent");
+        assert!(
+            reduction > 1.0,
+            "glue should report real gain reduction, got {reduction} dB"
+        );
     }
 
     #[test]
@@ -337,24 +353,5 @@ mod tests {
             assert_eq!(inserts.process_color([0.3, -0.2]), [0.3, -0.2]);
             assert_eq!(inserts.process([0.3, -0.2]), [0.3, -0.2]);
         }
-    }
-
-    #[test]
-    fn bus_glue_reports_applied_gain_reduction() {
-        let params = ParamStore::new();
-        params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-        params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
-        params.set(ParamId::BUS_GLUE_MIX, 1.0);
-        let mut inserts = Inserts::new();
-        inserts.set_targets(&params);
-        let mut reduction = 0.0f32;
-        for _ in 0..48_000 {
-            let (_, gr) = inserts.process_glue([0.7, 0.7]);
-            reduction = reduction.max(gr);
-        }
-        assert!(
-            reduction > 1.0,
-            "glue should report real gain reduction, got {reduction} dB"
-        );
     }
 }

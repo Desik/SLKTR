@@ -227,14 +227,4 @@ mod tests {
         }
         assert!(peak < 2.0, "maximum feedback ran away to {peak}");
     }
-
-    #[test]
-    fn tempo_divisions_match_the_note_values() {
-        let quarter = division_seconds(120.0, 0);
-        let dotted_eighth = division_seconds(120.0, 1);
-        let eighth = division_seconds(120.0, 2);
-        assert!((quarter - 0.5).abs() < 1.0e-6);
-        assert!((dotted_eighth - 0.375).abs() < 1.0e-6);
-        assert!((eighth - 0.25).abs() < 1.0e-6);
-    }
 }

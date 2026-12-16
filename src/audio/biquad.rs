@@ -308,7 +308,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowpass_passes_dc_and_stops_highs() {
+    fn biquad_lowpass_and_highpass_response() {
         let sr = 48_000.0;
         let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
         let mut dc = 0.0;
@@ -327,17 +327,24 @@ mod tests {
             peak < 0.02,
             "8 kHz should be strongly attenuated, got {peak}"
         );
-    }
 
-    #[test]
-    fn highpass_passes_highs_and_stops_dc() {
-        let sr = 48_000.0;
         let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
         let mut dc = 0.0;
         for _ in 0..10_000 {
             dc = hp.process(1.0);
         }
         assert!(dc.abs() < 0.001, "DC should be blocked, got {dc}");
+
+        let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
+        let mut peak = 0.0f32;
+        for i in 0..10_000 {
+            let x = (TAU * 8_000.0 * i as f32 / sr).sin();
+            peak = peak.max(hp.process(x).abs());
+        }
+        assert!(
+            peak > 0.8,
+            "8 kHz should pass through the 2 kHz high-pass, got peak {peak}"
+        );
     }
 
     #[test]
