@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn classification_separates_audio_folders_and_unsupported_files() {
+    fn drop_classification_and_acceptance_split_audio_folders_and_unsupported() {
         let dir = temp_dir("classify");
         let folder = dir.join("set");
         std::fs::create_dir_all(&folder).unwrap();
@@ -193,13 +193,67 @@ mod tests {
         touch(&txt);
 
         let batch = classify_drop(&[wav.clone(), folder.clone(), mp3.clone(), txt.clone()]);
-        assert_eq!(batch.audio, vec![wav, mp3]);
-        assert_eq!(batch.folders, vec![folder]);
-        assert_eq!(batch.unsupported, vec![txt]);
+        assert_eq!(
+            batch.audio,
+            vec![wav, mp3],
+            "audio files should be classified"
+        );
+        assert_eq!(
+            batch.folders,
+            vec![folder.clone()],
+            "folders should be classified"
+        );
+        assert_eq!(
+            batch.unsupported,
+            vec![txt.clone()],
+            "unsupported files should be classified"
+        );
         assert_eq!(
             batch.audio.len() + batch.folders.len() + batch.unsupported.len(),
-            4
+            4,
+            "all dropped paths should be classified"
         );
+
+        let flac = dir.join("tune.flac");
+        touch(&flac);
+        assert!(
+            accepts_folder_or_audio(&folder),
+            "decks should accept folders"
+        );
+        assert!(
+            accepts_folder_or_audio(&flac),
+            "decks should accept audio files"
+        );
+        assert!(
+            !accepts_folder_or_audio(&txt),
+            "decks should reject non-audio files"
+        );
+        assert!(!accepts_audio_file(&folder), "pads should reject folders");
+        assert!(accepts_audio_file(&flac), "pads should accept audio files");
+        assert!(
+            !accepts_audio_file(&txt),
+            "pads should reject non-audio files"
+        );
+
+        let mut hover = DropHover::default();
+        hover.set(DropTarget::Deck(1), true);
+        assert!(hover.deck(1), "deck hover should be tracked");
+        assert!(!hover.deck(0), "other decks should not be hovered");
+        assert!(hover.any(), "hover should report an active target");
+        hover.set(DropTarget::Deck(1), false);
+        assert!(!hover.any(), "clearing the only hover should clear any()");
+
+        hover.set(DropTarget::Crate(0), true);
+        hover.set(DropTarget::SamplePad(7), true);
+        assert!(hover.crate_drawer(), "crate drawer hover should be tracked");
+        assert!(hover.pad(7), "pad hover should be tracked");
+        hover.clear();
+        assert!(!hover.any(), "clear should reset every hover slot");
+        assert!(
+            !hover.crate_drawer(),
+            "clear should reset crate drawer hover"
+        );
+        assert!(!hover.pad(7), "clear should reset pad hover");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -235,43 +289,6 @@ mod tests {
             }
             other => panic!("expected pad 05 route, got {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn hover_tracks_one_target_and_clears_every_slot() {
-        let mut hover = DropHover::default();
-        hover.set(DropTarget::Deck(1), true);
-        assert!(hover.deck(1));
-        assert!(!hover.deck(0));
-        assert!(hover.any());
-        hover.set(DropTarget::Deck(1), false);
-        assert!(!hover.any());
-
-        hover.set(DropTarget::Crate(0), true);
-        hover.set(DropTarget::SamplePad(7), true);
-        assert!(hover.crate_drawer());
-        assert!(hover.pad(7));
-        hover.clear();
-        assert!(!hover.any());
-    }
-
-    #[test]
-    fn acceptance_helpers_take_folders_on_decks_but_not_pads() {
-        let dir = temp_dir("accepts");
-        let folder = dir.join("folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        let wav = dir.join("tune.flac");
-        let txt = dir.join("notes.txt");
-        touch(&wav);
-        touch(&txt);
-
-        assert!(accepts_folder_or_audio(&folder));
-        assert!(accepts_folder_or_audio(&wav));
-        assert!(!accepts_folder_or_audio(&txt));
-        assert!(!accepts_audio_file(&folder));
-        assert!(accepts_audio_file(&wav));
-        assert!(!accepts_audio_file(&txt));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

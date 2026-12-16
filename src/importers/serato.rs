@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_records_and_odd_utf16_still_return_a_partial_crate() {
+    fn serato_truncated_records_odd_utf16_and_short_footer_are_warned() {
         let mut bytes = record(b"vrsn", b"1.0");
         bytes.extend(otrk("A/good-one.mp3"));
         bytes.extend(record(b"otrk", &record(b"ptrk", &[0x00, 0x41, 0x00])));
@@ -361,14 +361,21 @@ mod tests {
         let path = write_crate("Broken.crate", &bytes);
 
         let imported = parse_serato_crate(&path).unwrap();
-        assert_eq!(imported.track_count(), 1);
-        assert_eq!(imported.playlists[0].tracks[0].title, "good-one");
+        assert_eq!(
+            imported.track_count(),
+            1,
+            "truncated records should still yield the valid track"
+        );
+        assert_eq!(
+            imported.playlists[0].tracks[0].title, "good-one",
+            "valid track before truncation should be preserved"
+        );
         assert!(
             imported
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("truncated")),
-            "{:?}",
+            "truncated record warning missing: {:?}",
             imported.warnings
         );
         assert!(
@@ -376,67 +383,74 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("UTF-16")),
-            "{:?}",
+            "odd UTF-16 warning missing: {:?}",
             imported.warnings
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
 
-    #[test]
-    fn footer_bytes_shorter_than_a_header_are_reported() {
         let mut bytes = record(b"vrsn", b"1.0");
         bytes.extend(otrk("Track.mp3"));
         bytes.extend_from_slice(b"otr");
         let path = write_crate("Tail.crate", &bytes);
 
         let imported = parse_serato_crate(&path).unwrap();
-        assert_eq!(imported.track_count(), 1);
+        assert_eq!(
+            imported.track_count(),
+            1,
+            "valid track before short footer should be preserved"
+        );
         assert!(
             imported
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("truncated")),
-            "{:?}",
+            "short-footer warning missing: {:?}",
             imported.warnings
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    #[cfg(windows)]
     #[test]
-    fn serato_resolves_relative_paths_against_the_drive_root() {
-        let crate_path = Path::new(r"C:\Users\test\_Serato_\Subcrates\House.crate");
-        assert_eq!(
-            serato_ptrk_to_path(crate_path, "Music/Deep/a.mp3"),
-            PathBuf::from(r"C:\Music\Deep\a.mp3")
-        );
-        assert_eq!(
-            serato_ptrk_to_path(crate_path, r"D:\Music\a.mp3"),
-            PathBuf::from(r"D:\Music\a.mp3")
-        );
-        // A crate outside `_Serato_` still resolves against its own drive.
-        assert_eq!(
-            serato_ptrk_to_path(Path::new(r"E:\Temp\House.crate"), "Music/a.mp3"),
-            PathBuf::from(r"E:\Music\a.mp3")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn serato_resolves_relative_paths_against_the_volume_root() {
-        let crate_path = Path::new("/Users/test/_Serato_/Subcrates/House.crate");
-        assert_eq!(
-            serato_ptrk_to_path(crate_path, "Music/Deep/a.mp3"),
-            PathBuf::from("/Music/Deep/a.mp3")
-        );
-        assert_eq!(
-            serato_ptrk_to_path(crate_path, "/Volumes/Music/a.mp3"),
-            PathBuf::from("/Volumes/Music/a.mp3")
-        );
-        assert_eq!(
-            serato_ptrk_to_path(Path::new("/tmp/House.crate"), "Music/a.mp3"),
-            PathBuf::from("/Music/a.mp3")
-        );
+    fn serato_resolves_relative_paths_against_drive_or_volume_root() {
+        #[cfg(windows)]
+        {
+            let crate_path = Path::new(r"C:\Users\test\_Serato_\Subcrates\House.crate");
+            assert_eq!(
+                serato_ptrk_to_path(crate_path, "Music/Deep/a.mp3"),
+                PathBuf::from(r"C:\Music\Deep\a.mp3"),
+                "relative path should resolve against the drive root"
+            );
+            assert_eq!(
+                serato_ptrk_to_path(crate_path, r"D:\Music\a.mp3"),
+                PathBuf::from(r"D:\Music\a.mp3"),
+                "absolute drive path should pass through"
+            );
+            // A crate outside `_Serato_` still resolves against its own drive.
+            assert_eq!(
+                serato_ptrk_to_path(Path::new(r"E:\Temp\House.crate"), "Music/a.mp3"),
+                PathBuf::from(r"E:\Music\a.mp3"),
+                "crate outside _Serato_ should use its own drive root"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let crate_path = Path::new("/Users/test/_Serato_/Subcrates/House.crate");
+            assert_eq!(
+                serato_ptrk_to_path(crate_path, "Music/Deep/a.mp3"),
+                PathBuf::from("/Music/Deep/a.mp3"),
+                "relative path should resolve against the volume root"
+            );
+            assert_eq!(
+                serato_ptrk_to_path(crate_path, "/Volumes/Music/a.mp3"),
+                PathBuf::from("/Volumes/Music/a.mp3"),
+                "absolute volume path should pass through"
+            );
+            assert_eq!(
+                serato_ptrk_to_path(Path::new("/tmp/House.crate"), "Music/a.mp3"),
+                PathBuf::from("/Music/a.mp3"),
+                "crate outside _Serato_ should use its own volume root"
+            );
+        }
     }
 
     #[test]

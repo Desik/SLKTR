@@ -2479,7 +2479,11 @@ mod tests {
     }
 
     #[test]
-    fn folder_scan_filters_supported_audio() {
+    fn scan_filters_supported_audio_extensions_case_insensitively() {
+        assert!(is_supported_audio(Path::new("TRACK.WAV")));
+        assert!(is_supported_audio(Path::new("track.Aiff")));
+        assert!(!is_supported_audio(Path::new("track.txt")));
+
         let dir = temp_dir("scan");
         let sub = dir.join("nested");
         std::fs::create_dir_all(&sub).unwrap();
@@ -2490,15 +2494,98 @@ mod tests {
         write_file(&sub.join("ignore.ogg.tmp"));
 
         let result = scan_folder(&dir);
-        assert_eq!(result.entries.len(), 3);
+        assert_eq!(result.entries.len(), 3, "only supported audio should scan");
         assert!(result.entries.iter().any(|entry| entry.format == "WAV"));
         assert!(result.entries.iter().any(|entry| entry.format == "MP3"));
         assert!(result.entries.iter().any(|entry| entry.format == "FLAC"));
         let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("case-ext");
+        write_file(&dir.join("UPPER.WAV"));
+        write_file(&dir.join("Mixed.FlAc"));
+        write_file(&dir.join("song.Mp3"));
+        write_file(&dir.join("notes.txt"));
+        write_file(&dir.join("fake.wav.tmp"));
+        write_file(&dir.join("no-extension"));
+
+        let result = scan_folder(&dir);
+        assert!(result.root_error.is_none());
+        assert_eq!(result.entries.len(), 3, "mixed-case extensions should scan");
+        assert!(result.entries.iter().any(|entry| entry.format == "WAV"));
+        assert!(result.entries.iter().any(|entry| entry.format == "FLAC"));
+        assert!(result.entries.iter().any(|entry| entry.format == "MP3"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn crate_json_round_trips() {
+    fn schema_versions_are_accepted_and_rejected_for_single_and_dual_files() {
+        let dir = temp_dir("schema");
+        write_file(&dir.join("one.wav"));
+        let mut value = serde_json::json!({
+            "schema_version": 1,
+            "entries": [
+                {"path": dir.join("one.wav"), "title": "One", "format": "WAV"},
+                {"path": dir.join("missing.wav"), "title": "Missing", "format": "WAV"}
+            ],
+            "folders": [],
+            "selected": 4,
+            "loaded": 9,
+            "auto_next": false
+        });
+        let restored = CrateList::from_json(&value.to_string()).unwrap();
+        assert_eq!(restored.entries.len(), 2);
+        assert_eq!(restored.selected, 1, "out-of-range selection clamps");
+        assert_eq!(restored.loaded, None, "out-of-range loaded clears");
+
+        value["schema_version"] = serde_json::json!(4);
+        assert!(CrateList::from_json(&value.to_string()).is_err());
+        value["schema_version"] = serde_json::json!(3);
+        assert!(CrateList::from_json(&value.to_string()).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("dual-schema");
+        let file = dir.join("crate.json");
+        for version in [0_u32, 4] {
+            let value = serde_json::json!({
+                "schema_version": version,
+                "decks": {
+                    "a": {"entries": [], "folders": [], "selected": 0, "auto_next": false},
+                    "b": {"entries": [], "folders": [], "selected": 0, "auto_next": false}
+                }
+            });
+            std::fs::write(&file, value.to_string()).unwrap();
+            assert!(
+                load_crates_from_path(&file).is_err(),
+                "dual schema version {version} should be rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("schema-three");
+        let file = dir.join("crate.json");
+        let value = serde_json::json!({
+            "schema_version": 3,
+            "decks": {
+                "a": {"entries": [], "folders": [], "selected": 0, "auto_next": false},
+                "b": {"entries": [], "folders": [], "selected": 0, "auto_next": false}
+            }
+        });
+        std::fs::write(&file, value.to_string()).unwrap();
+        let (a, b, cache) = load_crates_with_cache(&file).unwrap().unwrap();
+        assert!(a.entries.is_empty());
+        assert!(b.entries.is_empty());
+        assert!(a.virtual_crates.is_empty());
+        assert!(cache.is_empty());
+
+        let mut future = value;
+        future["schema_version"] = serde_json::json!(4);
+        std::fs::write(&file, future.to_string()).unwrap();
+        assert!(load_crates_with_cache(&file).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crate_lists_round_trip_single_and_dual_files() {
         let dir = temp_dir("json");
         write_file(&dir.join("alpha.wav"));
         write_file(&dir.join("beta.mp3"));
@@ -2524,10 +2611,7 @@ mod tests {
         assert_eq!(from_file.loaded, Some(0));
         assert!(from_file.auto_next);
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn prev_next_wrap_and_loaded_index_is_tracked() {
         let mut crate_list = CrateList::new();
         crate_list.entries = vec![
             CrateEntry::from_path(PathBuf::from("one.wav")).unwrap(),
@@ -2536,42 +2620,12 @@ mod tests {
         ];
         assert_eq!(crate_list.next(), Some(1));
         assert_eq!(crate_list.next(), Some(2));
-        assert_eq!(crate_list.next(), Some(0));
-        assert_eq!(crate_list.prev(), Some(2));
+        assert_eq!(crate_list.next(), Some(0), "next wraps to the start");
+        assert_eq!(crate_list.prev(), Some(2), "prev wraps to the end");
         crate_list.mark_loaded(1, Some(42.0));
         assert_eq!(crate_list.loaded, Some(1));
         assert_eq!(crate_list.entries[1].duration, Some(42.0));
-    }
 
-    #[test]
-    fn schema_version_and_unknown_files_are_handled() {
-        let dir = temp_dir("schema");
-        write_file(&dir.join("one.wav"));
-        let mut value = serde_json::json!({
-            "schema_version": 1,
-            "entries": [
-                {"path": dir.join("one.wav"), "title": "One", "format": "WAV"},
-                {"path": dir.join("missing.wav"), "title": "Missing", "format": "WAV"}
-            ],
-            "folders": [],
-            "selected": 4,
-            "loaded": 9,
-            "auto_next": false
-        });
-        let restored = CrateList::from_json(&value.to_string()).unwrap();
-        assert_eq!(restored.entries.len(), 2);
-        assert_eq!(restored.selected, 1);
-        assert_eq!(restored.loaded, None);
-
-        value["schema_version"] = serde_json::json!(4);
-        assert!(CrateList::from_json(&value.to_string()).is_err());
-        value["schema_version"] = serde_json::json!(3);
-        assert!(CrateList::from_json(&value.to_string()).is_ok());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn dual_crate_json_round_trips() {
         let dir = temp_dir("dual");
         write_file(&dir.join("alpha.wav"));
         write_file(&dir.join("beta.wav"));
@@ -2664,7 +2718,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_single_crate_migrates_into_deck_a() {
+    fn legacy_single_and_v2_dual_files_load_losslessly() {
         let dir = temp_dir("legacy");
         write_file(&dir.join("one.wav"));
         write_file(&dir.join("two.mp3"));
@@ -2694,54 +2748,57 @@ mod tests {
         assert_eq!(b.loaded, None);
         assert!(!b.auto_next);
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn unsupported_dual_schema_versions_are_rejected() {
-        let dir = temp_dir("dual-schema");
+        let dir = temp_dir("v2-load");
+        let track = dir.join("alpha.wav");
+        write_file(&track);
         let file = dir.join("crate.json");
-        for version in [0_u32, 4] {
-            let value = serde_json::json!({
-                "schema_version": version,
-                "decks": {
-                    "a": {"entries": [], "folders": [], "selected": 0, "auto_next": false},
-                    "b": {"entries": [], "folders": [], "selected": 0, "auto_next": false}
+        let legacy = serde_json::json!({
+            "schema_version": 2,
+            "decks": {
+                "a": {
+                    "entries": [
+                        {"path": track, "title": "Alpha", "format": "WAV", "duration": 12.5}
+                    ],
+                    "folders": [dir.join("music")],
+                    "selected": 0,
+                    "loaded": 0,
+                    "auto_next": true
+                },
+                "b": {
+                    "entries": [],
+                    "folders": [],
+                    "selected": 0,
+                    "loaded": null,
+                    "auto_next": false
                 }
-            });
-            std::fs::write(&file, value.to_string()).unwrap();
-            assert!(load_crates_from_path(&file).is_err());
-        }
+            }
+        });
+        std::fs::write(&file, legacy.to_string()).unwrap();
+
+        let (a, b, cache) = load_crates_with_cache(&file).unwrap().unwrap();
+        assert_eq!(a.entries.len(), 1);
+        assert_eq!(a.entries[0].title, "Alpha");
+        assert_eq!(a.entries[0].duration, Some(12.5));
+        assert_eq!(a.folders, vec![dir.join("music")]);
+        assert_eq!(a.selected, 0);
+        assert_eq!(a.loaded, Some(0));
+        assert!(a.auto_next);
+        assert!(a.virtual_crates.is_empty());
+        assert!(a.expanded_virtual.is_empty());
+        assert!(a.selected_virtual.is_none());
+        assert!(a.loaded_virtual.is_none());
+        assert!(b.entries.is_empty());
+        assert!(b.virtual_crates.is_empty());
+        assert_eq!(b.selected, 0);
+        assert_eq!(b.loaded, None);
+        assert!(!b.auto_next);
+        assert!(cache.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn extension_matching_is_case_insensitive() {
-        assert!(is_supported_audio(Path::new("TRACK.WAV")));
-        assert!(is_supported_audio(Path::new("track.Aiff")));
-        assert!(!is_supported_audio(Path::new("track.txt")));
-    }
-
-    #[test]
-    fn scan_folder_filters_extensions_case_insensitively() {
-        let dir = temp_dir("case-ext");
-        write_file(&dir.join("UPPER.WAV"));
-        write_file(&dir.join("Mixed.FlAc"));
-        write_file(&dir.join("song.Mp3"));
-        write_file(&dir.join("notes.txt"));
-        write_file(&dir.join("fake.wav.tmp"));
-        write_file(&dir.join("no-extension"));
-
-        let result = scan_folder(&dir);
-        assert!(result.root_error.is_none());
-        assert_eq!(result.entries.len(), 3);
-        assert!(result.entries.iter().any(|entry| entry.format == "WAV"));
-        assert!(result.entries.iter().any(|entry| entry.format == "FLAC"));
-        assert!(result.entries.iter().any(|entry| entry.format == "MP3"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn scan_folder_reports_missing_roots_without_panicking() {
+    fn missing_and_empty_scan_roots_are_reported_and_not_added() {
         let dir = temp_dir("missing-root");
         let missing = dir.join("does-not-exist");
         let result = scan_folder(&missing);
@@ -2749,7 +2806,10 @@ mod tests {
         assert!(result.entries.is_empty());
         assert_eq!(result.skipped, 0);
         assert!(!result.truncated);
-        assert!(result.root_error.is_some());
+        assert!(
+            result.root_error.is_some(),
+            "missing root should report error"
+        );
 
         let mut list = CrateList::new();
         assert_eq!(list.add_scan(result), 0);
@@ -2760,12 +2820,25 @@ mod tests {
         write_file(&file);
         let result = scan_folder(&file);
         assert!(result.entries.is_empty());
-        assert!(result.root_error.is_some());
+        assert!(result.root_error.is_some(), "file root should report error");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("empty-root");
+        let scan = scan_folder(&dir);
+        assert!(scan.root_error.is_none());
+        assert!(scan.entries.is_empty());
+        assert!(!scan.truncated);
+
+        let mut list = CrateList::new();
+        assert_eq!(list.add_scan(scan), 0);
+        assert!(list.folders.is_empty());
+        assert!(list.expanded.is_empty());
+        assert!(list.visible_rows().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn scan_limits_bound_unsupported_entries_and_depth() {
+    fn scan_bounds_entries_depth_and_pathological_trees() {
         let dir = temp_dir("scan-limits");
         for index in 0..6 {
             write_file(&dir.join(format!("note-{index}.txt")));
@@ -2791,10 +2864,7 @@ mod tests {
         assert!(result.entries.is_empty());
         assert!(result.truncated);
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn scan_folder_truncates_pathologically_deep_trees() {
         let dir = temp_dir("deep-tree");
         let mut path = dir.clone();
         for _ in 0..(MAX_SCAN_DEPTH + 3) {
@@ -2840,23 +2910,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_folder_scan_is_not_added_as_a_dead_root() {
-        let dir = temp_dir("empty-root");
-        let scan = scan_folder(&dir);
-        assert!(scan.root_error.is_none());
-        assert!(scan.entries.is_empty());
-        assert!(!scan.truncated);
-
-        let mut list = CrateList::new();
-        assert_eq!(list.add_scan(scan), 0);
-        assert!(list.folders.is_empty());
-        assert!(list.expanded.is_empty());
-        assert!(list.visible_rows().is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn nested_non_audio_folders_are_pruned_from_visible_rows() {
+    fn visible_tree_rows_prune_nest_sort_and_count() {
         let dir = temp_dir("prune-artwork");
         let artwork = dir.join("artwork");
         let deep_art = artwork.join("thumbnails");
@@ -2892,52 +2946,7 @@ mod tests {
             "artwork directories leaked into the crate tree: {rows:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn add_scan_expands_root_and_rescan_is_idempotent() {
-        let dir = temp_dir("add-scan");
-        let nested = dir.join("nested");
-        std::fs::create_dir_all(&nested).unwrap();
-        write_file(&dir.join("one.wav"));
-        write_file(&nested.join("two.FLAC"));
-        write_file(&dir.join("notes.txt"));
-
-        let mut list = CrateList::new();
-        assert_eq!(list.add_scan(scan_folder(&dir)), 2);
-        assert_eq!(list.folders, vec![dir.clone()]);
-        assert!(list.expanded.contains(&dir));
-        assert_eq!(list.entries.len(), 2);
-
-        let rows = list.visible_rows();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].path, dir);
-        assert!(rows[0].expanded);
-        assert_eq!(rows[0].track_count, 2);
-        assert_eq!(rows[1].path, nested);
-        assert_eq!(rows[1].depth, 1);
-        assert_eq!(rows[1].track_count, 1);
-        assert!(!rows[1].expanded);
-        assert_eq!(rows[2].track_index(), Some(0));
-        assert_eq!(rows[2].depth, 1);
-
-        list.expand_folder(&nested);
-        let rows = list.visible_rows();
-        let nested_track = rows
-            .iter()
-            .find(|row| row.track_index() == Some(1))
-            .unwrap();
-        assert_eq!(nested_track.path, nested.join("two.FLAC"));
-        assert_eq!(nested_track.depth, 2);
-
-        assert_eq!(list.add_scan(scan_folder(&dir)), 0);
-        assert_eq!(list.folders, vec![dir.clone()]);
-        assert_eq!(list.entries.len(), 2);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn tree_rows_nest_folders_with_depths_and_recursive_counts() {
         let mut list = model_list(
             &[
                 "music/a.wav",
@@ -2995,10 +3004,7 @@ mod tests {
             .unwrap();
         assert_eq!(deep.track_count, 1);
         assert_eq!(deep.depth, 2);
-    }
 
-    #[test]
-    fn tree_roots_sort_dedup_and_fold_nested_roots() {
         let alpha = PathBuf::from("alpha");
         let zeta = PathBuf::from("zeta");
         let nested = zeta.join("nested");
@@ -3032,6 +3038,48 @@ mod tests {
     }
 
     #[test]
+    fn add_scan_expands_root_and_rescan_is_idempotent() {
+        let dir = temp_dir("add-scan");
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_file(&dir.join("one.wav"));
+        write_file(&nested.join("two.FLAC"));
+        write_file(&dir.join("notes.txt"));
+
+        let mut list = CrateList::new();
+        assert_eq!(list.add_scan(scan_folder(&dir)), 2);
+        assert_eq!(list.folders, vec![dir.clone()]);
+        assert!(list.expanded.contains(&dir));
+        assert_eq!(list.entries.len(), 2);
+
+        let rows = list.visible_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].path, dir);
+        assert!(rows[0].expanded);
+        assert_eq!(rows[0].track_count, 2);
+        assert_eq!(rows[1].path, nested);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[1].track_count, 1);
+        assert!(!rows[1].expanded);
+        assert_eq!(rows[2].track_index(), Some(0));
+        assert_eq!(rows[2].depth, 1);
+
+        list.expand_folder(&nested);
+        let rows = list.visible_rows();
+        let nested_track = rows
+            .iter()
+            .find(|row| row.track_index() == Some(1))
+            .unwrap();
+        assert_eq!(nested_track.path, nested.join("two.FLAC"));
+        assert_eq!(nested_track.depth, 2);
+
+        assert_eq!(list.add_scan(scan_folder(&dir)), 0);
+        assert_eq!(list.folders, vec![dir.clone()]);
+        assert_eq!(list.entries.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn empty_root_path_does_not_capture_loose_tracks() {
         let list = model_list(&["loose.wav"], &["", "zeta"]);
         let rows = list.visible_rows();
@@ -3043,7 +3091,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsing_a_folder_keeps_selection_on_a_visible_folder_row() {
+    fn visible_selection_and_step_wrap_stay_valid_across_folder_toggles() {
         let root = PathBuf::from("root");
         let mut list = model_list(&["root/x.wav", "a.wav", "b.wav"], &["root"]);
         list.expand_all();
@@ -3063,57 +3111,15 @@ mod tests {
         let rows = list.visible_rows();
         assert_eq!(rows.len(), 3);
         assert!(list.selected_row < rows.len());
-        assert!(rows[list.selected_row].is_folder());
+        assert!(
+            rows[list.selected_row].is_folder(),
+            "collapsed selection should land on the folder row"
+        );
         assert_eq!(rows[list.selected_row].path, root);
 
         list.expand_folder(&root);
         assert_eq!(list.selected_visible().unwrap().track_index(), Some(index));
-    }
 
-    #[test]
-    fn reveal_entry_expands_ancestors_after_collapse() {
-        let root = PathBuf::from("library");
-        let sub = root.join("sub");
-        let deep = sub.join("deep");
-        let other = PathBuf::from("other");
-        let mut list = model_list(
-            &["library/sub/deep/d.wav", "library/top.wav", "other/o.wav"],
-            &["library", "other"],
-        );
-        list.collapse_all();
-        let rows = list.visible_rows();
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.track_index().is_none()));
-
-        let index = list
-            .entries
-            .iter()
-            .position(|entry| entry.title == "d")
-            .unwrap();
-        let row = list.reveal_entry(index).unwrap();
-        let rows = list.visible_rows();
-        assert_eq!(rows[row].track_index(), Some(index));
-        assert_eq!(rows[row].path, deep.join("d.wav"));
-        assert_eq!(rows[row].depth, 3);
-        assert_eq!(list.selected, index);
-        assert_eq!(list.selected_row, row);
-        assert!(list.expanded.contains(&root));
-        assert!(list.expanded.contains(&sub));
-        assert!(list.expanded.contains(&deep));
-        assert!(!list.expanded.contains(&other));
-
-        list.collapse_folder(&sub);
-        let rows = list.visible_rows();
-        assert!(rows.iter().all(|row| row.track_index() != Some(index)));
-        assert!(list.selected_row < rows.len());
-        let row = list.reveal_entry(index).unwrap();
-        let rows = list.visible_rows();
-        assert_eq!(rows[row].track_index(), Some(index));
-        assert_eq!(list.selected_row, row);
-    }
-
-    #[test]
-    fn step_visible_wraps_and_activate_toggles_folders_and_returns_tracks() {
         let root = PathBuf::from("crate");
         let mut list = model_list(&["crate/a.wav", "crate/b.wav", "loose.wav"], &["crate"]);
         list.collapse_all();
@@ -3165,7 +3171,113 @@ mod tests {
     }
 
     #[test]
-    fn schema_v3_round_trip_keeps_tree_state_runtime_only() {
+    fn reveal_expands_ancestors_for_local_and_virtual_tracks() {
+        let root = PathBuf::from("library");
+        let sub = root.join("sub");
+        let deep = sub.join("deep");
+        let other = PathBuf::from("other");
+        let mut list = model_list(
+            &["library/sub/deep/d.wav", "library/top.wav", "other/o.wav"],
+            &["library", "other"],
+        );
+        list.collapse_all();
+        let rows = list.visible_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.track_index().is_none()));
+
+        let index = list
+            .entries
+            .iter()
+            .position(|entry| entry.title == "d")
+            .unwrap();
+        let row = list.reveal_entry(index).unwrap();
+        let rows = list.visible_rows();
+        assert_eq!(rows[row].track_index(), Some(index));
+        assert_eq!(rows[row].path, deep.join("d.wav"));
+        assert_eq!(rows[row].depth, 3);
+        assert_eq!(list.selected, index);
+        assert_eq!(list.selected_row, row);
+        assert!(list.expanded.contains(&root));
+        assert!(list.expanded.contains(&sub));
+        assert!(list.expanded.contains(&deep));
+        assert!(!list.expanded.contains(&other));
+
+        list.collapse_folder(&sub);
+        let rows = list.visible_rows();
+        assert!(rows.iter().all(|row| row.track_index() != Some(index)));
+        assert!(list.selected_row < rows.len());
+        let row = list.reveal_entry(index).unwrap();
+        let rows = list.visible_rows();
+        assert_eq!(rows[row].track_index(), Some(index));
+        assert_eq!(list.selected_row, row);
+
+        let dir = temp_dir("virtual-reveal");
+        let deep_file = dir.join("deep.wav");
+        write_file(&deep_file);
+        let mut deep = ImportedPlaylist::new("Deep");
+        deep.tracks.push(imported_track(deep_file, "deep"));
+        let mut hard = ImportedPlaylist::new("Hard");
+        hard.tracks
+            .push(imported_track(dir.join("hard.wav"), "hard"));
+        hard.children.push(deep);
+        let mut playlist = ImportedPlaylist::new("Top");
+        playlist.children.push(hard);
+
+        let mut list = CrateList::new();
+        list.add_imported_crate(imported_crate(
+            "Reveal Set",
+            ImportSource::Rekordbox,
+            None,
+            vec![playlist],
+        ));
+        let crate_id = list.virtual_crates[0].id.clone();
+        assert!(
+            list.expanded_virtual.contains(&(crate_id.clone(), vec![0])),
+            "direct children are auto-expanded"
+        );
+        assert!(
+            !list
+                .expanded_virtual
+                .contains(&(crate_id.clone(), vec![0, 0]))
+        );
+        assert!(!list.toggle_virtual_folder(&crate_id, &[]));
+        assert_eq!(list.visible_rows().len(), 1);
+
+        let id = virtual_track_id(&crate_id, &[0, 0, 0], 0);
+        let row = list.reveal_virtual_track(&id).unwrap();
+        assert!(list.expanded_virtual.contains(&(crate_id.clone(), vec![])));
+        assert!(list.expanded_virtual.contains(&(crate_id.clone(), vec![0])));
+        assert!(
+            list.expanded_virtual
+                .contains(&(crate_id.clone(), vec![0, 0]))
+        );
+        assert!(
+            list.expanded_virtual
+                .contains(&(crate_id.clone(), vec![0, 0, 0]))
+        );
+        assert_eq!(list.selected_virtual.as_ref(), Some(&id));
+        assert_eq!(list.selected_row, row);
+        assert_eq!(
+            list.selected_visible().unwrap().virtual_track_id(),
+            Some(&id)
+        );
+        assert_eq!(list.visible_rows()[row].depth, 4);
+        assert_eq!(list.visible_rows()[row].label, "deep");
+
+        // A stale id does not create bogus expansion state.
+        let stale = virtual_track_id("missing:crate", &[0], 0);
+        assert_eq!(list.reveal_virtual_track(&stale), None);
+        assert!(
+            !list
+                .expanded_virtual
+                .iter()
+                .any(|(id, _)| id == "missing:crate")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_v3_file_round_trips_shared_cache_virtual_crates_and_omits_runtime_state() {
         let dir = temp_dir("schema-tree");
         let mut list = model_list(&["archive/a.wav", "loose.wav"], &["archive"]);
         list.expand_all();
@@ -3243,60 +3355,7 @@ mod tests {
         assert!(restored_b.expanded.is_empty());
         assert!(restored_b.directories.is_empty());
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn schema_v2_dual_file_loads_losslessly_with_empty_virtual_state() {
-        let dir = temp_dir("v2-load");
-        let track = dir.join("alpha.wav");
-        write_file(&track);
-        let file = dir.join("crate.json");
-        let legacy = serde_json::json!({
-            "schema_version": 2,
-            "decks": {
-                "a": {
-                    "entries": [
-                        {"path": track, "title": "Alpha", "format": "WAV", "duration": 12.5}
-                    ],
-                    "folders": [dir.join("music")],
-                    "selected": 0,
-                    "loaded": 0,
-                    "auto_next": true
-                },
-                "b": {
-                    "entries": [],
-                    "folders": [],
-                    "selected": 0,
-                    "loaded": null,
-                    "auto_next": false
-                }
-            }
-        });
-        std::fs::write(&file, legacy.to_string()).unwrap();
-
-        let (a, b, cache) = load_crates_with_cache(&file).unwrap().unwrap();
-        assert_eq!(a.entries.len(), 1);
-        assert_eq!(a.entries[0].title, "Alpha");
-        assert_eq!(a.entries[0].duration, Some(12.5));
-        assert_eq!(a.folders, vec![dir.join("music")]);
-        assert_eq!(a.selected, 0);
-        assert_eq!(a.loaded, Some(0));
-        assert!(a.auto_next);
-        assert!(a.virtual_crates.is_empty());
-        assert!(a.expanded_virtual.is_empty());
-        assert!(a.selected_virtual.is_none());
-        assert!(a.loaded_virtual.is_none());
-        assert!(b.entries.is_empty());
-        assert!(b.virtual_crates.is_empty());
-        assert_eq!(b.selected, 0);
-        assert_eq!(b.loaded, None);
-        assert!(!b.auto_next);
-        assert!(cache.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn schema_v3_round_trip_persists_one_shared_analysis_cache_at_root() {
         let dir = temp_dir("cache-share");
         let track = dir.join("cache-me.wav");
         write_file(&track);
@@ -3353,30 +3412,7 @@ mod tests {
             "the compatibility loader still reads the same file"
         );
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn compatibility_save_preserves_the_existing_shared_cache() {
-        let dir = temp_dir("cache-preserve");
-        let track = dir.join("keep-me.wav");
-        write_file(&track);
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(140.0, 0.8);
-        let mut cache = TrackAnalysisCache::new();
-        cache.insert_analysis(track.clone(), analysis);
-
-        let file = dir.join("crate.json");
-        save_crates_with_cache(&CrateList::new(), &CrateList::new(), &cache, &file).unwrap();
-        save_crates_to_path(&CrateList::new(), &CrateList::new(), &file).unwrap();
-
-        let (_, _, restored) = load_crates_with_cache(&file).unwrap().unwrap();
-        assert_eq!(restored, cache);
-        assert_eq!(restored.len(), 1);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn variable_beat_grid_and_hot_cues_round_trip_through_the_shared_cache() {
         let dir = temp_dir("cache-grid");
         let variable_path = dir.join("variable.wav");
         let constant_path = dir.join("constant.wav");
@@ -3438,10 +3474,72 @@ mod tests {
         );
         assert_eq!(restored.get(&constant_path), Some(&constant));
         let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("virtual-single");
+        let mut list = CrateList::new();
+        list.virtual_crates.push(VirtualCrate {
+            id: "m3u:single".to_owned(),
+            name: "Single".to_owned(),
+            source: ImportSource::M3u,
+            origin: None,
+            playlists: vec![ImportedPlaylist {
+                name: "Set".to_owned(),
+                tracks: vec![imported_track(dir.join("one.wav"), "one")],
+                children: Vec::new(),
+            }],
+        });
+        list.expanded_virtual
+            .insert(("m3u:single".to_owned(), Vec::new()));
+        list.selected_virtual = Some(virtual_track_id("m3u:single", &[0], 0));
+        list.loaded_virtual = Some(virtual_track_id("m3u:single", &[0], 0));
+
+        let json = list.to_json_pretty().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["schema_version"].as_u64(), Some(3));
+        assert_eq!(value["virtual_crates"].as_array().map(Vec::len), Some(1));
+        assert!(value.get("expanded_virtual").is_none());
+        assert!(value.get("selected_virtual").is_none());
+        assert!(value.get("loaded_virtual").is_none());
+
+        let restored = CrateList::from_json(&json).unwrap();
+        assert_eq!(restored.virtual_crates, list.virtual_crates);
+        assert!(restored.expanded_virtual.is_empty());
+        assert!(restored.selected_virtual.is_none());
+        assert!(restored.loaded_virtual.is_none());
+        assert_eq!(
+            restored
+                .visible_rows()
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Single"],
+            "saved imports start collapsed, like the local tree"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn filesystem_and_virtual_crates_coexist_in_visible_rows() {
+    fn compatibility_save_preserves_the_existing_shared_cache() {
+        let dir = temp_dir("cache-preserve");
+        let track = dir.join("keep-me.wav");
+        write_file(&track);
+        let mut analysis = TrackAnalysis::default();
+        analysis.set_bpm(140.0, 0.8);
+        let mut cache = TrackAnalysisCache::new();
+        cache.insert_analysis(track.clone(), analysis);
+
+        let file = dir.join("crate.json");
+        save_crates_with_cache(&CrateList::new(), &CrateList::new(), &cache, &file).unwrap();
+        save_crates_to_path(&CrateList::new(), &CrateList::new(), &file).unwrap();
+
+        let (_, _, restored) = load_crates_with_cache(&file).unwrap().unwrap();
+        assert_eq!(restored, cache);
+        assert_eq!(restored.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visible_rows_render_filesystem_and_virtual_crates_together() {
         let dir = temp_dir("virtual-coexist");
         let open1 = dir.join("open1.wav");
         let open2 = dir.join("open2.wav");
@@ -3576,10 +3674,7 @@ mod tests {
         assert_eq!(rows.len(), 4, "collapsed virtual crate is one root row");
         assert!(!rows[3].expanded);
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn virtual_rows_render_when_the_local_tree_is_empty() {
         let dir = temp_dir("virtual-only");
         let track = dir.join("only.wav");
         write_file(&track);
@@ -3609,7 +3704,7 @@ mod tests {
     }
 
     #[test]
-    fn stable_virtual_ids_survive_reordering_and_new_imports() {
+    fn stable_virtual_ids_survive_sort_import_and_neighbor_lookup() {
         let dir = temp_dir("virtual-stable");
         let alpha_file = dir.join("alpha.wav");
         let deep_file = dir.join("deep.wav");
@@ -3700,6 +3795,37 @@ mod tests {
                 .map(|track| track.title.as_str()),
             Some("deep")
         );
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("virtual-neighbor-stable");
+        let (mut list, crate_id) = neighbor_crate(
+            &dir,
+            "Stable Set",
+            vec![("Set", vec![("a.wav", false), ("b.wav", false)])],
+        );
+        let b = virtual_track_id(&crate_id, &[0], 1);
+        let expected = list.virtual_neighbor(&b, 1);
+        assert_eq!(expected, Some(virtual_track_id(&crate_id, &[0], 0)));
+
+        // A second import sorts before this crate's root row; the id still resolves.
+        let other_file = dir.join("other.wav");
+        write_file(&other_file);
+        let mut other = ImportedPlaylist::new("Other");
+        other.tracks.push(imported_track(other_file, "other"));
+        list.add_imported_crate(imported_crate(
+            "Aardvark Import",
+            ImportSource::Serato,
+            None,
+            vec![other],
+        ));
+        list.virtual_crates.reverse();
+
+        let neighbor = list.virtual_neighbor(&b, 1).expect("stable id neighbor");
+        assert_eq!(Some(neighbor.clone()), expected);
+        assert_eq!(neighbor.crate_id, crate_id);
+        assert_eq!(neighbor.playlist, vec![0]);
+        assert_eq!(neighbor.track, 0);
+        assert_eq!(list.virtual_crate(&crate_id).unwrap().name, "Stable Set");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3858,7 +3984,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_selection_navigation_and_activation_keep_markers_in_sync() {
+    fn virtual_selection_navigation_and_load_markers_stay_in_sync() {
         let dir = temp_dir("virtual-select");
         let local = dir.join("local.wav");
         let imported_file = dir.join("imported.wav");
@@ -3959,10 +4085,7 @@ mod tests {
         assert_eq!(list.step_visible(virtual_row as isize), Some(virtual_row));
         assert_eq!(list.selected_virtual.as_ref(), Some(&id));
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn mark_loaded_virtual_moves_the_virtual_load_marker() {
         let dir = temp_dir("virtual-loaded");
         let local = dir.join("local.wav");
         let imported_file = dir.join("imported.wav");
@@ -4001,74 +4124,7 @@ mod tests {
     }
 
     #[test]
-    fn reveal_virtual_track_expands_every_ancestor_playlist() {
-        let dir = temp_dir("virtual-reveal");
-        let deep_file = dir.join("deep.wav");
-        write_file(&deep_file);
-        let mut deep = ImportedPlaylist::new("Deep");
-        deep.tracks.push(imported_track(deep_file, "deep"));
-        let mut hard = ImportedPlaylist::new("Hard");
-        hard.tracks
-            .push(imported_track(dir.join("hard.wav"), "hard"));
-        hard.children.push(deep);
-        let mut playlist = ImportedPlaylist::new("Top");
-        playlist.children.push(hard);
-
-        let mut list = CrateList::new();
-        list.add_imported_crate(imported_crate(
-            "Reveal Set",
-            ImportSource::Rekordbox,
-            None,
-            vec![playlist],
-        ));
-        let crate_id = list.virtual_crates[0].id.clone();
-        assert!(
-            list.expanded_virtual.contains(&(crate_id.clone(), vec![0])),
-            "direct children are auto-expanded"
-        );
-        assert!(
-            !list
-                .expanded_virtual
-                .contains(&(crate_id.clone(), vec![0, 0]))
-        );
-        assert!(!list.toggle_virtual_folder(&crate_id, &[]));
-        assert_eq!(list.visible_rows().len(), 1);
-
-        let id = virtual_track_id(&crate_id, &[0, 0, 0], 0);
-        let row = list.reveal_virtual_track(&id).unwrap();
-        assert!(list.expanded_virtual.contains(&(crate_id.clone(), vec![])));
-        assert!(list.expanded_virtual.contains(&(crate_id.clone(), vec![0])));
-        assert!(
-            list.expanded_virtual
-                .contains(&(crate_id.clone(), vec![0, 0]))
-        );
-        assert!(
-            list.expanded_virtual
-                .contains(&(crate_id.clone(), vec![0, 0, 0]))
-        );
-        assert_eq!(list.selected_virtual.as_ref(), Some(&id));
-        assert_eq!(list.selected_row, row);
-        assert_eq!(
-            list.selected_visible().unwrap().virtual_track_id(),
-            Some(&id)
-        );
-        assert_eq!(list.visible_rows()[row].depth, 4);
-        assert_eq!(list.visible_rows()[row].label, "deep");
-
-        // A stale id does not create bogus expansion state.
-        let stale = virtual_track_id("missing:crate", &[0], 0);
-        assert_eq!(list.reveal_virtual_track(&stale), None);
-        assert!(
-            !list
-                .expanded_virtual
-                .iter()
-                .any(|(id, _)| id == "missing:crate")
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn virtual_neighbor_steps_and_wraps_within_one_playlist() {
+    fn virtual_neighbor_walks_wraps_skips_missing_stays_in_playlist_and_prefers_loaded() {
         let dir = temp_dir("virtual-neighbor-step");
         let (list, crate_id) = neighbor_crate(
             &dir,
@@ -4096,10 +4152,7 @@ mod tests {
         assert!(list.selected_virtual.is_none());
         assert!(list.loaded_virtual.is_none());
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn virtual_neighbor_skips_missing_middle_and_missing_current() {
         let dir = temp_dir("virtual-neighbor-missing");
         let (list, crate_id) = neighbor_crate(
             &dir,
@@ -4120,10 +4173,7 @@ mod tests {
         assert_eq!(list.virtual_neighbor(&gone, 1), Some(c.clone()));
         assert_eq!(list.virtual_neighbor(&gone, -1), Some(a));
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn virtual_neighbor_returns_none_when_every_track_is_missing() {
         let dir = temp_dir("virtual-neighbor-all-missing");
         let (list, crate_id) = neighbor_crate(
             &dir,
@@ -4150,10 +4200,7 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn virtual_neighbor_does_not_cross_into_a_second_playlist() {
         let dir = temp_dir("virtual-neighbor-playlists");
         let (list, crate_id) = neighbor_crate(
             &dir,
@@ -4175,10 +4222,7 @@ mod tests {
         assert_ne!(list.virtual_neighbor(&b, 1), Some(x));
         assert_ne!(list.virtual_neighbor(&a, -1), Some(y));
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn active_virtual_neighbor_prefers_loaded_then_selected() {
         let dir = temp_dir("virtual-neighbor-active");
         let (mut list, crate_id) = neighbor_crate(
             &dir,
@@ -4209,41 +4253,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_neighbor_ids_survive_another_import_and_resort() {
-        let dir = temp_dir("virtual-neighbor-stable");
-        let (mut list, crate_id) = neighbor_crate(
-            &dir,
-            "Stable Set",
-            vec![("Set", vec![("a.wav", false), ("b.wav", false)])],
-        );
-        let b = virtual_track_id(&crate_id, &[0], 1);
-        let expected = list.virtual_neighbor(&b, 1);
-        assert_eq!(expected, Some(virtual_track_id(&crate_id, &[0], 0)));
-
-        // A second import sorts before this crate's root row; the id still resolves.
-        let other_file = dir.join("other.wav");
-        write_file(&other_file);
-        let mut other = ImportedPlaylist::new("Other");
-        other.tracks.push(imported_track(other_file, "other"));
-        list.add_imported_crate(imported_crate(
-            "Aardvark Import",
-            ImportSource::Serato,
-            None,
-            vec![other],
-        ));
-        list.virtual_crates.reverse();
-
-        let neighbor = list.virtual_neighbor(&b, 1).expect("stable id neighbor");
-        assert_eq!(Some(neighbor.clone()), expected);
-        assert_eq!(neighbor.crate_id, crate_id);
-        assert_eq!(neighbor.playlist, vec![0]);
-        assert_eq!(neighbor.track, 0);
-        assert_eq!(list.virtual_crate(&crate_id).unwrap().name, "Stable Set");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn clear_removes_virtual_crates_and_runtime_state() {
+    fn runtime_query_and_virtual_state_never_persist_and_reset_on_clear() {
         let dir = temp_dir("virtual-clear");
         let track = dir.join("track.wav");
         write_file(&track);
@@ -4277,76 +4287,109 @@ mod tests {
         assert_eq!(list.selected_row, 0);
         assert!(list.visible_rows().is_empty());
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn schema_v3_single_crate_round_trips_virtual_crates_without_runtime_state() {
-        let dir = temp_dir("virtual-single");
         let mut list = CrateList::new();
-        list.virtual_crates.push(VirtualCrate {
-            id: "m3u:single".to_owned(),
-            name: "Single".to_owned(),
-            source: ImportSource::M3u,
-            origin: None,
-            playlists: vec![ImportedPlaylist {
-                name: "Set".to_owned(),
-                tracks: vec![imported_track(dir.join("one.wav"), "one")],
-                children: Vec::new(),
-            }],
-        });
-        list.expanded_virtual
-            .insert(("m3u:single".to_owned(), Vec::new()));
-        list.selected_virtual = Some(virtual_track_id("m3u:single", &[0], 0));
-        list.loaded_virtual = Some(virtual_track_id("m3u:single", &[0], 0));
-
-        let json = list.to_json_pretty().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["schema_version"].as_u64(), Some(3));
-        assert_eq!(value["virtual_crates"].as_array().map(Vec::len), Some(1));
-        assert!(value.get("expanded_virtual").is_none());
-        assert!(value.get("selected_virtual").is_none());
-        assert!(value.get("loaded_virtual").is_none());
-
-        let restored = CrateList::from_json(&json).unwrap();
-        assert_eq!(restored.virtual_crates, list.virtual_crates);
-        assert!(restored.expanded_virtual.is_empty());
-        assert!(restored.selected_virtual.is_none());
-        assert!(restored.loaded_virtual.is_none());
-        assert_eq!(
-            restored
-                .visible_rows()
-                .iter()
-                .map(|row| row.label.as_str())
-                .collect::<Vec<_>>(),
-            ["Single"],
-            "saved imports start collapsed, like the local tree"
+        let mut cache = TrackAnalysisCache::new();
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/dub.wav",
+            "Dub",
+            Some(140.0),
+            Some("8A"),
         );
-        let _ = std::fs::remove_dir_all(dir);
-    }
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:runtime",
+            "Runtime",
+            "Set",
+            &[(
+                "Virtual Dub",
+                "Artist",
+                "virtual.wav",
+                Some(70.0),
+                Some("8B"),
+            )],
+        );
+        list.expanded.insert(PathBuf::from("Library"));
 
-    #[test]
-    fn schema_three_dual_files_are_accepted_and_four_is_rejected() {
-        let dir = temp_dir("schema-three");
-        let file = dir.join("crate.json");
-        let value = serde_json::json!({
-            "schema_version": 3,
-            "decks": {
-                "a": {"entries": [], "folders": [], "selected": 0, "auto_next": false},
-                "b": {"entries": [], "folders": [], "selected": 0, "auto_next": false}
-            }
-        });
-        std::fs::write(&file, value.to_string()).unwrap();
-        let (a, b, cache) = load_crates_with_cache(&file).unwrap().unwrap();
-        assert!(a.entries.is_empty());
-        assert!(b.entries.is_empty());
-        assert!(a.virtual_crates.is_empty());
-        assert!(cache.is_empty());
+        let before = list.to_json_pretty().unwrap();
+        list.query.text = "dub".to_owned();
+        list.query.key_match_only = true;
+        list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
+        list.query.sort = CrateSort::KeyCamelot;
+        list.sync_selection_with(&cache, reference("8A", 140.0));
+        let after = list.to_json_pretty().unwrap();
+        assert_eq!(before, after, "query state and runtime sync never persist");
+        let value: serde_json::Value = serde_json::from_str(&after).unwrap();
+        assert!(value.get("query").is_none());
+        assert!(value.get("key_match_only").is_none());
+        assert!(value.get("bpm_window_pct").is_none());
+        assert!(value.get("sort").is_none());
 
-        let mut future = value;
-        future["schema_version"] = serde_json::json!(4);
-        std::fs::write(&file, future.to_string()).unwrap();
-        assert!(load_crates_with_cache(&file).is_err());
-        let _ = std::fs::remove_dir_all(dir);
+        let restored = CrateList::from_json(&after).unwrap();
+        assert_eq!(restored.query, CrateQuery::default());
+        assert_eq!(restored.entries, list.entries);
+        assert_eq!(restored.virtual_crates, list.virtual_crates);
+
+        list.clear();
+        assert_eq!(list.query, CrateQuery::default());
+        assert!(list.expanded.is_empty());
+
+        let mut list = CrateList::new();
+        let mut cache = TrackAnalysisCache::new();
+        list.folders.push(PathBuf::from("Library"));
+        list.expanded.insert(PathBuf::from("Library"));
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/one.wav",
+            "One",
+            Some(140.0),
+            Some("8A"),
+        );
+        push_local_query_track(
+            &mut list,
+            &mut cache,
+            "Library/two.wav",
+            "Two",
+            Some(120.0),
+            Some("4B"),
+        );
+        add_virtual_query_crate(
+            &mut list,
+            "m3u:default",
+            "Virtual",
+            "Set",
+            &[("Virtual One", "Artist", "virtual.wav", Some(90.0), None)],
+        );
+        let tree = list.visible_rows();
+        assert_eq!(
+            list.visible_rows_with(&cache, CrateReference::default()),
+            tree,
+            "default query should render the identical tree rows"
+        );
+        list.query.text = "   ".to_owned();
+        assert!(!list.query.is_active());
+        assert_eq!(
+            list.visible_rows_with(&cache, CrateReference::default()),
+            tree,
+            "blank query should behave like the default query"
+        );
+        assert_eq!(
+            list.match_counts_with(&cache, CrateReference::default()),
+            (3, 3)
+        );
+        assert_eq!(list.total_track_count(), 3);
+
+        // A collapsed tree still counts every local + virtual track.
+        list.collapse_all();
+        assert_eq!(
+            list.match_counts_with(&cache, CrateReference::default()),
+            (3, 3),
+            "collapsed tree should still count all tracks"
+        );
+        assert!(list.visible_rows().len() < tree.len());
     }
 
     #[test]
@@ -4496,112 +4539,6 @@ mod tests {
             key: MusicalKey::parse(key_text),
             bpm: Some(bpm),
         }
-    }
-
-    #[test]
-    fn query_state_is_runtime_only_resets_on_load_and_clear() {
-        let mut list = CrateList::new();
-        let mut cache = TrackAnalysisCache::new();
-        push_local_query_track(
-            &mut list,
-            &mut cache,
-            "Library/dub.wav",
-            "Dub",
-            Some(140.0),
-            Some("8A"),
-        );
-        add_virtual_query_crate(
-            &mut list,
-            "m3u:runtime",
-            "Runtime",
-            "Set",
-            &[(
-                "Virtual Dub",
-                "Artist",
-                "virtual.wav",
-                Some(70.0),
-                Some("8B"),
-            )],
-        );
-        list.expanded.insert(PathBuf::from("Library"));
-
-        let before = list.to_json_pretty().unwrap();
-        list.query.text = "dub".to_owned();
-        list.query.key_match_only = true;
-        list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
-        list.query.sort = CrateSort::KeyCamelot;
-        list.sync_selection_with(&cache, reference("8A", 140.0));
-        let after = list.to_json_pretty().unwrap();
-        assert_eq!(before, after, "query state and runtime sync never persist");
-        let value: serde_json::Value = serde_json::from_str(&after).unwrap();
-        assert!(value.get("query").is_none());
-        assert!(value.get("key_match_only").is_none());
-        assert!(value.get("bpm_window_pct").is_none());
-        assert!(value.get("sort").is_none());
-
-        let restored = CrateList::from_json(&after).unwrap();
-        assert_eq!(restored.query, CrateQuery::default());
-        assert_eq!(restored.entries, list.entries);
-        assert_eq!(restored.virtual_crates, list.virtual_crates);
-
-        list.clear();
-        assert_eq!(list.query, CrateQuery::default());
-        assert!(list.expanded.is_empty());
-    }
-
-    #[test]
-    fn default_query_returns_identical_tree_rows_and_counts_all_tracks() {
-        let mut list = CrateList::new();
-        let mut cache = TrackAnalysisCache::new();
-        list.folders.push(PathBuf::from("Library"));
-        list.expanded.insert(PathBuf::from("Library"));
-        push_local_query_track(
-            &mut list,
-            &mut cache,
-            "Library/one.wav",
-            "One",
-            Some(140.0),
-            Some("8A"),
-        );
-        push_local_query_track(
-            &mut list,
-            &mut cache,
-            "Library/two.wav",
-            "Two",
-            Some(120.0),
-            Some("4B"),
-        );
-        add_virtual_query_crate(
-            &mut list,
-            "m3u:default",
-            "Virtual",
-            "Set",
-            &[("Virtual One", "Artist", "virtual.wav", Some(90.0), None)],
-        );
-        let tree = list.visible_rows();
-        assert_eq!(
-            list.visible_rows_with(&cache, CrateReference::default()),
-            tree
-        );
-        list.query.text = "   ".to_owned();
-        assert!(!list.query.is_active());
-        assert_eq!(
-            list.visible_rows_with(&cache, CrateReference::default()),
-            tree
-        );
-        assert_eq!(
-            list.match_counts_with(&cache, CrateReference::default()),
-            (3, 3)
-        );
-        assert_eq!(list.total_track_count(), 3);
-
-        // A collapsed tree still counts every local + virtual track.
-        list.collapse_all();
-        assert_eq!(
-            list.match_counts_with(&cache, CrateReference::default()),
-            (3, 3)
-        );
-        assert!(list.visible_rows().len() < tree.len());
     }
 
     #[test]

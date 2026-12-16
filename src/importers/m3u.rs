@@ -209,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn m3u_decodes_file_uri_entries_with_spaces_and_utf8() {
+    fn m3u_decodes_file_uris_and_accepts_unc_and_drive_paths() {
         let directory = super::super::temp_test_dir("m3u-uri");
         let spaced = directory.join("b c.wav");
         std::fs::write(&spaced, b"x").unwrap();
@@ -225,16 +225,16 @@ mod tests {
 
         let imported = parse_m3u(&playlist_path).unwrap();
         let tracks = &imported.playlists[0].tracks;
-        assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].path, spaced);
-        assert_eq!(tracks[1].path, accented);
-        assert!(!tracks[0].missing);
-        assert!(!tracks[1].missing);
+        assert_eq!(tracks.len(), 2, "both file URIs should parse");
+        assert_eq!(
+            tracks[0].path, spaced,
+            "percent-encoded space should decode"
+        );
+        assert_eq!(tracks[1].path, accented, "UTF-8 file URI should decode");
+        assert!(!tracks[0].missing, "spaced file should exist");
+        assert!(!tracks[1].missing, "accented file should exist");
         let _ = std::fs::remove_dir_all(directory);
-    }
 
-    #[test]
-    fn m3u_accepts_unc_and_windows_drive_paths_without_treating_them_as_urls() {
         let directory = super::super::temp_test_dir("m3u-absolute");
         let playlist_path = directory.join("absolute.m3u");
         std::fs::write(
@@ -245,11 +245,19 @@ mod tests {
 
         let imported = parse_m3u(&playlist_path).unwrap();
         let tracks = &imported.playlists[0].tracks;
-        assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].path, PathBuf::from(r"\\server\share\mix.wav"));
-        assert_eq!(tracks[1].path, PathBuf::from(r"D:\Sets\track.flac"));
-        assert!(tracks[0].missing);
-        assert!(tracks[1].missing);
+        assert_eq!(tracks.len(), 2, "both absolute path entries should parse");
+        assert_eq!(
+            tracks[0].path,
+            PathBuf::from(r"\\server\share\mix.wav"),
+            "UNC path should not be treated as a URL"
+        );
+        assert_eq!(
+            tracks[1].path,
+            PathBuf::from(r"D:\Sets\track.flac"),
+            "Windows drive path should not be treated as a URL"
+        );
+        assert!(tracks[0].missing, "missing UNC file should be flagged");
+        assert!(tracks[1].missing, "missing drive file should be flagged");
         let _ = std::fs::remove_dir_all(directory);
     }
 

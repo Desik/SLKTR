@@ -666,69 +666,85 @@ mod tests {
         path
     }
 
-    #[cfg(windows)]
     #[test]
-    fn location_decoding_maps_windows_file_uris_to_drive_paths() {
+    fn location_decoding_maps_file_uris_and_rejects_non_file_schemes() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                rekordbox_location_to_path("file://localhost/C:/Music/a%20b.flac"),
+                Some(PathBuf::from(r"C:\Music\a b.flac")),
+                "percent-encoded space in Windows file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file:///C:/Music/a%23b.flac"),
+                Some(PathBuf::from(r"C:\Music\a#b.flac")),
+                "percent-encoded hash in Windows file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file://localhost/C:/Music/caf%C3%A9.flac"),
+                Some(PathBuf::from("C:\\Music\\café.flac")),
+                "UTF-8 Windows file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file://localhost/C:/Music/a+b.flac"),
+                Some(PathBuf::from(r"C:\Music\a+b.flac")),
+                "plus should stay literal in Windows file URI"
+            );
+            assert_eq!(
+                rekordbox_location_to_path(r"D:\Sets\track.wav"),
+                Some(PathBuf::from(r"D:\Sets\track.wav")),
+                "plain Windows drive path should pass through"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                rekordbox_location_to_path("file://localhost/Volumes/Music/a.flac"),
+                Some(PathBuf::from("/Volumes/Music/a.flac")),
+                "localhost POSIX file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file:///home/user/a%20b.flac"),
+                Some(PathBuf::from("/home/user/a b.flac")),
+                "percent-encoded space in POSIX file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file:///home/user/a%23b.flac"),
+                Some(PathBuf::from("/home/user/a#b.flac")),
+                "percent-encoded hash in POSIX file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file:///home/user/caf%C3%A9.flac"),
+                Some(PathBuf::from("/home/user/café.flac")),
+                "UTF-8 POSIX file URI should decode"
+            );
+            assert_eq!(
+                rekordbox_location_to_path("file:///home/user/a+b.flac"),
+                Some(PathBuf::from("/home/user/a+b.flac")),
+                "plus should stay literal in POSIX file URI"
+            );
+        }
+        assert_eq!(rekordbox_location_to_path(""), None, "empty location");
+        assert_eq!(rekordbox_location_to_path("   "), None, "blank location");
         assert_eq!(
-            rekordbox_location_to_path("file://localhost/C:/Music/a%20b.flac"),
-            Some(PathBuf::from(r"C:\Music\a b.flac"))
+            rekordbox_location_to_path("file://"),
+            None,
+            "empty file URI"
         );
         assert_eq!(
-            rekordbox_location_to_path("file:///C:/Music/a%23b.flac"),
-            Some(PathBuf::from(r"C:\Music\a#b.flac"))
+            rekordbox_location_to_path("file://localhost"),
+            None,
+            "file URI without path"
         );
-        assert_eq!(
-            rekordbox_location_to_path("file://localhost/C:/Music/caf%C3%A9.flac"),
-            Some(PathBuf::from("C:\\Music\\café.flac"))
-        );
-        assert_eq!(
-            rekordbox_location_to_path("file://localhost/C:/Music/a+b.flac"),
-            Some(PathBuf::from(r"C:\Music\a+b.flac"))
-        );
-        assert_eq!(
-            rekordbox_location_to_path(r"D:\Sets\track.wav"),
-            Some(PathBuf::from(r"D:\Sets\track.wav"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn location_decoding_maps_posix_file_uris_to_absolute_paths() {
-        assert_eq!(
-            rekordbox_location_to_path("file://localhost/Volumes/Music/a.flac"),
-            Some(PathBuf::from("/Volumes/Music/a.flac"))
-        );
-        assert_eq!(
-            rekordbox_location_to_path("file:///home/user/a%20b.flac"),
-            Some(PathBuf::from("/home/user/a b.flac"))
-        );
-        assert_eq!(
-            rekordbox_location_to_path("file:///home/user/a%23b.flac"),
-            Some(PathBuf::from("/home/user/a#b.flac"))
-        );
-        assert_eq!(
-            rekordbox_location_to_path("file:///home/user/caf%C3%A9.flac"),
-            Some(PathBuf::from("/home/user/café.flac"))
-        );
-        assert_eq!(
-            rekordbox_location_to_path("file:///home/user/a+b.flac"),
-            Some(PathBuf::from("/home/user/a+b.flac"))
-        );
-    }
-
-    #[test]
-    fn location_decoding_rejects_empty_and_non_file_schemes() {
-        assert_eq!(rekordbox_location_to_path(""), None);
-        assert_eq!(rekordbox_location_to_path("   "), None);
-        assert_eq!(rekordbox_location_to_path("file://"), None);
-        assert_eq!(rekordbox_location_to_path("file://localhost"), None);
         assert_eq!(
             rekordbox_location_to_path("https://example.com/a.flac"),
-            None
+            None,
+            "https scheme should be rejected"
         );
         assert_eq!(
             rekordbox_location_to_path("smb://server/share/a.flac"),
-            None
+            None,
+            "smb scheme should be rejected"
         );
     }
 
@@ -899,27 +915,33 @@ mod tests {
     }
 
     #[test]
-    fn malformed_rekordbox_xml_returns_an_error() {
+    fn rekordbox_parser_handles_malformed_xml_and_empty_playlists() {
         let path = write_xml(
             "broken.xml",
             "<DJ_PLAYLISTS><COLLECTION></PLAYLISTS></COLLECTION>",
         );
         let error = parse_rekordbox_xml(&path).unwrap_err();
-        assert!(error.contains("Malformed Rekordbox XML"), "{error}");
+        assert!(
+            error.contains("Malformed Rekordbox XML"),
+            "malformed XML should return an error, got: {error}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
 
-    #[test]
-    fn rekordbox_playlist_without_tracks_is_preserved() {
         let xml = r#"<DJ_PLAYLISTS>
   <COLLECTION/>
   <PLAYLISTS><NODE Type="0" Name="ROOT"><NODE Type="1" Name="Empty Set"/></NODE></PLAYLISTS>
 </DJ_PLAYLISTS>"#;
         let path = write_xml("empty.xml", xml);
         let imported = parse_rekordbox_xml(&path).unwrap();
-        assert_eq!(imported.playlists.len(), 1);
-        assert_eq!(imported.playlists[0].name, "Empty Set");
-        assert!(imported.playlists[0].tracks.is_empty());
+        assert_eq!(imported.playlists.len(), 1, "empty playlist should be kept");
+        assert_eq!(
+            imported.playlists[0].name, "Empty Set",
+            "empty playlist name should be preserved"
+        );
+        assert!(
+            imported.playlists[0].tracks.is_empty(),
+            "empty playlist should have no tracks"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

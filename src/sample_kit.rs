@@ -253,7 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preset_root_lookup_order_prefers_portable_then_macos_resources_then_debug_fallback() {
+    fn preset_root_resolves_candidates_in_order_preferring_existing_directory() {
         let exe_dir = Path::new("/Applications/SLKTR.app/Contents/MacOS");
         let cwd = Path::new("/tmp/slktr-cwd");
         let manifest_dir = Path::new("/tmp/slktr-manifest");
@@ -269,7 +269,8 @@ mod tests {
                     .join("Presets"),
                 cwd.join("assets").join("presets"),
                 manifest_dir.join("assets").join("presets"),
-            ]
+            ],
+            "candidate order should prefer portable, then macOS resources, then debug fallbacks"
         );
         let release_candidates = preset_root_candidates(exe_dir, true, None, None);
         assert_eq!(
@@ -281,12 +282,10 @@ mod tests {
                     .join("Resources")
                     .join("Library")
                     .join("Presets"),
-            ]
+            ],
+            "release candidates should omit debug fallbacks"
         );
-    }
 
-    #[test]
-    fn preset_root_selection_uses_first_existing_directory() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
@@ -300,11 +299,19 @@ mod tests {
         std::fs::create_dir_all(base.join("cwd").join("assets").join("presets")).unwrap();
         let candidates =
             preset_root_candidates(&exe_dir, true, Some(&base.join("cwd")), Some(&base));
-        assert_eq!(resolve_preset_root(&candidates), candidates[1]);
+        assert_eq!(
+            resolve_preset_root(&candidates),
+            candidates[1],
+            "resolution should skip non-existent portable root and use macOS resources"
+        );
 
         let portable = candidates[0].clone();
         std::fs::create_dir_all(&portable).unwrap();
-        assert_eq!(resolve_preset_root(&candidates), portable);
+        assert_eq!(
+            resolve_preset_root(&candidates),
+            portable,
+            "resolution should prefer an existing portable root"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 

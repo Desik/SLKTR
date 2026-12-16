@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn relink_uses_the_origin_parent_and_updates_path_missing_and_fingerprint() {
+    fn relink_resolves_from_origin_or_root_and_is_noop_without_either() {
         let directory = temp_test_dir("relink-move");
         let moved = directory.join("new").join("track.wav");
         std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
@@ -270,17 +270,45 @@ mod tests {
         imported.origin = Some(directory.join("set.m3u"));
         imported.playlists.push(playlist);
 
-        assert_eq!(relink_missing_tracks(&mut imported, None), 1);
+        assert_eq!(
+            relink_missing_tracks(&mut imported, None),
+            1,
+            "origin parent should be used to relink a moved track"
+        );
         let track = &imported.playlists[0].tracks[0];
-        assert_eq!(track.path, moved);
-        assert!(!track.missing);
-        assert_eq!(track.analysis.fingerprint.size, 8);
-        assert_eq!(relink_missing_tracks(&mut imported, None), 0);
+        assert_eq!(track.path, moved, "relinked path should update");
+        assert!(!track.missing, "relinked track should no longer be missing");
+        assert_eq!(
+            track.analysis.fingerprint.size, 8,
+            "relink should refresh the fingerprint"
+        );
+        assert_eq!(
+            relink_missing_tracks(&mut imported, None),
+            0,
+            "second relink should be a no-op"
+        );
         let _ = std::fs::remove_dir_all(directory);
+
+        let mut playlist = ImportedPlaylist::new("Set");
+        let mut track = ImportedTrack::new(PathBuf::from("gone/track.wav"));
+        track.missing = true;
+        playlist.tracks.push(track);
+        let mut imported = ImportedCrate::new("set", ImportSource::M3u);
+        imported.playlists.push(playlist);
+
+        assert_eq!(
+            relink_missing_tracks(&mut imported, None),
+            0,
+            "relink without root or origin should do nothing"
+        );
+        assert!(
+            imported.playlists[0].tracks[0].missing,
+            "track should remain missing without a lookup root"
+        );
     }
 
     #[test]
-    fn relink_prefers_a_candidate_with_the_matching_duration() {
+    fn relink_handles_duplicate_filenames_by_duration_or_skips_ambiguous() {
         let directory = temp_test_dir("relink-duration");
         let short = directory.join("a").join("same.wav");
         let long = directory.join("b").join("same.wav");
@@ -302,14 +330,21 @@ mod tests {
         let mut imported = ImportedCrate::new("set", ImportSource::M3u);
         imported.playlists.push(playlist);
 
-        assert_eq!(relink_missing_tracks(&mut imported, Some(&directory)), 1);
-        assert_eq!(imported.playlists[0].tracks[2].path, long);
-        assert!(!imported.playlists[0].tracks[2].missing);
+        assert_eq!(
+            relink_missing_tracks(&mut imported, Some(&directory)),
+            1,
+            "matching duration should disambiguate duplicate filenames"
+        );
+        assert_eq!(
+            imported.playlists[0].tracks[2].path, long,
+            "relink should choose the duration-matching duplicate"
+        );
+        assert!(
+            !imported.playlists[0].tracks[2].missing,
+            "duration-matched track should no longer be missing"
+        );
         let _ = std::fs::remove_dir_all(directory);
-    }
 
-    #[test]
-    fn relink_skips_ambiguous_filenames_without_a_duration_match() {
         let directory = temp_test_dir("relink-ambiguous");
         let first = directory.join("a").join("duplicate.wav");
         let second = directory.join("b").join("duplicate.wav");
@@ -325,21 +360,15 @@ mod tests {
         let mut imported = ImportedCrate::new("set", ImportSource::M3u);
         imported.playlists.push(playlist);
 
-        assert_eq!(relink_missing_tracks(&mut imported, Some(&directory)), 0);
-        assert!(imported.playlists[0].tracks[0].missing);
+        assert_eq!(
+            relink_missing_tracks(&mut imported, Some(&directory)),
+            0,
+            "ambiguous duplicate filenames without duration should be skipped"
+        );
+        assert!(
+            imported.playlists[0].tracks[0].missing,
+            "ambiguous track should remain missing"
+        );
         let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn relink_without_a_root_or_origin_leaves_the_crate_unchanged() {
-        let mut playlist = ImportedPlaylist::new("Set");
-        let mut track = ImportedTrack::new(PathBuf::from("gone/track.wav"));
-        track.missing = true;
-        playlist.tracks.push(track);
-        let mut imported = ImportedCrate::new("set", ImportSource::M3u);
-        imported.playlists.push(playlist);
-
-        assert_eq!(relink_missing_tracks(&mut imported, None), 0);
-        assert!(imported.playlists[0].tracks[0].missing);
     }
 }
