@@ -35,6 +35,10 @@ use crate::track_meta::{
     TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
 use audio::clock::{ClockFrame, MASTER_NONE};
+use audio::input::{
+    DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_WIDTH_PCT, INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS,
+    MAX_LIVE_HPF_HZ, MIN_LIVE_BUFFER_MS, MIN_LIVE_HPF_HZ,
+};
 use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, OutputDevice};
@@ -401,6 +405,72 @@ enum RecordingUi {
     Writing(u64),
 }
 
+/// One quick-recall LIVE input preset: buffer target, high-pass cutoff and stereo width.
+/// Labels stay immutable; slot colors follow the hot-cue palette by slot index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveInputPreset {
+    pub label: &'static str,
+    pub buf_ms: f32,
+    pub hpf_hz: f32,
+    pub width_pct: f32,
+}
+
+/// Locked quick Live Input Preset defaults, identical for Deck A and Deck B.
+pub const LIVE_INPUT_PRESETS: [[LiveInputPreset; 4]; 2] = [
+    [
+        LiveInputPreset {
+            label: "STREAM / CABLE",
+            buf_ms: 45.0,
+            hpf_hz: 0.0,
+            width_pct: 100.0,
+        },
+        LiveInputPreset {
+            label: "VINYL / DECK",
+            buf_ms: 20.0,
+            hpf_hz: 35.0,
+            width_pct: 100.0,
+        },
+        LiveInputPreset {
+            label: "MIC / MC",
+            buf_ms: 15.0,
+            hpf_hz: 100.0,
+            width_pct: 0.0,
+        },
+        LiveInputPreset {
+            label: "RAW / LINE",
+            buf_ms: 25.0,
+            hpf_hz: 0.0,
+            width_pct: 100.0,
+        },
+    ],
+    [
+        LiveInputPreset {
+            label: "STREAM / CABLE",
+            buf_ms: 45.0,
+            hpf_hz: 0.0,
+            width_pct: 100.0,
+        },
+        LiveInputPreset {
+            label: "VINYL / DECK",
+            buf_ms: 20.0,
+            hpf_hz: 35.0,
+            width_pct: 100.0,
+        },
+        LiveInputPreset {
+            label: "MIC / MC",
+            buf_ms: 15.0,
+            hpf_hz: 100.0,
+            width_pct: 0.0,
+        },
+        LiveInputPreset {
+            label: "RAW / LINE",
+            buf_ms: 25.0,
+            hpf_hz: 0.0,
+            width_pct: 100.0,
+        },
+    ],
+];
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
@@ -464,6 +534,30 @@ pub struct State {
     pub deck_input_underruns: [u64; 2],
     pub deck_input_overruns: [u64; 2],
     pub live_input_stats: [LiveText; 2],
+    /// Runtime-only live input silence per deck. The capture stream stays warm while muted.
+    pub deck_input_muted: [bool; 2],
+    /// Per-deck [L, R] live input meter levels, normalized 0..=1 and smoothed at the poll rate.
+    pub live_input_meters: [[Live<f32>; 2]; 2],
+    /// Segmented LED ballistics for the LIVE waveform dock's L/R meters.
+    pub live_input_segments: [[SegmentMeter; 2]; 2],
+    /// Live input format/health line, e.g. "48 kHz · STEREO · 24 ms" or "—" for FILE decks.
+    pub live_input_info: [LiveText; 2],
+    /// Latched input clip indicator per deck; cleared by the input health reset or poll.
+    pub live_input_clip: [bool; 2],
+    /// Rolling live-input peak history per deck: 192 bins, chronological oldest to newest.
+    pub live_input_waveform: [[f32; INPUT_WAVEFORM_BINS]; 2],
+    /// Runtime LIVE jitter-buffer target per deck (15..=80 ms, default 25 ms).
+    pub live_buf_ms: [f32; 2],
+    /// Runtime LIVE high-pass cutoff per deck (0 = OFF, else 20..=150 Hz).
+    pub live_hpf_hz: [f32; 2],
+    /// Runtime LIVE stereo width per deck (0 = mono .. 100 = stereo).
+    pub live_width_pct: [f32; 2],
+    /// Per-deck quick Live Input Preset slots.
+    pub live_presets: [[LiveInputPreset; 4]; 2],
+    /// Slot index whose stored values match the current live BUF/HPF/WIDTH settings.
+    pub live_preset_active: [Option<usize>; 2],
+    /// Whether the next preset pad click overwrites that slot instead of recalling it.
+    pub live_preset_save_armed: [bool; 2],
     /// Latest clock BPM per deck, animated without rebuilding the view.
     pub live_clock_bpm: [LiveText; 2],
     /// Master beat phase and downbeat pulse for the phase-lock indicator.
@@ -526,6 +620,10 @@ pub struct State {
     tap_tempo: TapTempo,
     meter_hold: [f32; 4],
     meter_hold_b: [f32; 4],
+    /// Smoothed live-input meter holds per deck and channel [deck][L/R].
+    live_input_meter_hold: [[f32; 2]; 2],
+    /// Slower live-input peak-hold caps per deck and channel for the segmented LED meters.
+    live_input_peak_hold: [[f32; 2]; 2],
     pad_meter_hold: [f32; PAD_COUNT],
     siren_meter_hold: f32,
     peak_hold_l: f32,
@@ -600,6 +698,17 @@ impl State {
         let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
         let input_devices = engine.cached_live_input_devices();
         let deck_input_status = std::array::from_fn(|deck| engine.deck_input_status(deck));
+        let live_buf_ms =
+            std::array::from_fn(|deck| sanitize_live_buf_ms(engine.deck_live_buffer_ms(deck)));
+        let live_hpf_hz =
+            std::array::from_fn(|deck| sanitize_live_hpf_hz(engine.deck_live_hpf_hz(deck)));
+        let live_width_pct =
+            std::array::from_fn(|deck| sanitize_live_width_pct(engine.deck_live_width_pct(deck)));
+        for deck in 0..2 {
+            engine.set_deck_live_buffer_ms(deck, live_buf_ms[deck]);
+            engine.set_deck_live_hpf_hz(deck, live_hpf_hz[deck]);
+            engine.set_deck_live_width_pct(deck, live_width_pct[deck]);
+        }
         let (output_devices, phones_output_devices, main_ch34_available) = engine.output_catalog();
         let sample_names = engine.sample_names();
         let sample_generation = engine.sample_generation();
@@ -703,6 +812,20 @@ impl State {
             deck_input_underruns: [0; 2],
             deck_input_overruns: [0; 2],
             live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
+            deck_input_muted: [false; 2],
+            live_input_meters: std::array::from_fn(|_| std::array::from_fn(|_| Live::new(0.0))),
+            live_input_segments: std::array::from_fn(|_| {
+                std::array::from_fn(|_| SegmentMeter::new())
+            }),
+            live_input_info: std::array::from_fn(|_| LiveText::new("—")),
+            live_input_clip: [false; 2],
+            live_input_waveform: [[0.0; INPUT_WAVEFORM_BINS]; 2],
+            live_buf_ms,
+            live_hpf_hz,
+            live_width_pct,
+            live_presets: LIVE_INPUT_PRESETS,
+            live_preset_active: [Some(3); 2],
+            live_preset_save_armed: [false; 2],
             live_clock_bpm: std::array::from_fn(|_| LiveText::new("— BPM")),
             live_beat_phase: Live::new(0.0),
             live_downbeat_pulse: Live::new(0.35),
@@ -761,6 +884,8 @@ impl State {
             tap_tempo: TapTempo::new(),
             meter_hold: [0.0; 4],
             meter_hold_b: [0.0; 4],
+            live_input_meter_hold: [[0.0; 2]; 2],
+            live_input_peak_hold: [[0.0; 2]; 2],
             pad_meter_hold: [0.0; PAD_COUNT],
             siren_meter_hold: 0.0,
             peak_hold_l: 0.0,
@@ -792,6 +917,7 @@ impl State {
             apply_phase3_stage_env(&mut state);
             apply_phase4_stage_env(&mut state);
             apply_phase5_stage_env(&mut state);
+            apply_live_preview_env(&mut state);
         }
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.
@@ -1585,7 +1711,14 @@ impl State {
 
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
         self.close_dropdown();
-        match self.engine.set_deck_source(deck, live) {
+        let result = self.engine.set_deck_source(deck, live);
+        // Switching source always starts from an unmuted runtime state: LIVE begins audible,
+        // and leaving LIVE clears any silence that belonged to the closed capture stream.
+        if deck < 2 {
+            self.deck_input_muted[deck] = false;
+            self.engine.set_deck_live_muted(deck, false);
+        }
+        match result {
             Ok(()) => {
                 self.deck_input_status[deck] = self.engine.deck_input_status(deck);
                 self.status = format!(
@@ -1598,6 +1731,238 @@ impl State {
                 self.deck_input_status[deck] = error.clone();
                 self.status = error;
             }
+        }
+        if deck < 2 {
+            if !self.deck_source_live(deck) {
+                self.live_preset_save_armed[deck] = false;
+                self.live_input_waveform[deck].fill(0.0);
+            }
+            self.refresh_live_input_info(deck);
+        }
+    }
+
+    /// Silences or unmutes a LIVE deck's runtime input without closing its capture stream.
+    /// FILE decks keep their normal playback mute rules and are left untouched.
+    pub fn toggle_live_mute(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let is_live = self.deck_source_live(deck);
+        let mut muted = self.deck_input_muted[deck];
+        match toggle_live_mute_state(is_live, &mut muted) {
+            Ok(now_muted) => {
+                self.deck_input_muted[deck] = now_muted;
+                self.engine.set_deck_live_muted(deck, now_muted);
+                self.status = if now_muted {
+                    format!(
+                        "{} live input SILENCED (stream stays warm).",
+                        deck_label(deck)
+                    )
+                } else {
+                    format!("{} live input unmuted.", deck_label(deck))
+                };
+            }
+            Err(message) => {
+                self.status = message.to_owned();
+            }
+        }
+    }
+
+    /// Clears live input dropouts, overruns and the latched clip flag for one deck.
+    pub fn reset_live_input_stats(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        self.engine.reset_deck_input_stats(deck);
+        reset_live_input_counters(
+            &mut self.deck_input_underruns[deck],
+            &mut self.deck_input_overruns[deck],
+            &mut self.live_input_clip[deck],
+        );
+        self.live_input_stats[deck].set("UR 0 · OR 0");
+        self.status = format!("{} input health reset.", deck_label(deck));
+    }
+
+    /// Active LIVE device label for the deck header: "IN: <device>" or "IN: NO INPUT".
+    pub fn live_input_identity(&self, deck: usize) -> String {
+        let deck = deck.min(1);
+        live_input_identity_from_status(&self.deck_input_status[deck])
+            .map_or_else(|| "IN: NO INPUT".to_owned(), |name| format!("IN: {name}"))
+    }
+
+    /// Refreshes the live format readout from runtime settings and the open stream format.
+    fn refresh_live_input_info(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        if live_preview_enabled() && deck == 0 {
+            let text = live_input_info_text(
+                true,
+                Some((48_000, 2)),
+                self.live_buf_ms[deck],
+                self.live_width_pct[deck],
+            );
+            self.live_input_info[deck].set(text);
+            return;
+        }
+        let live = self.deck_source_live(deck);
+        let text = live_input_info_text(
+            live,
+            if live {
+                self.engine.deck_input_stream_info(deck)
+            } else {
+                None
+            },
+            self.live_buf_ms[deck],
+            self.live_width_pct[deck],
+        );
+        self.live_input_info[deck].set(text);
+    }
+
+    /// Sets a deck's runtime LIVE jitter-buffer target (clamped to 15..=80 ms).
+    pub fn set_live_buf_ms(&mut self, deck: usize, ms: f32) {
+        let deck = deck.min(1);
+        let ms = sanitize_live_buf_ms(ms);
+        self.live_buf_ms[deck] = ms;
+        self.engine.set_deck_live_buffer_ms(deck, ms);
+        self.refresh_live_preset_match(deck);
+        self.refresh_live_input_info(deck);
+    }
+
+    /// Sets a deck's runtime LIVE high-pass cutoff (0 = OFF, else 20..=150 Hz).
+    pub fn set_live_hpf_hz(&mut self, deck: usize, hz: f32) {
+        let deck = deck.min(1);
+        let hz = sanitize_live_hpf_hz(hz);
+        self.live_hpf_hz[deck] = hz;
+        self.engine.set_deck_live_hpf_hz(deck, hz);
+        self.refresh_live_preset_match(deck);
+        self.refresh_live_input_info(deck);
+    }
+
+    /// Sets a deck's runtime LIVE stereo width (0 = mono .. 100 = stereo).
+    pub fn set_live_width_pct(&mut self, deck: usize, pct: f32) {
+        let deck = deck.min(1);
+        let pct = sanitize_live_width_pct(pct);
+        self.live_width_pct[deck] = pct;
+        self.engine.set_deck_live_width_pct(deck, pct);
+        self.refresh_live_preset_match(deck);
+        self.refresh_live_input_info(deck);
+    }
+
+    /// Recomputes which quick preset slot (if any) matches the current live settings.
+    pub fn refresh_live_preset_match(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        self.live_preset_active[deck] = live_preset_match(
+            &self.live_presets[deck],
+            self.live_buf_ms[deck],
+            self.live_hpf_hz[deck],
+            self.live_width_pct[deck],
+        );
+    }
+
+    /// Arms or disarms quick-preset overwrite mode for one deck. FILE decks cannot arm.
+    pub fn toggle_live_preset_save(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let live = self.deck_source_live(deck);
+        let armed = toggle_live_save_armed(&mut self.live_preset_save_armed[deck], live);
+        self.status = if !live {
+            format!(
+                "{} is in FILE mode; live presets apply in LIVE.",
+                deck_label(deck)
+            )
+        } else if armed {
+            format!(
+                "{} live preset SAVE armed: click a pad to overwrite it.",
+                deck_label(deck)
+            )
+        } else {
+            format!("{} live preset SAVE cancelled.", deck_label(deck))
+        };
+    }
+
+    /// Recalls a quick Live Input Preset, or stores the current BUF/HPF/WIDTH into the slot
+    /// while SAVE is armed. The slot label and color stay fixed on overwrite.
+    pub fn press_live_preset(&mut self, deck: usize, slot: usize) {
+        let deck = deck.min(1);
+        let current = (
+            self.live_buf_ms[deck],
+            self.live_hpf_hz[deck],
+            self.live_width_pct[deck],
+        );
+        let Some(action) = press_live_preset_state(
+            &mut self.live_presets[deck],
+            &mut self.live_preset_active[deck],
+            &mut self.live_preset_save_armed[deck],
+            slot,
+            current,
+        ) else {
+            return;
+        };
+        let (preset, recalled) = match action {
+            LivePresetPress::Recalled(preset) => (preset, true),
+            LivePresetPress::Stored(preset) => (preset, false),
+        };
+        if recalled {
+            self.set_live_buf_ms(deck, preset.buf_ms);
+            self.set_live_hpf_hz(deck, preset.hpf_hz);
+            self.set_live_width_pct(deck, preset.width_pct);
+            self.live_preset_active[deck] = Some(slot);
+        }
+        let verb = if recalled { "recalled" } else { "saved" };
+        self.status = format!(
+            "{} live preset {} {verb}: {} ({}).",
+            deck_label(deck),
+            slot + 1,
+            preset.label,
+            live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct)
+        );
+    }
+
+    /// Whether RESET is available: any live control is off its flat default, or a preset slot
+    /// is selected (so RESET can clear the selection).
+    pub fn live_reset_available(&self, deck: usize) -> bool {
+        let deck = deck.min(1);
+        live_reset_available_state(
+            self.param(ParamId::DECK_GAINS[deck]),
+            self.live_buf_ms[deck],
+            self.live_hpf_hz[deck],
+            self.live_width_pct[deck],
+            self.live_preset_active[deck],
+        )
+    }
+
+    /// Resets this deck's live knobs to flat defaults (GAIN +0.0 dB, HPF OFF, WIDTH 100%,
+    /// BUF 25 ms) and clears the active preset selection. Stored preset slots are untouched.
+    /// The active selection is not auto-matched again after RESET; all badges stay inactive
+    /// until the user clicks a preset pad.
+    pub fn reset_live_knobs(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let Some((gain, buf_ms, hpf_hz, width_pct, active)) = reset_live_controls_state(
+            self.param(ParamId::DECK_GAINS[deck]),
+            self.live_buf_ms[deck],
+            self.live_hpf_hz[deck],
+            self.live_width_pct[deck],
+            self.live_preset_active[deck],
+        ) else {
+            return;
+        };
+        self.sound_preset_active = None;
+        self.params.set(ParamId::DECK_GAINS[deck], gain);
+        self.live_buf_ms[deck] = buf_ms;
+        self.live_hpf_hz[deck] = hpf_hz;
+        self.live_width_pct[deck] = width_pct;
+        self.engine.set_deck_live_buffer_ms(deck, buf_ms);
+        self.engine.set_deck_live_hpf_hz(deck, hpf_hz);
+        self.engine.set_deck_live_width_pct(deck, width_pct);
+        self.live_preset_active[deck] = active;
+        self.refresh_live_input_info(deck);
+        self.status = format!("{} live controls reset to flat defaults.", deck_label(deck));
+    }
+
+    /// Reconciles runtime live mutes with the source parameters after a preset or snapshot
+    /// restore. Decks that are no longer LIVE are always unmuted so no stale mute survives.
+    fn sync_live_input_mutes(&mut self) {
+        for deck in 0..2 {
+            if !self.deck_source_live(deck) {
+                self.deck_input_muted[deck] = false;
+                self.live_preset_save_armed[deck] = false;
+            }
+            self.engine
+                .set_deck_live_muted(deck, self.deck_input_muted[deck]);
         }
     }
 
@@ -2091,6 +2456,7 @@ impl State {
                     self.settings.layout == LayoutMode::SingleDeck,
                 );
                 self.engine.sync_deck_sources();
+                self.sync_live_input_mutes();
                 for deck in 0..2 {
                     self.deck_input_status[deck] = self.engine.deck_input_status(deck);
                 }
@@ -2529,10 +2895,12 @@ impl State {
     /// True when the deck has a loaded file track whose analysis can be edited.
     pub fn deck_controls_available(&self, deck: usize) -> bool {
         let deck = deck.min(1);
-        !self.deck_source_live(deck)
-            && !self.deck_loading[deck]
-            && self.deck_durations[deck] > 0.0
-            && self.deck_track_paths[deck].is_some()
+        file_controls_available(
+            self.deck_source_live(deck),
+            self.deck_loading[deck],
+            self.deck_durations[deck],
+            self.deck_track_paths[deck].is_some(),
+        )
     }
 
     /// True when the loaded file track has a non-empty beat grid to nudge.
@@ -4675,30 +5043,95 @@ impl State {
             changed = true;
         }
 
+        let preview_deck0 = live_preview_enabled();
         let lost_inputs = if self.source_override {
             [None, None]
         } else {
             self.engine.poll_live_inputs()
         };
         for (deck, message) in lost_inputs.into_iter().enumerate() {
-            if let Some(message) = message {
-                self.status = format!("{} {message}; switched to FILE.", deck_label(deck));
-                self.deck_input_status[deck] = message;
-                changed = true;
-            } else {
-                let input_status = self.engine.deck_input_status(deck);
-                if input_status != self.deck_input_status[deck] {
-                    self.deck_input_status[deck] = input_status;
+            let lost = message.is_some();
+            if !(preview_deck0 && deck == 0) {
+                if let Some(message) = message {
+                    self.status = format!("{} {message}; switched to FILE.", deck_label(deck));
+                    self.deck_input_status[deck] = message;
+                    changed = true;
+                } else {
+                    let input_status = self.engine.deck_input_status(deck);
+                    if input_status != self.deck_input_status[deck] {
+                        self.deck_input_status[deck] = input_status;
+                        changed = true;
+                    }
+                }
+                let live = self.deck_source_live(deck) && !lost;
+                if !live && self.deck_input_muted[deck] {
+                    // Leaving LIVE or losing the stream must not leave a stale runtime mute.
+                    self.deck_input_muted[deck] = false;
+                    self.engine.set_deck_live_muted(deck, false);
                     changed = true;
                 }
-            }
-            let (underruns, overruns) = self.engine.deck_input_stats(deck);
-            if underruns != self.deck_input_underruns[deck]
-                || overruns != self.deck_input_overruns[deck]
-            {
-                self.deck_input_underruns[deck] = underruns;
-                self.deck_input_overruns[deck] = overruns;
-                self.live_input_stats[deck].set(format!("UR {underruns} · OR {overruns}"));
+                let (underruns, overruns) = self.engine.deck_input_stats(deck);
+                if underruns != self.deck_input_underruns[deck]
+                    || overruns != self.deck_input_overruns[deck]
+                {
+                    self.deck_input_underruns[deck] = underruns;
+                    self.deck_input_overruns[deck] = overruns;
+                    self.live_input_stats[deck].set(format!("UR {underruns} · OR {overruns}"));
+                    changed = true;
+                }
+                let (peak_l, peak_r, clipped) = self.engine.deck_input_meter(deck);
+                let (peak_l, peak_r) = if live { (peak_l, peak_r) } else { (0.0, 0.0) };
+                for (channel, peak) in [peak_l, peak_r].into_iter().enumerate() {
+                    let held =
+                        live_input_meter_decay(self.live_input_meter_hold[deck][channel], peak);
+                    self.live_input_meter_hold[deck][channel] = held;
+                    self.live_input_meters[deck][channel].set(held);
+                    let peak_in = if peak.is_finite() {
+                        peak.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let peak_held =
+                        decay_meter(self.live_input_peak_hold[deck][channel], peak_in, 0.90)
+                            .clamp(0.0, 1.0);
+                    self.live_input_peak_hold[deck][channel] = peak_held;
+                    self.live_input_segments[deck][channel].update(held, peak_held);
+                }
+                let clipped = live && clipped;
+                if clipped != self.live_input_clip[deck] {
+                    self.live_input_clip[deck] = clipped;
+                    changed = true;
+                }
+                if live {
+                    self.engine
+                        .deck_input_waveform(deck, &mut self.live_input_waveform[deck]);
+                    changed = true;
+                } else {
+                    if self.live_preset_save_armed[deck] {
+                        self.live_preset_save_armed[deck] = false;
+                        changed = true;
+                    }
+                    if self.live_input_waveform[deck]
+                        .iter()
+                        .any(|&peak| peak != 0.0)
+                    {
+                        self.live_input_waveform[deck].fill(0.0);
+                        changed = true;
+                    }
+                }
+                let info_text = live_input_info_text(
+                    live,
+                    if live {
+                        self.engine.deck_input_stream_info(deck)
+                    } else {
+                        None
+                    },
+                    self.live_buf_ms[deck],
+                    self.live_width_pct[deck],
+                );
+                if self.live_input_info[deck].set(info_text) {
+                    changed = true;
+                }
             }
             let backspinning = self.engine.is_backspinning(deck);
             if backspinning != self.deck_backspinning[deck] {
@@ -5047,6 +5480,17 @@ fn trim_bulk_backlog(
     }
 }
 
+/// File-only cue and hot-cue controls are unavailable only while a deck is LIVE, loading, or
+/// has no loaded file-backed track. Normal FILE playback keeps them interactive.
+fn file_controls_available(
+    live: bool,
+    loading: bool,
+    duration_seconds: f64,
+    file_backed: bool,
+) -> bool {
+    !live && !loading && duration_seconds > 0.0 && file_backed
+}
+
 fn apply_module_preset_to_store(
     store: &ParamStore,
     module: ModuleKind,
@@ -5055,6 +5499,237 @@ fn apply_module_preset_to_store(
     let preset = module.presets().get(index)?;
     preset.apply(store);
     Some(preset.name)
+}
+
+/// Toggles runtime live-input silence for one deck. FILE decks reject the action so their
+/// normal playback mute rules are never confused with live-input silence.
+fn toggle_live_mute_state(is_live: bool, muted: &mut bool) -> Result<bool, &'static str> {
+    if !is_live {
+        return Err("LIVE input only.");
+    }
+    *muted = !*muted;
+    Ok(*muted)
+}
+
+fn reset_live_input_counters(underruns: &mut u64, overruns: &mut u64, clip: &mut bool) {
+    *underruns = 0;
+    *overruns = 0;
+    *clip = false;
+}
+
+/// Small tolerance used when matching live BUF/HPF/WIDTH values against preset slots.
+const LIVE_PRESET_MATCH_EPSILON: f32 = 0.05;
+/// Flat control defaults restored by LIVE RESET (GAIN +0.0 dB, HPF OFF, WIDTH 100%, BUF 25 ms).
+const LIVE_FLAT_GAIN_DB: f32 = 0.0;
+const LIVE_FLAT_BUF_MS: f32 = 25.0;
+const LIVE_FLAT_HPF_HZ: f32 = 0.0;
+const LIVE_FLAT_WIDTH_PCT: f32 = 100.0;
+
+fn sanitize_live_buf_ms(ms: f32) -> f32 {
+    if ms.is_finite() {
+        ms.clamp(MIN_LIVE_BUFFER_MS, MAX_LIVE_BUFFER_MS)
+    } else {
+        DEFAULT_LIVE_BUFFER_MS
+    }
+}
+
+fn sanitize_live_hpf_hz(hz: f32) -> f32 {
+    if !hz.is_finite() || hz <= 0.0 {
+        0.0
+    } else {
+        hz.clamp(MIN_LIVE_HPF_HZ, MAX_LIVE_HPF_HZ)
+    }
+}
+
+fn sanitize_live_width_pct(pct: f32) -> f32 {
+    if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        DEFAULT_LIVE_WIDTH_PCT
+    }
+}
+
+/// Compact HPF readout: "OFF" for 0, otherwise rounded Hz such as "35 Hz".
+pub(crate) fn live_hpf_text(hz: f32) -> String {
+    let hz = sanitize_live_hpf_hz(hz);
+    if hz <= 0.0 {
+        "OFF".to_owned()
+    } else {
+        format!("{hz:.0} Hz")
+    }
+}
+
+/// Compact value summary shared by preset sublines and status messages.
+pub(crate) fn live_preset_values_text(buf_ms: f32, hpf_hz: f32, width_pct: f32) -> String {
+    format!(
+        "{:.0} ms · {} · {:.0}%",
+        sanitize_live_buf_ms(buf_ms),
+        live_hpf_text(hpf_hz),
+        sanitize_live_width_pct(width_pct)
+    )
+}
+
+/// Extracts the active device name from a live input status line. Non-active statuses
+/// ("Input off", errors, lost/stopped/no-device states) return None.
+pub(crate) fn live_input_identity_from_status(status: &str) -> Option<&str> {
+    let mut name = status.strip_prefix("Input: ")?.trim();
+    loop {
+        if let Some(stripped) = name.strip_suffix(" (shared)") {
+            name = stripped;
+        } else if let Some(stripped) = name.strip_suffix(" (fallback)") {
+            name = stripped;
+        } else {
+            break;
+        }
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+/// Index of the preset slot matching the current live values, if any.
+fn live_preset_match(
+    presets: &[LiveInputPreset; 4],
+    buf_ms: f32,
+    hpf_hz: f32,
+    width_pct: f32,
+) -> Option<usize> {
+    presets.iter().position(|preset| {
+        (buf_ms - preset.buf_ms).abs() <= LIVE_PRESET_MATCH_EPSILON
+            && (hpf_hz - preset.hpf_hz).abs() <= LIVE_PRESET_MATCH_EPSILON
+            && (width_pct - preset.width_pct).abs() <= LIVE_PRESET_MATCH_EPSILON
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LivePresetPress {
+    Recalled(LiveInputPreset),
+    Stored(LiveInputPreset),
+}
+
+/// Applies one quick-preset pad click. While SAVE is armed the current BUF/HPF/WIDTH values
+/// overwrite the slot (keeping its label), the arm flag clears and the slot becomes active;
+/// otherwise the stored values are returned for recall.
+fn press_live_preset_state(
+    presets: &mut [LiveInputPreset; 4],
+    active: &mut Option<usize>,
+    save_armed: &mut bool,
+    slot: usize,
+    current: (f32, f32, f32),
+) -> Option<LivePresetPress> {
+    let preset = presets.get_mut(slot)?;
+    if *save_armed {
+        let (buf_ms, hpf_hz, width_pct) = current;
+        preset.buf_ms = sanitize_live_buf_ms(buf_ms);
+        preset.hpf_hz = sanitize_live_hpf_hz(hpf_hz);
+        preset.width_pct = sanitize_live_width_pct(width_pct);
+        *save_armed = false;
+        *active = Some(slot);
+        Some(LivePresetPress::Stored(*preset))
+    } else {
+        *active = Some(slot);
+        Some(LivePresetPress::Recalled(*preset))
+    }
+}
+
+/// True when all four LIVE deck knobs are already at their flat defaults.
+fn live_knobs_are_flat(gain_db: f32, buf_ms: f32, hpf_hz: f32, width_pct: f32) -> bool {
+    (gain_db - LIVE_FLAT_GAIN_DB).abs() <= LIVE_PRESET_MATCH_EPSILON
+        && (buf_ms - LIVE_FLAT_BUF_MS).abs() <= LIVE_PRESET_MATCH_EPSILON
+        && (hpf_hz - LIVE_FLAT_HPF_HZ).abs() <= LIVE_PRESET_MATCH_EPSILON
+        && (width_pct - LIVE_FLAT_WIDTH_PCT).abs() <= LIVE_PRESET_MATCH_EPSILON
+}
+
+/// RESET is disabled only when all live knobs are flat defaults and no preset is selected.
+fn live_reset_available_state(
+    gain_db: f32,
+    buf_ms: f32,
+    hpf_hz: f32,
+    width_pct: f32,
+    active: Option<usize>,
+) -> bool {
+    active.is_some() || !live_knobs_are_flat(gain_db, buf_ms, hpf_hz, width_pct)
+}
+
+/// Pure RESET transition: restores flat knob defaults and clears the active preset selection.
+/// Returns `None` when RESET is already disabled.
+#[allow(clippy::type_complexity)]
+fn reset_live_controls_state(
+    gain_db: f32,
+    buf_ms: f32,
+    hpf_hz: f32,
+    width_pct: f32,
+    active: Option<usize>,
+) -> Option<(f32, f32, f32, f32, Option<usize>)> {
+    live_reset_available_state(gain_db, buf_ms, hpf_hz, width_pct, active).then_some((
+        LIVE_FLAT_GAIN_DB,
+        LIVE_FLAT_BUF_MS,
+        LIVE_FLAT_HPF_HZ,
+        LIVE_FLAT_WIDTH_PCT,
+        None,
+    ))
+}
+
+/// Toggles quick-preset overwrite arming. FILE decks always disarm.
+fn toggle_live_save_armed(armed: &mut bool, live: bool) -> bool {
+    if !live {
+        *armed = false;
+        return false;
+    }
+    *armed = !*armed;
+    *armed
+}
+
+/// One poll step of the live-input meter: clamp the raw peak to 0..=1 and apply the same
+/// peak-hold decay as the deck meters.
+fn live_input_meter_decay(hold: f32, peak: f32) -> f32 {
+    let peak = if peak.is_finite() {
+        peak.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hold = if hold.is_finite() {
+        hold.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    decay_meter(hold, peak, 0.82).clamp(0.0, 1.0)
+}
+
+/// Formats a capture sample rate in kHz without trailing zeroes: 48 -> "48", 44.1 -> "44.1".
+fn format_khz(sample_rate: u32) -> String {
+    let khz = f64::from(sample_rate) / 1_000.0;
+    let rounded = (khz * 1_000.0).round() / 1_000.0;
+    if (rounded - rounded.round()).abs() < 1.0e-9 {
+        format!("{rounded:.0}")
+    } else {
+        let text = format!("{rounded:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Short live-input info line: "48 kHz · STEREO · 25 ms", or "NO INPUT"/"—" when absent.
+/// A mono source or 0% stereo width reports MONO; the buffer value is the configured BUF target.
+fn live_input_info_text(
+    live: bool,
+    stream: Option<(u32, u16)>,
+    buffer_ms: f32,
+    width_pct: f32,
+) -> String {
+    if !live {
+        return "—".to_owned();
+    }
+    let Some((sample_rate, channels)) = stream else {
+        return "NO INPUT".to_owned();
+    };
+    let mode = if channels <= 1 || width_pct <= 0.0 {
+        "MONO"
+    } else {
+        "STEREO"
+    };
+    let mut text = format!("{} kHz · {mode}", format_khz(sample_rate));
+    if buffer_ms.is_finite() && buffer_ms > 0.0 {
+        text.push_str(&format!(" · {:.0} ms", buffer_ms));
+    }
+    text
 }
 
 fn action_label(action: MidiAction) -> &'static str {
@@ -5107,6 +5782,59 @@ fn apply_transport_stage(params: &ParamStore) {
 /// accept `file` or `live`. Capture is intentionally not opened for this UI-only override.
 /// Debug builds only.
 #[cfg(debug_assertions)]
+/// Headless debug snapshot staging: `SLKTR_LIVE_PREVIEW=1` shows a populated LIVE Deck A
+/// (device identity, 25 ms stream readout, OK health, partial stereo meters and a scrolling peak
+/// waveform) without opening a capture device. Never active in release builds or normal windows.
+#[cfg(debug_assertions)]
+fn live_preview_enabled() -> bool {
+    rune::is_headless()
+        && std::env::var("SLKTR_LIVE_PREVIEW")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("seeded"))
+}
+
+#[cfg(not(debug_assertions))]
+fn live_preview_enabled() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+fn apply_live_preview_env(state: &mut State) {
+    if !live_preview_enabled() {
+        return;
+    }
+    state.source_override = true;
+    state.params.set(ParamId::DECK_A_SOURCE, 1.0);
+    state.deck_input_status[0] = "Input: CABLE-B Output (VB-Audio Cable B)".into();
+    state.live_input_info[0].set("48 kHz · STEREO · 25 ms");
+    state.live_input_meter_hold[0] = [0.72, 0.58];
+    state.live_input_meters[0][0].set(0.72);
+    state.live_input_meters[0][1].set(0.58);
+    state.live_input_peak_hold[0] = [0.88, 0.74];
+    state.live_input_segments[0][0].update(0.72, 0.88);
+    state.live_input_segments[0][1].update(0.58, 0.74);
+    state.live_input_waveform[0] = live_preview_waveform();
+    state.deck_input_underruns[0] = 0;
+    state.deck_input_overruns[0] = 0;
+    state.live_input_stats[0].set("UR 0 · OR 0");
+    state.live_input_clip[0] = false;
+    state.live_preset_active[0] = Some(3);
+}
+
+#[cfg(debug_assertions)]
+fn live_preview_waveform() -> [f32; INPUT_WAVEFORM_BINS] {
+    std::array::from_fn(|index| {
+        let t = index as f32 / (INPUT_WAVEFORM_BINS - 1) as f32;
+        let intro = ((t - 0.07) / 0.05).clamp(0.0, 1.0);
+        let outro = ((0.95 - t) / 0.05).clamp(0.0, 1.0);
+        let body = intro.min(outro);
+        let beat = 0.35 + 0.65 * (t * 31.0 * std::f32::consts::TAU).sin().abs();
+        let phrase = 0.55 + 0.45 * (t * 7.0 * std::f32::consts::TAU).sin().abs();
+        let ripple = 0.82 + 0.18 * (index as f32 * 0.73).sin();
+        let idle = 0.06 + 0.04 * (index as f32 * 0.31).sin();
+        (idle + body * beat * phrase * ripple * 0.72).clamp(0.02, 0.96)
+    })
+}
+
 fn apply_source_env(params: &ParamStore) -> bool {
     let mut overridden = false;
     for (deck, variable) in ["SLKTR_DECK_A_SOURCE", "SLKTR_DECK_B_SOURCE"]

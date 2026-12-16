@@ -753,6 +753,72 @@ pub(crate) fn segmented_horizontal(
     well
 }
 
+/// Flexible-width horizontal twin of [`segmented_horizontal`] for the LIVE deck's bottom docked
+/// stereo meters. Uses the same green/amber/red ballistics, dim unlit backing, 1 px seams and
+/// peak-hold cap, but with finer LED cells and a softened nominal green so the meters stay
+/// subordinate to the scrolling waveform and match the Master/FX ladder feel.
+pub(crate) fn segmented_horizontal_flex(p: &Palette, meter: &SegmentMeter, height: f32) -> El {
+    /// Finer cells than the large vertical ladders, tuned to stay ~7-10 px wide on deck widths.
+    const LIVE_SEGMENT_CELLS: [usize; 3] = [24, 14, 11];
+    let mut segments = row().w_full().h_full().gap(1.0).padding(1.0);
+    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate() {
+        let accent = match zone {
+            0 => p.green.alpha(0.66),
+            1 => p.amber,
+            _ => p.red,
+        };
+        let live = match zone {
+            0 => &meter.low,
+            1 => &meter.mid,
+            _ => &meter.hot,
+        };
+        let fill = el()
+            .h_full()
+            .w_full()
+            .fill(accent)
+            .origin(0.0, 0.5)
+            .live_w_frac(live);
+        let seams = row()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children((0..LIVE_SEGMENT_CELLS[zone]).map(|_| {
+                el().h_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .border_sides([0.0, 1.0, 0.0, 0.0], p.well)
+            }));
+        segments = segments.child(
+            row()
+                .h_full()
+                .grow(weight)
+                .min_w(0.0)
+                .justify_start()
+                .fill(p.panel_hi.alpha(0.55))
+                .child(fill)
+                .child(seams),
+        );
+    }
+    el().w_full()
+        .h(height)
+        .grow(1.0)
+        .min_w(0.0)
+        .fill(p.well)
+        .clip_x()
+        .child(segments)
+        .child(
+            // Left-anchored childless box: its own right hairline is the live peak cap.
+            row()
+                .pin(Some(1.0), Some(0.0), Some(1.0), Some(0.0))
+                .justify_start()
+                .child(
+                    el().h_full()
+                        .w_full()
+                        .origin(0.0, 0.5)
+                        .live_w_frac(&meter.peak)
+                        .border_sides([0.0, 2.0, 0.0, 0.0], p.ink),
+                ),
+        )
+}
+
 pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let p = super::theme::palette(state.settings.theme);
     let id = ParamId::BAND_GAINS[deck][index];

@@ -3,14 +3,17 @@
 use super::actions::choose_deck_track;
 use super::controls::{
     MINUS_ICON, PLUS_ICON, dense_chip, dropdown_trigger, icon_momentary_button, inline_knob,
-    labeled_icon_button, labeled_icon_button_with_order, tiny_button, tiny_button_tx,
-    vertical_knob,
+    labeled_icon_button, labeled_icon_button_with_order, segmented_horizontal_flex, tiny_button,
+    tiny_button_tx, vertical_knob,
 };
 use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, SET_CUE};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_TRACK,
-    TYPE_VALUE, label, palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_TRACK, label,
+    palette, panel_col,
+};
+use crate::audio::input::{
+    INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS, MAX_LIVE_HPF_HZ, MIN_LIVE_BUFFER_MS, MIN_LIVE_HPF_HZ,
 };
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::midi::mapping::MidiAction;
@@ -18,7 +21,8 @@ use crate::params::ParamId;
 use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis, default_hot_cue_color};
 use crate::{DropdownId, State};
 use rune::{
-    Color, Cursor, Drag, El, LoopSpec, Shape, TextStyle, canvas_with, col, el, icon, row, text,
+    Color, Cursor, Drag, El, Icon, LoopSpec, Phase, Shape, TextStyle, canvas_with, col, el, icon,
+    row, text,
 };
 use std::path::PathBuf;
 
@@ -35,6 +39,8 @@ const GRID_BEAT_TICK_H: f32 = 4.0;
 const GRID_BAR_TICK_H: f32 = 7.0;
 const MAX_GRID_MARKERS: usize = 20_000;
 const HOT_CUE_FLAG_SIZE: f32 = 12.0;
+/// Dim level for file-only controls while a deck is playing its LIVE input.
+const LIVE_DISABLED_OPACITY: f32 = 0.38;
 const HOT_CUE_DIGITS: [[&str; 5]; 4] = [
     ["010", "110", "010", "010", "111"],
     ["111", "001", "111", "100", "111"],
@@ -46,11 +52,44 @@ const DECK_HEADER_BUTTON_W: f32 = 38.0;
 const DECK_HEADER_BUTTON_GAP: f32 = 3.0;
 const DECK_DIAL_SIZE: f32 = 24.0;
 const DECK_SIDE_GAP: f32 = 8.0;
-const HOT_CUE_STRIP_H: f32 = 24.0;
+/// Shared height of the FILE hot-cue strip and the LIVE quick-preset strip so toggling
+/// modes never shifts the deck layout. Two text lines fit comfortably at 30 pt.
+const HOT_CUE_STRIP_H: f32 = 30.0;
 const SINGLE_DECK_CONTROL_W: f32 = 264.0;
 const SINGLE_HOT_CUE_STRIP_W: f32 = 620.0;
+/// Bottom stereo-meter dock inside the LIVE waveform well.
+const LIVE_METER_DOCK_H: f32 = 24.0;
+/// LED bar height inside the LIVE meter dock (slim, fine-cell understated companion meters).
+const LIVE_METER_BAR_H: f32 = 6.5;
+/// UI range for the LIVE GAIN knob; the parameter itself still spans -60..=+12 dB.
+const LIVE_GAIN_MIN_DB: f32 = -12.0;
+const LIVE_GAIN_MAX_DB: f32 = 12.0;
+/// Lowest 5% of the HPF knob sweep is OFF; the rest covers 20..=150 Hz.
+const LIVE_HPF_OFF_FRACTION: f32 = 0.05;
+const LIVE_KNOB_TRAVEL: f32 = 150.0;
 // The waveform and transport end halfway between LIVE and CRATE.
 const DECK_SIDE_W: f32 = 2.0 * DECK_HEADER_BUTTON_W + 1.5 * DECK_HEADER_BUTTON_GAP - DECK_SIDE_GAP;
+
+static LIVE_KNOB_SCALE: Icon = Icon {
+    name: "slktr-live-knob-scale",
+    view: 32.0,
+    body: r#"<path d="M5.7 26.3 A14.6 14.6 0 1 1 26.3 26.3 M16 0.9V3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>"#,
+};
+static LIVE_KNOB_FACE: Icon = Icon {
+    name: "slktr-live-knob-face",
+    view: 32.0,
+    body: r#"<circle cx="16" cy="16" r="11.4" fill="currentColor"/>"#,
+};
+static LIVE_KNOB_POINTER: Icon = Icon {
+    name: "slktr-live-knob-pointer",
+    view: 32.0,
+    body: r#"<path d="M16 7.5V15" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="round"/>"#,
+};
+
+fn side_panel_width(wave_height: f32) -> f32 {
+    let dial = (DECK_DIAL_SIZE + (wave_height - WAVE_HEIGHT).max(0.0) * 0.14).min(36.0);
+    DECK_SIDE_W + (dial - DECK_DIAL_SIZE)
+}
 
 fn deck_accent(p: &Palette, deck: usize) -> Color {
     if deck == 0 { p.deck_a } else { p.deck_b }
@@ -76,8 +115,9 @@ fn badge(caption: &'static str, fill: Color, color: Color) -> El {
 
 fn deck_record(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
-    let playing = state.deck_playing[deck] && !state.deck_source_live(deck);
-    let backspinning = state.deck_backspinning[deck];
+    let live = state.deck_source_live(deck);
+    let playing = state.deck_playing[deck] && !live;
+    let backspinning = state.deck_backspinning[deck] && !live;
     let spin_scale = if backspinning {
         -6.0
     } else if playing {
@@ -90,8 +130,14 @@ fn deck_record(state: &State, deck: usize, accent: Color) -> El {
         .shrink_by(0.0)
         .radius(8.0)
         .fill(accent)
+        .opacity(if live { LIVE_DISABLED_OPACITY } else { 1.0 })
+        .disabled(live)
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.trigger_backspin(deck))
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.trigger_backspin(deck);
+            }
+        })
         .child(
             icon(&DECK_RECORD_MARK, 16.0)
                 .color(p.bg)
@@ -642,120 +688,186 @@ fn progress_row(state: &State, deck: usize, accent: Color, wave_height: f32) -> 
 
 fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
-    let playing = state.deck_playing[deck];
-    let looping = state.params.get_bool(ParamId::DECK_LOOPS[deck]);
-    let ab = state.params.get_bool(ParamId::DECK_LOOP_ABS[deck]);
+    let live = state.deck_source_live(deck);
+    // File-only controls stay live in FILE mode and are only dimmed/disabled while the deck is
+    // sourcing LIVE. Always write disabled(live) and opacity explicitly so a node that was
+    // disabled in LIVE mode is re-enabled when the deck returns to FILE.
+    let playing = state.deck_playing[deck] && !live;
+    let looping = !live && state.params.get_bool(ParamId::DECK_LOOPS[deck]);
+    let ab = !live && state.params.get_bool(ParamId::DECK_LOOP_ABS[deck]);
+    let file_only = |button: El| {
+        button
+            .disabled(live)
+            .opacity(if live { LIVE_DISABLED_OPACITY } else { 1.0 })
+    };
+
+    let mut play = file_only(
+        labeled_icon_button(
+            p,
+            format!("deck-{deck}-play"),
+            if playing { "PAUSE" } else { "PLAY" },
+            if playing { &PAUSE } else { &PLAY },
+            playing,
+            accent,
+        )
+        .min_w(66.0)
+        .border(1.0, if playing { accent } else { accent.alpha(0.55) })
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.toggle_play(deck);
+            }
+        }),
+    );
+    if !live {
+        play = play.learn_press(state, MidiAction::DeckPlayPause(deck));
+    }
+
+    let mut cue = file_only(
+        labeled_icon_button(
+            p,
+            format!("deck-{deck}-cue-jump"),
+            "CUE",
+            &CUE,
+            false,
+            p.amber,
+        )
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.jump_to_cue(deck);
+            }
+        }),
+    );
+    if !live {
+        cue = cue.learn_press(state, MidiAction::DeckCue(deck));
+    }
+
+    let cue_set = file_only(
+        labeled_icon_button(
+            p,
+            format!("deck-{deck}-cue-set"),
+            "SET",
+            &SET_CUE,
+            false,
+            p.amber,
+        )
+        .label("Set cue point")
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.set_cue(deck);
+            }
+        }),
+    );
+
+    let previous = file_only(
+        labeled_icon_button(
+            p,
+            format!("deck-{deck}-previous"),
+            "PRV",
+            &PREVIOUS_TRACK,
+            false,
+            accent,
+        )
+        .label("Play previous crate track")
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.step_crate_playback(deck, -1);
+            }
+        }),
+    );
+
+    let next = file_only(
+        labeled_icon_button_with_order(
+            p,
+            format!("deck-{deck}-next"),
+            "NXT",
+            &NEXT_TRACK,
+            false,
+            accent,
+            true,
+        )
+        .label("Play next crate track")
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.step_crate_playback(deck, 1);
+            }
+        }),
+    );
 
     let playback = row()
         .gap(2.0)
         .items_center()
         .shrink_by(0.0)
-        .child(
-            labeled_icon_button(
-                p,
-                format!("deck-{deck}-play"),
-                if playing { "PAUSE" } else { "PLAY" },
-                if playing { &PAUSE } else { &PLAY },
-                playing,
-                accent,
-            )
-            .min_w(66.0)
-            .border(1.0, if playing { accent } else { accent.alpha(0.55) })
-            .on_press(move |state: &mut State| state.toggle_play(deck))
-            .learn_press(state, MidiAction::DeckPlayPause(deck)),
+        .child(play)
+        .child(cue)
+        .child(cue_set)
+        .child(previous)
+        .child(next);
+
+    let mut loop_button = file_only(
+        labeled_icon_button(
+            p,
+            format!("deck-{deck}-loop"),
+            "LOOP",
+            &LOOP,
+            looping,
+            accent,
         )
-        .child(
-            labeled_icon_button(
-                p,
-                format!("deck-{deck}-cue-jump"),
-                "CUE",
-                &CUE,
-                false,
-                p.amber,
-            )
-            .on_press(move |state: &mut State| state.jump_to_cue(deck))
-            .learn_press(state, MidiAction::DeckCue(deck)),
-        )
-        .child(
-            labeled_icon_button(
-                p,
-                format!("deck-{deck}-cue-set"),
-                "SET",
-                &SET_CUE,
-                false,
-                p.amber,
-            )
-            .label("Set cue point")
-            .on_press(move |state: &mut State| state.set_cue(deck)),
-        )
-        .child(
-            labeled_icon_button(
-                p,
-                format!("deck-{deck}-previous"),
-                "PRV",
-                &PREVIOUS_TRACK,
-                false,
-                accent,
-            )
-            .label("Play previous crate track")
-            .on_press(move |state: &mut State| state.step_crate_playback(deck, -1)),
-        )
-        .child(
-            labeled_icon_button_with_order(
-                p,
-                format!("deck-{deck}-next"),
-                "NXT",
-                &NEXT_TRACK,
-                false,
-                accent,
-                true,
-            )
-            .label("Play next crate track")
-            .on_press(move |state: &mut State| state.step_crate_playback(deck, 1)),
-        );
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.toggle_deck_loop(deck);
+            }
+        }),
+    );
+    if !live {
+        loop_button = loop_button.learn_press(state, ParamId::DECK_LOOPS[deck]);
+    }
+    let loop_a = file_only(dense_chip(
+        p,
+        format!("deck-{deck}-loop-a"),
+        "A",
+        false,
+        accent,
+        move |state| {
+            if !state.deck_source_live(deck) {
+                state.set_loop_a(deck);
+            }
+        },
+    ));
+    let loop_b = file_only(dense_chip(
+        p,
+        format!("deck-{deck}-loop-b"),
+        "B",
+        false,
+        accent,
+        move |state| {
+            if !state.deck_source_live(deck) {
+                state.set_loop_b(deck);
+            }
+        },
+    ));
+    let mut loop_ab = file_only(dense_chip(
+        p,
+        format!("deck-{deck}-loop-ab"),
+        "A/B",
+        ab,
+        accent,
+        move |state| {
+            if !state.deck_source_live(deck) {
+                state.toggle_loop_ab(deck);
+            }
+        },
+    ));
+    if !live {
+        loop_ab = loop_ab.learn_press(state, ParamId::DECK_LOOP_ABS[deck]);
+    }
     let loop_controls = row()
         .gap(2.0)
         .items_center()
         .shrink_by(0.0)
-        .child(
-            labeled_icon_button(
-                p,
-                format!("deck-{deck}-loop"),
-                "LOOP",
-                &LOOP,
-                looping,
-                accent,
-            )
-            .on_press(move |state: &mut State| state.toggle_deck_loop(deck))
-            .learn_press(state, ParamId::DECK_LOOPS[deck]),
-        )
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-loop-a"),
-            "A",
-            false,
-            accent,
-            move |state| state.set_loop_a(deck),
-        ))
-        .child(dense_chip(
-            p,
-            format!("deck-{deck}-loop-b"),
-            "B",
-            false,
-            accent,
-            move |state| state.set_loop_b(deck),
-        ))
-        .child(
-            dense_chip(
-                p,
-                format!("deck-{deck}-loop-ab"),
-                "A/B",
-                ab,
-                accent,
-                move |state| state.toggle_loop_ab(deck),
-            )
-            .learn_press(state, ParamId::DECK_LOOP_ABS[deck]),
-        );
+        .child(loop_button)
+        .child(loop_a)
+        .child(loop_b)
+        .child(loop_ab);
     // Keep the loop switch and its markers together when the deck is narrow.
     row()
         .w_full()
@@ -775,8 +887,11 @@ fn packed_cue_color(value: u32) -> Option<Color> {
 /// `State` action; no cache mutation or file I/O happens in the view.
 fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Option<f32>) -> El {
     let p = palette(state.settings.theme);
-    let enabled = state.deck_controls_available(deck);
-    let grid_enabled = state.deck_grid_available(deck);
+    let live = state.deck_source_live(deck);
+    // Hot cues are file actions. They are disabled in LIVE mode or when the FILE deck has no
+    // editable, file-backed track loaded; in ordinary FILE playback they stay interactive.
+    let enabled = !live && state.deck_controls_available(deck);
+    let grid_enabled = !live && state.deck_grid_available(deck);
     let deck_tag = if deck == 0 { "A" } else { "B" };
     let mut strip = row()
         .key(format!("deck-{deck}-cue-grid"))
@@ -841,8 +956,6 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
                     p.line
                 },
             )
-            .opacity(if enabled { 1.0 } else { 0.48 })
-            .disabled(!enabled)
             .child(
                 row()
                     .w_full()
@@ -875,30 +988,36 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
                         .min_w(0.0),
                     ),
             );
-        if enabled {
-            pad = pad
-                .cursor(Cursor::Pointer)
-                .hover_fill(if populated {
-                    cue_color.alpha(0.28)
+        pad = pad
+            .disabled(!enabled)
+            .opacity(if enabled { 1.0 } else { 0.48 })
+            .cursor(Cursor::Pointer)
+            .hover_fill(if populated {
+                cue_color.alpha(0.28)
+            } else {
+                p.control_hover
+            })
+            .hover_border(if populated { cue_color } else { accent })
+            .on_press(move |state: &mut State| {
+                if !state.deck_controls_available(deck) {
+                    return;
+                }
+                if state.shift_held {
+                    state.clear_hot_cue(deck, slot);
                 } else {
-                    p.control_hover
-                })
-                .hover_border(if populated { cue_color } else { accent })
-                .on_press(move |state: &mut State| {
-                    if state.shift_held {
+                    state.press_hot_cue(deck, slot);
+                }
+            });
+        if !state.learn.active() {
+            pad = pad.on_secondary_press(
+                move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
+                    if state.deck_controls_available(deck) {
                         state.clear_hot_cue(deck, slot);
-                    } else {
-                        state.press_hot_cue(deck, slot);
                     }
-                })
-                .learn_press(state, MidiAction::HotCue { deck, slot });
-            if !state.learn.active() {
-                pad = pad.on_secondary_press(
-                    move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
-                        state.clear_hot_cue(deck, slot);
-                    },
-                );
-            }
+                },
+            );
+        } else if enabled {
+            pad = pad.learn_press(state, MidiAction::HotCue { deck, slot });
         }
         strip = strip.child(pad);
     }
@@ -911,7 +1030,11 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
         "SET 1",
         false,
         p.amber,
-        move |state| state.set_deck_downbeat(deck),
+        move |state| {
+            if state.deck_controls_available(deck) {
+                state.set_deck_downbeat(deck);
+            }
+        },
     )
     .size(42.0, HOT_CUE_STRIP_H)
     .shrink_by(0.0)
@@ -927,7 +1050,11 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
         "−10",
         false,
         accent,
-        move |state| state.nudge_deck_grid(deck, -1),
+        move |state| {
+            if state.deck_grid_available(deck) {
+                state.nudge_deck_grid(deck, -1);
+            }
+        },
     )
     .size(28.0, HOT_CUE_STRIP_H)
     .shrink_by(0.0)
@@ -943,7 +1070,11 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
         "+10",
         false,
         accent,
-        move |state| state.nudge_deck_grid(deck, 1),
+        move |state| {
+            if state.deck_grid_available(deck) {
+                state.nudge_deck_grid(deck, 1);
+            }
+        },
     )
     .size(28.0, HOT_CUE_STRIP_H)
     .shrink_by(0.0)
@@ -1025,7 +1156,7 @@ fn nudge_group(state: &State, deck: usize, accent: Color, side_w: f32) -> El {
 fn deck_side_controls(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let dial = (DECK_DIAL_SIZE + (wave_height - WAVE_HEIGHT).max(0.0) * 0.14).min(36.0);
-    let side_w = DECK_SIDE_W + (dial - DECK_DIAL_SIZE);
+    let side_w = side_panel_width(wave_height);
     let knob_h = CONTROL_H_SMALL.max(dial);
     col()
         .w(side_w)
@@ -1120,73 +1251,752 @@ fn deck_header_controls(p: &Palette, state: &State, deck: usize, accent: Color) 
         )
 }
 
-/// A compact UR/OR counter in a recessed well, matching the file time readouts.
-fn live_stats_readout(state: &State, deck: usize, width: f32, color: Color) -> El {
-    let p = palette(state.settings.theme);
-    el().w(width)
-        .px(5.0)
-        .py(2.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .child(
-            text("UR 0 · OR 0")
-                .key(format!("deck-{deck}-input-stats"))
-                .font(
-                    TextStyle::new(TYPE_VALUE, 700.0)
-                        .mono()
-                        .features("'tnum' 1"),
-                )
-                .color(color)
-                .w(width - 10.0)
-                .live_text(&state.live_input_stats[deck]),
-        )
-}
-
-/// The live source readout that replaces the file seek/progress row on a deck.
-fn live_input_row(
-    state: &State,
-    deck: usize,
-    accent: Color,
-    compact: bool,
-    wave_height: f32,
-) -> El {
+/// Horizontal segmented LED meter: reuses the shared three-zone green/amber/red LED helper
+/// (dim unlit backing, 1 px seams, live peak cap) with stacked compact L/R labels.
+fn live_meter_bar(state: &State, deck: usize, channel: usize) -> El {
     let p = palette(state.settings.theme);
     row()
         .w_full()
-        .h(wave_height)
         .items_center()
-        .gap(if compact { 4.0 } else { 7.0 })
-        .child(label("IN", TYPE_META, 800.0, p.dim))
-        .child(dropdown_trigger(
-            state,
-            p,
-            DropdownId::DeckInput(deck),
-            accent,
-            if compact { 118.0 } else { 178.0 },
+        .gap(4.0)
+        .child(
+            label(if channel == 0 { "L" } else { "R" }, 8.0, 700.0, p.dim)
+                .w(7.0)
+                .shrink_by(0.0),
+        )
+        .child(
+            segmented_horizontal_flex(
+                p,
+                &state.live_input_segments[deck][channel],
+                LIVE_METER_BAR_H,
+            )
+            .key(format!(
+                "deck-{deck}-input-meter-{}",
+                if channel == 0 { "l" } else { "r" }
+            )),
+        )
+}
+
+/// Compact latched CLIP pill docked at the right end of the live meter dock.
+fn live_clip_pill(state: &State, deck: usize) -> El {
+    let p = palette(state.settings.theme);
+    let clip = state.live_input_clip[deck];
+    el().key(format!("deck-{deck}-input-clip"))
+        .h(14.0)
+        .px(4.0)
+        .shrink_by(0.0)
+        .radius(1.5)
+        .fill(if clip { p.red } else { p.well })
+        .border(1.0, if clip { p.red } else { p.line })
+        .center()
+        .help("Latched live input clip; click the OK/DROPS badge to reset.")
+        .child(label(
+            "CLIP",
+            8.0,
+            800.0,
+            if clip { p.panel } else { p.dim },
         ))
-        .child(live_stats_readout(
+}
+
+/// Clickable live-input health badge: green OK, red DROPS. Activating it resets the raw underrun
+/// and overrun counters and the latched clip flag.
+fn live_health_badge(state: &State, deck: usize) -> El {
+    let p = palette(state.settings.theme);
+    let underruns = state.deck_input_underruns[deck];
+    let overruns = state.deck_input_overruns[deck];
+    let healthy = underruns == 0 && overruns == 0;
+    let color = if healthy { p.green } else { p.red };
+    let caption = if healthy { "OK" } else { "DROPS" };
+    el().key(format!("deck-{deck}-input-health"))
+        .role("button")
+        .label(format!(
+            "Live input health {caption}: {underruns} underruns, {overruns} overruns. Activate to reset."
+        ))
+        .help(format!(
+            "Live input health: UR {underruns} · OR {overruns} ({underruns} underruns, {overruns} overruns). Click to reset counters and clip latch."
+        ))
+        .focusable(true)
+        .h(CONTROL_H_SMALL)
+        .px(6.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if healthy { p.well } else { p.red.alpha(0.16) })
+        .border(1.0, color.alpha(if healthy { 0.6 } else { 0.95 }))
+        .hover_fill(if healthy {
+            p.control_hover
+        } else {
+            p.red.alpha(0.24)
+        })
+        .hover_border(color)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(move |state: &mut State| state.reset_live_input_stats(deck))
+        .child(label(caption, TYPE_META, 800.0, color))
+}
+
+/// Draws the scrolling LIVE input waveform: thin mirrored bars centred vertically, oldest at
+/// the left and newest at the right so fresh peaks enter on the right and scroll left.
+fn draw_live_waveform(
+    samples: &[f32; INPUT_WAVEFORM_BINS],
+    width: f32,
+    height: f32,
+    color: Color,
+) -> Shape {
+    let mut shape = Shape::new();
+    if width <= 0.0 || height <= 0.0 {
+        return shape;
+    }
+    let pitch = width / INPUT_WAVEFORM_BINS as f32;
+    let bar_width = (pitch * 0.58).clamp(0.75, 3.0);
+    let center = height * 0.5;
+    let max_half = (height * 0.5 - 2.5).max(1.0);
+    for (index, sample) in samples.iter().enumerate() {
+        let peak = live_wave_peak(*sample);
+        if peak <= 0.0005 {
+            continue;
+        }
+        let half = live_wave_bar_half(peak, max_half);
+        let x = index as f32 * pitch + (pitch - bar_width) * 0.5;
+        shape = shape.rect([x, center - half, bar_width, half * 2.0], color);
+    }
+    shape
+}
+
+/// Sanitizes one live waveform bin to a finite 0..=1 peak; invalid samples draw nothing.
+fn live_wave_peak(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.abs().clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Mirrored half-height for one waveform bar: a gentle curve keeps quiet signals readable while
+/// loud peaks still nearly fill the well.
+fn live_wave_bar_half(peak: f32, max_half: f32) -> f32 {
+    let max_half = max_half.max(0.0);
+    (peak.clamp(0.0, 1.0).sqrt() * max_half).clamp(0.6, max_half.max(0.6))
+}
+
+/// Main LIVE visual slot: a full-width waveform well (same size as the FILE progress well) with
+/// the stereo L/R meters and CLIP pill docked along its bottom edge.
+fn live_wave_slot(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
+    let p = palette(state.settings.theme);
+    let muted = state.deck_input_muted[deck];
+    let wave_color = if muted {
+        accent.alpha(0.35)
+    } else {
+        accent.alpha(0.92)
+    };
+    let samples = state.live_input_waveform[deck];
+    let canvas = canvas_with(move |[width, height], _scale| {
+        draw_live_waveform(&samples, width, height, wave_color)
+    })
+    .key(format!("deck-{deck}-live-wave-canvas"))
+    .pin(Some(0.0), Some(0.0), Some(0.0), Some(LIVE_METER_DOCK_H))
+    .inert();
+    let dock = row()
+        .key(format!("deck-{deck}-live-meter-dock"))
+        .pin(Some(6.0), None, Some(6.0), Some(2.0))
+        .h(LIVE_METER_DOCK_H - 3.0)
+        .items_center()
+        .gap(6.0)
+        .child(
+            col()
+                .key(format!("deck-{deck}-input-meter"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .items_center()
+                .child(live_meter_bar(state, deck, 0))
+                .child(live_meter_bar(state, deck, 1)),
+        )
+        .child(live_clip_pill(state, deck));
+    el().key(format!("deck-{deck}-live-wave"))
+        .w_full()
+        .h(wave_height)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .clip_y()
+        .child(canvas)
+        .child(
+            el().pin(Some(0.0), None, Some(0.0), Some(LIVE_METER_DOCK_H))
+                .h(1.0)
+                .fill(p.line),
+        )
+        .child(dock)
+}
+
+/// Reclaimed LIVE transport row: IN label + capped device selector, stream readout, health badge
+/// and MUTE, all on one CONTROL_H_SMALL row.
+fn live_control_bar(state: &State, deck: usize, accent: Color) -> El {
+    let p = palette(state.settings.theme);
+    let muted = state.deck_input_muted[deck];
+    let mute = tiny_button(
+        p,
+        format!("deck-{deck}-live-mute"),
+        "MUTE",
+        muted,
+        p.amber,
+        move |state| state.toggle_live_mute(deck),
+    )
+    .h(CONTROL_H_SMALL)
+    .shrink_by(0.0)
+    .center()
+    .label(if muted {
+        "Live input muted; activate to unmute"
+    } else {
+        "Mute live input"
+    })
+    .help("Silence this deck's live input while keeping the capture stream warm");
+    let device = dropdown_trigger(state, p, DropdownId::DeckInput(deck), accent, 280.0)
+        .h(CONTROL_H_SMALL)
+        .min_h(CONTROL_H_SMALL)
+        .w_frac(0.5)
+        .min_w(0.0)
+        .shrink_by(1.0);
+    let info_text = text(state.live_input_info[deck].get().to_string())
+        .key(format!("deck-{deck}-input-info"))
+        .font(
+            TextStyle::new(TYPE_META - 1.0, 600.0)
+                .mono()
+                .features("'tnum' 1"),
+        )
+        .color(p.ink)
+        .min_w(0.0)
+        .shrink_by(0.0)
+        .live_text(&state.live_input_info[deck]);
+    // Keep the stream readout, health badge and MUTE at full content width; the IN selector
+    // (capped at 50% via w_frac) gives up width first so the metadata never turns into an ellipsis.
+    let right = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .shrink_by(0.0)
+        .items_center()
+        .justify_end()
+        .gap(5.0)
+        .child(info_text)
+        .child(live_health_badge(state, deck))
+        .child(mute);
+    row()
+        .key(format!("deck-{deck}-live-controls"))
+        .w_full()
+        .h(CONTROL_H_SMALL)
+        .min_h(CONTROL_H_SMALL)
+        .items_center()
+        .gap(4.0)
+        .child(label("IN", TYPE_META, 800.0, p.dim).shrink_by(0.0))
+        .child(device)
+        .child(right)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveKnobKind {
+    Gain,
+    Hpf,
+    Width,
+    Buf,
+}
+
+const LIVE_KNOB_TEXT_SIZE: f32 = 8.0;
+
+fn live_gain_fraction(db: f32) -> f32 {
+    let db = if db.is_finite() { db } else { 0.0 };
+    ((db - LIVE_GAIN_MIN_DB) / (LIVE_GAIN_MAX_DB - LIVE_GAIN_MIN_DB)).clamp(0.0, 1.0)
+}
+
+fn live_gain_from_fraction(fraction: f32) -> f32 {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (LIVE_GAIN_MIN_DB + fraction * (LIVE_GAIN_MAX_DB - LIVE_GAIN_MIN_DB))
+        .clamp(LIVE_GAIN_MIN_DB, LIVE_GAIN_MAX_DB)
+}
+
+fn live_hpf_fraction(hz: f32) -> f32 {
+    if !hz.is_finite() || hz <= 0.0 {
+        0.0
+    } else {
+        let span = MAX_LIVE_HPF_HZ - MIN_LIVE_HPF_HZ;
+        let fraction = (hz.clamp(MIN_LIVE_HPF_HZ, MAX_LIVE_HPF_HZ) - MIN_LIVE_HPF_HZ) / span;
+        LIVE_HPF_OFF_FRACTION + fraction * (1.0 - LIVE_HPF_OFF_FRACTION)
+    }
+}
+
+fn live_hpf_from_fraction(fraction: f32) -> f32 {
+    if !fraction.is_finite() || fraction < LIVE_HPF_OFF_FRACTION {
+        return 0.0;
+    }
+    let fraction =
+        ((fraction - LIVE_HPF_OFF_FRACTION) / (1.0 - LIVE_HPF_OFF_FRACTION)).clamp(0.0, 1.0);
+    MIN_LIVE_HPF_HZ + fraction * (MAX_LIVE_HPF_HZ - MIN_LIVE_HPF_HZ)
+}
+
+fn live_width_fraction(pct: f32) -> f32 {
+    if pct.is_finite() {
+        (pct / 100.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn live_width_from_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0) * 100.0
+    } else {
+        100.0
+    }
+}
+
+fn live_buf_fraction(ms: f32) -> f32 {
+    if ms.is_finite() {
+        ((ms - MIN_LIVE_BUFFER_MS) / (MAX_LIVE_BUFFER_MS - MIN_LIVE_BUFFER_MS)).clamp(0.0, 1.0)
+    } else {
+        (crate::audio::input::DEFAULT_LIVE_BUFFER_MS - MIN_LIVE_BUFFER_MS)
+            / (MAX_LIVE_BUFFER_MS - MIN_LIVE_BUFFER_MS)
+    }
+}
+
+fn live_buf_from_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        MIN_LIVE_BUFFER_MS + fraction.clamp(0.0, 1.0) * (MAX_LIVE_BUFFER_MS - MIN_LIVE_BUFFER_MS)
+    } else {
+        crate::audio::input::DEFAULT_LIVE_BUFFER_MS
+    }
+}
+
+fn live_gain_text(db: f32) -> String {
+    let db = if db.is_finite() { db } else { 0.0 };
+    let db = if db.abs() < 0.05 { 0.0 } else { db };
+    format!("{db:+.1} dB")
+}
+
+/// Self-contained runtime live knob: local dial icons, drag saved in drag.data with dy/150 like
+/// the ParamId-bound controls, and double-click reset to the locked default.
+#[allow(clippy::too_many_arguments)]
+fn live_knob(
+    state: &State,
+    deck: usize,
+    key: String,
+    caption: &'static str,
+    kind: LiveKnobKind,
+    fraction: f32,
+    display: String,
+    accent: Color,
+    dial: f32,
+    label_width: f32,
+) -> El {
+    let p = palette(state.settings.theme);
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let sweep = std::f32::consts::FRAC_PI_4 * 3.0;
+    let angle = (fraction * 2.0 - 1.0) * sweep;
+    let dial_el = el()
+        .size(dial, dial)
+        .shrink_by(0.0)
+        .child(
+            icon(&LIVE_KNOB_SCALE, dial)
+                .color(p.muted.alpha(0.6))
+                .absolute(0.0, 0.0),
+        )
+        .child(
+            icon(&LIVE_KNOB_FACE, dial)
+                .color(p.panel_hi)
+                .absolute(0.0, 0.0),
+        )
+        .child(
+            icon(&LIVE_KNOB_POINTER, dial)
+                .color(accent)
+                .absolute(0.0, 0.0)
+                .origin(0.5, 0.5)
+                .rotate(angle),
+        );
+    col()
+        .key(key)
+        .role("slider")
+        .label(format!(
+            "Deck {} live {caption}",
+            if deck == 0 { "A" } else { "B" }
+        ))
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .child(dial_el)
+        .child(
+            label(caption, LIVE_KNOB_TEXT_SIZE, 700.0, p.muted)
+                .truncate()
+                .max_w(label_width),
+        )
+        .child(
+            text(display)
+                .font(
+                    TextStyle::new(LIVE_KNOB_TEXT_SIZE, 600.0)
+                        .mono()
+                        .features("'tnum' 1"),
+                )
+                .color(p.ink)
+                .truncate()
+                .max_w(label_width),
+        )
+        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
+            if drag.phase == Phase::Down {
+                drag.data = fraction;
+            }
+            let next = (drag.data - drag.dy / LIVE_KNOB_TRAVEL).clamp(0.0, 1.0);
+            match kind {
+                LiveKnobKind::Gain => {
+                    state.set_param(ParamId::DECK_GAINS[deck], live_gain_from_fraction(next))
+                }
+                LiveKnobKind::Hpf => state.set_live_hpf_hz(deck, live_hpf_from_fraction(next)),
+                LiveKnobKind::Width => {
+                    state.set_live_width_pct(deck, live_width_from_fraction(next))
+                }
+                LiveKnobKind::Buf => state.set_live_buf_ms(deck, live_buf_from_fraction(next)),
+            }
+        })
+        .on_double_press(move |state: &mut State| match kind {
+            LiveKnobKind::Gain => state.set_param(ParamId::DECK_GAINS[deck], 0.0),
+            LiveKnobKind::Hpf => state.set_live_hpf_hz(deck, 0.0),
+            LiveKnobKind::Width => state.set_live_width_pct(deck, 100.0),
+            LiveKnobKind::Buf => state.set_live_buf_ms(deck, 25.0),
+        })
+}
+
+/// 2x2 live knob block: GAIN / HPF on the top row, WIDTH / BUF on the bottom row, separated by
+/// a single subtle 1 pt horizontal rule. Dials size to the available cell so captions never
+/// overflow.
+fn live_knob_grid(state: &State, deck: usize, accent: Color, width: f32, height: f32) -> El {
+    let p = palette(state.settings.theme);
+    let cell_w = width.max(0.0) * 0.5;
+    let label_width = (cell_w - 2.0).max(18.0);
+    let cell_h = ((height - 1.0) * 0.5).max(24.0);
+    let text_block = 2.0 * LIVE_KNOB_TEXT_SIZE * 1.25 + 1.0;
+    // Roughly 4 pt smaller than the previous fill to match the Master's secondary dials
+    // (SWEEP/THRESH/CUE MIX), leaving breathing room around the labels and divider.
+    let dial = (cell_h - text_block - 4.0).clamp(14.0, 32.0);
+    let gain = state.param(ParamId::DECK_GAINS[deck]);
+    let hpf = state.live_hpf_hz[deck];
+    let width_pct = state.live_width_pct[deck];
+    let buf = state.live_buf_ms[deck];
+    let top = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .child(live_knob(
             state,
             deck,
-            if compact { 150.0 } else { 176.0 },
+            format!("deck-{deck}-live-gain"),
+            "GAIN",
+            LiveKnobKind::Gain,
+            live_gain_fraction(gain),
+            live_gain_text(gain),
             accent,
+            dial,
+            label_width,
         ))
-        .child(
-            label(
-                state.deck_input_status[deck].as_str(),
-                TYPE_META,
-                500.0,
-                p.dim,
+        .child(live_knob(
+            state,
+            deck,
+            format!("deck-{deck}-live-hpf"),
+            "HPF",
+            LiveKnobKind::Hpf,
+            live_hpf_fraction(hpf),
+            crate::live_hpf_text(hpf),
+            p.amber,
+            dial,
+            label_width,
+        ));
+    let bottom = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .child(live_knob(
+            state,
+            deck,
+            format!("deck-{deck}-live-width"),
+            "WIDTH",
+            LiveKnobKind::Width,
+            live_width_fraction(width_pct),
+            format!(
+                "{:.0}%",
+                if width_pct.abs() < 0.05 {
+                    0.0
+                } else {
+                    width_pct
+                }
+            ),
+            p.violet,
+            dial,
+            label_width,
+        ))
+        .child(live_knob(
+            state,
+            deck,
+            format!("deck-{deck}-live-buf"),
+            "BUF",
+            LiveKnobKind::Buf,
+            live_buf_fraction(buf),
+            format!("{:.0} ms", buf),
+            p.blue,
+            dial,
+            label_width,
+        ));
+    col()
+        .w(width)
+        .h(height)
+        .shrink_by(0.0)
+        .items_center()
+        .child(top)
+        .child(el().w_full().h(1.0).shrink_by(0.0).fill(p.line))
+        .child(bottom)
+}
+
+/// Dual-deck LIVE side panel with the exact width and height of the FILE GAIN/PITCH panel.
+fn live_knob_panel(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
+    let side_w = side_panel_width(wave_height);
+    let height = wave_height + DECK_ROW_GAP + CONTROL_H_SMALL;
+    live_knob_grid(state, deck, accent, side_w, height).key(format!("deck-{deck}-live-knob-panel"))
+}
+
+/// Single-deck LIVE knob panel matching the FILE dedicated panel footprint.
+fn single_live_control_panel(state: &State, deck: usize, accent: Color, height: f32) -> El {
+    let p = palette(state.settings.theme);
+    let content_w = SINGLE_DECK_CONTROL_W - 16.0;
+    let content_h = (height - 4.0).max(0.0);
+    row()
+        .key(format!("deck-{deck}-live-knob-panel"))
+        .w(SINGLE_DECK_CONTROL_W)
+        .h(height)
+        .shrink_by(0.0)
+        .px(7.0)
+        .py(1.0)
+        .items_center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(live_knob_grid(state, deck, accent, content_w, content_h))
+}
+
+/// One quick Live Input Preset pad matching the FILE hot-cue pad anatomy: the square slot
+/// number badge is vertically centered on the left, with the preset title and compact
+/// `BUF · HPF · WIDTH` readout stacked to its right. All pads keep their slot-colored border
+/// and subtle tinted fill; active vs. inactive is carried by the badge (solid vs. hollow).
+fn live_preset_pad(state: &State, deck: usize, slot: usize, accent: Color) -> El {
+    let p = palette(state.settings.theme);
+    let preset = state.live_presets[deck][slot];
+    let color = packed_cue_color(default_hot_cue_color(slot)).unwrap_or(accent);
+    let active = state.live_preset_active[deck] == Some(slot);
+    let save_armed = state.live_preset_save_armed[deck];
+    let subline = crate::live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct);
+    let badge_ink = rune::color::hex("#090b0e").unwrap_or(p.bg);
+    let deck_tag = if deck == 0 { "A" } else { "B" };
+    let accessible = format!(
+        "Deck {deck_tag} live input preset {}: {} ({subline}).{}",
+        slot + 1,
+        preset.label,
+        if save_armed {
+            " Save armed: click to overwrite with current settings."
+        } else {
+            ""
+        }
+    );
+    el().key(format!("deck-{deck}-live-preset-{slot}"))
+        .role("button")
+        .label(accessible)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(HOT_CUE_STRIP_H)
+        .px(4.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active {
+            color.alpha(0.28)
+        } else {
+            color.alpha(0.18)
+        })
+        .border(1.0, if active { color } else { color.alpha(0.85) })
+        .hover_fill(if active {
+            color.alpha(0.34)
+        } else {
+            color.alpha(0.28)
+        })
+        .hover_border(color)
+        .cursor(Cursor::Pointer)
+        .help(if save_armed {
+            format!(
+                "Overwrite live preset {} ({}) with the current BUF/HPF/WIDTH.",
+                slot + 1,
+                preset.label
             )
-            .key(format!("deck-{deck}-input-status"))
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
+        } else {
+            format!(
+                "Recall live preset {}: {} ({subline}).",
+                slot + 1,
+                preset.label
+            )
+        })
+        .on_press(move |state: &mut State| state.press_live_preset(deck, slot))
+        .child(
+            row()
+                .w_full()
+                .h(HOT_CUE_STRIP_H - 2.0)
+                .items_center()
+                .gap(4.0)
+                .child(
+                    el().w(17.0)
+                        .h(16.0)
+                        .shrink_by(0.0)
+                        .radius(2.0)
+                        .fill(if active { color } else { p.bg })
+                        .border(1.0, color)
+                        .center()
+                        .child(label(
+                            &format!("{}", slot + 1),
+                            TYPE_META,
+                            800.0,
+                            if active { badge_ink } else { color },
+                        )),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(0.0)
+                        .justify_center()
+                        .child(label(preset.label, 8.0, 700.0, p.ink).truncate().w_full())
+                        .child(
+                            label(&subline, 6.1, 600.0, if active { p.ink } else { p.muted })
+                                .truncate()
+                                .w_full(),
+                        ),
+                ),
         )
+}
+
+/// Four quick Live Input Preset pads occupying the waveform container's width.
+fn live_preset_strip(state: &State, deck: usize, accent: Color) -> El {
+    let mut strip = row()
+        .key(format!("deck-{deck}-live-presets"))
+        .h(HOT_CUE_STRIP_H)
+        .min_h(HOT_CUE_STRIP_H)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .items_center();
+    for slot in 0..4 {
+        strip = strip.child(live_preset_pad(state, deck, slot, accent));
+    }
+    strip
+}
+
+/// SAVE + RESET cluster matching the 2x2 knob block width above it. SAVE uses the native active
+/// amber button state while overwrite arming is armed; RESET returns the live knobs to flat
+/// defaults and clears the active preset selection, dimming only when everything is flat and
+/// no preset is selected.
+fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
+    let p = palette(state.settings.theme);
+    let save_armed = state.live_preset_save_armed[deck];
+    let can_reset = state.live_reset_available(deck);
+    let save = tiny_button(
+        p,
+        format!("deck-{deck}-live-preset-save"),
+        "SAVE",
+        save_armed,
+        p.amber,
+        move |state| state.toggle_live_preset_save(deck),
+    )
+    .grow(1.0)
+    .min_w(0.0)
+    .h(HOT_CUE_STRIP_H)
+    .px(1.0)
+    .py(0.0)
+    .center()
+    .label("Save current live settings to a preset")
+    .help(if save_armed {
+        "Preset save armed: click a pad to overwrite it with the current BUF/HPF/WIDTH. Click SAVE again to cancel."
+    } else {
+        "Arm preset overwrite: the next pad click stores current BUF/HPF/WIDTH in that slot."
+    });
+    let reset = tiny_button(
+        p,
+        format!("deck-{deck}-live-preset-reset"),
+        "RESET",
+        false,
+        p.blue,
+        move |state| {
+            if state.live_reset_available(deck) {
+                state.reset_live_knobs(deck);
+            }
+        },
+    )
+    .grow(1.0)
+    .min_w(0.0)
+    .h(HOT_CUE_STRIP_H)
+    .px(1.0)
+    .py(0.0)
+    .center()
+    .label("Reset live knobs to flat defaults and clear preset selection")
+    .help(if can_reset {
+        "Reset GAIN +0.0 dB, HPF OFF, WIDTH 100%, BUF 25 ms and clear the active preset."
+    } else {
+        "Reset is available when a live knob is off its flat default or a preset is selected."
+    })
+    .disabled(!can_reset)
+    .opacity(if can_reset { 1.0 } else { 0.42 });
+    row()
+        .key(format!("deck-{deck}-live-preset-actions"))
+        .w(width)
+        .h(HOT_CUE_STRIP_H)
+        .min_h(HOT_CUE_STRIP_H)
+        .shrink_by(0.0)
+        .gap(2.0)
+        .items_center()
+        .child(save)
+        .child(reset)
+}
+
+/// LIVE bottom row: the four preset pads match the waveform container width, while SAVE/RESET
+/// match the 2x2 knob block width on the right.
+fn live_bottom_row(state: &State, deck: usize, accent: Color, actions_width: f32) -> El {
+    row()
+        .key(format!("deck-{deck}-live-bottom"))
+        .w_full()
+        .h(HOT_CUE_STRIP_H)
+        .min_h(HOT_CUE_STRIP_H)
+        .gap(DECK_SIDE_GAP)
+        .items_center()
+        .child(live_preset_strip(state, deck, accent))
+        .child(live_preset_actions(state, deck, actions_width))
 }
 
 fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
+    let live = state.deck_source_live(deck);
+    let live_identity = state.live_input_identity(deck);
+    let live_active =
+        crate::live_input_identity_from_status(&state.deck_input_status[deck]).is_some();
+    let title = if live {
+        live_identity.as_str()
+    } else {
+        deck_name(state, deck)
+    };
+    let title_color = if live {
+        if live_active { p.ink } else { p.muted }
+    } else if state.deck_names[deck].is_empty() {
+        p.dim
+    } else {
+        p.ink
+    };
     row()
         .w_full()
         .items_center()
@@ -1205,19 +2015,10 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
                     accent,
                 ))
                 .child(
-                    label(
-                        deck_name(state, deck),
-                        TYPE_TRACK,
-                        600.0,
-                        if state.deck_names[deck].is_empty() {
-                            p.dim
-                        } else {
-                            p.ink
-                        },
-                    )
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
+                    label(title, TYPE_TRACK, 600.0, title_color)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
                 ),
         )
         .children(
@@ -1227,12 +2028,22 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
         .child(deck_header_controls(p, state, deck, accent))
 }
 
-fn deck_readout(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
+fn deck_readout(state: &State, deck: usize, _compact: bool, wave_height: f32) -> El {
     let accent = deck_accent(palette(state.settings.theme), deck);
     if state.deck_source_live(deck) {
-        live_input_row(state, deck, accent, compact, wave_height)
+        live_wave_slot(state, deck, accent, wave_height)
     } else {
         progress_row(state, deck, accent, wave_height)
+    }
+}
+
+/// Reclaimed transport row: LIVE gets the single-row input control bar, FILE keeps its full
+/// PLAY/CUE/SET/PRV/NXT/LOOP/A/B transport untouched.
+fn deck_controls_row(state: &State, deck: usize, accent: Color) -> El {
+    if state.deck_source_live(deck) {
+        live_control_bar(state, deck, accent)
+    } else {
+        transport_buttons(state, deck, accent)
     }
 }
 
@@ -1299,8 +2110,24 @@ fn single_deck_control_panel(state: &State, deck: usize, accent: Color, height: 
 fn single_deck_transport(state: &State, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let accent = deck_accent(p, 0);
+    let live = state.deck_source_live(0);
     let readout = deck_readout(state, 0, false, wave_height);
     let row_h = wave_height + DECK_ROW_GAP + CONTROL_H_SMALL;
+    let side_panel = if live {
+        single_live_control_panel(state, 0, accent, row_h)
+    } else {
+        single_deck_control_panel(state, 0, accent, row_h)
+    };
+    let bottom = if live {
+        live_bottom_row(state, 0, accent, SINGLE_DECK_CONTROL_W)
+    } else {
+        row().w_full().justify_start().child(hot_cue_grid_strip(
+            state,
+            0,
+            accent,
+            Some(SINGLE_HOT_CUE_STRIP_W),
+        ))
+    };
     panel_col(p)
         .w_full()
         .padding(4.0)
@@ -1318,22 +2145,28 @@ fn single_deck_transport(state: &State, wave_height: f32) -> El {
                         .min_w(0.0)
                         .gap(DECK_ROW_GAP)
                         .child(readout)
-                        .child(transport_buttons(state, 0, accent)),
+                        .child(deck_controls_row(state, 0, accent)),
                 )
-                .child(single_deck_control_panel(state, 0, accent, row_h)),
+                .child(side_panel),
         )
-        .child(row().w_full().justify_start().child(hot_cue_grid_strip(
-            state,
-            0,
-            accent,
-            Some(SINGLE_HOT_CUE_STRIP_W),
-        )))
+        .child(bottom)
 }
 
 fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let accent = deck_accent(p, deck);
+    let live = state.deck_source_live(deck);
     let readout = deck_readout(state, deck, compact, wave_height);
+    let side_panel = if live {
+        live_knob_panel(state, deck, accent, wave_height)
+    } else {
+        deck_side_controls(state, deck, accent, wave_height)
+    };
+    let bottom = if live {
+        live_bottom_row(state, deck, accent, side_panel_width(wave_height))
+    } else {
+        hot_cue_grid_strip(state, deck, accent, None)
+    };
     panel_col(p)
         .w_full()
         .padding(4.0)
@@ -1351,11 +2184,11 @@ fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -
                         .min_w(0.0)
                         .gap(DECK_ROW_GAP)
                         .child(readout)
-                        .child(transport_buttons(state, deck, accent)),
+                        .child(deck_controls_row(state, deck, accent)),
                 )
-                .child(deck_side_controls(state, deck, accent, wave_height)),
+                .child(side_panel),
         )
-        .child(hot_cue_grid_strip(state, deck, accent, None))
+        .child(bottom)
 }
 
 /// One deck's whole column is the drop target, so a drag anywhere over the transport or its
@@ -1627,8 +2460,140 @@ mod tests {
         assert_eq!(cues[1].slot, 3);
         assert!((cues[1].fraction - 0.75).abs() < 1.0e-6);
         assert_eq!(
+            cues[1].color,
+            packed_cue_color(default_hot_cue_color(3)).unwrap(),
+            "missing cue color falls back to the slot default palette"
+        );
+        assert_ne!(
             cues[1].color, accent,
-            "missing cue color falls back to accent"
+            "default cue color stays distinct from the deck accent"
+        );
+    }
+
+    #[test]
+    fn raised_thresholds_step_beats_and_bars_out_earlier() {
+        assert_eq!(BEAT_TICK_MIN_PX, 8.0);
+        assert_eq!(BAR_PHRASE_MIN_PX, 10.0);
+        let analysis = constant_analysis(140.0, 0.0, 0.0);
+        // 45 s at 600 px: beats are ~5.7 px apart (kept before, thinned now); bars are ~22.9 px.
+        let medium = resolve_grid_markers(&analysis, 45.0);
+        let medium_visible = visible_grid_markers(&medium, 45.0, 600.0);
+        let medium_beats = medium.markers.iter().filter(|m| !m.downbeat).count();
+        let medium_visible_beats = medium_visible.iter().filter(|m| !m.downbeat).count();
+        assert_eq!(medium_visible_beats, medium_beats.div_ceil(2));
+        assert_eq!(
+            medium_visible.iter().filter(|m| m.downbeat).count(),
+            medium.markers.iter().filter(|m| m.downbeat).count(),
+            "readable bars are not phrased yet"
+        );
+        // 120 s at 400 px: bars fall under 10 px and keep every fourth phrase mark.
+        let dense = resolve_grid_markers(&analysis, 120.0);
+        let dense_visible = visible_grid_markers(&dense, 120.0, 400.0);
+        let dense_bars = dense.markers.iter().filter(|m| m.downbeat).count();
+        let dense_visible_bars = dense_visible.iter().filter(|m| m.downbeat).count();
+        assert!(dense_visible_bars <= dense_bars.div_ceil(4));
+        assert!(dense_visible.iter().filter(|m| !m.downbeat).count() > 0);
+    }
+
+    #[test]
+    fn default_cue_colors_are_distinct_per_slot_and_imported_colors_win() {
+        let mut analysis = TrackAnalysis::default();
+        for slot in 0..HOT_CUE_SLOTS {
+            assert!(analysis.place_hot_cue(slot, f64::from(slot) + 1.0));
+        }
+        // Imported colors stay on the cue; empty slots still resolve to the default palette.
+        analysis.hot_cues[1].color = Some(0x112233);
+        let accent = packed_cue_color(0x3FA9FF).unwrap();
+        let cues = cue_overlays(&analysis, 10.0, accent);
+        assert_eq!(cues.len(), HOT_CUE_SLOTS as usize);
+        let mut defaults = Vec::new();
+        for cue in &cues {
+            let expected = if cue.slot == 1 {
+                packed_cue_color(0x112233).unwrap()
+            } else {
+                let color = packed_cue_color(default_hot_cue_color(cue.slot)).unwrap();
+                defaults.push(color);
+                color
+            };
+            assert_eq!(cue.color, expected, "slot {}", cue.slot);
+        }
+        for (index, color) in defaults.iter().enumerate() {
+            assert!(
+                !defaults[..index].contains(color),
+                "default cue colors are unique"
+            );
+            assert_ne!(*color, accent, "default cue colors avoid the deck accent");
+        }
+    }
+
+    #[test]
+    fn live_knob_ranges_map_between_fractions_and_values() {
+        assert!((live_gain_from_fraction(0.0) - (-12.0)).abs() < 1.0e-6);
+        assert!((live_gain_from_fraction(0.5) - 0.0).abs() < 1.0e-6);
+        assert!((live_gain_from_fraction(1.0) - 12.0).abs() < 1.0e-6);
+        assert!((live_gain_fraction(-12.0) - 0.0).abs() < 1.0e-6);
+        assert!((live_gain_fraction(0.0) - 0.5).abs() < 1.0e-6);
+        assert!((live_gain_fraction(12.0) - 1.0).abs() < 1.0e-6);
+        assert_eq!(live_gain_text(0.0), "+0.0 dB");
+        assert_eq!(live_gain_text(-0.04), "+0.0 dB");
+        assert_eq!(live_gain_text(-6.26), "-6.3 dB");
+        assert_eq!(live_gain_text(f32::NAN), "+0.0 dB");
+
+        // HPF: OFF at the bottom of the sweep, then 20..=150 Hz.
+        assert_eq!(live_hpf_from_fraction(0.0), 0.0);
+        assert_eq!(live_hpf_from_fraction(0.04), 0.0);
+        assert!((live_hpf_from_fraction(0.05) - 20.0).abs() < 1.0e-6);
+        assert_eq!(live_hpf_from_fraction(0.049), 0.0);
+        assert!((live_hpf_fraction(0.0) - 0.0).abs() < 1.0e-6);
+        for hz in [20.0, 35.0, 100.0, 150.0] {
+            let round_trip = live_hpf_from_fraction(live_hpf_fraction(hz));
+            assert!(
+                (round_trip - hz).abs() < 0.01,
+                "HPF round trip for {hz}: {round_trip}"
+            );
+        }
+        assert!((live_hpf_from_fraction(1.0) - 150.0).abs() < 1.0e-6);
+
+        assert!((live_width_from_fraction(0.0) - 0.0).abs() < 1.0e-6);
+        assert!((live_width_from_fraction(1.0) - 100.0).abs() < 1.0e-6);
+        assert!((live_width_fraction(100.0) - 1.0).abs() < 1.0e-6);
+        assert!((live_width_fraction(0.0) - 0.0).abs() < 1.0e-6);
+        assert!((live_buf_from_fraction(0.0) - MIN_LIVE_BUFFER_MS).abs() < 1.0e-6);
+        assert!((live_buf_from_fraction(1.0) - MAX_LIVE_BUFFER_MS).abs() < 1.0e-6);
+        assert!(
+            (live_buf_fraction(25.0)
+                - (25.0 - MIN_LIVE_BUFFER_MS) / (MAX_LIVE_BUFFER_MS - MIN_LIVE_BUFFER_MS))
+                .abs()
+                < 1.0e-6
+        );
+        assert!((live_buf_from_fraction(live_buf_fraction(25.0)) - 25.0).abs() < 0.01);
+        assert_eq!(live_buf_from_fraction(f32::NAN), 25.0);
+    }
+
+    #[test]
+    fn live_waveform_bins_are_sanitized_and_mirrored() {
+        assert_eq!(INPUT_WAVEFORM_BINS, 192);
+        assert_eq!(live_wave_peak(0.5), 0.5);
+        assert_eq!(live_wave_peak(-0.25), 0.25);
+        assert_eq!(live_wave_peak(2.0), 1.0);
+        assert_eq!(live_wave_peak(f32::NAN), 0.0);
+        let max_half = 20.0;
+        assert_eq!(live_wave_bar_half(0.0, max_half), 0.6);
+        assert_eq!(live_wave_bar_half(1.0, max_half), max_half);
+        let quarter = live_wave_bar_half(0.25, max_half);
+        assert!(quarter > 0.6 && quarter < max_half);
+    }
+
+    #[test]
+    fn live_side_panel_matches_file_side_panel_width() {
+        assert!((side_panel_width(WAVE_HEIGHT) - DECK_SIDE_W).abs() < 1.0e-6);
+        let taller = side_panel_width(WAVE_HEIGHT + 20.0);
+        assert!(taller > DECK_SIDE_W);
+        // The LIVE side panel uses the exact helper so toggling modes never changes width.
+        assert!((side_panel_width(WAVE_HEIGHT + 20.0) - taller).abs() < 1.0e-6);
+        assert_eq!(
+            CONTROL_H_SMALL, 24.0,
+            "LIVE control bar and FILE transport row share the small control height"
         );
     }
 }

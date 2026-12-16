@@ -10,6 +10,7 @@ use super::input::{InputBus, InputStats};
 use super::meter::MeterFrame;
 use super::track::{ENGINE_RATE, Track};
 use crate::params::ParamStore;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub(crate) struct OfflineGraph {
@@ -17,6 +18,10 @@ pub(crate) struct OfflineGraph {
     shared: Shared,
     dsp: Dsp,
     input_producers: [rtrb::Producer<f32>; 2],
+    /// Simulated capture backlog delivered just ahead of each render block. Feeding it at block
+    /// cadence preserves the jitter-buffer contract instead of preloading seconds of latency
+    /// that the live-input servo would correctly trim away.
+    pending_inputs: [VecDeque<f32>; 2],
     input_stats: [Arc<InputStats>; 2],
 }
 
@@ -37,16 +42,16 @@ impl OfflineGraph {
             shared,
             dsp,
             input_producers: [producer_a, producer_b],
+            pending_inputs: [VecDeque::new(), VecDeque::new()],
             input_stats: [stats_a, stats_b],
         }
     }
 
-    /// Pushes interleaved stereo samples into one deck's simulated capture ring.
+    /// Queues interleaved stereo samples for one deck's simulated capture stream. The next
+    /// render calls deliver them at block cadence, like a real capture callback.
     pub(crate) fn push_deck_input(&mut self, deck: usize, samples: &[f32]) {
         assert!(deck < 2, "deck {deck} has no capture ring");
-        for &sample in samples {
-            let _ = self.input_producers[deck].push(sample);
-        }
+        self.pending_inputs[deck].extend(samples.iter().copied());
     }
 
     pub(crate) fn deck_input_underruns(&self, deck: usize) -> u64 {
@@ -123,6 +128,22 @@ impl OfflineGraph {
     }
 
     pub(crate) fn render_into(&mut self, output: &mut [f32]) {
+        // Deliver at most one output block's worth of capture samples per deck before rendering,
+        // keeping the live ring at a realistic one-block-ahead cadence.
+        let max_samples = output.len();
+        for deck in 0..2 {
+            let mut pushed = 0usize;
+            while pushed < max_samples {
+                let Some(sample) = self.pending_inputs[deck].pop_front() else {
+                    break;
+                };
+                if self.input_producers[deck].push(sample).is_err() {
+                    self.pending_inputs[deck].push_front(sample);
+                    break;
+                }
+                pushed += 1;
+            }
+        }
         self.dsp.render(&self.shared, output, 2);
     }
 
@@ -1355,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn deck_input_underrun_is_silent_and_counted_per_deck() {
+    fn deck_input_startup_silence_is_silent_without_false_drops() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
         graph.set_deck_live(0, true);
@@ -1364,9 +1385,10 @@ mod tests {
         let output = graph.render_frames(512);
         assert!(output.iter().all(|sample| *sample == 0.0));
         assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(
-            graph.deck_input_underruns(0) > before_a,
-            "an empty LIVE Deck A ring should count an underrun"
+        assert_eq!(
+            graph.deck_input_underruns(0),
+            before_a,
+            "an empty LIVE Deck A ring during startup grace must not count a false underrun"
         );
         assert_eq!(
             graph.deck_input_underruns(1),
