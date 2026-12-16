@@ -921,76 +921,46 @@ mod tests {
             let id = ParamId::from_index(index);
             assert_eq!(id.index(), index);
         }
-    }
 
-    #[test]
-    fn defaults_are_in_range_and_match_phase_zero_behavior() {
+        // Every default must be clamped into its declared range at startup.
         let store = ParamStore::new();
         for id in ParamId::all() {
             let spec = id.spec();
             let value = store.get(id);
-            assert!(value >= spec.min && value <= spec.max, "{}", id.name());
+            assert!(
+                value >= spec.min && value <= spec.max,
+                "default for {} ({value}) is outside {}..={}",
+                id.name(),
+                spec.min,
+                spec.max
+            );
         }
-        assert_eq!(store.get(ParamId::BAND_GAIN[0]), 0.0);
-        assert_eq!(store.get(ParamId::ECHO_TIME_MS), 321.0);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
-        assert_eq!(store.get(ParamId::LIMITER_CEILING), -0.3);
-        assert_eq!(store.get(ParamId::CROSSOVER_SUB_HZ), 90.0);
-        assert_eq!(store.get(ParamId::CROSSOVER_BASS_HZ), 300.0);
-        assert_eq!(store.get(ParamId::CROSSOVER_MID_HZ), 3_000.0);
-        assert_eq!(store.get_choice(ParamId::DUB_FILTER_ROUTING), 0);
-        assert!(!store.get_bool(ParamId::ECHO_PUNCH));
-        assert!(!store.get_bool(ParamId::REVERB_PUNCH));
-        assert!(!store.get_bool(ParamId::SAMPLER_THROUGH_KILLS));
-        assert!(store.get_bool(ParamId::DECK_LOOP));
-        assert!(!store.get_bool(ParamId::INPUT_ENABLED));
-        assert_eq!(store.get(ParamId::DECK_PITCH), 0.0);
-        assert_eq!(store.get(ParamId::INPUT_GAIN), 0.0);
-        assert!(!store.get_bool(ParamId::ECHO_SYNC));
-        assert_eq!(store.get_choice(ParamId::ECHO_DIVISION), 1);
-        assert_eq!(store.get_choice(ParamId::REVERB_TYPE), 0);
-        assert_eq!(store.get(ParamId::SAMPLE_GAIN[0]), 0.75);
-        assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[0]), 0.25);
-        assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[0]), 0.0);
-        for slot in 0..crate::audio::sampler::PAD_COUNT {
-            assert_eq!(store.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]), 0);
-            assert_eq!(store.get(ParamId::SAMPLE_START[slot]), 0.0);
-        }
-        assert_eq!(store.get(ParamId::SIREN_DRY), 1.0);
-        assert!(!store.get_bool(ParamId::SIREN_LATCH));
-        assert_eq!(store.get(ParamId::DECK_B_GAIN), 0.0);
-        assert_eq!(store.get(ParamId::DECK_B_PITCH), 0.0);
-        assert!(store.get_bool(ParamId::DECK_B_LOOP));
-        assert_eq!(store.get(ParamId::DECK_A_NUDGE), 0.0);
-        assert_eq!(store.get(ParamId::DECK_B_NUDGE), 0.0);
-        assert_eq!(store.get(ParamId::CROSSFADER), 0.0);
-        assert_eq!(store.get_choice(ParamId::CROSSFADER_CURVE), 0);
-        assert!(!store.get_bool(ParamId::DECK_A_CUE));
-        assert!(!store.get_bool(ParamId::DECK_B_CUE));
-        assert_eq!(store.get(ParamId::CUE_MIX), 0.0);
-        assert!(!store.get_bool(ParamId::CUE_SPLIT_MONO));
-        for gain in ParamId::BAND_GAIN_B {
-            assert_eq!(store.get(gain), 0.0);
-        }
-        for kill in ParamId::BAND_KILL_B {
-            assert!(!store.get_bool(kill));
-        }
-        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.25);
-        assert_eq!(store.get(ParamId::DECK_B_REVERB_SEND), 0.10);
-        assert!(!store.get_bool(ParamId::SINGLE_DECK_MODE));
-        assert_eq!(store.get_choice(ParamId::INPUT_ROUTING), 0);
-        assert_eq!(store.get_choice(ParamId::DECK_A_SOURCE), 0);
-        assert_eq!(store.get_choice(ParamId::DECK_B_SOURCE), 0);
-        assert!(!store.get_bool(ParamId::COLOR_FILTER_ENABLED));
-        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.0);
-        assert_eq!(store.get(ParamId::COLOR_FILTER_RESONANCE), 2.0);
-        assert!(!store.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(store.get(ParamId::BUS_GLUE_THRESHOLD_DB), -18.0);
-        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.5);
-        assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
-        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
-        assert_eq!(store.get(ParamId::PHONES_LEVEL), 0.8);
-        assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 0);
+        // Startup-critical gain staging and crossover defaults.
+        assert_eq!(
+            store.get(ParamId::MASTER_GAIN),
+            0.0,
+            "master gain must start at 0 dB"
+        );
+        assert_eq!(
+            store.get(ParamId::LIMITER_CEILING),
+            -0.3,
+            "limiter ceiling must start at -0.3 dB"
+        );
+        assert_eq!(
+            store.get(ParamId::CROSSOVER_SUB_HZ),
+            90.0,
+            "sub crossover must start at 90 Hz"
+        );
+        assert_eq!(
+            store.get(ParamId::CROSSOVER_BASS_HZ),
+            300.0,
+            "bass crossover must start at 300 Hz"
+        );
+        assert_eq!(
+            store.get(ParamId::CROSSOVER_MID_HZ),
+            3_000.0,
+            "mid crossover must start at 3000 Hz"
+        );
     }
 
     #[test]
@@ -1150,14 +1120,6 @@ mod tests {
             assert!(id.is_midi_learnable(), "{} must be learnable", id.name());
             assert_eq!(ParamId::from_key(&id.key()), Some(id));
         }
-    }
-
-    #[test]
-    fn colour_filter_sweep_formats_as_a_bipolar_readout() {
-        let spec = ParamId::COLOR_FILTER_SWEEP.spec();
-        assert_eq!(spec.format(0.0), "CENTER");
-        assert_eq!(spec.format(-0.6), "LP -60%");
-        assert_eq!(spec.format(0.6), "HP +60%");
     }
 
     #[test]

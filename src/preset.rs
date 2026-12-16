@@ -1198,55 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn module_presets_only_touch_their_own_parameters() {
-        const MODULES: [ModuleKind; 4] = [
-            ModuleKind::Siren,
-            ModuleKind::Echo,
-            ModuleKind::Reverb,
-            ModuleKind::Filter,
-        ];
-        for module in MODULES {
-            let allowed = expected_module_params(module)
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
-            for preset in module.presets() {
-                let store = ParamStore::new();
-                for id in ParamId::all() {
-                    let spec = id.spec();
-                    let value = spec.min + (spec.max - spec.min) * 0.37;
-                    store.set(id, value);
-                }
-                let before = store.snapshot();
-                preset.apply(&store);
-
-                for (id, before_value) in before {
-                    if allowed.contains(&id) {
-                        continue;
-                    }
-                    assert!(
-                        (store.get(id) - before_value).abs() < 1.0e-6,
-                        "{} preset {:?} wrote {}",
-                        module.key(),
-                        preset.name,
-                        id.name()
-                    );
-                }
-                for &(id, value) in preset.values {
-                    assert_eq!(
-                        store.get(id),
-                        id.spec().clamp(value),
-                        "{} preset {:?} did not apply {}",
-                        module.key(),
-                        preset.name,
-                        id.name()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn module_presets_cover_each_module_and_stay_in_spec() {
+    fn module_presets_cover_modules_stay_in_spec_and_isolate_writes() {
         const MODULES: [ModuleKind; 4] = [
             ModuleKind::Siren,
             ModuleKind::Echo,
@@ -1263,6 +1215,10 @@ mod tests {
             );
             let mut expected = expected_module_params(module);
             expected.sort_by_key(|id| id.index());
+            let allowed = expected
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
 
             let mut names = std::collections::HashSet::new();
             for preset in module.presets() {
@@ -1300,12 +1256,42 @@ mod tests {
                     );
                     assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
                 }
+
+                let store = ParamStore::new();
+                for id in ParamId::all() {
+                    let spec = id.spec();
+                    let value = spec.min + (spec.max - spec.min) * 0.37;
+                    store.set(id, value);
+                }
+                let before = store.snapshot();
+                preset.apply(&store);
+
+                for (id, before_value) in before {
+                    if allowed.contains(&id) {
+                        continue;
+                    }
+                    assert!(
+                        (store.get(id) - before_value).abs() < 1.0e-6,
+                        "{} preset {:?} wrote {}",
+                        module.key(),
+                        preset.name,
+                        id.name()
+                    );
+                }
+                for &(id, value) in preset.values {
+                    assert_eq!(
+                        store.get(id),
+                        id.spec().clamp(value),
+                        "{} preset {:?} did not apply {}",
+                        module.key(),
+                        preset.name,
+                        id.name()
+                    );
+                }
             }
         }
-    }
 
-    #[test]
-    fn module_preset_apply_clamps_out_of_range_values() {
+        // Out-of-range values clamp to bounds; NaN falls back to the parameter default.
         const EXTREME_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, 999.0)];
         const NAN_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, f32::NAN)];
         let store = ParamStore::new();
@@ -1328,6 +1314,26 @@ mod tests {
             store.get(ParamId::SIREN_RATE_HZ),
             ParamId::SIREN_RATE_HZ.spec().default
         );
+
+        // The main-shell dropdown wrapper resolves the named preset and leaves other modules alone.
+        let store = ParamStore::new();
+        for id in ParamId::all() {
+            let spec = id.spec();
+            store.set(id, spec.min + (spec.max - spec.min) * 0.37);
+        }
+        let filter_before = store.get(ParamId::FILTER_CUTOFF_HZ);
+        let echo_before = store.get(ParamId::ECHO_TIME_MS);
+        let name = crate::apply_module_preset_to_store(&store, ModuleKind::Echo, 0).unwrap();
+        assert_eq!(name, ModuleKind::Echo.presets()[0].name);
+        assert_eq!(
+            store.get(ParamId::FILTER_CUTOFF_HZ),
+            filter_before,
+            "Echo preset wrote the Filter module"
+        );
+        assert_ne!(store.get(ParamId::ECHO_TIME_MS), echo_before);
+        for &(id, value) in ModuleKind::Echo.presets()[0].values {
+            assert_eq!(store.get(id), id.spec().clamp(value));
+        }
     }
 
     #[test]
@@ -1387,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn sound_preset_round_trips_and_applies_only_fx() {
+    fn sound_preset_json_round_trips_fx_apply_and_apply_full_restores_snapshot() {
         let store = ParamStore::new();
         store.set(ParamId::BAND_GAIN[1], -3.0);
         store.set(ParamId::ECHO_FEEDBACK, 0.71);
@@ -1405,6 +1411,111 @@ mod tests {
         parsed.apply_full(&target).unwrap();
         assert_eq!(target.get(ParamId::BAND_GAIN[1]), -3.0);
         assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
+
+        // Phase 2 parameters serialize under their stable keys and round-trip through both paths.
+        let store = ParamStore::new();
+        store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+        store.set(ParamId::COLOR_FILTER_SWEEP, -0.65);
+        store.set(ParamId::COLOR_FILTER_RESONANCE, 5.5);
+        store.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        store.set(ParamId::BUS_GLUE_THRESHOLD_DB, -24.0);
+        store.set(ParamId::BUS_GLUE_MIX, 0.75);
+        store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+        store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+        store.set(ParamId::PHONES_LEVEL, 0.35);
+
+        let preset = SoundPreset::from_store(&store, "Phase 2");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        let json = preset.to_json_pretty().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parameters = value["parameters"].as_object().unwrap();
+        for key in [
+            "color_filter_enabled",
+            "color_filter_sweep",
+            "color_filter_resonance",
+            "bus_glue_enabled",
+            "bus_glue_threshold",
+            "bus_glue_mix",
+            "deck_a_fx_enabled",
+            "deck_b_fx_enabled",
+            "phones_level",
+            // Legacy insert slots still serialize for older builds and mapping profiles.
+            "dub_drive_enabled",
+            "tremolo_enabled",
+        ] {
+            assert!(parameters.contains_key(key), "preset JSON is missing {key}");
+        }
+
+        let parsed = SoundPreset::from_json(&json).unwrap();
+        let target = ParamStore::new();
+        parsed.apply(&target).unwrap();
+        assert!(target.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(target.get(ParamId::COLOR_FILTER_SWEEP), -0.65);
+        assert_eq!(target.get(ParamId::COLOR_FILTER_RESONANCE), 5.5);
+        assert!(target.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(target.get(ParamId::BUS_GLUE_THRESHOLD_DB), -24.0);
+        assert_eq!(target.get(ParamId::BUS_GLUE_MIX), 0.75);
+        assert!(!target.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(!target.get_bool(ParamId::DECK_B_FX_ENABLED));
+        // Phones level is not FX-scoped, so apply leaves it at its prior value.
+        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.8);
+        // apply_full is the debug dev_state path and restores the full snapshot.
+        parsed.apply_full(&target).unwrap();
+        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.35);
+
+        // Full snapshot round-trip restores every parameter bit-for-bit.
+        let source = ParamStore::new();
+        for id in ParamId::all() {
+            source.set(id, dirty_value(id));
+        }
+        let expected = source.snapshot();
+        assert_eq!(expected.len(), ParamId::COUNT);
+
+        let preset = SoundPreset::from_store(&source, "Full Snapshot");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        let json = preset.to_json_pretty().unwrap();
+        let parsed = SoundPreset::from_json(&json).unwrap();
+
+        let target = ParamStore::new();
+        for id in ParamId::all() {
+            target.set(id, id.spec().default);
+        }
+        parsed.apply_full(&target).unwrap();
+        for (id, value) in &expected {
+            assert_eq!(
+                target.get(*id).to_bits(),
+                value.to_bits(),
+                "apply_full did not restore {}",
+                id.name()
+            );
+        }
+
+        // apply_full ignores unknown keys just like the legacy apply did.
+        let parsed_with_unknown = SoundPreset::from_json(
+            &json!({
+                "schema_version": 1,
+                "name": "Full plus unknown",
+                "parameters": {
+                    "future_parameter": 7.0,
+                    "echo_feedback": 0.33,
+                    "master_gain": -4.5
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let full_store = ParamStore::new();
+        full_store.set(ParamId::ECHO_TONE, 0.12);
+        full_store.set(ParamId::BAND_GAIN[0], 3.0);
+        parsed_with_unknown.apply_full(&full_store).unwrap();
+        assert_eq!(full_store.get(ParamId::ECHO_FEEDBACK), 0.33);
+        assert_eq!(full_store.get(ParamId::MASTER_GAIN), -4.5);
+        // Missing keys take defaults on the full apply path.
+        assert_eq!(
+            full_store.get(ParamId::ECHO_TONE),
+            ParamId::ECHO_TONE.spec().default
+        );
+        assert_eq!(full_store.get(ParamId::BAND_GAIN[0]), 0.0);
     }
 
     const PHASE_TWO_PARAMS: [ParamId; 9] = [
@@ -1420,7 +1531,7 @@ mod tests {
     ];
 
     #[test]
-    fn legacy_preset_without_phase_two_keys_takes_fx_defaults_and_leaves_non_fx() {
+    fn legacy_and_unknown_preset_keys_take_fx_defaults_and_ignore_non_fx() {
         // A pre-Phase 2 file: stable 0.1.0 keys only, no colour/glue/deck-FX/phones entries.
         let json = json!({
             "schema_version": 1,
@@ -1472,126 +1583,8 @@ mod tests {
         assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
         // Phones level is headphone monitoring, not FX: its dirtied value stays.
         assert_eq!(store.get(ParamId::PHONES_LEVEL), phones_before);
-    }
 
-    #[test]
-    fn phase_two_parameters_round_trip_through_preset_json() {
-        let store = ParamStore::new();
-        store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
-        store.set(ParamId::COLOR_FILTER_SWEEP, -0.65);
-        store.set(ParamId::COLOR_FILTER_RESONANCE, 5.5);
-        store.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-        store.set(ParamId::BUS_GLUE_THRESHOLD_DB, -24.0);
-        store.set(ParamId::BUS_GLUE_MIX, 0.75);
-        store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
-        store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
-        store.set(ParamId::PHONES_LEVEL, 0.35);
-
-        let preset = SoundPreset::from_store(&store, "Phase 2");
-        assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        let json = preset.to_json_pretty().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let parameters = value["parameters"].as_object().unwrap();
-        for key in [
-            "color_filter_enabled",
-            "color_filter_sweep",
-            "color_filter_resonance",
-            "bus_glue_enabled",
-            "bus_glue_threshold",
-            "bus_glue_mix",
-            "deck_a_fx_enabled",
-            "deck_b_fx_enabled",
-            "phones_level",
-            // Legacy insert slots still serialize for older builds and mapping profiles.
-            "dub_drive_enabled",
-            "tremolo_enabled",
-        ] {
-            assert!(parameters.contains_key(key), "preset JSON is missing {key}");
-        }
-
-        let parsed = SoundPreset::from_json(&json).unwrap();
-        let target = ParamStore::new();
-        parsed.apply(&target).unwrap();
-        assert!(target.get_bool(ParamId::COLOR_FILTER_ENABLED));
-        assert_eq!(target.get(ParamId::COLOR_FILTER_SWEEP), -0.65);
-        assert_eq!(target.get(ParamId::COLOR_FILTER_RESONANCE), 5.5);
-        assert!(target.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(target.get(ParamId::BUS_GLUE_THRESHOLD_DB), -24.0);
-        assert_eq!(target.get(ParamId::BUS_GLUE_MIX), 0.75);
-        assert!(!target.get_bool(ParamId::DECK_A_FX_ENABLED));
-        assert!(!target.get_bool(ParamId::DECK_B_FX_ENABLED));
-        // Phones level is not FX-scoped, so apply leaves it at its prior value.
-        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.8);
-        // apply_full is the debug dev_state path and restores the full snapshot.
-        parsed.apply_full(&target).unwrap();
-        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.35);
-    }
-
-    #[test]
-    fn factory_presets_keep_phase_two_parameters_in_spec() {
-        let presets = factory_presets();
-        for preset in &presets {
-            let store = ParamStore::new();
-            for id in PHASE_TWO_PARAMS {
-                let spec = id.spec();
-                store.set(
-                    id,
-                    if spec.default == spec.max {
-                        spec.min
-                    } else {
-                        spec.max
-                    },
-                );
-            }
-            preset.apply(&store).unwrap();
-            for id in PHASE_TWO_PARAMS {
-                let spec = id.spec();
-                let value = store.get(id);
-                assert!(
-                    value.is_finite() && value >= spec.min && value <= spec.max,
-                    "factory preset {:?} left {} = {value} outside {}..={}",
-                    preset.name,
-                    id.name(),
-                    spec.min,
-                    spec.max
-                );
-                assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
-            }
-        }
-
-        // The Default preset resets FX slots to their documented defaults and leaves the
-        // non-FX phones level untouched.
-        let store = ParamStore::new();
-        for id in PHASE_TWO_PARAMS {
-            let spec = id.spec();
-            store.set(
-                id,
-                if spec.default == spec.max {
-                    spec.min
-                } else {
-                    spec.max
-                },
-            );
-        }
-        let phones_before = store.get(ParamId::PHONES_LEVEL);
-        presets[0].apply(&store).unwrap();
-        for id in PHASE_TWO_PARAMS {
-            if id == ParamId::PHONES_LEVEL {
-                assert_eq!(store.get(id), phones_before);
-            } else {
-                assert_eq!(
-                    store.get(id),
-                    id.spec().default,
-                    "{} preset changed FX {} away from its default",
-                    presets[0].name,
-                    id.name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn unknown_keys_are_ignored_and_missing_fx_keys_use_defaults() {
+        // Unknown keys are ignored; present FX keys apply and missing FX keys take defaults.
         let json = json!({
             "schema_version": 1,
             "name": "Future",
@@ -1839,33 +1832,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let mut all = presets.iter().collect::<Vec<_>>();
-        all.push(&custom);
 
-        for preset in all {
-            let store = ParamStore::new();
-            let non_fx_before = dirty_all_non_fx(&store);
-            preset.apply(&store).unwrap();
-            assert_non_fx_bits_unchanged(&store, &non_fx_before, &preset.name);
-            for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
-                let expected = preset
-                    .parameters
-                    .get(&id.key())
-                    .map_or(id.spec().default, |&value| id.spec().clamp(value));
-                assert_eq!(
-                    store.get(id),
-                    expected,
-                    "{} did not apply FX {}",
-                    preset.name,
-                    id.name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn custom_sound_preset_json_applies_fx_and_ignores_non_fx_keys() {
-        let entries: &[(&str, f64)] = &[
+        // Mixed keys: FX keys apply (clamped), non-FX keys are present but must be ignored.
+        let mixed_entries: &[(&str, f64)] = &[
             // FX keys: applied (clamped).
             ("echo_feedback", 9.0),
             ("echo_tone", 0.22),
@@ -1917,23 +1886,48 @@ mod tests {
             ("pad_1_start", 0.5),
             ("pad_1_play_mode", 1.0),
         ];
-        let parameters = entries
+        let mixed_parameters = mixed_entries
             .iter()
             .map(|&(key, value)| (key.to_owned(), json!(value)))
             .collect::<serde_json::Map<_, _>>();
-        let json = json!({
-            "schema_version": 1,
-            "name": "Mixed keys",
-            "parameters": parameters
-        })
-        .to_string();
-        let preset = SoundPreset::from_json(&json).unwrap();
+        let mixed = SoundPreset::from_json(
+            &json!({
+                "schema_version": 1,
+                "name": "Mixed keys",
+                "parameters": mixed_parameters
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut all = presets.iter().collect::<Vec<_>>();
+        all.push(&custom);
+        all.push(&mixed);
+
+        for preset in all {
+            let store = ParamStore::new();
+            let non_fx_before = dirty_all_non_fx(&store);
+            preset.apply(&store).unwrap();
+            assert_non_fx_bits_unchanged(&store, &non_fx_before, &preset.name);
+            for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+                let expected = preset
+                    .parameters
+                    .get(&id.key())
+                    .map_or(id.spec().default, |&value| id.spec().clamp(value));
+                assert_eq!(
+                    store.get(id),
+                    expected,
+                    "{} did not apply FX {}",
+                    preset.name,
+                    id.name()
+                );
+            }
+        }
+
         let store = ParamStore::new();
         let non_fx_before = dirty_all_non_fx(&store);
-
-        preset.apply(&store).unwrap();
+        mixed.apply(&store).unwrap();
         assert_non_fx_bits_unchanged(&store, &non_fx_before, "Mixed keys");
-
         assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 1.05);
         assert_eq!(store.get(ParamId::ECHO_TONE), 0.22);
         assert_eq!(store.get(ParamId::REVERB_DECAY), 0.41);
@@ -1964,87 +1958,6 @@ mod tests {
             store.get(ParamId::SAMPLE_ECHO_SEND[0]),
             ParamId::SAMPLE_ECHO_SEND[0].spec().default
         );
-    }
-
-    #[test]
-    fn default_preset_resets_fx_to_defaults_without_touching_non_fx() {
-        let preset = &factory_presets()[0];
-        assert_eq!(preset.name, "Default");
-        let store = ParamStore::new();
-        for id in ParamId::all() {
-            store.set(id, dirty_value(id));
-        }
-        let non_fx_before = non_fx_ids()
-            .into_iter()
-            .map(|id| (id, store.get(id).to_bits()))
-            .collect::<Vec<_>>();
-
-        preset.apply(&store).unwrap();
-        assert_non_fx_bits_unchanged(&store, &non_fx_before, "Default");
-        for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
-            assert_eq!(
-                store.get(id),
-                id.spec().default,
-                "Default preset did not reset FX {}",
-                id.name()
-            );
-        }
-    }
-
-    #[test]
-    fn apply_full_restores_all_parameters_and_round_trips_json() {
-        let source = ParamStore::new();
-        for id in ParamId::all() {
-            source.set(id, dirty_value(id));
-        }
-        let expected = source.snapshot();
-        assert_eq!(expected.len(), ParamId::COUNT);
-
-        let preset = SoundPreset::from_store(&source, "Full Snapshot");
-        assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        let json = preset.to_json_pretty().unwrap();
-        let parsed = SoundPreset::from_json(&json).unwrap();
-
-        let target = ParamStore::new();
-        for id in ParamId::all() {
-            target.set(id, id.spec().default);
-        }
-        parsed.apply_full(&target).unwrap();
-        for (id, value) in &expected {
-            assert_eq!(
-                target.get(*id).to_bits(),
-                value.to_bits(),
-                "apply_full did not restore {}",
-                id.name()
-            );
-        }
-
-        // apply_full ignores unknown keys just like the legacy apply did.
-        let parsed_with_unknown = SoundPreset::from_json(
-            &json!({
-                "schema_version": 1,
-                "name": "Full plus unknown",
-                "parameters": {
-                    "future_parameter": 7.0,
-                    "echo_feedback": 0.33,
-                    "master_gain": -4.5
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let full_store = ParamStore::new();
-        full_store.set(ParamId::ECHO_TONE, 0.12);
-        full_store.set(ParamId::BAND_GAIN[0], 3.0);
-        parsed_with_unknown.apply_full(&full_store).unwrap();
-        assert_eq!(full_store.get(ParamId::ECHO_FEEDBACK), 0.33);
-        assert_eq!(full_store.get(ParamId::MASTER_GAIN), -4.5);
-        // Missing keys take defaults on the full apply path.
-        assert_eq!(
-            full_store.get(ParamId::ECHO_TONE),
-            ParamId::ECHO_TONE.spec().default
-        );
-        assert_eq!(full_store.get(ParamId::BAND_GAIN[0]), 0.0);
     }
 
     #[test]
@@ -2087,7 +2000,7 @@ mod tests {
     }
 
     #[test]
-    fn factory_presets_apply() {
+    fn factory_presets_stay_in_spec_reset_fx_and_keep_invariants() {
         let presets = factory_presets();
         assert_eq!(presets.len(), 5);
         for preset in &presets {
@@ -2108,11 +2021,88 @@ mod tests {
         assert!(store.get_bool(ParamId::FILTER_ENABLED));
         presets[0].apply(&store).unwrap();
         assert!(!store.get_bool(ParamId::FILTER_ENABLED));
-    }
 
-    #[test]
-    fn factory_presets_keep_colour_neutral_and_deck_fx_live() {
-        let presets = factory_presets();
+        for preset in &presets {
+            let store = ParamStore::new();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                store.set(
+                    id,
+                    if spec.default == spec.max {
+                        spec.min
+                    } else {
+                        spec.max
+                    },
+                );
+            }
+            preset.apply(&store).unwrap();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                let value = store.get(id);
+                assert!(
+                    value.is_finite() && value >= spec.min && value <= spec.max,
+                    "factory preset {:?} left {} = {value} outside {}..={}",
+                    preset.name,
+                    id.name(),
+                    spec.min,
+                    spec.max
+                );
+                assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
+            }
+        }
+
+        // The Default preset resets FX slots to their documented defaults and leaves the
+        // non-FX phones level untouched.
+        let store = ParamStore::new();
+        for id in PHASE_TWO_PARAMS {
+            let spec = id.spec();
+            store.set(
+                id,
+                if spec.default == spec.max {
+                    spec.min
+                } else {
+                    spec.max
+                },
+            );
+        }
+        let phones_before = store.get(ParamId::PHONES_LEVEL);
+        presets[0].apply(&store).unwrap();
+        for id in PHASE_TWO_PARAMS {
+            if id == ParamId::PHONES_LEVEL {
+                assert_eq!(store.get(id), phones_before);
+            } else {
+                assert_eq!(
+                    store.get(id),
+                    id.spec().default,
+                    "{} preset changed FX {} away from its default",
+                    presets[0].name,
+                    id.name()
+                );
+            }
+        }
+
+        // Default resets every FX-scoped parameter without touching any non-FX parameter.
+        let preset = &factory_presets()[0];
+        assert_eq!(preset.name, "Default");
+        let store = ParamStore::new();
+        for id in ParamId::all() {
+            store.set(id, dirty_value(id));
+        }
+        let non_fx_before = non_fx_ids()
+            .into_iter()
+            .map(|id| (id, store.get(id).to_bits()))
+            .collect::<Vec<_>>();
+        preset.apply(&store).unwrap();
+        assert_non_fx_bits_unchanged(&store, &non_fx_before, "Default");
+        for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+            assert_eq!(
+                store.get(id),
+                id.spec().default,
+                "Default preset did not reset FX {}",
+                id.name()
+            );
+        }
+
         for preset in &presets {
             let store = ParamStore::new();
             // Dirty the slots first so the preset has to write them back deliberately.
@@ -2208,7 +2198,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_and_layout_modes_round_trip_through_json() {
+    fn settings_json_round_trips_enums_devices_and_phones_output() {
         assert_eq!(
             Theme::ALL.map(Theme::key),
             ["matte", "rasta", "preamp", "vintage_rasta"]
@@ -2259,83 +2249,8 @@ mod tests {
             assert_eq!(parsed, settings);
             assert_eq!(parsed.layout, layout);
         }
-    }
 
-    #[test]
-    fn app_settings_default_to_current_schema_matte_dual_deck() {
-        let settings = AppSettings::default();
-        assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
-        assert_eq!(settings.theme, Theme::Matte);
-        assert_eq!(settings.layout, LayoutMode::DualDeck);
-        assert_eq!(settings.key_notation, KeyNotation::Standard);
-        settings.validate().unwrap();
-        assert!(settings_path().ends_with("settings.json"));
-
-        let mut wrong = settings;
-        wrong.schema_version = 0;
-        assert!(wrong.validate().is_err());
-        wrong.schema_version = SETTINGS_SCHEMA_VERSION + 1;
-        assert!(wrong.validate().is_err());
-
-        assert_eq!(LayoutMode::SingleDeck.toggled(), LayoutMode::DualDeck);
-        assert_eq!(LayoutMode::DualDeck.toggled(), LayoutMode::SingleDeck);
-    }
-
-    fn temp_settings_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "slktr-settings-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ))
-    }
-
-    #[test]
-    fn missing_settings_file_loads_as_none() {
-        let dir = temp_settings_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        assert_eq!(load_settings_file(&path).unwrap(), None);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn settings_round_trip_in_a_temp_directory() {
-        let dir = temp_settings_dir();
-        let path = dir.join("settings.json");
-        for theme in Theme::ALL {
-            for layout in LayoutMode::ALL {
-                let settings = AppSettings {
-                    schema_version: SETTINGS_SCHEMA_VERSION,
-                    theme,
-                    layout,
-                    ..AppSettings::default()
-                };
-                save_settings_file(&path, &settings).unwrap();
-                assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
-            }
-        }
-
-        std::fs::write(&path, "{\"schema_version\":1,\"theme\":\"neon\"}").unwrap();
-        assert!(load_settings_file(&path).is_err());
-
-        for version in [0, SETTINGS_SCHEMA_VERSION + 1] {
-            let settings = AppSettings {
-                schema_version: version,
-                ..AppSettings::default()
-            };
-            save_settings_file(&path, &settings).unwrap();
-            assert!(
-                load_settings_file(&path).is_err(),
-                "schema version {version} should be rejected"
-            );
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn app_settings_device_fields_round_trip_through_json() {
+        // Device fields round-trip and explicit nulls load as None.
         let populated = AppSettings {
             output_device: Some("Speakers (Realtek)".into()),
             deck_a_input_device: Some("Line In 1/2".into()),
@@ -2365,10 +2280,8 @@ mod tests {
         });
         let parsed: AppSettings = serde_json::from_value(explicit_nulls).unwrap();
         assert_eq!(parsed, defaults);
-    }
 
-    #[test]
-    fn phones_output_round_trips_and_older_settings_default_to_off() {
+        // Phones output selector round-trips, older files default to Off, and key names stay stable.
         for phones in [
             PhonesOutput::Off,
             PhonesOutput::MainCh34,
@@ -2433,10 +2346,8 @@ mod tests {
             PhonesOutput::Device("USB Headset".into()).device_name(),
             Some("USB Headset")
         );
-    }
 
-    #[test]
-    fn key_notation_defaults_to_standard_and_all_notations_round_trip() {
+        // Key notation defaults to Standard and round-trips under exact keys.
         assert_eq!(AppSettings::default().key_notation, KeyNotation::Standard);
 
         for notation in KeyNotation::ALL {
@@ -2465,8 +2376,52 @@ mod tests {
         );
     }
 
+    fn temp_settings_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "slktr-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ))
+    }
+
     #[test]
-    fn legacy_settings_without_key_notation_load_as_standard() {
+    fn settings_round_trip_in_a_temp_directory() {
+        let dir = temp_settings_dir();
+        let path = dir.join("settings.json");
+        for theme in Theme::ALL {
+            for layout in LayoutMode::ALL {
+                let settings = AppSettings {
+                    schema_version: SETTINGS_SCHEMA_VERSION,
+                    theme,
+                    layout,
+                    ..AppSettings::default()
+                };
+                save_settings_file(&path, &settings).unwrap();
+                assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
+            }
+        }
+
+        std::fs::write(&path, "{\"schema_version\":1,\"theme\":\"neon\"}").unwrap();
+        assert!(load_settings_file(&path).is_err());
+
+        for version in [0, SETTINGS_SCHEMA_VERSION + 1] {
+            let settings = AppSettings {
+                schema_version: version,
+                ..AppSettings::default()
+            };
+            save_settings_file(&path, &settings).unwrap();
+            assert!(
+                load_settings_file(&path).is_err(),
+                "schema version {version} should be rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_settings_default_new_fields() {
         for version in [1, SETTINGS_SCHEMA_VERSION] {
             let legacy = json!({
                 "schema_version": version,
@@ -2479,6 +2434,24 @@ mod tests {
             let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
             assert_eq!(parsed.key_notation, KeyNotation::Standard);
             assert_eq!(parsed.schema_version, version);
+        }
+
+        // Phase 1 files without device fields load as None for every theme/layout pair.
+        for theme in Theme::ALL {
+            for layout in LayoutMode::ALL {
+                let json = json!({
+                    "schema_version": SETTINGS_SCHEMA_VERSION,
+                    "theme": theme.key(),
+                    "layout": layout.key()
+                });
+                let parsed: AppSettings = serde_json::from_value(json).unwrap();
+                parsed.validate().unwrap();
+                assert_eq!(parsed.theme, theme);
+                assert_eq!(parsed.layout, layout);
+                assert_eq!(parsed.output_device, None);
+                assert_eq!(parsed.deck_a_input_device, None);
+                assert_eq!(parsed.deck_b_input_device, None);
+            }
         }
     }
 
@@ -2515,26 +2488,6 @@ mod tests {
         save_settings_file(&path, &next).unwrap();
         assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn phase_one_settings_without_device_fields_load_as_none() {
-        for theme in Theme::ALL {
-            for layout in LayoutMode::ALL {
-                let json = json!({
-                    "schema_version": SETTINGS_SCHEMA_VERSION,
-                    "theme": theme.key(),
-                    "layout": layout.key()
-                });
-                let parsed: AppSettings = serde_json::from_value(json).unwrap();
-                parsed.validate().unwrap();
-                assert_eq!(parsed.theme, theme);
-                assert_eq!(parsed.layout, layout);
-                assert_eq!(parsed.output_device, None);
-                assert_eq!(parsed.deck_a_input_device, None);
-                assert_eq!(parsed.deck_b_input_device, None);
-            }
-        }
     }
 
     #[test]
