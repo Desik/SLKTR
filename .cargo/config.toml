@@ -1,0 +1,9 @@
+# Use rustup's bundled rust-lld in COFF/link mode on Windows x64.
+#
+# Keep this as a wrapper rather than `linker = "rust-lld"`: Dioxus CLI 0.7.x hot-patching
+# invokes the configured linker directly with MSVC flags (without rustc's `-flavor link`), so
+# pointing Cargo at generic rust-lld breaks `dx serve --hot-patch` / `rune dev --mode hot`.
+# scripts/lld-link.cmd forwards rustc invocations unchanged and adds `-flavor link` when dx calls
+# it directly as lld-link.
+[target.x86_64-pc-windows-msvc]
+linker = "scripts/lld-link.cmd"

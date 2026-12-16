@@ -12,6 +12,8 @@ keywords = ["audio", "dub", "music", "midi", "realtime"]
 categories = ["multimedia::audio"]
 
 [features]
+# Development-only live UI patching (rune/hot + subsecond). Never enable in release builds;
+# src/main.rs rejects it when debug assertions are off.
 hot = ["rune/hot"]
 
 [dependencies]
@@ -45,15 +47,44 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c
 
 [profile.dev]
 debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+split-debuginfo = "packed"
 
+# Keep ordinary dependencies unoptimized (and without debug info) for fast UI iteration, while
+# leaving the heavy realtime DSP/audio crates optimized so live playback stays glitch-free.
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 0
 debug = 0
+
+[profile.dev.package.stratum-dsp]
+opt-level = 2
+
+[profile.dev.package.timestretch]
+opt-level = 2
+
+[profile.dev.package.timestretch-core]
+opt-level = 2
+
+[profile.dev.package.rustfft]
+opt-level = 2
 
 [profile.rune-hot]
 inherits = "dev"
 debug = 0
 incremental = true
+
+[profile.rune-hot.package.stratum-dsp]
+opt-level = 2
+
+[profile.rune-hot.package.timestretch]
+opt-level = 2
+
+[profile.rune-hot.package.timestretch-core]
+opt-level = 2
+
+[profile.rune-hot.package.rustfft]
+opt-level = 2
 
 [profile.rune-hot.package.png]
 opt-level = 3
