@@ -128,6 +128,7 @@ pub(crate) struct Palette {
     pub learn: Color,
     pub deck_a: Color,
     pub deck_b: Color,
+    pub slot_accents: [Color; 4],
     pub band_colors: [Color; 4],
 }
 
@@ -151,6 +152,7 @@ static MATTE: Palette = Palette {
     learn: LEARN,
     deck_a: DECK_A,
     deck_b: DECK_B,
+    slot_accents: [RED, AMBER, VIOLET, BLUE],
     band_colors: BAND_COLORS,
 };
 
@@ -192,6 +194,12 @@ static RASTA: Palette = Palette {
     deck_a: lin(0.015_996, 0.783_538, 0.111_932),
     // `#FFC41F` — deck B vivid gold.
     deck_b: lin(1.000_000, 0.552_011, 0.013_702),
+    slot_accents: [
+        lin(1.000_000, 0.027_321, 0.027_321),
+        lin(1.000_000, 0.147_027, 0.025_187),
+        lin(1.000_000, 0.658_375, 0.019_382),
+        lin(0.015_996, 0.783_538, 0.111_932),
+    ],
     // Band LEDs: bright crimson, rich amber-gold, vivid yellow, bright roots green.
     band_colors: [
         lin(1.000_000, 0.027_321, 0.027_321),
@@ -239,6 +247,12 @@ static PREAMP: Palette = Palette {
     deck_a: lin(0.871_367, 0.396_755, 0.043_735),
     // `#E8732E` — deck B accent, warm orange.
     deck_b: lin(0.806_952, 0.171_441, 0.027_321),
+    slot_accents: [
+        lin(0.745_404, 0.086_500, 0.046_665),
+        lin(0.871_367, 0.396_755, 0.043_735),
+        lin(0.814_847, 0.730_461, 0.577_580),
+        lin(0.274_677, 0.423_268, 0.144_128),
+    ],
     // Band LEDs: warm amber, tungsten, gold, orange.
     band_colors: [
         lin(0.871_367, 0.396_755, 0.043_735),
@@ -286,6 +300,12 @@ static VINTAGE_RASTA: Palette = Palette {
     deck_a: lin(0.072_272, 0.450_786, 0.102_242),
     // `#E8AE38` — deck B tungsten gold.
     deck_b: lin(0.806_952, 0.423_268, 0.039_546),
+    slot_accents: [
+        lin(0.693_872, 0.068_478, 0.036_889),
+        lin(0.806_952, 0.423_268, 0.039_546),
+        lin(0.930_111, 0.737_910, 0.332_452),
+        lin(0.072_272, 0.450_786, 0.102_242),
+    ],
     // Band LEDs: bakelite red, burnt ochre, tungsten gold, phosphor green.
     band_colors: [
         lin(0.737_910, 0.057_805, 0.035_601),

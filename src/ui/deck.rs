@@ -18,7 +18,7 @@ use crate::audio::input::{
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
-use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis, default_hot_cue_color};
+use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis};
 use crate::{DropdownId, State};
 use rune::{
     Color, Cursor, Drag, El, Icon, LoopSpec, Phase, Shape, TextStyle, canvas_with, col, el, icon,
@@ -442,7 +442,7 @@ fn draw_wave_overlay(overlay: &WaveOverlay, width: f32, height: f32) -> Shape {
     shape
 }
 
-fn cue_overlays(analysis: &TrackAnalysis, duration: f64, accent: Color) -> Vec<CueOverlay> {
+fn cue_overlays(analysis: &TrackAnalysis, duration: f64, p: &Palette) -> Vec<CueOverlay> {
     if !duration.is_finite() || duration <= 0.0 {
         return Vec::new();
     }
@@ -457,8 +457,7 @@ fn cue_overlays(analysis: &TrackAnalysis, duration: f64, accent: Color) -> Vec<C
         let color = cue
             .color
             .and_then(packed_cue_color)
-            .or_else(|| packed_cue_color(default_hot_cue_color(slot)))
-            .unwrap_or(accent);
+            .unwrap_or(p.slot_accents[slot]);
         cues.push(CueOverlay {
             fraction: (cue.position_seconds / duration).clamp(0.0, 1.0) as f32,
             color,
@@ -468,14 +467,14 @@ fn cue_overlays(analysis: &TrackAnalysis, duration: f64, accent: Color) -> Vec<C
     cues
 }
 
-fn wave_overlay(state: &State, deck: usize, accent: Color, duration: f64) -> Option<WaveOverlay> {
+fn wave_overlay(state: &State, deck: usize, duration: f64) -> Option<WaveOverlay> {
     if !duration.is_finite() || duration <= 0.0 {
         return None;
     }
     let analysis = state.deck_analysis(deck)?;
     let p = palette(state.settings.theme);
     let grid = resolve_grid_markers(analysis, duration);
-    let cues = cue_overlays(analysis, duration, accent);
+    let cues = cue_overlays(analysis, duration, p);
     if grid.markers.is_empty() && cues.is_empty() {
         return None;
     }
@@ -628,7 +627,7 @@ fn progress_bar(state: &State, deck: usize, accent: Color, wave_height: f32) -> 
             .border_sides([0.0, 1.0, 0.0, 0.0], p.ink.alpha(0.85)),
     );
 
-    if let Some(overlay) = wave_overlay(state, deck, accent, duration) {
+    if let Some(overlay) = wave_overlay(state, deck, duration) {
         well = well.child(
             canvas_with(move |[width, height], _scale| draw_wave_overlay(&overlay, width, height))
                 .key(format!("deck-{deck}-wave-overlay"))
@@ -911,8 +910,7 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
         let cue_color = cue
             .and_then(|cue| cue.color)
             .and_then(packed_cue_color)
-            .or_else(|| packed_cue_color(default_hot_cue_color(slot)))
-            .unwrap_or(accent);
+            .unwrap_or(p.slot_accents[slot]);
         let caption = match cue {
             Some(cue) => cue
                 .label
@@ -953,7 +951,7 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
                 if populated {
                     cue_color.alpha(0.85)
                 } else {
-                    p.line
+                    cue_color.alpha(0.45)
                 },
             )
             .child(
@@ -973,7 +971,7 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
                                 &format!("{}", slot + 1),
                                 TYPE_META,
                                 800.0,
-                                if populated { p.bg } else { p.dim },
+                                if populated { p.bg } else { cue_color },
                             )),
                     )
                     .child(
@@ -997,7 +995,7 @@ fn hot_cue_grid_strip(state: &State, deck: usize, accent: Color, max_width: Opti
             } else {
                 p.control_hover
             })
-            .hover_border(if populated { cue_color } else { accent })
+            .hover_border(cue_color)
             .on_press(move |state: &mut State| {
                 if !state.deck_controls_available(deck) {
                     return;
@@ -1791,14 +1789,14 @@ fn single_live_control_panel(state: &State, deck: usize, accent: Color, height: 
 /// number badge is vertically centered on the left, with the preset title and compact
 /// `BUF · HPF · WIDTH` readout stacked to its right. All pads keep their slot-colored border
 /// and subtle tinted fill; active vs. inactive is carried by the badge (solid vs. hollow).
-fn live_preset_pad(state: &State, deck: usize, slot: usize, accent: Color) -> El {
+fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
     let p = palette(state.settings.theme);
     let preset = state.live_presets[deck][slot];
-    let color = packed_cue_color(default_hot_cue_color(slot)).unwrap_or(accent);
+    let color = p.slot_accents[slot];
     let active = state.live_preset_active[deck] == Some(slot);
     let save_armed = state.live_preset_save_armed[deck];
     let subline = crate::live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct);
-    let badge_ink = rune::color::hex("#090b0e").unwrap_or(p.bg);
+    let badge_ink = p.well;
     let deck_tag = if deck == 0 { "A" } else { "B" };
     let accessible = format!(
         "Deck {deck_tag} live input preset {}: {} ({subline}).{}",
@@ -1884,7 +1882,7 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize, accent: Color) -> El
 }
 
 /// Four quick Live Input Preset pads occupying the waveform container's width.
-fn live_preset_strip(state: &State, deck: usize, accent: Color) -> El {
+fn live_preset_strip(state: &State, deck: usize) -> El {
     let mut strip = row()
         .key(format!("deck-{deck}-live-presets"))
         .h(HOT_CUE_STRIP_H)
@@ -1894,7 +1892,7 @@ fn live_preset_strip(state: &State, deck: usize, accent: Color) -> El {
         .gap(3.0)
         .items_center();
     for slot in 0..4 {
-        strip = strip.child(live_preset_pad(state, deck, slot, accent));
+        strip = strip.child(live_preset_pad(state, deck, slot));
     }
     strip
 }
@@ -1967,7 +1965,7 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
 
 /// LIVE bottom row: the four preset pads match the waveform container width, while SAVE/RESET
 /// match the 2x2 knob block width on the right.
-fn live_bottom_row(state: &State, deck: usize, accent: Color, actions_width: f32) -> El {
+fn live_bottom_row(state: &State, deck: usize, actions_width: f32) -> El {
     row()
         .key(format!("deck-{deck}-live-bottom"))
         .w_full()
@@ -1975,7 +1973,7 @@ fn live_bottom_row(state: &State, deck: usize, accent: Color, actions_width: f32
         .min_h(HOT_CUE_STRIP_H)
         .gap(DECK_SIDE_GAP)
         .items_center()
-        .child(live_preset_strip(state, deck, accent))
+        .child(live_preset_strip(state, deck))
         .child(live_preset_actions(state, deck, actions_width))
 }
 
@@ -2119,7 +2117,7 @@ fn single_deck_transport(state: &State, wave_height: f32) -> El {
         single_deck_control_panel(state, 0, accent, row_h)
     };
     let bottom = if live {
-        live_bottom_row(state, 0, accent, SINGLE_DECK_CONTROL_W)
+        live_bottom_row(state, 0, SINGLE_DECK_CONTROL_W)
     } else {
         row().w_full().justify_start().child(hot_cue_grid_strip(
             state,
@@ -2163,7 +2161,7 @@ fn deck_transport(state: &State, deck: usize, compact: bool, wave_height: f32) -
         deck_side_controls(state, deck, accent, wave_height)
     };
     let bottom = if live {
-        live_bottom_row(state, deck, accent, side_panel_width(wave_height))
+        live_bottom_row(state, deck, side_panel_width(wave_height))
     } else {
         hot_cue_grid_strip(state, deck, accent, None)
     };
@@ -2490,53 +2488,15 @@ mod tests {
             ],
             ..Default::default()
         };
-        let accent = packed_cue_color(0x3FA9FF).unwrap();
-        let cues = cue_overlays(&analysis, 10.0, accent);
+        let p = palette(crate::preset::Theme::default());
+        let cues = cue_overlays(&analysis, 10.0, p);
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].slot, 0);
         assert!((cues[0].fraction - 0.25).abs() < 1.0e-6);
         assert_eq!(cues[0].color, packed_cue_color(0x22E55E).unwrap());
         assert_eq!(cues[1].slot, 3);
         assert!((cues[1].fraction - 0.75).abs() < 1.0e-6);
-        assert_eq!(
-            cues[1].color,
-            packed_cue_color(default_hot_cue_color(3)).unwrap(),
-            "missing cue color falls back to the slot default palette"
-        );
-        assert_ne!(
-            cues[1].color, accent,
-            "default cue color stays distinct from the deck accent"
-        );
-
-        // Every slot fills: imported colors win and empty slots use unique default palette colors.
-        let mut analysis = TrackAnalysis::default();
-        for slot in 0..HOT_CUE_SLOTS {
-            assert!(
-                analysis.place_hot_cue(slot, f64::from(slot) + 1.0),
-                "slot {slot} accepts a cue"
-            );
-        }
-        analysis.hot_cues[1].color = Some(0x112233);
-        let cues = cue_overlays(&analysis, 10.0, accent);
-        assert_eq!(cues.len(), HOT_CUE_SLOTS as usize);
-        let mut defaults = Vec::new();
-        for cue in &cues {
-            let expected = if cue.slot == 1 {
-                packed_cue_color(0x112233).unwrap()
-            } else {
-                let color = packed_cue_color(default_hot_cue_color(cue.slot)).unwrap();
-                defaults.push(color);
-                color
-            };
-            assert_eq!(cue.color, expected, "slot {}", cue.slot);
-        }
-        for (index, color) in defaults.iter().enumerate() {
-            assert!(
-                !defaults[..index].contains(color),
-                "default cue colors are unique"
-            );
-            assert_ne!(*color, accent, "default cue colors avoid the deck accent");
-        }
+        assert_eq!(cues[1].color, p.slot_accents[3]);
     }
 
     #[test]

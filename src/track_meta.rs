@@ -16,23 +16,8 @@ pub const MAX_BPM: f64 = 300.0;
 
 /// Number of hot-cue pads exposed per deck. Imported cues with higher indices stay in the cache.
 pub const HOT_CUE_SLOTS: u8 = 4;
-/// Default pad colors (packed `0xRRGGBB`) used when a cue carries no imported color.
-///
-/// Four clearly separated bright hues (coral, amber, violet, cyan) that stay legible on both the
-/// charcoal MATTE skin and the pitch-black RASTA skin without colliding with the deck accents.
-pub const DEFAULT_HOT_CUE_COLORS: [u32; HOT_CUE_SLOTS as usize] = [
-    0xFF5A7A, // coral
-    0xFFA630, // amber
-    0xB07CFF, // violet
-    0x2FE0F0, // cyan
-];
 /// Fine beat-grid phase nudge step for live-played roots/dub alignment.
 pub const GRID_NUDGE_SECONDS: f64 = 0.010;
-
-/// Default display color for a hot-cue pad slot, wrapping for defensive lookups.
-pub fn default_hot_cue_color(slot: usize) -> u32 {
-    DEFAULT_HOT_CUE_COLORS[slot % DEFAULT_HOT_CUE_COLORS.len()]
-}
 
 /// Whether a just-measured BPM is plausible enough to store or show.
 pub fn is_valid_bpm(bpm: f64) -> bool {
@@ -1722,35 +1707,6 @@ mod tests {
 
     #[test]
     fn hot_cue_slots_preserve_imported_colors_and_validate_placement() {
-        assert_eq!(DEFAULT_HOT_CUE_COLORS.len(), HOT_CUE_SLOTS as usize);
-        let mut unique = DEFAULT_HOT_CUE_COLORS.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(
-            unique.len(),
-            DEFAULT_HOT_CUE_COLORS.len(),
-            "palette entries should be distinct"
-        );
-        for (slot, &color) in DEFAULT_HOT_CUE_COLORS.iter().enumerate() {
-            assert_eq!(default_hot_cue_color(slot), color);
-            assert_eq!(
-                color & 0xFF00_0000,
-                0,
-                "palette entries are packed 0xRRGGBB"
-            );
-            let r = (color >> 16) & 0xFF;
-            let g = (color >> 8) & 0xFF;
-            let b = color & 0xFF;
-            let max = r.max(g).max(b);
-            let min = r.min(g).min(b);
-            assert!(max >= 0xB0, "slot {slot} stays bright on dark faceplates");
-            assert!(max - min >= 0x70, "slot {slot} keeps a saturated hue");
-        }
-        assert_eq!(
-            default_hot_cue_color(HOT_CUE_SLOTS as usize),
-            DEFAULT_HOT_CUE_COLORS[0]
-        );
-
         let mut analysis = TrackAnalysis::default();
         analysis.hot_cues.push(HotCue {
             index: 0,
