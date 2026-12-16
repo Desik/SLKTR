@@ -5,6 +5,7 @@ pub(crate) mod actions;
 mod controls;
 mod crate_panel;
 mod deck;
+mod exit_modal;
 mod footer;
 mod header;
 mod icons;
@@ -252,6 +253,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(overlay) = dropdown_overlay(state) {
         root = root.child(overlay);
+    }
+    if let Some(modal) = exit_modal::exit_confirm_modal(state) {
+        root = root.child(modal);
     }
     root
 }

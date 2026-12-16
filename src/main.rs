@@ -48,7 +48,10 @@ use params::{NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{
     AppSettings, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme, factory_presets,
 };
-use rune::{AppSpec, FileDialogOptions, Key, KeyEvent, Live, LiveText, TextEdit, Tx};
+use rune::{
+    AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveText, QuitResponse,
+    TextEdit, Tx,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,6 +106,13 @@ const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
 /// Keyboard shortcut for Global Stop / Panic. Requires Shift so plain Backspace remains
 /// available for MIDI learn editing.
 pub const GLOBAL_STOP_SHORTCUT: &str = "Shift+Backspace";
+/// Title shown in the custom in-app exit confirmation modal.
+pub(crate) const EXIT_CONFIRM_TITLE: &str = "EXIT SLKTR?";
+/// Clean status line when no audio or recording is active.
+pub(crate) const EXIT_CONFIRM_CLEAN: &str = "Close SLKTR and stop the audio engine?";
+/// Warning lead when closing would interrupt active audio or recording.
+pub(crate) const EXIT_CONFIRM_ACTIVE: &str =
+    "Active audio will be stopped. Closing SLKTR will interrupt:";
 /// Bulk analysis admits a small batch each poll and keeps only a short backlog beyond the
 /// worker's own bounded request queue.
 const BULK_ANALYSIS_BATCH: usize = 4;
@@ -576,6 +586,10 @@ pub struct State {
     source_override: bool,
 
     pub status: String,
+    /// Custom in-app exit confirmation modal visibility.
+    pub show_exit_confirm: bool,
+    /// Set after the user confirms EXIT so the close request may proceed.
+    exit_confirmed: bool,
     recording: RecordingUi,
     pub sample_names: [String; PAD_COUNT],
     sample_paths: [Option<PathBuf>; PAD_COUNT],
@@ -839,6 +853,8 @@ impl State {
             fx_hold: [false; 2],
             source_override,
             status,
+            show_exit_confirm: false,
+            exit_confirmed: false,
             recording: RecordingUi::Idle,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
@@ -1114,6 +1130,48 @@ impl State {
         self.status =
             "GLOBAL STOP — decks paused, sampler stopped, live inputs muted, FX tails cleared."
                 .into();
+    }
+
+    fn close_activity_snapshot(&self) -> ([bool; 2], [bool; 2], bool, CloseRecordingState) {
+        let playing = std::array::from_fn(|deck| {
+            self.deck_playing[deck] || self.engine.is_playing_deck(deck)
+        });
+        let live = std::array::from_fn(|deck| {
+            self.deck_source_live(deck) || self.engine.deck_source_live(deck)
+        });
+        let looping_pads = self.pad_loop_mask != 0 || self.engine.sampler_loop_mask() != 0;
+        let recording = CloseRecordingState::from_ui(&self.recording);
+        (playing, live, looping_pads, recording)
+    }
+
+    /// Pure-state summary of everything that close/quit would interrupt. An idle app returns
+    /// an empty list so closing needs no prompt.
+    fn close_activity_reasons(&self) -> Vec<&'static str> {
+        let (playing, live, looping_pads, recording) = self.close_activity_snapshot();
+        close_activity_reasons_for(playing, live, looping_pads, recording)
+    }
+
+    /// Status lines shown by the custom exit confirmation modal. Empty for a clean close.
+    pub(crate) fn exit_confirm_reasons(&self) -> Vec<&'static str> {
+        self.close_activity_reasons()
+    }
+
+    /// Opens the custom in-app exit modal unless the exit has already been confirmed.
+    pub fn request_exit_confirmation(&mut self) {
+        if !self.exit_confirmed {
+            self.show_exit_confirm = true;
+        }
+    }
+
+    /// Cancels the exit confirmation modal and keeps the app running.
+    pub fn cancel_exit_confirmation(&mut self) {
+        self.show_exit_confirm = false;
+    }
+
+    /// Confirms exiting: hides the modal and allows the pending close to proceed.
+    pub fn confirm_exit_confirmation(&mut self) {
+        self.show_exit_confirm = false;
+        self.exit_confirmed = true;
     }
 
     pub fn toggle_kill(&mut self, index: usize) {
@@ -5799,6 +5857,70 @@ fn global_stop_params_and_mutes(
     [muted[0] || live[0], muted[1] || live[1]]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseRecordingState {
+    Idle,
+    Capturing,
+    Unsaved,
+}
+
+impl CloseRecordingState {
+    fn from_ui(recording: &RecordingUi) -> Self {
+        match recording {
+            RecordingUi::Idle => Self::Idle,
+            RecordingUi::Capturing(_) => Self::Capturing,
+            RecordingUi::Pending(_) | RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
+                Self::Unsaved
+            }
+        }
+    }
+}
+
+/// Lists what would be interrupted by closing. Recording wording is explicit: an active
+/// capture is stopped; a finished/pending/writing take is unsaved and would be lost.
+fn close_activity_reasons_for(
+    playing: [bool; 2],
+    live: [bool; 2],
+    looping_pads: bool,
+    recording: CloseRecordingState,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if playing[0] {
+        reasons.push("Deck A is playing.");
+    }
+    if playing[1] {
+        reasons.push("Deck B is playing.");
+    }
+    if live[0] {
+        reasons.push("Deck A live input is active.");
+    }
+    if live[1] {
+        reasons.push("Deck B live input is active.");
+    }
+    if looping_pads {
+        reasons.push("Sampler loops are playing.");
+    }
+    match recording {
+        CloseRecordingState::Idle => {}
+        CloseRecordingState::Capturing => {
+            reasons.push("A recording is actively capturing and will be stopped.");
+        }
+        CloseRecordingState::Unsaved => {
+            reasons.push("A recording is unsaved and will be lost.");
+        }
+    }
+    reasons
+}
+
+/// Clean status line or interrupted-activity lines for the custom exit confirm modal.
+pub(crate) fn exit_confirm_detail(reasons: &[&'static str]) -> String {
+    if reasons.is_empty() {
+        EXIT_CONFIRM_CLEAN.to_owned()
+    } else {
+        reasons.join("\n")
+    }
+}
+
 /// Whether a key event is the modified Global Stop chord. Plain Backspace/Delete must not
 /// trigger panic, and Ctrl/Cmd/Alt combinations belong to other shortcuts.
 fn global_stop_shortcut(event: &KeyEvent) -> bool {
@@ -6584,6 +6706,24 @@ fn text_focused_key_action(crate_open: bool, key: &Key) -> TextFocusedKeyAction 
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.show_exit_confirm {
+        // The custom exit modal owns the keyboard: Enter exits, Esc cancels, Tab still cycles
+        // the modal's two buttons; all other keys stay swallowed so background shortcuts never
+        // fire behind the modal.
+        match event.key {
+            Key::Escape => {
+                state.cancel_exit_confirmation();
+                return true;
+            }
+            Key::Enter if !tx.key_repeat() => {
+                state.confirm_exit_confirmation();
+                tx.close_window();
+                return true;
+            }
+            Key::Tab => return false,
+            _ => return true,
+        }
+    }
     if event.mods.ctrl || event.mods.cmd || event.mods.alt {
         return false;
     }
@@ -6794,6 +6934,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.show_exit_confirm {
+        return true;
+    }
     if event.mods.ctrl || event.mods.cmd || event.mods.alt || tx.text_focused() {
         return false;
     }
@@ -6840,6 +6983,35 @@ fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+/// Every close request is deferred into the custom in-app exit confirm modal unless the user
+/// already chose EXIT (`exit_confirmed`). Purely reflects the response decision for tests.
+fn close_request_response(exit_confirmed: bool, show_exit_confirm: &mut bool) -> CloseResponse {
+    if exit_confirmed {
+        CloseResponse::Close
+    } else {
+        *show_exit_confirm = true;
+        CloseResponse::Defer
+    }
+}
+
+/// Same confirmation gate for application-level quit requests.
+fn quit_request_response(exit_confirmed: bool, show_exit_confirm: &mut bool) -> QuitResponse {
+    if exit_confirmed {
+        QuitResponse::Quit
+    } else {
+        *show_exit_confirm = true;
+        QuitResponse::Defer
+    }
+}
+
+fn on_close_request(state: &mut State, _tx: &mut Tx) -> CloseResponse {
+    close_request_response(state.exit_confirmed, &mut state.show_exit_confirm)
+}
+
+fn on_quit_request(state: &mut State, _tx: &mut Tx) -> QuitResponse {
+    quit_request_response(state.exit_confirmed, &mut state.show_exit_confirm)
+}
+
 const MIN_WINDOW_SIZE: (f32, f32) = (1360.0, 720.0);
 
 fn main() {
@@ -6868,7 +7040,9 @@ fn main() {
         .on_key_up_capture(on_key_up)
         .on_modifiers(|state: &mut State, mods: rune::Mods, _| {
             state.shift_held = mods.shift;
-        });
+        })
+        .on_close_request(on_close_request)
+        .on_quit_request(on_quit_request);
     #[cfg(debug_assertions)]
     let app = app.dev_state(State::save_dev_state, State::restore_dev_state);
     app.run();
