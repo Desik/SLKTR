@@ -1240,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn key_notation_matches_the_camelot_and_open_key_wheels() {
+    fn key_notation_maps_and_cycles_camelot_and_open_key() {
         assert_eq!(MusicalKey::major(0).standard(), "C");
         assert_eq!(MusicalKey::major(0).camelot(), "8B");
         assert_eq!(MusicalKey::major(0).open_key(), "1d");
@@ -1256,6 +1256,17 @@ mod tests {
         assert_eq!(MusicalKey::minor(4).camelot(), "9A");
         assert_eq!(MusicalKey::major(7).open_key(), "2d");
         assert_eq!(MusicalKey::minor(4).open_key(), "2m");
+
+        let key = MusicalKey::minor(9);
+        assert_eq!(key.notation(KeyNotation::Standard), "Am");
+        assert_eq!(key.notation(KeyNotation::Camelot), "8A");
+        assert_eq!(key.notation(KeyNotation::OpenKey), "1m");
+        assert_eq!(key.standard(), "Am");
+        assert_eq!(key.camelot(), "8A");
+        assert_eq!(key.open_key(), "1m");
+        assert_eq!(KeyNotation::Standard.next(), KeyNotation::Camelot);
+        assert_eq!(KeyNotation::Camelot.next(), KeyNotation::OpenKey);
+        assert_eq!(KeyNotation::OpenKey.next(), KeyNotation::Standard);
     }
 
     #[test]
@@ -1387,23 +1398,13 @@ mod tests {
     }
 
     #[test]
-    fn key_notation_cycles_and_formats() {
-        let key = MusicalKey::minor(9);
-        assert_eq!(key.notation(KeyNotation::Standard), "Am");
-        assert_eq!(key.notation(KeyNotation::Camelot), "8A");
-        assert_eq!(key.notation(KeyNotation::OpenKey), "1m");
-        assert_eq!(KeyNotation::Standard.next(), KeyNotation::Camelot);
-        assert_eq!(KeyNotation::Camelot.next(), KeyNotation::OpenKey);
-        assert_eq!(KeyNotation::OpenKey.next(), KeyNotation::Standard);
-    }
-
-    #[test]
-    fn bpm_multiplier_overrides_are_stored_and_applied() {
+    fn bpm_multiplier_override_cycles_and_applies_to_effective_tempo() {
         let mut analysis = TrackAnalysis::default();
         analysis.set_bpm(140.0, 0.9);
         assert_eq!(analysis.effective_bpm(), Some(140.0));
         assert_eq!(analysis.bpm_text(), "140");
 
+        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
         assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Double);
         assert_eq!(analysis.effective_bpm(), Some(280.0));
         assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Half);
@@ -1412,8 +1413,27 @@ mod tests {
         assert_eq!(analysis.effective_bpm(), Some(140.0));
 
         analysis.set_bpm(0.0, 1.0);
-        assert_eq!(analysis.bpm, None);
+        assert_eq!(analysis.bpm, None, "zero BPM should be treated as absent");
         assert_eq!(analysis.bpm_text(), "—");
+
+        // Analysis from tags/audio keeps Normal until the UI cycles it, including 150 BPM.
+        let mut tagged = TrackAnalysis::default();
+        tagged.set_bpm(150.0, 0.0);
+        assert_eq!(tagged.bpm_multiplier, BpmMultiplier::Normal);
+        assert_eq!(tagged.effective_bpm(), Some(150.0));
+        assert_eq!(tagged.cycle_bpm_multiplier(), BpmMultiplier::Double);
+        assert_eq!(tagged.effective_bpm(), Some(300.0));
+        assert_eq!(tagged.cycle_bpm_multiplier(), BpmMultiplier::Half);
+        assert_eq!(tagged.effective_bpm(), Some(75.0));
+
+        let mut audio = TrackAnalysis::default();
+        audio.set_bpm(150.0, 0.9);
+        assert_eq!(audio.bpm_multiplier, BpmMultiplier::Normal);
+        assert_eq!(audio.effective_bpm(), Some(150.0));
+        assert_eq!(audio.cycle_bpm_multiplier(), BpmMultiplier::Double);
+        assert_eq!(audio.effective_bpm(), Some(300.0));
+        assert_eq!(audio.cycle_bpm_multiplier(), BpmMultiplier::Half);
+        assert_eq!(audio.effective_bpm(), Some(75.0));
     }
 
     #[test]
@@ -1582,10 +1602,7 @@ mod tests {
         assert_eq!(merged.key, Some(MusicalKey::minor(9)));
         assert_eq!(merged.hot_cues.len(), 1);
         assert!(merged.beat_grid.is_some());
-    }
 
-    #[test]
-    fn imported_tree_counts_flattens_and_flags_missing_tracks() {
         let mut root = ImportedPlaylist::new("My Set");
         let mut missing = ImportedTrack::new(PathBuf::from("moved/track.mp3"));
         missing.missing = true;
@@ -1601,10 +1618,18 @@ mod tests {
 
         let mut imported = ImportedCrate::new("rekordbox.xml", ImportSource::Rekordbox);
         imported.playlists.push(root);
-        assert_eq!(imported.track_count(), 3);
-        assert_eq!(imported.missing_count(), 1);
-        assert_eq!(imported.all_tracks().len(), 3);
-        assert!(!imported.is_empty());
+        assert_eq!(imported.track_count(), 3, "nested tracks should be counted");
+        assert_eq!(
+            imported.missing_count(),
+            1,
+            "nested missing tracks should count"
+        );
+        assert_eq!(
+            imported.all_tracks().len(),
+            3,
+            "all_tracks should flatten children"
+        );
+        assert!(!imported.is_empty(), "crate with playlists is not empty");
     }
 
     #[test]
@@ -1696,12 +1721,16 @@ mod tests {
     }
 
     #[test]
-    fn default_hot_cue_palette_is_distinct_and_imported_colors_are_preserved() {
+    fn hot_cue_slots_preserve_imported_colors_and_validate_placement() {
         assert_eq!(DEFAULT_HOT_CUE_COLORS.len(), HOT_CUE_SLOTS as usize);
         let mut unique = DEFAULT_HOT_CUE_COLORS.to_vec();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), DEFAULT_HOT_CUE_COLORS.len());
+        assert_eq!(
+            unique.len(),
+            DEFAULT_HOT_CUE_COLORS.len(),
+            "palette entries should be distinct"
+        );
         for (slot, &color) in DEFAULT_HOT_CUE_COLORS.iter().enumerate() {
             assert_eq!(default_hot_cue_color(slot), color);
             assert_eq!(
@@ -1741,10 +1770,7 @@ mod tests {
             placed.color, None,
             "newly placed cues stay unset until display"
         );
-    }
 
-    #[test]
-    fn hot_cue_slots_preserve_imported_and_out_of_range_cues() {
         let mut analysis = TrackAnalysis::default();
         analysis.hot_cues.push(HotCue {
             index: 2,
@@ -1762,7 +1788,8 @@ mod tests {
             analysis
                 .hot_cue_for_slot(2)
                 .and_then(|cue| cue.label.as_deref()),
-            Some("Drop")
+            Some("Drop"),
+            "out-of-range imported slot should still be found by index"
         );
         assert!(analysis.hot_cue_for_slot(4).is_none());
 
@@ -1771,9 +1798,9 @@ mod tests {
             !analysis.place_hot_cue(0, 2.0),
             "populated slots stay intact"
         );
-        assert!(!analysis.place_hot_cue(4, 2.0));
-        assert!(!analysis.place_hot_cue(1, f64::NAN));
-        assert!(!analysis.place_hot_cue(1, -1.0));
+        assert!(!analysis.place_hot_cue(4, 2.0), "slot 4 is out of range");
+        assert!(!analysis.place_hot_cue(1, f64::NAN), "NaN is invalid");
+        assert!(!analysis.place_hot_cue(1, -1.0), "negative time is invalid");
         assert_eq!(analysis.hot_cue_for_slot(0).unwrap().position_seconds, 1.25);
         assert_eq!(analysis.hot_cue_for_slot(0).unwrap().label, None);
         assert_eq!(analysis.hot_cue_for_slot(0).unwrap().color, None);
@@ -1789,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_grid_and_hot_cue_edits_round_trip_through_cache_json() {
+    fn analysis_grid_and_hot_cue_edits_round_trip_through_json() {
         let path = PathBuf::from("Z:/does/not/exist/edited.wav");
         let fingerprint = FileFingerprint {
             size: 321,
@@ -1814,17 +1841,14 @@ mod tests {
         assert_eq!(restored.hot_cues.len(), 1);
         assert_eq!(restored.hot_cues[0].index, 0);
         assert_eq!(restored.hot_cues[0].position_seconds, 1.5);
-    }
 
-    #[test]
-    fn analysis_with_full_grid_and_cues_round_trips_through_json() {
-        let mut analysis = TrackAnalysis::new(FileFingerprint {
+        let mut full = TrackAnalysis::new(FileFingerprint {
             size: 42,
             modified_unix_ms: Some(1_700_000_000_000),
         });
-        analysis.set_bpm(140.0, 0.75);
-        analysis.set_key(MusicalKey::minor(9), 0.5);
-        analysis.beat_grid = Some(BeatGrid {
+        full.set_bpm(140.0, 0.75);
+        full.set_key(MusicalKey::minor(9), 0.5);
+        full.beat_grid = Some(BeatGrid {
             bpm: 140.0,
             first_beat_seconds: 0.1,
             beats: vec![0.1, 0.528, 0.957],
@@ -1832,18 +1856,18 @@ mod tests {
             bars: vec![0.1],
             kind: BeatGridKind::Variable,
         });
-        analysis.hot_cues.push(HotCue {
+        full.hot_cues.push(HotCue {
             index: 0,
             position_seconds: 0.1,
             label: Some("Intro".into()),
             color: Some(0x00FF88),
         });
-        analysis.downbeat_offset = 0.1;
-        analysis.source = AnalysisSource::Audio;
+        full.downbeat_offset = 0.1;
+        full.source = AnalysisSource::Audio;
 
-        let json = serde_json::to_string(&analysis).unwrap();
+        let json = serde_json::to_string(&full).unwrap();
         let restored: TrackAnalysis = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored, analysis);
+        assert_eq!(restored, full);
         assert_eq!(restored.hot_cues[0].label.as_deref(), Some("Intro"));
         assert_eq!(restored.beat_grid.unwrap().beats.len(), 3);
     }

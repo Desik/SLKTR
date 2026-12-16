@@ -706,23 +706,41 @@ mod tests {
     }
 
     #[test]
-    fn complete_tag_analysis_takes_the_fast_path() {
+    fn complete_tag_analysis_takes_worker_fast_path() {
         let mut tags = TrackAnalysis::default();
-        assert!(!tag_analysis_is_complete(&tags));
-        assert!(!analysis_has_music_data(&tags));
+        assert!(
+            !tag_analysis_is_complete(&tags),
+            "empty tags should not be complete"
+        );
+        assert!(
+            !analysis_has_music_data(&tags),
+            "empty tags should have no music data"
+        );
 
         tags.set_bpm(128.0, 0.0);
-        assert!(!tag_analysis_is_complete(&tags));
+        assert!(
+            !tag_analysis_is_complete(&tags),
+            "BPM alone should not be complete without key and grid"
+        );
         tags.set_key(MusicalKey::minor(9), 0.0);
-        assert!(!tag_analysis_is_complete(&tags));
+        assert!(
+            !tag_analysis_is_complete(&tags),
+            "BPM and key should still require a grid"
+        );
         tags.beat_grid = BeatGrid::constant(128.0, 0.0);
-        assert!(tag_analysis_is_complete(&tags));
-        assert!(analysis_has_music_data(&tags));
-        assert!(!analysis_has_audio_fields(&TrackAnalysis::default()));
-    }
+        assert!(
+            tag_analysis_is_complete(&tags),
+            "BPM, key and grid should be complete"
+        );
+        assert!(
+            analysis_has_music_data(&tags),
+            "complete tags should report music data"
+        );
+        assert!(
+            !analysis_has_audio_fields(&TrackAnalysis::default()),
+            "default analysis should have no audio fields"
+        );
 
-    #[test]
-    fn worker_skips_audio_when_tags_are_complete() {
         let path = temp_wav("complete-tags");
         write_tagged_wav(&path, true);
 
@@ -742,15 +760,27 @@ mod tests {
         let analysis = outcome
             .result
             .expect("complete tags should skip audio analysis");
-        assert_eq!(analysis.source, AnalysisSource::Tags);
-        assert_eq!(analysis.bpm, Some(128.0));
-        assert_eq!(analysis.bpm_confidence, 0.0);
-        assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
+        assert_eq!(
+            analysis.source,
+            AnalysisSource::Tags,
+            "complete tags should use the tag fast path"
+        );
+        assert_eq!(analysis.bpm, Some(128.0), "tagged BPM should be kept");
+        assert_eq!(
+            analysis.bpm_confidence, 0.0,
+            "audio BPM confidence should not be applied"
+        );
+        assert_eq!(
+            analysis.key,
+            Some(MusicalKey::minor(9)),
+            "tagged key should be kept"
+        );
         assert!(
             analysis
                 .beat_grid
                 .as_ref()
-                .is_some_and(|grid| !grid.is_empty())
+                .is_some_and(|grid| !grid.is_empty()),
+            "tagged grid should be preserved"
         );
         assert_eq!(analysis.fingerprint, fingerprint());
         let _ = std::fs::remove_file(path);
@@ -796,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn conversion_maps_bpm_key_and_constant_grid() {
+    fn conversion_maps_bpm_key_grid_and_drops_invalid_values() {
         let beats: Vec<f32> = (0..16).map(|index| 0.1 + index as f32 * 0.5).collect();
         let downbeats = vec![0.1, 2.1, 4.1, 6.1];
         let bars = downbeats.clone();
@@ -810,9 +840,13 @@ mod tests {
             &bars,
             fingerprint(),
         );
-        assert_eq!(analysis.bpm, Some(120.0));
+        assert_eq!(analysis.bpm, Some(120.0), "measured BPM should map");
         assert!((analysis.bpm_confidence - 0.9).abs() < 1.0e-6);
-        assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
+        assert_eq!(
+            analysis.key,
+            Some(MusicalKey::minor(9)),
+            "stratum key should map"
+        );
         assert!((analysis.key_confidence - 0.8).abs() < 1.0e-6);
         assert_eq!(analysis.source, AnalysisSource::Audio);
         assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
@@ -822,10 +856,7 @@ mod tests {
         assert_eq!(grid.kind, BeatGridKind::Constant);
         assert_eq!(grid.bpm, 120.0);
         assert!((grid.first_beat_seconds - 0.1).abs() < 1.0e-6);
-    }
 
-    #[test]
-    fn conversion_keeps_drifting_beats_variable() {
         let beats = [0.0f32, 0.5, 1.0, 1.7, 2.2, 2.8];
         let downbeats = [0.0f32, 1.7];
         let bars = [0.0f32];
@@ -840,24 +871,25 @@ mod tests {
             fingerprint(),
         );
         let grid = analysis.beat_grid.expect("variable grid");
-        assert_eq!(grid.kind, BeatGridKind::Variable);
+        assert_eq!(
+            grid.kind,
+            BeatGridKind::Variable,
+            "drifting beats should produce a variable grid"
+        );
         assert_eq!(grid.beats.len(), beats.len());
         assert_eq!(grid.downbeats.len(), 2);
         assert_eq!(grid.bars.len(), 1);
         assert_eq!(analysis.key, None);
         assert_eq!(analysis.key_confidence, 0.0);
-    }
 
-    #[test]
-    fn invalid_measured_bpm_is_dropped_and_confidence_cleared() {
         let analysis = analysis_from_parts(5.0, 0.9, None, 0.4, &[], &[], &[], fingerprint());
-        assert_eq!(analysis.bpm, None);
-        assert_eq!(analysis.bpm_confidence, 0.0);
-        assert_eq!(analysis.beat_grid, None);
-    }
+        assert_eq!(analysis.bpm, None, "invalid measured BPM should be dropped");
+        assert_eq!(
+            analysis.bpm_confidence, 0.0,
+            "invalid BPM confidence should be cleared"
+        );
+        assert_eq!(analysis.beat_grid, None, "invalid BPM should yield no grid");
 
-    #[test]
-    fn key_mapping_and_notation_round_trip() {
         let (key, confidence) = key_from_stratum(Some(stratum_dsp::Key::Major(0)), 0.6);
         assert_eq!(key, Some(MusicalKey::major(0)));
         assert!((confidence - 0.6).abs() < 1.0e-6);
@@ -866,22 +898,6 @@ mod tests {
             Some(MusicalKey::minor(9))
         );
         assert_eq!(key_from_stratum(None, 0.7), (None, 0.0));
-
-        let key = MusicalKey::minor(9);
-        assert_eq!(key.standard(), "Am");
-        assert_eq!(key.camelot(), "8A");
-        assert_eq!(key.open_key(), "1m");
-    }
-
-    #[test]
-    fn bpm_multiplier_override_is_applied_on_top_of_150_bpm() {
-        let mut analysis = analysis_from_parts(150.0, 0.9, None, 0.0, &[], &[], &[], fingerprint());
-        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
-        assert_eq!(analysis.effective_bpm(), Some(150.0));
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Double);
-        assert_eq!(analysis.effective_bpm(), Some(300.0));
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Half);
-        assert_eq!(analysis.effective_bpm(), Some(75.0));
     }
 
     #[test]

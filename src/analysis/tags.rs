@@ -789,7 +789,6 @@ fn read_f32_be(data: &[u8], offset: usize) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::track_meta::{BpmMultiplier, KeyNotation};
     use lofty::TextEncoding;
     use lofty::config::WriteOptions;
     use lofty::id3::v2::{BinaryFrame, FrameId, TextInformationFrame};
@@ -921,13 +920,16 @@ mod tests {
     }
 
     #[test]
-    fn valid_beatgrid_frame_builds_a_constant_grid() {
+    fn serato_beatgrid_parses_constant_variable_and_legacy_frames() {
         // Three 4-beat markers two seconds apart: 120 BPM, first beat at 0.25 s.
         let data = beatgrid_frame(&[(0.25, 4), (2.25, 4), (4.25, 4)], (6.25, 120.0));
         let parsed = parse_serato_beatgrid(&data).unwrap();
         assert_eq!(parsed.bpm, 120.0);
         assert_eq!(parsed.first_beat_seconds, 0.25);
-        assert!(parsed.beat_grid.is_constant());
+        assert!(
+            parsed.beat_grid.is_constant(),
+            "uniform markers should produce a constant grid"
+        );
         assert_eq!(parsed.beat_grid.bpm, 120.0);
         assert!((parsed.beat_grid.first_beat_seconds - 0.25).abs() < 1.0e-6);
 
@@ -936,14 +938,14 @@ mod tests {
         let parsed = parse_serato_beatgrid(&data).unwrap();
         assert_eq!(parsed.bpm, 91.0);
         assert!((parsed.first_beat_seconds - 0.4).abs() < 1.0e-6);
-    }
 
-    #[test]
-    fn beatgrid_with_changing_tempo_becomes_a_variable_grid() {
         let data = beatgrid_frame(&[(0.0, 4), (2.0, 4)], (4.0, 140.0));
         let parsed = parse_serato_beatgrid(&data).unwrap();
         assert_eq!(parsed.bpm, 120.0, "the first segment tempo is kept");
-        assert!(!parsed.beat_grid.is_constant());
+        assert!(
+            !parsed.beat_grid.is_constant(),
+            "changing tempo should produce a variable grid"
+        );
         assert!(parsed.beat_grid.beats.len() >= 9);
         assert_eq!(parsed.beat_grid.beats.first(), Some(&0.0));
         assert!(
@@ -951,79 +953,39 @@ mod tests {
                 .beat_grid
                 .beats
                 .windows(2)
-                .all(|pair| pair[0] < pair[1])
+                .all(|pair| pair[0] < pair[1]),
+            "variable grid beats should be strictly increasing"
         );
         assert_eq!(parsed.beat_grid.downbeats.first(), Some(&0.0));
-    }
 
-    #[test]
-    fn truncated_beatgrid_frame_is_an_error_not_a_panic() {
-        let data = beatgrid_frame(&[(0.25, 4), (2.25, 4), (4.25, 4)], (6.25, 120.0));
-        for end in 0..data.len() {
-            // Every prefix must return without panicking.
-            let _ = parse_serato_beatgrid(&data[..end]);
-        }
-        assert!(parse_serato_beatgrid(&data[..data.len() - 5]).is_err());
-        assert!(parse_serato_beatgrid(&[]).is_err());
-        assert!(parse_serato_beatgrid(&[0x01, 0x00]).is_err());
-    }
-
-    #[test]
-    fn legacy_fixed_point_beatgrid_is_accepted() {
         let mut data = 2u32.to_be_bytes().to_vec();
         data.extend_from_slice(&0u32.to_be_bytes());
         data.extend_from_slice(&12_800u32.to_be_bytes());
         data.extend_from_slice(&2_000u32.to_be_bytes());
         data.extend_from_slice(&12_800u32.to_be_bytes());
         let parsed = parse_serato_beatgrid(&data).unwrap();
-        assert_eq!(parsed.bpm, 128.0);
+        assert_eq!(parsed.bpm, 128.0, "legacy fixed-point BPM should parse");
         assert_eq!(parsed.first_beat_seconds, 0.0);
-        assert!(parsed.beat_grid.is_constant());
-    }
-
-    #[test]
-    fn markers2_cue_frame_extracts_cues_and_ignores_unknown_entries() {
-        let data = markers2_frame(&[
-            ("COLOR", vec![0, 0x99, 0xff, 0x99]),
-            ("CUE", cue_body(3, 60_000, [0xcc, 0x00, 0x00], "Drop")),
-            ("CUE", cue_body(1, 1_500, [0x00, 0x00, 0xcc], "")),
-            ("BPMLOCK", vec![1]),
-        ]);
-        let parsed = parse_serato_markers2(&data).unwrap();
-        assert_eq!(parsed.cues.len(), 2);
-        assert_eq!(parsed.cues[0].index, 1);
-        assert!((parsed.cues[0].position_seconds - 1.5).abs() < 1.0e-9);
-        assert_eq!(parsed.cues[0].label, None);
-        assert_eq!(parsed.cues[0].color, Some(0x0000cc));
-        assert_eq!(parsed.cues[1].index, 3);
-        assert!((parsed.cues[1].position_seconds - 60.0).abs() < 1.0e-9);
-        assert_eq!(parsed.cues[1].label.as_deref(), Some("Drop"));
-        assert_eq!(parsed.cues[1].color, Some(0xcc0000));
-        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
-    }
-
-    #[test]
-    fn markers2_raw_entry_fallback_still_finds_cues() {
-        let mut data = vec![0x01, 0x01];
-        data.extend_from_slice(b"CUE\0");
-        let body = cue_body(2, 30_000, [0x00, 0xcc, 0x00], "Raw");
-        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        data.extend_from_slice(&body);
-        data.push(0);
-        let parsed = parse_serato_markers2(&data).unwrap();
-        assert_eq!(parsed.cues.len(), 1);
-        assert_eq!(parsed.cues[0].index, 2);
-        assert_eq!(parsed.cues[0].label.as_deref(), Some("Raw"));
         assert!(
-            parsed
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("raw"))
+            parsed.beat_grid.is_constant(),
+            "legacy fixed-point grid should be constant"
         );
     }
 
     #[test]
-    fn malformed_markers2_and_beatgrid_input_never_panics() {
+    fn malformed_and_truncated_beatgrid_and_markers2_never_panic() {
+        let data = beatgrid_frame(&[(0.25, 4), (2.25, 4), (4.25, 4)], (6.25, 120.0));
+        for end in 0..data.len() {
+            // Every prefix must return without panicking.
+            let _ = parse_serato_beatgrid(&data[..end]);
+        }
+        assert!(
+            parse_serato_beatgrid(&data[..data.len() - 5]).is_err(),
+            "truncated beatgrid should be an error"
+        );
+        assert!(parse_serato_beatgrid(&[]).is_err());
+        assert!(parse_serato_beatgrid(&[0x01, 0x00]).is_err());
+
         for data in [
             &[][..],
             &[0x01, 0x01][..],
@@ -1046,7 +1008,50 @@ mod tests {
         frame.extend_from_slice(base64_encode(&entries).as_bytes());
         let parsed = parse_serato_markers2(&frame).unwrap();
         assert_eq!(parsed.cues.len(), 1);
-        assert!(!parsed.warnings.is_empty());
+        assert!(
+            !parsed.warnings.is_empty(),
+            "truncated entry should add a warning"
+        );
+    }
+
+    #[test]
+    fn markers2_extracts_cues_from_framed_and_raw_entries() {
+        let data = markers2_frame(&[
+            ("COLOR", vec![0, 0x99, 0xff, 0x99]),
+            ("CUE", cue_body(3, 60_000, [0xcc, 0x00, 0x00], "Drop")),
+            ("CUE", cue_body(1, 1_500, [0x00, 0x00, 0xcc], "")),
+            ("BPMLOCK", vec![1]),
+        ]);
+        let parsed = parse_serato_markers2(&data).unwrap();
+        assert_eq!(parsed.cues.len(), 2, "unknown entries should be ignored");
+        assert_eq!(parsed.cues[0].index, 1);
+        assert!((parsed.cues[0].position_seconds - 1.5).abs() < 1.0e-9);
+        assert_eq!(parsed.cues[0].label, None);
+        assert_eq!(parsed.cues[0].color, Some(0x0000cc));
+        assert_eq!(parsed.cues[1].index, 3);
+        assert!((parsed.cues[1].position_seconds - 60.0).abs() < 1.0e-9);
+        assert_eq!(parsed.cues[1].label.as_deref(), Some("Drop"));
+        assert_eq!(parsed.cues[1].color, Some(0xcc0000));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+
+        let mut data = vec![0x01, 0x01];
+        data.extend_from_slice(b"CUE\0");
+        let body = cue_body(2, 30_000, [0x00, 0xcc, 0x00], "Raw");
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(&body);
+        data.push(0);
+        let parsed = parse_serato_markers2(&data).unwrap();
+        assert_eq!(parsed.cues.len(), 1, "raw fallback should find cue");
+        assert_eq!(parsed.cues[0].index, 2);
+        assert_eq!(parsed.cues[0].label.as_deref(), Some("Raw"));
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("raw")),
+            "raw fallback should warn: {:?}",
+            parsed.warnings
+        );
     }
 
     #[test]
@@ -1071,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn read_tags_returns_partial_metadata_for_a_tagless_wav() {
+    fn read_tags_handles_tagless_and_missing_files() {
         let path = temp_path("tagless");
         write_silent_wav(&path, 0.1);
         let metadata = read_tags(&path).unwrap();
@@ -1080,43 +1085,16 @@ mod tests {
         assert!(
             metadata
                 .duration
-                .is_some_and(|duration| (duration - 0.1).abs() < 0.01)
+                .is_some_and(|duration| (duration - 0.1).abs() < 0.01),
+            "duration should come from the WAV header"
         );
         assert_eq!(metadata.analysis.source, AnalysisSource::Tags);
         assert!(!metadata.analysis.fingerprint.is_empty());
         assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
         let _ = std::fs::remove_file(path);
-    }
 
-    #[test]
-    fn read_tags_rejects_a_missing_file() {
         let path = std::env::temp_dir().join("slktr-analysis-definitely-missing.wav");
         let _ = std::fs::remove_file(&path);
-        assert!(read_tags(&path).is_err());
-    }
-
-    #[test]
-    fn key_formatting_uses_standard_camelot_and_open_key() {
-        let key = MusicalKey::minor(9);
-        assert_eq!(key.notation(KeyNotation::Standard), "Am");
-        assert_eq!(key.notation(KeyNotation::Camelot), "8A");
-        assert_eq!(key.notation(KeyNotation::OpenKey), "1m");
-        assert_eq!(MusicalKey::parse("8A"), Some(MusicalKey::minor(9)));
-        assert_eq!(MusicalKey::parse("1m"), Some(MusicalKey::minor(9)));
-        assert_eq!(MusicalKey::parse("Am"), Some(MusicalKey::minor(9)));
-        assert_eq!(MusicalKey::major(0).notation(KeyNotation::Camelot), "8B");
-        assert_eq!(MusicalKey::major(0).notation(KeyNotation::OpenKey), "1d");
-    }
-
-    #[test]
-    fn tag_bpm_multiplier_stays_normal_until_the_ui_cycles_it() {
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(150.0, 0.0);
-        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
-        assert_eq!(analysis.effective_bpm(), Some(150.0));
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Double);
-        assert_eq!(analysis.effective_bpm(), Some(300.0));
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Half);
-        assert_eq!(analysis.effective_bpm(), Some(75.0));
+        assert!(read_tags(&path).is_err(), "missing file should be rejected");
     }
 }
