@@ -9,7 +9,10 @@ use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
 use super::deck::Deck;
 use super::demo;
 use super::filter::{DubFilter, FilterMode, SendBandpass};
-use super::input::{InputBus, LiveInputController};
+use super::input::{
+    DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_HPF_HZ, DEFAULT_LIVE_WIDTH_PCT, InputBus,
+    LiveInputController, clamp_live_buffer_ms, clamp_live_hpf_hz, clamp_live_width_pct,
+};
 use super::inserts::Inserts;
 use super::keylock::{KeylockAdapter, KeylockConfig};
 use super::master::LookaheadLimiter;
@@ -474,6 +477,15 @@ pub struct Shared {
     sampler_loop_mask: AtomicU16,
     sampler_selected_pad: AtomicU8,
     sampler_playhead: AtomicU32,
+    /// Runtime-only per-deck live-input silence. Does not touch ParamStore or presets.
+    live_mute: [AtomicBool; DECK_COUNT],
+    /// Runtime-only per-deck LIVE conditioning: buffer target ms, HPF cutoff Hz (0 = OFF) and
+    /// stereo width percent. Never serialized and never a `ParamId`.
+    live_buf_ms: [AtomicU32; DECK_COUNT],
+    live_hpf_hz: [AtomicU32; DECK_COUNT],
+    live_width_pct: [AtomicU32; DECK_COUNT],
+    /// Incremented by Global Stop so the render callback flushes echo/reverb tails.
+    fx_tail_clear: AtomicU64,
     recording: Mutex<Recording>,
     // Read progress without taking the callback's recording lock.
     recorded_frames: AtomicU64,
@@ -503,6 +515,13 @@ impl Shared {
             sampler_loop_mask: AtomicU16::new(0),
             sampler_selected_pad: AtomicU8::new(0),
             sampler_playhead: AtomicU32::new((-1.0f32).to_bits()),
+            live_mute: std::array::from_fn(|_| AtomicBool::new(false)),
+            live_buf_ms: std::array::from_fn(|_| AtomicU32::new(DEFAULT_LIVE_BUFFER_MS.to_bits())),
+            live_hpf_hz: std::array::from_fn(|_| AtomicU32::new(DEFAULT_LIVE_HPF_HZ.to_bits())),
+            live_width_pct: std::array::from_fn(|_| {
+                AtomicU32::new(DEFAULT_LIVE_WIDTH_PCT.to_bits())
+            }),
+            fx_tail_clear: AtomicU64::new(0),
             recording: Mutex::new(Recording::new()),
             recorded_frames: AtomicU64::new(0),
         }
@@ -1181,6 +1200,9 @@ impl Engine {
         self.shared
             .params
             .set(ParamId::DECK_SOURCES[deck], if live { 1.0 } else { 0.0 });
+        if !live {
+            self.shared.live_mute[deck].store(false, ORDER);
+        }
         let mut input = self
             .input
             .lock()
@@ -1193,6 +1215,7 @@ impl Engine {
                 input.set_live(deck, false);
                 input.sync();
                 self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
+                self.shared.live_mute[deck].store(false, ORDER);
                 return Err(status);
             }
         }
@@ -1222,6 +1245,9 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (deck, live) in live.into_iter().enumerate() {
             input.set_live(deck, live);
+            if !live {
+                self.shared.live_mute[deck].store(false, ORDER);
+            }
         }
         input.sync();
     }
@@ -1238,6 +1264,9 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (deck, live) in live.into_iter().enumerate() {
             input.set_live(deck, live);
+            if !live {
+                self.shared.live_mute[deck].store(false, ORDER);
+            }
         }
         input.sync();
         let mut open_errors = [None, None];
@@ -1266,6 +1295,7 @@ impl Engine {
             if message.is_some() && live[deck] {
                 self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
                 input.set_live(deck, false);
+                self.shared.live_mute[deck].store(false, ORDER);
                 changed = true;
             }
         }
@@ -1290,6 +1320,161 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stats(deck);
         stats.map_or((0, 0), |stats| (stats.underruns(), stats.overruns()))
+    }
+
+    /// Runtime-only live-input silence. The capture stream stays warm for instant unmute.
+    pub fn set_deck_live_muted(&self, deck: usize, muted: bool) {
+        if let Some(flag) = self.shared.live_mute.get(deck) {
+            flag.store(muted, ORDER);
+        }
+        let stats = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stats(deck);
+        if let Some(stats) = stats {
+            stats.set_muted(muted);
+        }
+    }
+
+    pub fn deck_input_muted(&self, deck: usize) -> bool {
+        self.shared
+            .live_mute
+            .get(deck)
+            .is_some_and(|flag| flag.load(ORDER))
+    }
+
+    /// Drains peaks accumulated since the previous poll plus the latched clip flag.
+    pub fn deck_input_meter(&self, deck: usize) -> (f32, f32, bool) {
+        let stats = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stats(deck);
+        stats.map_or((0.0, 0.0, false), |stats| {
+            let (left, right) = stats.take_peak_levels();
+            (left, right, stats.clip_latched())
+        })
+    }
+
+    /// Actual configured capture format (sample rate, channels) for a live deck.
+    pub fn deck_input_stream_info(&self, deck: usize) -> Option<(u32, u16)> {
+        self.input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stream_format(deck)
+    }
+
+    pub fn deck_input_buffer_ms(&self, deck: usize) -> f32 {
+        let stats = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stats(deck);
+        stats.map_or(0.0, |stats| stats.buffer_ms())
+    }
+
+    /// Sets a deck's LIVE jitter-buffer target in milliseconds, clamped to 15..=80 ms.
+    /// Runtime-only: never serialized and preserved across FILE/LIVE toggles.
+    pub fn set_deck_live_buffer_ms(&self, deck: usize, ms: f32) {
+        if let Some(slot) = self.shared.live_buf_ms.get(deck) {
+            slot.store(clamp_live_buffer_ms(ms).to_bits(), ORDER);
+        }
+    }
+
+    /// Configured LIVE jitter-buffer target in milliseconds (default 25 ms; invalid deck -> 25).
+    pub fn deck_live_buffer_ms(&self, deck: usize) -> f32 {
+        self.shared
+            .live_buf_ms
+            .get(deck)
+            .map_or(DEFAULT_LIVE_BUFFER_MS, |slot| {
+                let value = f32::from_bits(slot.load(ORDER));
+                if value.is_finite() {
+                    value
+                } else {
+                    DEFAULT_LIVE_BUFFER_MS
+                }
+            })
+    }
+
+    /// Sets a deck's LIVE high-pass cutoff in Hz. Non-finite or below 20 Hz switches it OFF;
+    /// otherwise the cutoff clamps to 20..=150 Hz. Runtime-only.
+    pub fn set_deck_live_hpf_hz(&self, deck: usize, hz: f32) {
+        if let Some(slot) = self.shared.live_hpf_hz.get(deck) {
+            slot.store(clamp_live_hpf_hz(hz).to_bits(), ORDER);
+        }
+    }
+
+    /// Configured LIVE high-pass cutoff in Hz (0 = OFF; invalid deck -> 0).
+    pub fn deck_live_hpf_hz(&self, deck: usize) -> f32 {
+        self.shared
+            .live_hpf_hz
+            .get(deck)
+            .map_or(DEFAULT_LIVE_HPF_HZ, |slot| {
+                let value = f32::from_bits(slot.load(ORDER));
+                if value.is_finite() {
+                    value
+                } else {
+                    DEFAULT_LIVE_HPF_HZ
+                }
+            })
+    }
+
+    /// Sets a deck's LIVE stereo width in percent (0 = mono .. 100 = stereo), clamped to 0..=100.
+    /// Non-finite values fall back to 100%. Runtime-only.
+    pub fn set_deck_live_width_pct(&self, deck: usize, pct: f32) {
+        if let Some(slot) = self.shared.live_width_pct.get(deck) {
+            slot.store(clamp_live_width_pct(pct).to_bits(), ORDER);
+        }
+    }
+
+    /// Configured LIVE stereo width in percent (default 100; invalid deck -> 100).
+    pub fn deck_live_width_pct(&self, deck: usize) -> f32 {
+        self.shared
+            .live_width_pct
+            .get(deck)
+            .map_or(DEFAULT_LIVE_WIDTH_PCT, |slot| {
+                let value = f32::from_bits(slot.load(ORDER));
+                if value.is_finite() {
+                    value
+                } else {
+                    DEFAULT_LIVE_WIDTH_PCT
+                }
+            })
+    }
+
+    /// Copies the deck's rolling live-input waveform history into `out`: chronological
+    /// oldest-to-newest peaks with the newest at the end. Returns the number of bins written
+    /// (up to `min(out.len(), INPUT_WAVEFORM_BINS)`); an invalid deck writes zeros and returns 0.
+    pub fn deck_input_waveform(&self, deck: usize, out: &mut [f32]) -> usize {
+        let stats = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stats(deck);
+        match stats {
+            Some(stats) => stats.waveform_into(out),
+            None => {
+                out.fill(0.0);
+                0
+            }
+        }
+    }
+
+    pub fn reset_deck_input_stats(&self, deck: usize) {
+        let stats = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stats(deck);
+        if let Some(stats) = stats {
+            stats.reset();
+        }
+    }
+
+    /// Requests a click-free flush of echo/reverb delay buffers on the next render block.
+    pub fn clear_fx_tails(&self) {
+        self.shared.fx_tail_clear.fetch_add(1, Ordering::Release);
     }
 
     pub fn play_deck(&self, deck: usize) {
@@ -2192,7 +2377,12 @@ impl Dsp {
             params.get_bool(ParamId::DECK_B_SOURCE),
         ];
         for (deck, live) in live_sources.into_iter().enumerate() {
-            self.input_buses[deck].read_block(frames, live);
+            let bus = &mut self.input_buses[deck];
+            bus.set_buffer_target_ms(f32::from_bits(shared.live_buf_ms[deck].load(ORDER)));
+            bus.set_hpf_hz(f32::from_bits(shared.live_hpf_hz[deck].load(ORDER)));
+            bus.set_width_pct(f32::from_bits(shared.live_width_pct[deck].load(ORDER)));
+            bus.set_muted(shared.live_mute[deck].load(ORDER));
+            bus.read_block(frames, live);
         }
 
         let mut keylock_using = [false; DECK_COUNT];
@@ -4035,5 +4225,130 @@ mod tests {
             position > 0.05,
             "the output callback should advance the track, got {position:.3}s"
         );
+    }
+
+    #[test]
+    fn shared_live_conditioning_defaults_and_dsp_application() {
+        use crate::audio::input::{InputStats, input_ring};
+        let shared = test_shared();
+        assert_eq!(f32::from_bits(shared.live_buf_ms[0].load(ORDER)), 25.0);
+        assert_eq!(f32::from_bits(shared.live_buf_ms[1].load(ORDER)), 25.0);
+        assert_eq!(f32::from_bits(shared.live_hpf_hz[0].load(ORDER)), 0.0);
+        assert_eq!(f32::from_bits(shared.live_hpf_hz[1].load(ORDER)), 0.0);
+        assert_eq!(f32::from_bits(shared.live_width_pct[0].load(ORDER)), 100.0);
+        assert_eq!(f32::from_bits(shared.live_width_pct[1].load(ORDER)), 100.0);
+
+        let (mut producer_a, consumer_a) = input_ring();
+        let (_producer_b, consumer_b) = input_ring();
+        let stats_a = Arc::new(InputStats::default());
+        let stats_b = Arc::new(InputStats::default());
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
+        let mut dsp = Dsp::new([
+            InputBus::new(consumer_a, stats_a.clone()),
+            InputBus::new(consumer_b, stats_b),
+        ]);
+        let block = 480usize;
+        let mut output = vec![0.0f32; block * 2];
+        let push_dc = |producer: &mut Producer<f32>, left: f32, right: f32, frames: usize| {
+            for _ in 0..frames {
+                producer.push(left).unwrap();
+                producer.push(right).unwrap();
+            }
+        };
+
+        // Width 0% from Shared -> mono sum at the input bus.
+        shared.live_width_pct[0].store(0.0f32.to_bits(), ORDER);
+        push_dc(&mut producer_a, 0.6, 0.2, 1200);
+        for _ in 0..4 {
+            push_dc(&mut producer_a, 0.6, 0.2, block);
+            dsp.render(&shared, &mut output, 2);
+        }
+        let mono = dsp.input_buses[0].frame(block - 1);
+        assert!(
+            (mono[0] - 0.4).abs() < 1.0e-4 && (mono[1] - 0.4).abs() < 1.0e-4,
+            "{mono:?}"
+        );
+        assert_eq!(mono[0], mono[1]);
+
+        // Width 100% via Shared -> unchanged stereo.
+        shared.live_width_pct[0].store(100.0f32.to_bits(), ORDER);
+        for _ in 0..4 {
+            push_dc(&mut producer_a, 0.6, 0.2, block);
+            dsp.render(&shared, &mut output, 2);
+        }
+        let stereo = dsp.input_buses[0].frame(block - 1);
+        assert!(
+            (stereo[0] - 0.6).abs() < 1.0e-4 && (stereo[1] - 0.2).abs() < 1.0e-4,
+            "{stereo:?}"
+        );
+
+        // HPF 100 Hz via Shared attenuates a 30 Hz input at the bus.
+        shared.live_hpf_hz[0].store(100.0f32.to_bits(), ORDER);
+        let delta = std::f32::consts::TAU * 30.0 / ENGINE_RATE as f32;
+        let mut phase = 0.0f32;
+        let mut energy = 0.0f32;
+        let mut counted = 0usize;
+        for index in 0..60 {
+            for _ in 0..block {
+                let value = phase.sin() * 0.4;
+                producer_a.push(value).unwrap();
+                producer_a.push(-value).unwrap();
+                phase += delta;
+                if phase >= std::f32::consts::TAU {
+                    phase -= std::f32::consts::TAU;
+                }
+            }
+            dsp.render(&shared, &mut output, 2);
+            if index >= 20 {
+                for frame in 0..block {
+                    let sample = dsp.input_buses[0].frame(frame)[0];
+                    energy += sample * sample;
+                    counted += 1;
+                }
+            }
+        }
+        let rms = (energy / counted as f32).sqrt();
+        assert!(
+            rms < 0.1,
+            "30 Hz should be attenuated by the 100 Hz HPF, rms {rms}"
+        );
+        assert!(
+            rms > 0.001,
+            "filtered signal should still be present, rms {rms}"
+        );
+    }
+
+    #[test]
+    fn shared_live_buffer_target_is_applied_in_dsp() {
+        use crate::audio::input::{InputStats, input_ring};
+        let (mut producer_a, consumer_a) = input_ring();
+        let (_producer_b, consumer_b) = input_ring();
+        let stats_a = Arc::new(InputStats::default());
+        let stats_b = Arc::new(InputStats::default());
+        let shared = test_shared();
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
+        shared.live_buf_ms[0].store(45.0f32.to_bits(), ORDER);
+        let mut dsp = Dsp::new([
+            InputBus::new(consumer_a, stats_a.clone()),
+            InputBus::new(consumer_b, stats_b),
+        ]);
+        let block = 480usize;
+        let mut output = vec![0.0f32; block * 2];
+        for _ in 0..2160 {
+            producer_a.push(0.3).unwrap();
+            producer_a.push(-0.3).unwrap();
+        }
+        for iteration in 0..5 {
+            if iteration > 0 {
+                for _ in 0..block {
+                    producer_a.push(0.3).unwrap();
+                    producer_a.push(-0.3).unwrap();
+                }
+            }
+            dsp.render(&shared, &mut output, 2);
+        }
+        // 45 ms target (2160 frames) minus the 10 ms block just drained = ~35 ms post-block.
+        let fill = stats_a.buffer_ms();
+        assert!((33.0..37.0).contains(&fill), "45 ms target fill {fill} ms");
     }
 }
