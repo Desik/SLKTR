@@ -14,7 +14,7 @@ pub const SUPPORTED_AUDIO_LABEL: &str = "WAV, MP3, FLAC, M4A, AAC, OGG, OPUS, AI
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropTarget {
     Deck(usize),
-    /// The open crate drawer; the deck selects which crate receives the paths.
+    /// The Unified Library sidebar and its backing deck list.
     Crate(usize),
     SamplePad(usize),
 }
@@ -34,15 +34,9 @@ pub fn target_label(target: DropTarget) -> String {
     match target.normalized() {
         DropTarget::Deck(0) => "Deck A".to_owned(),
         DropTarget::Deck(_) => "Deck B".to_owned(),
-        DropTarget::Crate(deck) => {
-            format!("the crate drawer ({})", crate_label(deck))
-        }
+        DropTarget::Crate(_) => "the library".to_owned(),
         DropTarget::SamplePad(pad) => format!("sample pad {:02}", pad + 1),
     }
-}
-
-pub fn crate_label(deck: usize) -> &'static str {
-    if deck == 0 { "CRATE A" } else { "CRATE B" }
 }
 
 /// Which drop targets currently show the accent border. Only the innermost target under the
@@ -50,7 +44,7 @@ pub fn crate_label(deck: usize) -> &'static str {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DropHover {
     deck: [bool; 2],
-    crate_drawer: bool,
+    library: bool,
     pads: [bool; PAD_COUNT],
 }
 
@@ -59,8 +53,8 @@ impl DropHover {
         self.deck[deck.min(1)]
     }
 
-    pub fn crate_drawer(&self) -> bool {
-        self.crate_drawer
+    pub fn library(&self) -> bool {
+        self.library
     }
 
     pub fn pad(&self, pad: usize) -> bool {
@@ -68,15 +62,13 @@ impl DropHover {
     }
 
     pub fn any(&self) -> bool {
-        self.crate_drawer
-            || self.deck.iter().any(|&over| over)
-            || self.pads.iter().any(|&over| over)
+        self.library || self.deck.iter().any(|&over| over) || self.pads.iter().any(|&over| over)
     }
 
     pub fn set(&mut self, target: DropTarget, over: bool) {
         match target.normalized() {
             DropTarget::Deck(deck) => self.deck[deck] = over,
-            DropTarget::Crate(_) => self.crate_drawer = over,
+            DropTarget::Crate(_) => self.library = over,
             DropTarget::SamplePad(pad) => self.pads[pad] = over,
         }
     }
@@ -245,14 +237,11 @@ mod tests {
 
         hover.set(DropTarget::Crate(0), true);
         hover.set(DropTarget::SamplePad(7), true);
-        assert!(hover.crate_drawer(), "crate drawer hover should be tracked");
+        assert!(hover.library(), "library hover should be tracked");
         assert!(hover.pad(7), "pad hover should be tracked");
         hover.clear();
         assert!(!hover.any(), "clear should reset every hover slot");
-        assert!(
-            !hover.crate_drawer(),
-            "clear should reset crate drawer hover"
-        );
+        assert!(!hover.library(), "clear should reset library hover");
         assert!(!hover.pad(7), "clear should reset pad hover");
         let _ = std::fs::remove_dir_all(dir);
     }

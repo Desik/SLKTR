@@ -377,14 +377,8 @@ fn drop_routing_normalizes_targets_and_separates_batches() {
 
     assert_eq!(target_label(DropTarget::Deck(0)), "Deck A");
     assert_eq!(target_label(DropTarget::Deck(9)), "Deck B");
-    assert_eq!(
-        target_label(DropTarget::Crate(0)),
-        "the crate drawer (CRATE A)"
-    );
-    assert_eq!(
-        target_label(DropTarget::Crate(9)),
-        "the crate drawer (CRATE B)"
-    );
+    assert_eq!(target_label(DropTarget::Crate(0)), "the library");
+    assert_eq!(target_label(DropTarget::Crate(9)), "the library");
     assert_eq!(target_label(DropTarget::SamplePad(0)), "sample pad 01");
     assert_eq!(target_label(DropTarget::SamplePad(9)), "sample pad 10");
     assert_eq!(target_label(DropTarget::SamplePad(16)), "sample pad 16");
@@ -407,7 +401,7 @@ fn drop_routing_normalizes_targets_and_separates_batches() {
     assert!(!hover.any());
 
     hover.set(DropTarget::Crate(7), true);
-    assert!(hover.crate_drawer());
+    assert!(hover.library());
     assert!(hover.any());
     hover.set(DropTarget::SamplePad(2), true);
     assert!(hover.pad(2));
@@ -419,7 +413,7 @@ fn drop_routing_normalizes_targets_and_separates_batches() {
 
     hover.clear();
     assert!(!hover.any());
-    assert!(!hover.crate_drawer());
+    assert!(!hover.library());
     assert!(!hover.deck(1));
     assert!(!hover.pad(15));
 }
