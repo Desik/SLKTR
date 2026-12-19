@@ -38,7 +38,7 @@ use crate::drop_files::{
 };
 use crate::track_meta::{
     ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
-    ImportedCrate, ResolvedArt, TrackAnalysis, TrackAnalysisCache, path_cache_key,
+    ImportedCrate, TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
 #[cfg(any(debug_assertions, test))]
 use crate::track_meta::{BeatGrid, ImportSource, ImportedPlaylist, ImportedTrack, MusicalKey};
@@ -432,7 +432,7 @@ struct ArtRequest {
 
 struct ArtOutcome {
     path: PathBuf,
-    resolved: Option<ResolvedArt>,
+    thumb_hash: Option<String>,
 }
 
 struct ArtWorker {
@@ -445,7 +445,8 @@ impl ArtWorker {
     fn new() -> Self {
         let (request_sender, request_receiver) =
             mpsc::sync_channel::<ArtRequest>(ART_WORKER_QUEUE_CAPACITY);
-        let (outcome_sender, outcome_receiver) = mpsc::channel::<ArtOutcome>();
+        let (outcome_sender, outcome_receiver) =
+            mpsc::sync_channel::<ArtOutcome>(ART_WORKER_QUEUE_CAPACITY);
         let handle = std::thread::Builder::new()
             .name("slktr-art".to_owned())
             .spawn(move || {
@@ -459,7 +460,7 @@ impl ArtWorker {
                     if outcome_sender
                         .send(ArtOutcome {
                             path: request.path,
-                            resolved,
+                            thumb_hash: resolved.map(|art| art.thumb_hash),
                         })
                         .is_err()
                     {
@@ -658,7 +659,7 @@ pub struct State {
     pub analysis_cache: TrackAnalysisCache,
     analysis_worker: AnalysisWorker,
     /// Lazy background album-art extractor and disk-cache owner.
-    art_worker: ArtWorker,
+    art_worker: Option<ArtWorker>,
     /// Normalized path keys currently queued or resolving in the art worker.
     art_pending: HashSet<String>,
     /// Normalized path keys already known to have no usable embedded art this session.
@@ -1040,7 +1041,7 @@ impl State {
             crate_scan_queue: std::array::from_fn(|_| VecDeque::new()),
             analysis_cache,
             analysis_worker: AnalysisWorker::new(),
-            art_worker: ArtWorker::new(),
+            art_worker: None,
             art_pending: HashSet::new(),
             art_negative: HashSet::new(),
             analysis_seen: HashMap::new(),
@@ -4666,6 +4667,7 @@ impl State {
         }
         if self
             .art_worker
+            .get_or_insert_with(ArtWorker::new)
             .submit(ArtRequest {
                 path: path.to_path_buf(),
                 thumb_hash: None,
@@ -4683,14 +4685,13 @@ impl State {
         let mut changed = false;
         let mut hashes_updated = false;
         for _ in 0..ART_WORKER_QUEUE_CAPACITY {
-            let Some(outcome) = self.art_worker.try_recv() else {
+            let Some(outcome) = self.art_worker.as_mut().and_then(ArtWorker::try_recv) else {
                 break;
             };
             let key = path_cache_key(&outcome.path);
             self.art_pending.remove(&key);
-            match outcome.resolved {
-                Some(resolved) => {
-                    let hash = resolved.thumb_hash;
+            match outcome.thumb_hash {
+                Some(hash) => {
                     let library_updated = self
                         .library
                         .set_thumb_hash(&outcome.path, Some(hash.clone()));
