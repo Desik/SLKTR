@@ -31,7 +31,6 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rune::AudioInputDevice;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,18 +55,15 @@ const PCM_SLOTS: usize = PAD_COUNT * 2 + DECK_COUNT * 2 + 8 + 64;
 enum RetiredAsset {
     Track(Arc<Track>),
     Bank(Arc<SampleBank>),
-    Keylock(Box<KeylockAdapter>),
+    Analysis(Arc<TrackAnalysis>),
 }
 
 impl RetiredAsset {
     fn is_shared(&mut self) -> bool {
         match self {
-            Self::Track(track) => Arc::get_mut(track).is_none(),
-            Self::Bank(bank) => Arc::get_mut(bank).is_none(),
-            Self::Keylock(adapter) => {
-                let _ = adapter;
-                false
-            }
+            Self::Track(track) => Arc::strong_count(track) > 1,
+            Self::Bank(bank) => Arc::strong_count(bank) > 1,
+            Self::Analysis(analysis) => Arc::strong_count(analysis) > 1,
         }
     }
 
@@ -76,7 +72,7 @@ impl RetiredAsset {
         match self {
             Self::Track(track) => Arc::strong_count(track),
             Self::Bank(bank) => Arc::strong_count(bank),
-            Self::Keylock(_) => 0,
+            Self::Analysis(analysis) => Arc::strong_count(analysis),
         }
     }
 
@@ -84,82 +80,127 @@ impl RetiredAsset {
         match (self, other) {
             (Self::Track(a), Self::Track(b)) => Arc::ptr_eq(a, b),
             (Self::Bank(a), Self::Bank(b)) => Arc::ptr_eq(a, b),
+            (Self::Analysis(a), Self::Analysis(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 }
 
+/// Bounded retirement of assets published through `ArcSwap`/`ArcSwapOption`.
+///
+/// Producers reserve retirement pins *before* publication. A pin is extra ownership of the
+/// asset itself, so the last render guard released on the audio thread can only decrement a
+/// reference count; it can never run the asset destructor. Only off-thread `drain`/saturated
+/// `protect_batch` calls reclaim pins after every guard and voice has released them.
 struct PcmRetirement {
-    sender: SyncSender<RetiredAsset>,
-    consumer: Mutex<Option<PcmConsumer>>,
-}
-
-struct PcmConsumer {
-    incoming: Receiver<RetiredAsset>,
-    pinned: Vec<RetiredAsset>,
+    retired: Mutex<Vec<RetiredAsset>>,
 }
 
 impl PcmRetirement {
     fn new() -> Self {
-        let (sender, incoming) = mpsc::sync_channel(PCM_SLOTS);
         Self {
-            sender,
-            consumer: Mutex::new(Some(PcmConsumer {
-                incoming,
-                pinned: Vec::with_capacity(PCM_SLOTS),
-            })),
+            retired: Mutex::new(Vec::with_capacity(PCM_SLOTS)),
         }
     }
 
-    fn protect_track(&self, track: Arc<Track>) -> Result<(), String> {
-        self.sender
-            .try_send(RetiredAsset::Track(track))
-            .map_err(|_| "audio retirement queue full; retry loading".to_owned())
-    }
-
-    fn protect_bank(&self, bank: Arc<SampleBank>) -> Result<(), String> {
-        self.sender
-            .try_send(RetiredAsset::Bank(bank))
-            .map_err(|_| "audio retirement queue full; retry loading".to_owned())
+    fn protect_batch(&self, assets: Vec<RetiredAsset>) -> Result<(), String> {
+        enum Outcome {
+            Reserved,
+            Retry,
+            Full,
+        }
+        let mut remaining = Vec::with_capacity(assets.len());
+        for asset in assets {
+            if !remaining
+                .iter()
+                .any(|live: &RetiredAsset| live.same_ptr(&asset))
+            {
+                remaining.push(asset);
+            }
+        }
+        loop {
+            let mut released = Vec::new();
+            let outcome = {
+                let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+                remaining.retain(|asset| !retired.iter().any(|live| live.same_ptr(asset)));
+                if remaining.is_empty() {
+                    Outcome::Reserved
+                } else {
+                    let mut index = 0;
+                    while index < retired.len() {
+                        if retired[index].is_shared() {
+                            index += 1;
+                        } else {
+                            released.push(retired.swap_remove(index));
+                        }
+                    }
+                    if retired.len() + remaining.len() <= PCM_SLOTS {
+                        retired.extend(remaining.drain(..));
+                        Outcome::Reserved
+                    } else if released.is_empty() {
+                        Outcome::Full
+                    } else {
+                        // Releasing a retired bank can drop the last references to its
+                        // tracks. Drop outside the lock, then prune again for more capacity.
+                        Outcome::Retry
+                    }
+                }
+            };
+            drop(released);
+            match outcome {
+                Outcome::Reserved => return Ok(()),
+                Outcome::Retry => continue,
+                Outcome::Full => {
+                    return Err("audio retirement queue full; retry loading".into());
+                }
+            }
+        }
     }
 
     fn protect_keylock(&self, adapter: Box<KeylockAdapter>) -> Result<(), String> {
-        self.sender
-            .try_send(RetiredAsset::Keylock(adapter))
-            .map_err(|_| "audio retirement queue full; retry loading".to_owned())
+        // The key-lock mutex is held while replacing, so no render guard exists for the old
+        // adapter. It is dropped here on the control/loader thread, never on the audio thread.
+        drop(adapter);
+        Ok(())
     }
 
     fn drain(&self) {
-        // Lend the entire consumer to one drain at a time. Releasing PCM and
-        // keylock buffers can be expensive and must happen outside the lock.
-        let consumer = self
-            .consumer
+        loop {
+            let released = {
+                let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+                let mut released = Vec::new();
+                let mut index = 0;
+                while index < retired.len() {
+                    if retired[index].is_shared() {
+                        index += 1;
+                    } else {
+                        released.push(retired.swap_remove(index));
+                    }
+                }
+                released
+            };
+            if released.is_empty() {
+                break;
+            }
+            // Destructors run outside the retirement lock; releasing a bank may expose its
+            // tracks as unshared on the next pass.
+            drop(released);
+        }
+    }
+
+    #[cfg(test)]
+    fn pinned_len(&self) -> usize {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    fn pinned_strong_counts(&self) -> Vec<usize> {
+        self.retired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let Some(mut consumer) = consumer else { return };
-        let PcmConsumer { incoming, pinned } = &mut consumer;
-        // Only release an exclusive handle. Releasing a retired SampleBank can drop the last
-        // reference to its Tracks, so iterate until the pinned set stabilizes.
-        loop {
-            let before = pinned.len();
-            pinned.retain_mut(RetiredAsset::is_shared);
-            if pinned.len() == before {
-                break;
-            }
-        }
-        for _ in 0..PCM_SLOTS {
-            if pinned.len() == PCM_SLOTS {
-                break;
-            }
-            let Ok(asset) = incoming.try_recv() else {
-                break;
-            };
-            if !pinned.iter().any(|live| live.same_ptr(&asset)) {
-                pinned.push(asset);
-            }
-        }
-        *self.consumer.lock().unwrap_or_else(|e| e.into_inner()) = Some(consumer);
+            .iter()
+            .map(RetiredAsset::strong_count)
+            .collect()
     }
 }
 
@@ -438,8 +479,10 @@ struct DeckShared {
     track: ArcSwapOption<Track>,
     /// Latest tag/audio analysis for the clock. Published by the UI/worker, never mutated here.
     analysis: ArcSwapOption<TrackAnalysis>,
+    analysis_write: Mutex<()>,
     loading: AtomicBool,
     load_generation: AtomicU64,
+    load_request: Mutex<u64>,
     load_error: Mutex<Option<String>>,
     backspin_requested: AtomicBool,
     backspin_cancel: AtomicBool,
@@ -456,8 +499,10 @@ impl DeckShared {
             smoothed_seek: AtomicU64::new(NO_SEEK),
             track: ArcSwapOption::empty(),
             analysis: ArcSwapOption::empty(),
+            analysis_write: Mutex::new(()),
             loading: AtomicBool::new(false),
             load_generation: AtomicU64::new(0),
+            load_request: Mutex::new(0),
             load_error: Mutex::new(None),
             backspin_requested: AtomicBool::new(false),
             backspin_cancel: AtomicBool::new(false),
@@ -477,6 +522,8 @@ pub struct Shared {
     /// per block; replacement happens on the control/worker thread and old adapters retire there.
     keylock: [Mutex<Option<Box<KeylockAdapter>>>; DECK_COUNT],
     keylock_generation: [AtomicU64; DECK_COUNT],
+    /// Serializes sampler-bank snapshots so concurrent pad commits merge without losing edits.
+    samples_write: Mutex<()>,
     samples: ArcSwap<SampleBank>,
     pcm: PcmRetirement,
     sample_generation: AtomicU64,
@@ -515,6 +562,7 @@ impl Shared {
             clock: ClockBus::new(),
             keylock: std::array::from_fn(|_| Mutex::new(None)),
             keylock_generation: std::array::from_fn(|_| AtomicU64::new(0)),
+            samples_write: Mutex::new(()),
             samples: ArcSwap::from_pointee(SampleBank::empty()),
             pcm: PcmRetirement::new(),
             sample_generation: AtomicU64::new(0),
@@ -595,20 +643,53 @@ impl Shared {
     }
 
     fn replace_sample(&self, slot: usize, track: Option<Track>) -> Result<(), String> {
-        let replacement = track.map(Arc::new);
-        if let Some(track) = &replacement {
-            self.pcm.protect_track(track.clone())?;
+        if slot >= PAD_COUNT {
+            return Err(format!("sample slot {slot} is out of range"));
         }
-        // Loaders and clears can commit concurrently. Only the copy/edit
-        // operation may retry; publish completion exactly once afterwards.
-        let previous = self.samples.rcu(|bank| {
-            let mut slots = bank.slots.clone();
-            slots[slot] = replacement.clone();
-            Arc::new(SampleBank { slots })
-        });
-        let _ = self.pcm.protect_bank(previous);
+        let replacement = track.map(Arc::new);
+        let _write = self.samples_write.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.samples.load_full();
+        let mut slots = current.slots.clone();
+        slots[slot] = replacement.clone();
+        let new_bank = Arc::new(SampleBank { slots });
+        // Reserve every retirement pin before publishing the new bank. The old bank is pinned
+        // too (deduplicated if it already is), so a render guard releasing after the swap can
+        // never run destructors on the audio thread.
+        let mut pins = Vec::with_capacity(3);
+        pins.push(RetiredAsset::Bank(current));
+        pins.push(RetiredAsset::Bank(new_bank.clone()));
+        if let Some(track) = &replacement {
+            pins.push(RetiredAsset::Track(track.clone()));
+        }
+        self.pcm.protect_batch(pins)?;
+        self.samples.store(new_bank);
         self.sample_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    fn publish_deck_analysis(&self, deck: usize, analysis: Option<Arc<TrackAnalysis>>) -> bool {
+        let Some(state) = self.decks.get(deck) else {
+            return false;
+        };
+        let _write = state
+            .analysis_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = state.analysis.load_full();
+        let mut pins = Vec::with_capacity(2);
+        if let Some(old) = current {
+            pins.push(RetiredAsset::Analysis(old));
+        }
+        if let Some(new) = &analysis {
+            pins.push(RetiredAsset::Analysis(new.clone()));
+        }
+        if !pins.is_empty() && self.pcm.protect_batch(pins).is_err() {
+            // Never publish an unpinned analysis: keep the previous value so reader guards
+            // can never become the last owner.
+            return false;
+        }
+        state.analysis.store(analysis);
+        true
     }
 
     fn finish_sample(&self, slot: usize, request: u64, result: Result<Track, String>) {
@@ -772,8 +853,18 @@ impl Engine {
         autoplay: bool,
         prepare_keylock: bool,
     ) -> Result<TrackSummary, String> {
+        Self::publish_requested_track(shared, deck, track, autoplay, prepare_keylock, None)
+    }
+
+    fn publish_requested_track(
+        shared: &Shared,
+        deck: usize,
+        track: Track,
+        autoplay: bool,
+        prepare_keylock: bool,
+        request: Option<u64>,
+    ) -> Result<TrackSummary, String> {
         let track = Arc::new(track);
-        shared.pcm.protect_track(track.clone())?;
         let summary = TrackSummary {
             name: track.name().to_owned(),
             duration: track.duration(),
@@ -805,6 +896,23 @@ impl Engine {
                 adapter.reprime_frames()
             );
         }
+        // Serialize only the final publication with new requests. Decoding and key-lock
+        // preparation stay outside this guard. The audio callback never takes this lock.
+        let current = shared.decks[deck]
+            .load_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if request.is_some_and(|id| id != *current) {
+            return Err("Superseded deck load".into());
+        }
+        let state = &shared.decks[deck];
+        let current_track = state.track.load_full();
+        let mut pins = Vec::with_capacity(2);
+        pins.push(RetiredAsset::Track(track.clone()));
+        if let Some(old) = current_track {
+            pins.push(RetiredAsset::Track(old));
+        }
+        shared.pcm.protect_batch(pins)?;
         {
             let mut slot = shared.keylock[deck]
                 .lock()
@@ -1717,13 +1825,21 @@ impl Engine {
     }
 
     pub(crate) fn install_sample_bank(&self, bank: SampleBank) -> Result<(), String> {
-        for track in bank.slots.iter().flatten() {
-            self.shared.pcm.protect_track(track.clone())?;
-        }
         let bank = Arc::new(bank);
-        self.shared.pcm.protect_bank(bank.clone())?;
-        let previous = self.shared.samples.swap(bank);
-        let _ = self.shared.pcm.protect_bank(previous);
+        let _write = self
+            .shared
+            .samples_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.shared.samples.load_full();
+        let mut pins = Vec::with_capacity(2 + PAD_COUNT);
+        pins.push(RetiredAsset::Bank(current));
+        pins.push(RetiredAsset::Bank(bank.clone()));
+        for track in bank.slots.iter().flatten() {
+            pins.push(RetiredAsset::Track(track.clone()));
+        }
+        self.shared.pcm.protect_batch(pins)?;
+        self.shared.samples.store(bank);
         self.shared
             .sample_generation
             .fetch_add(1, Ordering::Release);
@@ -1963,9 +2079,7 @@ impl Engine {
     /// Publishes the current analysis for a deck's clock. Called on load and whenever the
     /// shared analysis cache/multiplier changes. The audio thread only loads a guard.
     pub fn set_deck_analysis(&self, deck: usize, analysis: Option<Arc<TrackAnalysis>>) {
-        if let Some(state) = self.shared.decks.get(deck) {
-            state.analysis.store(analysis);
-        }
+        let _ = self.shared.publish_deck_analysis(deck, analysis);
     }
 
     pub fn clear_clip(&self) {
@@ -3650,10 +3764,10 @@ mod tests {
     fn pcm_retirement_preserves_outstanding_guards_and_rejects_overload() {
         let shared = test_shared();
         let make = || Track::from_pcm("pin", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
-        Engine::publish_track(&shared, 0, make(), false, false).unwrap();
-        let guard = shared.decks[0].track.load_full().unwrap();
-        for _ in 1..PCM_SLOTS {
+        let mut retained = Vec::new();
+        for _ in 0..PCM_SLOTS {
             Engine::publish_track(&shared, 0, make(), false, false).unwrap();
+            retained.push(shared.decks[0].track.load_full().unwrap());
         }
         let active = shared.decks[0].track.load_full().unwrap();
         assert!(Engine::publish_track(&shared, 0, make(), false, false).is_err());
@@ -3661,24 +3775,23 @@ mod tests {
             &shared.decks[0].track.load_full().unwrap(),
             &active
         ));
+        assert_eq!(shared.pcm.pinned_len(), PCM_SLOTS);
+
+        // Keep one reader guard alive; release the rest so saturated pins can retire off-thread.
+        let guard = retained.remove(0);
+        let first = Arc::downgrade(&guard);
+        drop(retained);
         shared.pcm.drain();
-        shared.pcm.drain();
-        let pins = || {
-            shared
-                .pcm
-                .consumer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .pinned
-                .len()
-        };
-        assert_eq!(pins(), 2);
+        assert_eq!(shared.pcm.pinned_len(), 2);
         std::thread::spawn(move || drop(guard)).join().unwrap();
-        assert_eq!(pins(), 2, "retiring the render guard must not free PCM");
+        assert!(
+            first.upgrade().is_some(),
+            "retiring the render guard must not free PCM"
+        );
+        assert_eq!(shared.pcm.pinned_len(), 2);
         shared.pcm.drain();
-        assert_eq!(pins(), 1);
+        assert_eq!(shared.pcm.pinned_len(), 1);
+        assert!(first.upgrade().is_none());
         Engine::publish_track(&shared, 0, make(), false, false).unwrap();
     }
 
@@ -3693,34 +3806,16 @@ mod tests {
         shared.replace_sample(0, None).unwrap();
         shared.pcm.drain();
         shared.pcm.drain();
-        assert_eq!(
-            shared
-                .pcm
-                .consumer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .pinned
-                .len(),
-            1
-        );
-        dsp.render(&shared, &mut [0.0; 8192], 2);
-        let pins = shared.pcm.consumer.lock().unwrap();
-        assert_eq!(pins.as_ref().unwrap().pinned[0].strong_count(), 1);
-        drop(pins);
+        // The active (empty) bank pin and the voice's Track pin remain shared.
+        let counts = shared.pcm.pinned_strong_counts();
+        assert_eq!(counts.len(), 2);
+        assert!(counts.iter().all(|&count| count > 1));
+        dsp.render(&shared, &mut [0.0; 8_192], 2);
         shared.pcm.drain();
-        assert!(
-            shared
-                .pcm
-                .consumer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .pinned
-                .is_empty()
-        );
+        // Only the active empty bank pin remains; the freed voice track was reclaimed.
+        let counts = shared.pcm.pinned_strong_counts();
+        assert_eq!(counts.len(), 1);
+        assert!(counts.iter().all(|&count| count > 1));
     }
 
     #[test]
@@ -3851,44 +3946,121 @@ mod tests {
         shared.pcm.drain();
         shared.pcm.drain();
         {
-            let guard = shared.pcm.consumer.lock().unwrap();
-            let consumer = guard.as_ref().unwrap();
-            assert!(consumer.pinned.len() <= PCM_SLOTS);
-            assert!(consumer.pinned.len() >= PAD_COUNT);
+            let pinned = shared.pcm.pinned_len();
+            assert!(pinned <= PCM_SLOTS);
+            assert!(pinned >= PAD_COUNT + 2);
             assert!(
-                consumer.pinned.iter().all(|asset| asset.strong_count() > 1),
+                shared
+                    .pcm
+                    .pinned_strong_counts()
+                    .iter()
+                    .all(|&count| count > 1),
                 "a still-guarded bank must keep every pad's Track and SampleBank alive"
             );
         }
 
         drop(guard);
         shared.pcm.drain();
-        assert_eq!(
-            shared
-                .pcm
-                .consumer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .pinned
-                .len(),
-            1
-        );
-        // Only pad 1's voice still holds its PCM. The rest must have been released.
+        // Only pad 1's voice and the active empty bank remain alive.
+        let counts = shared.pcm.pinned_strong_counts();
+        assert_eq!(counts.len(), 2);
+        assert!(counts.iter().all(|&count| count > 1));
         dsp.render(&shared, &mut [0.0; 8_192], 2);
         shared.pcm.drain();
+        let counts = shared.pcm.pinned_strong_counts();
+        assert_eq!(counts.len(), 1);
+        assert!(counts.iter().all(|&count| count > 1));
+    }
+
+    #[test]
+    fn forced_analysis_reader_writer_retires_after_reader_drop_never_on_reader() {
+        let shared = test_shared();
+        let old = Arc::new(TrackAnalysis::default());
+        let new = Arc::new(TrackAnalysis::default());
+        assert!(shared.publish_deck_analysis(0, Some(old.clone())));
+        let reader = shared.decks[0].analysis.load_full().unwrap();
+        let weak = Arc::downgrade(&old);
+        assert!(shared.publish_deck_analysis(0, Some(new.clone())));
+        drop(old);
+        std::thread::spawn(move || drop(reader)).join().unwrap();
         assert!(
-            shared
-                .pcm
-                .consumer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .pinned
-                .is_empty()
+            weak.upgrade().is_some(),
+            "reader thread must not free a replaced analysis"
         );
+        assert!(
+            shared.decks[0]
+                .analysis
+                .load_full()
+                .is_some_and(|current| Arc::ptr_eq(&current, &new))
+        );
+        shared.pcm.drain();
+        assert!(
+            weak.upgrade().is_none(),
+            "off-thread drain should release the retired analysis"
+        );
+    }
+
+    #[test]
+    fn analysis_saturation_rejects_before_publication_and_preserves_current() {
+        let shared = test_shared();
+        let mut retained = Vec::new();
+        for _ in 0..PCM_SLOTS {
+            let analysis = Arc::new(TrackAnalysis::default());
+            assert!(shared.publish_deck_analysis(0, Some(analysis.clone())));
+            retained.push(analysis);
+        }
+        let current = shared.decks[0].analysis.load_full().unwrap();
+        assert!(!shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
+        assert!(Arc::ptr_eq(
+            &shared.decks[0].analysis.load_full().unwrap(),
+            &current
+        ));
+        assert!(shared.pcm.pinned_len() <= PCM_SLOTS);
+        drop(retained);
+        shared.pcm.drain();
+        assert!(shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
+    }
+
+    #[test]
+    fn sampler_bank_saturation_retires_off_reader_and_recovers() {
+        let shared = test_shared();
+        let make = |name: &str| Track::from_pcm(name, ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
+        shared.replace_sample(0, Some(make("old"))).unwrap();
+        let reader = shared.samples.load_full();
+        let old_bank = Arc::downgrade(&reader);
+        shared.replace_sample(0, Some(make("new"))).unwrap();
+        std::thread::spawn(move || drop(reader)).join().unwrap();
+        assert!(
+            old_bank.upgrade().is_some(),
+            "reader drop must not free a pinned replaced bank"
+        );
+        shared.pcm.drain();
+        assert!(old_bank.upgrade().is_none());
+
+        let mut retained = Vec::new();
+        let mut overflow = None;
+        for index in 0..PCM_SLOTS * 2 {
+            match shared.replace_sample(0, Some(make(&format!("fill-{index}")))) {
+                Ok(()) => retained.push(shared.samples.load_full()),
+                Err(error) => {
+                    overflow = Some(error);
+                    break;
+                }
+            }
+        }
+        assert!(
+            overflow.is_some(),
+            "saturated retirement capacity must reject before publication"
+        );
+        assert!(shared.pcm.pinned_len() <= PCM_SLOTS);
+        let current = shared.samples.load_full();
+        assert!(shared.replace_sample(0, Some(make("blocked"))).is_err());
+        assert!(Arc::ptr_eq(&shared.samples.load_full(), &current));
+        drop(retained);
+        shared.pcm.drain();
+        shared.pcm.drain();
+        assert!(shared.pcm.pinned_len() <= 4);
+        shared.replace_sample(0, Some(make("after"))).unwrap();
     }
 
     fn test_dc(frames: usize, value: f32) -> Track {
