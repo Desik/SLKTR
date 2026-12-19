@@ -27,6 +27,8 @@ pub struct MeterFrame {
     /// Brickwall limiter gain reduction.
     pub limiter_gain_reduction_db: f32,
     pub clipped: bool,
+    pub clipped_l: bool,
+    pub clipped_r: bool,
 }
 
 pub struct MeterBus {
@@ -43,7 +45,8 @@ pub struct MeterBus {
     gain_reduction_db: AtomicU32,
     glue_gain_reduction_db: AtomicU32,
     limiter_gain_reduction_db: AtomicU32,
-    clipped: AtomicBool,
+    clipped_l: AtomicBool,
+    clipped_r: AtomicBool,
 }
 
 impl MeterBus {
@@ -62,7 +65,8 @@ impl MeterBus {
             gain_reduction_db: AtomicU32::new(0),
             glue_gain_reduction_db: AtomicU32::new(0),
             limiter_gain_reduction_db: AtomicU32::new(0),
-            clipped: AtomicBool::new(false),
+            clipped_l: AtomicBool::new(false),
+            clipped_r: AtomicBool::new(false),
         }
     }
 
@@ -93,13 +97,20 @@ impl MeterBus {
             .fetch_max(frame.glue_gain_reduction_db.max(0.0).to_bits(), ORDER);
         self.limiter_gain_reduction_db
             .fetch_max(frame.limiter_gain_reduction_db.max(0.0).to_bits(), ORDER);
-        if frame.clipped {
-            self.clipped.store(true, ORDER);
+        let clip_l = frame.clipped_l || (frame.clipped && !frame.clipped_r);
+        let clip_r = frame.clipped_r || (frame.clipped && !frame.clipped_l);
+        if clip_l {
+            self.clipped_l.store(true, ORDER);
+        }
+        if clip_r {
+            self.clipped_r.store(true, ORDER);
         }
     }
 
     /// Takes the accumulated peak/hold frame and clears the per-read hold values.
     pub fn take(&self) -> MeterFrame {
+        let clipped_l = self.clipped_l.swap(false, ORDER);
+        let clipped_r = self.clipped_r.swap(false, ORDER);
         MeterFrame {
             bands: std::array::from_fn(|index| f32::from_bits(self.bands[index].swap(0, ORDER))),
             bands_b: std::array::from_fn(|index| {
@@ -118,12 +129,23 @@ impl MeterBus {
             limiter_gain_reduction_db: f32::from_bits(
                 self.limiter_gain_reduction_db.swap(0, ORDER),
             ),
-            clipped: self.clipped.swap(false, ORDER),
+            clipped: clipped_l || clipped_r,
+            clipped_l,
+            clipped_r,
         }
     }
 
     pub fn clear_clip(&self) {
-        self.clipped.store(false, ORDER);
+        self.clipped_l.store(false, ORDER);
+        self.clipped_r.store(false, ORDER);
+    }
+
+    pub fn clear_clip_channel(&self, channel: usize) {
+        if channel == 0 {
+            self.clipped_l.store(false, ORDER);
+        } else {
+            self.clipped_r.store(false, ORDER);
+        }
     }
 }
 
@@ -141,7 +163,7 @@ mod tests {
             rms_l: 0.25,
             rms_r: 0.5,
             gain_reduction_db: 3.5,
-            clipped: true,
+            clipped_l: true,
             ..MeterFrame::default()
         };
         let second = MeterFrame {
@@ -151,7 +173,7 @@ mod tests {
             rms_l: 0.1,
             rms_r: 0.15,
             gain_reduction_db: 1.0,
-            clipped: false,
+            clipped_r: false,
             ..MeterFrame::default()
         };
         bus.publish(first);
@@ -165,10 +187,24 @@ mod tests {
         assert_eq!(taken.rms_r, 0.15);
         assert_eq!(taken.gain_reduction_db, 3.5);
         assert!(taken.clipped);
+        assert!(taken.clipped_l);
+        assert!(!taken.clipped_r);
+
+        bus.publish(MeterFrame {
+            clipped_l: true,
+            clipped_r: true,
+            ..MeterFrame::default()
+        });
+        bus.clear_clip_channel(0);
+        let channel_cleared = bus.take();
+        assert!(!channel_cleared.clipped_l);
+        assert!(channel_cleared.clipped_r);
 
         let cleared = bus.take();
         assert_eq!(cleared.peak_l, 0.0);
         assert_eq!(cleared.peak_r, 0.0);
         assert!(!cleared.clipped);
+        assert!(!cleared.clipped_l);
+        assert!(!cleared.clipped_r);
     }
 }

@@ -96,12 +96,17 @@ impl LookaheadLimiter {
         self.delay_l.len()
     }
 
-    /// Processes one stereo frame and returns `(left, right, linear_gain, clipped)`.
+    /// Processes one stereo frame and returns `(left, right, linear_gain, clipped_l, clipped_r)`.
     ///
     /// Avoiding `log10` per sample lets the audio block compute gain reduction in dB once from
     /// the minimum gain across the block.
     #[inline]
-    pub fn process_gain(&mut self, left: f32, right: f32, ceiling: f32) -> (f32, f32, f32, bool) {
+    pub fn process_gain(
+        &mut self,
+        left: f32,
+        right: f32,
+        ceiling: f32,
+    ) -> (f32, f32, f32, bool, bool) {
         let ceiling = ceiling.clamp(0.01, 1.0);
         let delayed_l = self.delay_l[self.delay_write];
         let delayed_r = self.delay_r[self.delay_write];
@@ -129,7 +134,13 @@ impl LookaheadLimiter {
 
         let reduced_l = (delayed_l * self.gain).clamp(-ceiling, ceiling);
         let reduced_r = (delayed_r * self.gain).clamp(-ceiling, ceiling);
-        (reduced_l, reduced_r, self.gain, peak > ceiling)
+        (
+            reduced_l,
+            reduced_r,
+            self.gain,
+            left.abs() > ceiling,
+            right.abs() > ceiling,
+        )
     }
 
     /// Processes one stereo frame and returns `(left, right, gain_reduction_db, clipped)`.
@@ -139,13 +150,14 @@ impl LookaheadLimiter {
     #[inline]
     #[cfg(test)]
     pub fn process(&mut self, left: f32, right: f32, ceiling: f32) -> (f32, f32, f32, bool) {
-        let (reduced_l, reduced_r, gain, clipped) = self.process_gain(left, right, ceiling);
+        let (reduced_l, reduced_r, gain, clipped_l, clipped_r) =
+            self.process_gain(left, right, ceiling);
         let reduction_db = if gain < 1.0 {
             -20.0 * gain.max(1.0e-6).log10()
         } else {
             0.0
         };
-        (reduced_l, reduced_r, reduction_db, clipped)
+        (reduced_l, reduced_r, reduction_db, clipped_l || clipped_r)
     }
 }
 
@@ -171,5 +183,17 @@ mod tests {
         }
         assert!(peak <= 0.966 + 1.0e-6, "peak {peak}");
         assert!(reduction > 0.0);
+    }
+
+    #[test]
+    fn clip_detection_isolates_left_and_right_excursions() {
+        let mut limiter = LookaheadLimiter::new(48_000);
+        let (_, _, _, left_only_l, left_only_r) = limiter.process_gain(1.5, 0.2, 0.95);
+        assert!(left_only_l);
+        assert!(!left_only_r);
+
+        let (_, _, _, right_only_l, right_only_r) = limiter.process_gain(0.2, -1.5, 0.95);
+        assert!(!right_only_l);
+        assert!(right_only_r);
     }
 }

@@ -1972,6 +1972,10 @@ impl Engine {
         self.shared.meters.clear_clip();
     }
 
+    pub fn clear_clip_channel(&self, channel: usize) {
+        self.shared.meters.clear_clip_channel(channel);
+    }
+
     /// Closes output, input, and any recording cleanly.
     pub fn shutdown(&self) {
         self.close();
@@ -2779,7 +2783,8 @@ impl Dsp {
         let mut gain_reduction_db = 0.0f32;
         let mut glue_gain_reduction_db = 0.0f32;
         let mut limiter_min_gain = 1.0f32;
-        let mut clipped = false;
+        let mut clipped_l = false;
+        let mut clipped_r = false;
         let mut ended = [false; DECK_COUNT];
         let mut backspin_landed = [false; DECK_COUNT];
         let cue_route = self.cue_route.load(ORDER);
@@ -3087,9 +3092,9 @@ impl Dsp {
             let ([left, right], glue_reduction_db) = self.inserts.process_glue([left, right]);
             let master_gain = self.master.next();
             let ceiling = self.limiter_ceiling.next();
-            let (master_left, master_right, limiter_gain, limited) =
-                self.limiter
-                    .process_gain(left * master_gain, right * master_gain, ceiling);
+            let (master_left, master_right, limiter_gain, limited_l, limited_r) = self
+                .limiter
+                .process_gain(left * master_gain, right * master_gain, ceiling);
 
             // A dedicated phone route always leaves the main stream in clean stereo. The cue
             // monitor is still shaped by the per-deck cue switches, CUE MIX and PHONES, but it
@@ -3140,7 +3145,8 @@ impl Dsp {
             sum_sq_r += f64::from(right) * f64::from(right);
             glue_gain_reduction_db = glue_gain_reduction_db.max(glue_reduction_db);
             limiter_min_gain = limiter_min_gain.min(limiter_gain);
-            clipped |= limited;
+            clipped_l |= limited_l;
+            clipped_r |= limited_r;
 
             if let Some(store) = capturing.as_deref_mut() {
                 store.push([master_left, master_right]);
@@ -3233,7 +3239,9 @@ impl Dsp {
             gain_reduction_db,
             glue_gain_reduction_db,
             limiter_gain_reduction_db,
-            clipped,
+            clipped: clipped_l || clipped_r,
+            clipped_l,
+            clipped_r,
         });
     }
 }
