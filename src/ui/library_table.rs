@@ -2,12 +2,16 @@
 //! Rune row list (`El::virtual_rows`), with status badges, harmonic key dots and flat row
 //! actions for loading decks, toggling Prepare and relinking missing tracks.
 
+use super::actions::{choose_crate_folder, import_crate};
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette, panel_col,
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
+    panel_col,
+};
+use crate::track_meta::{
+    HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus, SortDirection,
 };
 use crate::State;
-use crate::track_meta::{HarmonicMatch, LibrarySortColumn, LibraryTrackStatus, SortDirection};
-use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, col, el, row};
+use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use std::borrow::Cow;
 
 /// Fixed header and row height so the header stays pixel-aligned with every virtual row.
@@ -231,7 +235,7 @@ fn relink_button(p: &Palette, index: usize) -> El {
         .hover_fill(p.red.alpha(0.22))
         .hover_border(p.red)
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |state: &mut State, tx: &mut Tx| {
             state.library_relink_row(index, tx);
         })
         .child(label("RELINK", 9.0, 800.0, p.red))
@@ -368,24 +372,96 @@ fn render_row(state: &State, index: usize) -> El {
         .child(load)
 }
 
+fn empty_action_button(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    accessible: &'static str,
+    accent: Color,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(accessible)
+        .focusable(true)
+        .h(28.0)
+        .min_h(28.0)
+        .px(12.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.16))
+        .hover_border(accent)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
+        .child(label(caption, TYPE_BUTTON_SMALL, 750.0, accent))
+}
+
+fn first_run_empty_state(p: &Palette) -> El {
+    col()
+        .key("library-first-run")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .gap(8.0)
+        .px(16.0)
+        .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
+        .child(label(
+            "Add a folder of tracks or import a crate to get started.",
+            TYPE_META,
+            550.0,
+            p.dim,
+        ))
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(empty_action_button(
+                    p,
+                    "library-empty-add-folder",
+                    "+ ADD FOLDER",
+                    "Add folder to library",
+                    p.deck_a,
+                    |_, tx| choose_crate_folder(tx),
+                ))
+                .child(empty_action_button(
+                    p,
+                    "library-empty-import-crates",
+                    "IMPORT CRATES",
+                    "Import crates into library",
+                    p.deck_b,
+                    |_, tx| import_crate(tx),
+                )),
+        )
+}
+
 pub(crate) fn library_table(state: &State) -> El {
     let p = palette(state.settings.theme);
     let count = state.library_view_cache.rows.len();
     let body = if count == 0 {
-        col()
-            .key("library-table-empty")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .justify_center()
-            .px(16.0)
-            .child(label(
-                "No tracks match the current view. Add a folder or clear search filters.",
-                TYPE_BUTTON_SMALL,
-                550.0,
-                p.muted,
-            ))
+        let first_run = state.library_selection == LibrarySidebarSelection::AllTracks
+            && state.library_all_tracks_count() == 0;
+        if first_run {
+            first_run_empty_state(p)
+        } else {
+            col()
+                .key("library-table-empty")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_center()
+                .px(16.0)
+                .child(label(
+                    "No tracks match the current view. Add a folder or clear search filters.",
+                    TYPE_BUTTON_SMALL,
+                    550.0,
+                    p.muted,
+                ))
+        }
     } else {
         let selected_key = state.library_selected_row_key();
         col()
