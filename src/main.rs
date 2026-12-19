@@ -45,6 +45,7 @@ use audio::input::{
     DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_WIDTH_PCT, INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS,
     MAX_LIVE_HPF_HZ, MIN_LIVE_BUFFER_MS, MIN_LIVE_HPF_HZ,
 };
+use audio::meter::MeterFrame;
 use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, OutputDevice};
@@ -607,6 +608,8 @@ pub struct State {
     last_active_master: u8,
     /// Headless snapshot-only clock preview; `None` in normal runs.
     staged_clock: Option<ClockFrame>,
+    /// Headless snapshot-only meter preview; `None` in normal runs.
+    staged_meters: Option<MeterFrame>,
     pub deck_backspinning: [bool; 2],
     /// Runtime-only per-deck FX HOLD paddles. Not a parameter and not serialized.
     pub fx_hold: [bool; 2],
@@ -654,6 +657,7 @@ pub struct State {
     pub live_rms_r: Live<f32>,
     pub live_gr: LiveText,
     pub live_gr_segment: SegmentMeter,
+    pub live_gr_cells: [Live<f32>; 12],
     pub live_master_segments: [SegmentMeter; 2],
     pub live_band_segments: [[SegmentMeter; 4]; 2],
     pub live_echo_return: Live<f32>,
@@ -663,6 +667,7 @@ pub struct State {
     pub deck_time_warning: [bool; 2],
     pub live_time_warning: [Live<f32>; 2],
     pub clip_hold: bool,
+    pub clip_hold_lr: [bool; 2],
     pub live_progress: [Live<f32>; 2],
     pub live_elapsed: [LiveText; 2],
     pub live_remaining: [LiveText; 2],
@@ -683,6 +688,7 @@ pub struct State {
     reverb_return_hold: f32,
     gr_hold: f32,
     clip_until: f64,
+    clip_until_lr: [f64; 2],
     last_poll: f64,
     last_gr_tenths: i32,
     last_elapsed_secs: [i64; 2],
@@ -886,6 +892,7 @@ impl State {
             last_phase_locked: [false; 2],
             last_active_master: MASTER_NONE,
             staged_clock: None,
+            staged_meters: None,
             deck_backspinning,
             fx_hold: [false; 2],
             source_override,
@@ -925,6 +932,7 @@ impl State {
             live_rms_r: Live::new(0.0),
             live_gr: LiveText::new("GR 0.0 dB"),
             live_gr_segment: SegmentMeter::new(),
+            live_gr_cells: std::array::from_fn(|_| Live::new(0.0)),
             live_master_segments: std::array::from_fn(|_| SegmentMeter::new()),
             live_band_segments: std::array::from_fn(|_| {
                 std::array::from_fn(|_| SegmentMeter::new())
@@ -936,6 +944,7 @@ impl State {
             deck_time_warning: [false; 2],
             live_time_warning: std::array::from_fn(|_| Live::new(1.0)),
             clip_hold: false,
+            clip_hold_lr: [false; 2],
             live_progress: std::array::from_fn(|_| Live::new(0.0)),
             live_elapsed: std::array::from_fn(|_| LiveText::new("0:00")),
             live_remaining: std::array::from_fn(|_| LiveText::new("-0:00")),
@@ -954,6 +963,7 @@ impl State {
             reverb_return_hold: 0.0,
             gr_hold: 0.0,
             clip_until: 0.0,
+            clip_until_lr: [0.0; 2],
             last_poll: -1.0,
             last_gr_tenths: i32::MIN,
             last_elapsed_secs: [i64::MIN; 2],
@@ -1507,8 +1517,21 @@ impl State {
 
     pub fn reset_clip(&mut self) {
         self.clip_hold = false;
+        self.clip_hold_lr = [false; 2];
         self.clip_until = 0.0;
+        self.clip_until_lr = [0.0; 2];
         self.engine.clear_clip();
+    }
+
+    pub fn reset_clip_channel(&mut self, channel: usize) {
+        let ch = channel.min(1);
+        self.clip_hold_lr[ch] = false;
+        self.clip_until_lr[ch] = 0.0;
+        self.clip_hold = self.clip_hold_lr[0] || self.clip_hold_lr[1];
+        if !self.clip_hold {
+            self.clip_until = 0.0;
+        }
+        self.engine.clear_clip_channel(ch);
     }
 
     pub fn set_cue(&mut self, deck: usize) {
@@ -5403,7 +5426,7 @@ impl State {
             }
         }
 
-        let block = self.engine.meters();
+        let block = self.staged_meters.unwrap_or_else(|| self.engine.meters());
         for (index, value) in block.bands.into_iter().enumerate() {
             self.meter_hold[index] = decay_meter(self.meter_hold[index], value, 0.82);
             self.live_meters[index].set(self.meter_hold[index] * 200.0);
@@ -5469,6 +5492,17 @@ impl State {
         self.gr_hold = decay_meter(self.gr_hold, block.gain_reduction_db, 0.85);
         let gr_level = (self.gr_hold / 24.0).clamp(0.0, 1.0);
         self.live_gr_segment.update(gr_level, gr_level);
+        // Each 0.6 dB step lights one symmetric pair on the compact Master.
+        for (index, cell) in self.live_gr_cells.iter().enumerate() {
+            let lit = if self.gr_hold >= 0.05 && self.gr_hold > index as f32 * 0.6 {
+                1.0
+            } else {
+                0.0
+            };
+            if cell.get() != lit {
+                cell.set(lit);
+            }
+        }
         let gr_tenths = (block.gain_reduction_db * 10.0).round() as i32;
         if gr_tenths != self.last_gr_tenths {
             self.last_gr_tenths = gr_tenths;
@@ -5479,12 +5513,27 @@ impl State {
         }
 
         let mut clip_changed = false;
-        if block.clipped && !self.clip_hold {
+        for (ch, hit) in [block.clipped_l, block.clipped_r].into_iter().enumerate() {
+            if hit && !self.clip_hold_lr[ch] {
+                self.clip_hold_lr[ch] = true;
+                self.clip_until_lr[ch] = time + 2.0;
+                clip_changed = true;
+            }
+            if self.clip_hold_lr[ch] && time >= self.clip_until_lr[ch] {
+                self.clip_hold_lr[ch] = false;
+                clip_changed = true;
+            }
+        }
+        if (block.clipped || self.clip_hold_lr[0] || self.clip_hold_lr[1]) && !self.clip_hold {
             self.clip_hold = true;
             self.clip_until = time + 2.0;
             clip_changed = true;
         }
-        if self.clip_hold && time >= self.clip_until {
+        if self.clip_hold
+            && !self.clip_hold_lr[0]
+            && !self.clip_hold_lr[1]
+            && time >= self.clip_until
+        {
             self.clip_hold = false;
             clip_changed = true;
         }
