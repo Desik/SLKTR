@@ -2,6 +2,7 @@
 //! the global header, deck bay, FX rack, master strip, sampler and footer.
 
 pub(crate) mod actions;
+mod autodj_popover;
 mod controls;
 mod crate_panel;
 mod deck;
@@ -343,6 +344,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             state.learn.clear_armed();
             state.status = "MIDI learn: click a control.".into();
         });
+    }
+    if let Some(overlay) = autodj_popover::overlay(state) {
+        root = root.child(overlay);
     }
     if let Some(menu) = header::hamburger_menu_overlay(state, is_full_screen) {
         root = root.child(menu);

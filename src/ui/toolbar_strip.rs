@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::actions::{choose_crate_folder, import_crate};
-use super::controls::{crossfader_widget, tiny_button, tiny_button_tx};
+use super::controls::{crossfader_widget, down_chevron, tiny_button, tiny_button_tx};
 use super::dj_master::PANEL_WIDTH;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
@@ -13,7 +13,7 @@ use super::theme::{
 };
 use crate::State;
 use crate::preset::LayoutMode;
-use rune::{Color, Cursor, El, TextStyle, el, row, text_input};
+use rune::{Color, Cursor, El, TextStyle, el, row, text, text_input};
 
 /// Fixed strip height, matching the toolbar slot beneath the Deck A / Master / Deck B row.
 const TOOLBAR_H: f32 = 44.0;
@@ -191,6 +191,66 @@ fn center_crossfader_panel(state: &State, p: &Palette) -> El {
         .child(crossfader_widget(state))
 }
 
+/// Compact AutoDJ summary trigger in the right toolbar panel: `MIX: BASS · 8B · ±8% ▾`.
+/// Its window rect anchors the dark matte popover strictly beneath it. Styled after the
+/// palette's matte hardware chips; amber when MIX is armed, otherwise quiet silkscreen.
+fn autodj_trigger(state: &State, p: &Palette) -> El {
+    let config = state.autodj.config;
+    let summary = format!(
+        "MIX: {} · {} · {}",
+        config.style.label(),
+        config.length.label(),
+        config.bpm_window.label()
+    );
+    let open = state.autodj_popover_open;
+    let accent = if config.mix_armed {
+        super::theme::AMBER
+    } else {
+        super::theme::GREEN
+    };
+    el().key("autodj-trigger")
+        .role("button")
+        .label(format!("AutoDJ transition settings: {summary}"))
+        .checked(open)
+        .focusable(true)
+        .h(26.0)
+        .min_h(26.0)
+        .px(6.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if open { p.control_hover } else { p.panel_hi })
+        .border(1.0, if open { accent } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if open { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_layout(|state: &mut State, rect: [f32; 4]| state.autodj_anchor = rect)
+        .on_press(|state: &mut State| {
+            let opening = !state.autodj_popover_open;
+            state.autodj_popover_open = opening;
+            if opening {
+                state.close_hamburger();
+                state.close_dropdown();
+            }
+        })
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .shrink_by(0.0)
+                .child(
+                    text(summary)
+                        .font(TextStyle::new(10.0, 700.0).mono())
+                        .color(if config.mix_armed {
+                            super::theme::AMBER
+                        } else {
+                            p.muted
+                        }),
+                )
+                .child(down_chevron(8.0, if open { accent } else { p.dim })),
+        )
+}
+
 fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
     let (matched, total) = state.library_counts();
     let count = mono(track_count_text(matched, total), TYPE_META, 700.0, p.muted)
@@ -198,9 +258,10 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         .shrink_by(0.0);
 
     let panel = if align_under_master {
+        // Single-deck mode: keep the panel at the right edge under Master but let it take its
+        // intrinsic width (at least the 292 px Master width) so the AutoDJ trigger never clips.
         panel_col(p)
             .key("library-toolbar-right")
-            .w(PANEL_WIDTH)
             .min_w(PANEL_WIDTH)
             .shrink_by(0.0)
             .h_full()
@@ -242,6 +303,7 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                 p.amber,
                 |state| state.library_analyze_visible(),
             ))
+            .child(autodj_trigger(state, p))
             .child(el().grow(1.0).min_w(0.0))
             .child(count),
     )
