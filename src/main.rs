@@ -128,7 +128,7 @@ pub(crate) const EXIT_CONFIRM_ACTIVE: &str =
 /// Bulk analysis admits a small batch each poll and keeps only a short backlog beyond the
 /// worker's own bounded request queue.
 const BULK_ANALYSIS_BATCH: usize = 4;
-const BULK_ANALYSIS_BACKLOG_WINDOW: usize = 4;
+
 /// A manual crossfader write is treated as a cancel if it differs from our last ramp write.
 const AUTO_CROSSFADE_WRITE_EPSILON: f32 = 1.0e-4;
 
@@ -413,6 +413,20 @@ struct RelinkResult {
 struct RelinkJob {
     deck: usize,
     receiver: Receiver<Result<RelinkResult, String>>,
+}
+
+#[derive(Clone)]
+enum AnalysisScope {
+    View,
+}
+enum LibraryAction {
+    AnalyzeSelection(AnalysisScope),
+    CancelAnalysis,
+}
+struct AnalysisProgress {
+    done: usize,
+    total: usize,
+    active: bool,
 }
 
 struct BulkAnalysisJob {
@@ -1724,6 +1738,21 @@ impl State {
         !self.settings.sampler_hidden
     }
 
+    fn analysis_progress(&self) -> AnalysisProgress {
+        let job = self.bulk_analysis.as_ref();
+        AnalysisProgress {
+            active: job.is_some(),
+            done: job.map_or(0, |j| j.completed),
+            total: job.map_or(0, |j| {
+                if j.collector_done {
+                    j.total
+                } else {
+                    j.total_hint
+                }
+            }),
+        }
+    }
+
     // ── Unified Library UI contract methods (Phase 3) ─────────────────────────────────────
 
     fn sync_crates_into_library(&mut self) {
@@ -1975,6 +2004,24 @@ impl State {
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
     }
 
+    fn visible_analysis_paths(&self) -> Vec<PathBuf> {
+        (0..self.library_view_cache.rows.len())
+            .filter_map(|i| self.library_path(i))
+            .filter(|p| {
+                self.library_selected_paths.is_empty() || self.library_selected_paths.contains(p)
+            })
+            .collect()
+    }
+
+    fn library_action(&mut self, action: LibraryAction) {
+        match action {
+            LibraryAction::AnalyzeSelection(AnalysisScope::View) => {
+                self.start_library_analysis(self.visible_analysis_paths());
+            }
+            LibraryAction::CancelAnalysis => self.cancel_bulk_analysis(),
+        }
+    }
+
     pub fn library_sort_by(&mut self, column: crate::track_meta::LibrarySortColumn) {
         if self.library_sort_column == column {
             self.library_sort_direction = self.library_sort_direction.toggle();
@@ -2063,10 +2110,6 @@ impl State {
             self.status = format!("Choose folder to relink missing track: {}", row.title);
         }
         ui::actions::relink_crate(tx);
-    }
-
-    pub fn library_analyze_visible(&mut self) {
-        self.toggle_crate_analysis();
     }
 
     /// High-resolution 128-frame peak envelope for zoomed waveforms, zero-copy shared slice.
@@ -4607,47 +4650,50 @@ impl State {
         true
     }
 
-    /// Drawer ANALYZE / CANCEL button: start a bounded crate analysis pass or cancel one.
-    pub fn toggle_crate_analysis(&mut self) {
-        if self.bulk_analysis.is_some() {
-            self.cancel_bulk_analysis();
-        } else {
-            self.start_crate_analysis();
-        }
-    }
-
-    pub fn cancel_bulk_analysis(&mut self) {
+    fn cancel_bulk_analysis(&mut self) {
         let Some(job) = self.bulk_analysis.take() else {
             return;
         };
-        trim_bulk_backlog(
-            &mut self.analysis_backlog,
-            &mut self.analysis_seen,
-            &job.pending,
-        );
-        self.status = "Bulk analysis cancelled; in-flight jobs will finish.".into();
+        self.analysis_worker.cancel_bulk();
+        for key in job.pending {
+            self.analysis_seen.remove(&key);
+        }
+        self.status = "Library analysis cancelled.".into();
     }
 
-    fn start_crate_analysis(&mut self) {
-        let deck = self.active_crate_deck();
-        let mut seen = HashSet::new();
-        let paths = self
-            .crate_for(deck)
-            .analyzable_paths()
-            .into_iter()
-            .filter(|path| seen.insert(path_cache_key(path)))
-            .collect::<Vec<_>>();
+    fn start_library_analysis(&mut self, paths: Vec<PathBuf>) {
+        self.cancel_bulk_analysis();
+        let total_hint = paths.len();
         if paths.is_empty() {
-            self.status = format!(
-                "Crate {} has no tracks to analyze.",
-                if deck == 0 { "A" } else { "B" }
-            );
+            self.status = "No tracks to analyze.".into();
             return;
         }
-        let total_hint = paths.len();
-        let (sender, receiver) = mpsc::channel();
+        // Backpressure applies only to the collector. Dropping its receiver cancels
+        // disk work at the next batch boundary, even if all files are missing.
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let spawned = std::thread::Builder::new()
+            .name("slktr-analyze-scan".into())
+            .spawn(move || {
+                let mut seen = HashSet::new();
+                let mut paths = paths.into_iter();
+                while !paths.as_slice().is_empty() {
+                    let batch = paths
+                        .by_ref()
+                        .take(32)
+                        .filter(|p| seen.insert(path_cache_key(p)))
+                        .filter_map(|path| FileFingerprint::from_path(&path).map(|fp| (path, fp)))
+                        .collect();
+                    if sender.send(batch).is_err() {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.status = "Could not start the bulk analysis worker.".into();
+            return;
+        }
         self.bulk_analysis = Some(BulkAnalysisJob {
-            deck,
+            deck: self.active_crate_deck(),
             receiver: Some(receiver),
             candidates: VecDeque::new(),
             total_hint,
@@ -4656,96 +4702,62 @@ impl State {
             pending: HashSet::new(),
             collector_done: false,
         });
-        self.library_visible = true;
-        self.crate_deck = deck;
-        self.status = format!(
-            "Queuing analysis for crate {} ({} track(s))…",
-            if deck == 0 { "A" } else { "B" },
-            total_hint
-        );
-        let spawned = std::thread::Builder::new()
-            .name("slktr-analyze-scan".to_owned())
-            .spawn(move || {
-                let mut found = Vec::with_capacity(paths.len());
-                for path in paths {
-                    if let Some(fingerprint) = FileFingerprint::from_path(&path) {
-                        found.push((path, fingerprint));
-                    }
-                }
-                let _ = sender.send(found);
-            });
-        if spawned.is_err() {
-            self.bulk_analysis = None;
-            self.status = "Could not start the bulk analysis worker.".into();
-        }
+        self.status = format!("Checking {total_hint} tracks for analysis.");
     }
 
     fn poll_bulk_analysis(&mut self) -> bool {
         let Some(mut job) = self.bulk_analysis.take() else {
             return false;
         };
-        let mut changed = false;
-        if !job.collector_done {
-            let collected = job
-                .receiver
-                .as_ref()
-                .and_then(|receiver| match receiver.try_recv() {
-                    Ok(found) => Some(Some(found)),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => Some(None),
-                });
-            if let Some(found) = collected {
-                job.receiver = None;
-                job.collector_done = true;
-                changed = true;
-                let needed = found
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(path, fingerprint)| {
-                        candidate_needs_analysis(&self.analysis_cache, path, *fingerprint)
-                    })
-                    .collect::<VecDeque<_>>();
-                job.total = needed.len();
-                job.candidates = needed;
-                if job.total == 0 && job.pending.is_empty() {
-                    self.status = format!(
-                        "Crate {} analysis is up to date.",
-                        if job.deck == 0 { "A" } else { "B" }
-                    );
-                    return true;
+        if job.candidates.is_empty()
+            && let Some(receiver) = &job.receiver
+        {
+            match receiver.try_recv() {
+                Ok(batch) => {
+                    job.candidates
+                        .extend(batch.into_iter().filter(|(path, fp)| {
+                            candidate_needs_analysis(&self.analysis_cache, path, *fp)
+                        }));
+                    job.total += job.candidates.len();
+                }
+                Err(TryRecvError::Empty) => (),
+                Err(TryRecvError::Disconnected) => {
+                    job.receiver = None;
+                    job.collector_done = true;
                 }
             }
         }
-        let window = AnalysisWorker::queue_capacity() + BULK_ANALYSIS_BACKLOG_WINDOW;
         for _ in 0..BULK_ANALYSIS_BATCH {
-            if job.candidates.is_empty() || self.analysis_seen.len() >= window {
+            let Some((path, fingerprint)) = job.candidates.pop_front() else {
                 break;
-            }
-            let (path, fingerprint) = job.candidates.pop_front().expect("front exists");
+            };
             let key = path_cache_key(&path);
-            if job.pending.contains(&key) {
+            if self.analysis_seen.contains_key(&key) {
+                job.total -= 1;
                 continue;
             }
-            let queued = self.queue_analysis(path, fingerprint, None);
-            if queued || self.analysis_seen.contains_key(&key) {
-                job.pending.insert(key);
+            if let Err(req) = self.analysis_worker.submit_bulk(AnalysisRequest {
+                path,
+                fingerprint,
+                pcm: None,
+            }) {
+                job.candidates.push_front((req.path, fingerprint));
+                break;
             }
+            self.analysis_seen.insert(key.clone(), fingerprint);
+            job.pending.insert(key);
         }
-        let done = job.collector_done && job.candidates.is_empty() && job.pending.is_empty();
-        if done {
-            if job.total > 0 {
-                self.status = format!(
-                    "Crate {} analysis complete: {}/{} track(s).",
-                    if job.deck == 0 { "A" } else { "B" },
-                    job.completed,
-                    job.total
-                );
-            }
-            changed = true;
-        } else {
-            self.bulk_analysis = Some(job);
+        if job.collector_done && job.candidates.is_empty() && job.pending.is_empty() {
+            self.status = if job.total == 0 {
+                "No tracks need analysis.".into()
+            } else {
+                format!("Library analysis finished for {} tracks.", job.completed)
+            };
+            self.rebuild_library_cache();
+            return true;
         }
-        changed
+        self.bulk_analysis = Some(job);
+        false
     }
 
     fn record_bulk_analysis_outcome(&mut self, key: &str) {
@@ -4878,6 +4890,7 @@ impl State {
             }
             // A file changed while an older job was queued. Keep the newer fingerprint as the
             // only accepted result and drop any not-yet-submitted older backlog entry.
+            self.record_bulk_analysis_outcome(&key);
             self.analysis_backlog
                 .retain(|request| path_cache_key(&request.path) != key);
         }
@@ -4932,6 +4945,8 @@ impl State {
                     self.republish_analysis_for_path(&path);
                     self.library.invalidate_indexes();
                     self.analysis_cache_dirty = true;
+                    self.library_view_cache.version =
+                        self.library_view_cache.version.wrapping_add(1);
                     changed = true;
                 }
                 Err(error) => {
@@ -4948,7 +4963,7 @@ impl State {
         if self.analysis_cache_dirty
             && (self.analysis_seen.is_empty() || time - self.last_analysis_save >= 2.0)
         {
-            self.save_crate();
+            self.schedule_library_save();
             self.analysis_cache_dirty = false;
             self.last_analysis_save = time;
         }
@@ -6982,26 +6997,6 @@ fn candidate_needs_analysis(
     }
 }
 
-fn trim_bulk_backlog(
-    backlog: &mut VecDeque<AnalysisRequest>,
-    seen: &mut HashMap<String, FileFingerprint>,
-    pending: &HashSet<String>,
-) {
-    let mut removed_keys = HashSet::new();
-    backlog.retain(|request| {
-        let key = path_cache_key(&request.path);
-        if pending.contains(&key) {
-            removed_keys.insert(key);
-            false
-        } else {
-            true
-        }
-    });
-    for key in removed_keys {
-        seen.remove(&key);
-    }
-}
-
 /// File-only cue and hot-cue controls are unavailable only while a deck is LIVE, loading, or
 /// has no loaded file-backed track. Normal FILE playback keeps them interactive.
 fn file_controls_available(
@@ -9023,7 +9018,7 @@ mod tests {
     }
 
     #[test]
-    fn bulk_analysis_status_candidate_filter_and_cancel_backlog() {
+    fn bulk_analysis_status_and_candidate_filter() {
         let mut job = BulkAnalysisJob {
             deck: 0,
             receiver: None,
@@ -9088,32 +9083,6 @@ mod tests {
             Path::new("C:/Music/missing.wav"),
             fingerprint
         ));
-
-        let request = |path: &str| AnalysisRequest {
-            path: PathBuf::from(path),
-            fingerprint,
-            pcm: None,
-        };
-        let mut backlog = VecDeque::from([
-            request("C:/Music/current.wav"),
-            request("C:/Music/complete.wav"),
-        ]);
-        let mut seen = HashMap::from([
-            (
-                path_cache_key(Path::new("C:/Music/current.wav")),
-                fingerprint,
-            ),
-            (
-                path_cache_key(Path::new("C:/Music/complete.wav")),
-                fingerprint,
-            ),
-        ]);
-        let pending = HashSet::from([path_cache_key(Path::new("C:/Music/current.wav"))]);
-        trim_bulk_backlog(&mut backlog, &mut seen, &pending);
-        assert_eq!(backlog.len(), 1);
-        assert_eq!(backlog[0].path, PathBuf::from("C:/Music/complete.wav"));
-        assert!(!seen.contains_key(&path_cache_key(Path::new("C:/Music/current.wav"))));
-        assert!(seen.contains_key(&path_cache_key(Path::new("C:/Music/complete.wav"))));
     }
 
     #[test]

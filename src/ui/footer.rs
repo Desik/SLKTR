@@ -3,7 +3,7 @@
 use super::controls::{labeled_icon_button, tiny_button, tiny_button_tx};
 use super::icons::RESCAN;
 use super::learn;
-use super::theme::{FOOTER_H, TYPE_FOOTER, TYPE_META, label, palette};
+use super::theme::{FOOTER_H, HARDWARE_RADIUS, TYPE_FOOTER, TYPE_META, label, mono, palette};
 use crate::audio::engine::RECORD_MAX_SECONDS;
 use crate::{RecordingUi, State, preset};
 use rune::{El, Icon, TextStyle, el, icon, row, text};
@@ -90,6 +90,40 @@ pub(crate) fn footer(state: &State, show_sampler: bool, short: bool) -> El {
                 .fill(colour.alpha(0.12))
                 .border(1.0, colour.alpha(0.4))
                 .child(label(&progress, TYPE_META, 700.0, colour)),
+        );
+    }
+    let analysis = state.analysis_progress();
+    if analysis.active {
+        let fraction = if analysis.total > 0 {
+            (analysis.done as f32 / analysis.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        bar = bar.child(
+            row()
+                .key("analysis-progress")
+                .h(24.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    el().w(48.0)
+                        .min_w(48.0)
+                        .h(6.0)
+                        .radius(HARDWARE_RADIUS)
+                        .fill(p.well)
+                        .border(1.0, p.line)
+                        .clip_x()
+                        .child(el().h_full().w_frac(fraction).fill(p.amber)),
+                )
+                .child(
+                    mono(
+                        format!("ANALYZING {}/{}", analysis.done, analysis.total),
+                        TYPE_META,
+                        700.0,
+                        p.amber,
+                    )
+                    .shrink_by(0.0),
+                ),
         );
     }
     bar.child(learn::feedback(state, short).unwrap_or_else(|| {

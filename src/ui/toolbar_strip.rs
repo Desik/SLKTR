@@ -256,6 +256,65 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
     let count = mono(track_count_text(matched, total), TYPE_META, 700.0, p.muted)
         .key("library-track-count")
         .shrink_by(0.0);
+    let progress = state.analysis_progress();
+    let mut controls = row()
+        .w_full()
+        .h_full()
+        .items_center()
+        .gap(if progress.active { 4.0 } else { 6.0 })
+        .px(8.0)
+        .child(tiny_button_tx(
+            p,
+            "library-add-folder",
+            "+ FOLDER",
+            false,
+            p.deck_b,
+            |_, tx| choose_crate_folder(tx),
+        ))
+        .child(tiny_button_tx(
+            p,
+            "library-import",
+            "IMPORT",
+            false,
+            p.deck_b,
+            |_, tx| import_crate(tx),
+        ));
+    if progress.active {
+        controls = controls
+            .child(
+                mono(
+                    format!("ANALYZING {}/{}", progress.done, progress.total),
+                    TYPE_META,
+                    700.0,
+                    p.amber,
+                )
+                .key("library-analysis-progress")
+                .shrink_by(0.0),
+            )
+            .child(
+                tiny_button(p, "library-analyze", "CANCEL", true, p.amber, |state| {
+                    state.library_action(crate::LibraryAction::CancelAnalysis)
+                })
+                .px(4.0),
+            );
+    } else {
+        controls = controls.child(tiny_button(
+            p,
+            "library-analyze",
+            "ANALYZE",
+            false,
+            p.amber,
+            |state| {
+                state.library_action(crate::LibraryAction::AnalyzeSelection(
+                    crate::AnalysisScope::View,
+                ))
+            },
+        ));
+    }
+    controls = controls
+        .child(autodj_trigger(state, p))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(count);
 
     let panel = if align_under_master {
         // Single-deck mode: keep the panel at the right edge under Master but let it take its
@@ -272,41 +331,7 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             .min_w(0.0)
             .h_full()
     };
-    panel.padding(0.0).child(
-        row()
-            .w_full()
-            .h_full()
-            .items_center()
-            .gap(6.0)
-            .px(8.0)
-            .child(tiny_button_tx(
-                p,
-                "library-add-folder",
-                "+ FOLDER",
-                false,
-                p.deck_b,
-                |_, tx| choose_crate_folder(tx),
-            ))
-            .child(tiny_button_tx(
-                p,
-                "library-import",
-                "IMPORT",
-                false,
-                p.deck_b,
-                |_, tx| import_crate(tx),
-            ))
-            .child(tiny_button(
-                p,
-                "library-analyze",
-                "ANALYZE",
-                false,
-                p.amber,
-                |state| state.library_analyze_visible(),
-            ))
-            .child(autodj_trigger(state, p))
-            .child(el().grow(1.0).min_w(0.0))
-            .child(count),
-    )
+    panel.padding(0.0).child(controls)
 }
 
 /// Persistent library toolbar shown beneath the DJ decks and Master column. In dual-deck
