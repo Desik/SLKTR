@@ -447,6 +447,113 @@ fn fingerprint_import(playlists: &mut [ImportedPlaylist]) {
     }
 }
 
+type ValidationBatch = Vec<(PathBuf, FileFingerprint)>;
+
+struct LibrarySnapshot {
+    library: library::LibraryState,
+    decks: [CrateList; 2],
+    analysis: TrackAnalysisCache,
+}
+
+enum LibraryJob {
+    Loaded(usize, u64, PathBuf),
+    Validate(ValidationBatch),
+    Save(u64, Box<LibrarySnapshot>),
+    Barrier,
+}
+
+enum LibraryResult {
+    Loaded(usize, u64, PathBuf, Option<FileFingerprint>),
+    Invalid(ValidationBatch),
+    Saved(u64, Result<(), String>),
+    Barrier,
+}
+
+struct LibraryWorker {
+    jobs: mpsc::Sender<LibraryJob>,
+    results: Receiver<LibraryResult>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl LibraryWorker {
+    fn start() -> std::io::Result<Self> {
+        Self::with_writer(|snapshot| {
+            crate_list::save_default_library_v4(
+                &snapshot.library,
+                &snapshot.decks[0],
+                &snapshot.decks[1],
+                &snapshot.analysis,
+            )
+        })
+    }
+
+    fn with_writer(
+        write: impl Fn(&LibrarySnapshot) -> Result<(), String> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (jobs, incoming) = mpsc::channel();
+        let (outgoing, results) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("slktr-library".into())
+            .spawn(move || {
+                while let Ok(job) = incoming.recv() {
+                    let result = match job {
+                        LibraryJob::Loaded(deck, id, path) => {
+                            let fingerprint = FileFingerprint::from_path(&path);
+                            LibraryResult::Loaded(deck, id, path, fingerprint)
+                        }
+                        LibraryJob::Validate(mut paths) => {
+                            paths.retain(|(path, expected)| {
+                                FileFingerprint::from_path(path) != Some(*expected)
+                            });
+                            LibraryResult::Invalid(paths)
+                        }
+                        LibraryJob::Save(version, snapshot) => {
+                            LibraryResult::Saved(version, write(&snapshot))
+                        }
+                        LibraryJob::Barrier => LibraryResult::Barrier,
+                    };
+                    if outgoing.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs,
+            results,
+            handle,
+        })
+    }
+}
+
+// Only the UI owns the revision. Never queue a second large snapshot while
+// one is being written. Repeated edits share the first pending deadline.
+#[derive(Default)]
+struct LibraryIo {
+    worker: Option<LibraryWorker>,
+    revision: u64,
+    writing: Option<u64>,
+    pending: Option<Instant>,
+}
+
+impl LibraryIo {
+    fn send(&mut self, job: LibraryJob) -> Result<(), String> {
+        if self.worker.is_none() {
+            self.worker = Some(LibraryWorker::start().map_err(|e| e.to_string())?);
+        }
+        self.worker
+            .as_ref()
+            .unwrap()
+            .jobs
+            .send(job)
+            .map_err(|_| "Library worker stopped".into())
+    }
+
+    fn schedule(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending.get_or_insert_with(Instant::now);
+    }
+}
+
 struct ArtRequest {
     path: PathBuf,
     thumb_hash: Option<String>,
@@ -684,6 +791,7 @@ pub struct State {
     analysis_worker: AnalysisWorker,
     /// Lazy background album-art extractor and disk-cache owner.
     art_worker: Option<ArtWorker>,
+    persistence: LibraryIo,
     /// Normalized path keys currently queued or resolving in the art worker.
     art_pending: HashSet<String>,
     /// Normalized path keys already known to have no usable embedded art this session.
@@ -1068,6 +1176,7 @@ impl State {
             analysis_cache,
             analysis_worker: AnalysisWorker::new(),
             art_worker: None,
+            persistence: LibraryIo::default(),
             art_pending: HashSet::new(),
             art_negative: HashSet::new(),
             analysis_seen: HashMap::new(),
@@ -4762,7 +4871,7 @@ impl State {
             }
         }
         if hashes_updated {
-            self.save_crate();
+            self.schedule_library_save();
         }
         changed
     }
@@ -4830,39 +4939,107 @@ impl State {
         }
     }
 
-    /// Explicit fingerprint validation at a load boundary. Removes stale cache entries so the
-    /// pure UI lookup cannot show analysis for a changed file.
-    fn validate_analysis_cache_for(&mut self, path: &Path) {
-        let current = FileFingerprint::from_path(path);
-        if !current.is_some_and(|fingerprint| self.analysis_cache.is_current(path, fingerprint)) {
-            self.analysis_cache.remove(path);
-            self.manual_analysis_edits.remove(&path_cache_key(path));
-            self.analysis_cache_dirty = true;
-        }
-    }
-
     /// Explicit fingerprint validation for cached tracks inside a scanned folder. Only cached
     /// paths are stat-ed, not every scanned file.
     fn validate_analysis_cache_under(&mut self, folder: &Path) {
-        let paths = self
+        let paths: ValidationBatch = self
             .analysis_cache
             .entries()
             .filter(|entry| entry.path.starts_with(folder))
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
+            .map(|entry| (entry.path.clone(), entry.fingerprint))
+            .collect();
+        if !paths.is_empty()
+            && let Err(error) = self.persistence.send(LibraryJob::Validate(paths))
+        {
+            self.status = error;
+        }
+    }
+
+    fn apply_library_result(&mut self, result: LibraryResult) -> bool {
+        match result {
+            LibraryResult::Loaded(deck, id, path, fingerprint) => {
+                if self.deck_load_request_id[deck] != id
+                    || self.deck_track_paths[deck].as_ref() != Some(&path)
+                {
+                    return false;
+                }
+                if self.analysis_cache.get(&path).is_some()
+                    && self.analysis_cache.fingerprint(&path) != fingerprint
+                {
+                    self.analysis_cache.remove(&path);
+                    self.manual_analysis_edits.remove(&path_cache_key(&path));
+                    self.library.invalidate_indexes();
+                    self.analysis_cache_dirty = true;
+                }
+                self.publish_deck_analysis(deck, &path);
+                if let Some(fingerprint) = fingerprint {
+                    let pcm = self.engine.track_deck_samples(deck);
+                    self.queue_analysis(path, fingerprint, pcm);
+                }
+                true
+            }
+            LibraryResult::Invalid(paths) => {
+                let mut changed = false;
+                for (path, expected) in paths {
+                    if self.analysis_cache.is_current(&path, expected) {
+                        self.analysis_cache.remove(&path);
+                        self.republish_analysis_for_path(&path);
+                        self.manual_analysis_edits.remove(&path_cache_key(&path));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.library.invalidate_indexes();
+                }
+                self.analysis_cache_dirty |= changed;
+                changed
+            }
+            LibraryResult::Saved(version, result) => {
+                if self.persistence.writing == Some(version) {
+                    self.persistence.writing = None;
+                }
+                if let Err(error) = result {
+                    self.status = format!("Could not save crate: {error}");
+                    return true;
+                }
+                false
+            }
+            LibraryResult::Barrier => false,
+        }
+    }
+
+    fn poll_library_io(&mut self) -> bool {
         let mut changed = false;
-        for path in paths {
-            if !FileFingerprint::from_path(&path)
-                .is_some_and(|fingerprint| self.analysis_cache.is_current(&path, fingerprint))
-            {
-                self.analysis_cache.remove(&path);
-                self.manual_analysis_edits.remove(&path_cache_key(&path));
-                changed = true;
+        while let Some(result) = self
+            .persistence
+            .worker
+            .as_ref()
+            .and_then(|w| w.results.try_recv().ok())
+        {
+            changed |= self.apply_library_result(result);
+        }
+        if self.persistence.writing.is_none()
+            && self
+                .persistence
+                .pending
+                .is_some_and(|since| since.elapsed() >= Duration::from_millis(200))
+        {
+            let version = self.persistence.revision;
+            self.persistence.pending = None;
+            let snapshot = Box::new(LibrarySnapshot {
+                library: self.library.clone(),
+                decks: [self.crate_a.clone(), self.crate_b.clone()],
+                analysis: self.analysis_cache.clone(),
+            });
+            match self.persistence.send(LibraryJob::Save(version, snapshot)) {
+                Ok(()) => self.persistence.writing = Some(version),
+                Err(error) => {
+                    self.status = error;
+                    changed = true;
+                }
             }
         }
-        if changed {
-            self.analysis_cache_dirty = true;
-        }
+        changed
     }
 
     fn load_virtual_track_for(
@@ -4873,7 +5050,7 @@ impl State {
         title: String,
     ) {
         let deck = deck.min(1);
-        self.validate_analysis_cache_for(&path);
+        self.bump_deck_load_request(deck);
         let reference = self.crate_reference_for(deck);
         {
             let Self {
@@ -5191,7 +5368,7 @@ impl State {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return;
         };
-        self.validate_analysis_cache_for(&entry.path);
+        self.bump_deck_load_request(deck);
         // Reveal the row before loading so a track inside a closed folder is visible.
         let reference = self.crate_reference_for(deck);
         {
@@ -5501,7 +5678,7 @@ impl State {
         let list = self.crate_for_mut(deck);
         list.auto_next = !list.auto_next;
         let on = list.auto_next;
-        self.save_crate();
+        self.schedule_library_save();
         self.status = if on {
             format!(
                 "Crate {} auto-next on: its next track loads when {} ends.",
@@ -5516,23 +5693,19 @@ impl State {
     fn save_crate(&mut self) {
         self.sync_crates_into_library();
         self.rebuild_library_cache();
+        self.schedule_library_save();
+    }
+
+    fn schedule_library_save(&mut self) {
         if rune::is_headless() || self.crate_load_failed {
             return;
         }
-        if let Err(error) = crate_list::save_default_library_v4(
-            &self.library,
-            &self.crate_a,
-            &self.crate_b,
-            &self.analysis_cache,
-        ) {
-            self.status = format!("Could not save crate: {error}");
-        }
+        self.persistence.schedule();
     }
 
     pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
         let deck = deck.min(1);
         let _req = self.bump_deck_load_request(deck);
-        self.validate_analysis_cache_for(&path);
         self.pending_crate_load[deck] = None;
         self.pending_virtual_load[deck] = None;
         self.pending_analysis_path[deck] = Some(path.clone());
@@ -5737,6 +5910,7 @@ impl State {
             self.rebuild_library_cache();
             changed = true;
         }
+        changed |= self.poll_library_io();
         changed |= self
             .auto_crossfade
             .after_midi(&self.params, crossfader_before_midi, elapsed);
@@ -5964,14 +6138,13 @@ impl State {
                     self.crate_for_mut(deck).mark_loaded_virtual(id);
                     self.save_crate();
                 }
-                if let Some(path) = self.pending_analysis_path[deck].take()
-                    && let Some(fingerprint) = FileFingerprint::from_path(&path)
-                {
-                    let pcm = self.engine.track_deck_samples(deck);
-                    self.queue_analysis(path, fingerprint, pcm);
-                }
-                if let Some(path) = self.deck_track_paths[deck].clone() {
-                    self.publish_deck_analysis(deck, &path);
+                if let Some(path) = self.pending_analysis_path[deck].take() {
+                    let id = self.deck_load_request_id[deck];
+                    if let Err(error) = self.persistence.send(LibraryJob::Loaded(deck, id, path)) {
+                        self.status = error;
+                    }
+                } else if let Some(path) = self.deck_track_paths[deck].as_deref() {
+                    self.publish_deck_analysis(deck, path);
                 }
                 let name = self.deck_names[deck].clone();
                 if !name.is_empty() && name != "No track loaded" {
@@ -6457,13 +6630,39 @@ impl Drop for State {
         if rune::is_headless() || self.crate_load_failed {
             return;
         }
-        if let Err(error) = crate_list::save_default_library_v4(
-            &self.library,
-            &self.crate_a,
-            &self.crate_b,
-            &self.analysis_cache,
-        ) {
-            eprintln!("slktr crate: could not save on exit: {error}");
+        // Finish outstanding validation before moving the final state into the writer.
+        if let Some(worker) = self.persistence.worker.take() {
+            if worker.jobs.send(LibraryJob::Barrier).is_ok() {
+                while let Ok(result) = worker.results.recv() {
+                    if matches!(result, LibraryResult::Barrier) {
+                        break;
+                    }
+                    self.apply_library_result(result);
+                }
+            }
+            self.persistence.worker = Some(worker);
+        }
+        // Move the latest state rather than cloning a large analysis cache on exit.
+        let snapshot = Box::new(LibrarySnapshot {
+            library: std::mem::take(&mut self.library),
+            decks: [
+                std::mem::take(&mut self.crate_a),
+                std::mem::take(&mut self.crate_b),
+            ],
+            analysis: std::mem::take(&mut self.analysis_cache),
+        });
+        let version = self.persistence.revision.wrapping_add(1);
+        if let Err(error) = self.persistence.send(LibraryJob::Save(version, snapshot)) {
+            eprintln!("slktr crate: could not queue final save: {error}");
+        }
+        if let Some(worker) = self.persistence.worker.take() {
+            drop(worker.jobs);
+            if let Ok(LibraryResult::Saved(_, Err(error))) = worker.results.recv() {
+                eprintln!("slktr crate: could not save on exit: {error}");
+            }
+            if worker.handle.join().is_err() {
+                eprintln!("slktr crate: final writer stopped unexpectedly");
+            }
         }
     }
 }
@@ -8360,6 +8559,78 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_edits_share_one_snapshot_deadline() {
+        let mut io = LibraryIo::default();
+        io.schedule();
+        let deadline = io.pending;
+        for _ in 0..100 {
+            io.schedule();
+        }
+        assert_eq!(io.pending, deadline);
+        assert_eq!(io.revision, 101);
+        assert!(io.worker.is_none());
+    }
+
+    #[test]
+    fn closing_library_queue_flushes_latest_version() {
+        let file =
+            std::env::temp_dir().join(format!("slktr-library-flush-{}.json", std::process::id()));
+        let target = file.clone();
+        let worker = LibraryWorker::with_writer(move |s| {
+            crate_list::save_library_v4(&s.library, &s.decks[0], &s.decks[1], &s.analysis, &target)
+        })
+        .unwrap();
+        for version in [1, 17] {
+            let mut library = library::LibraryState::new();
+            library
+                .prepare
+                .push(PathBuf::from(format!("{version}.wav")));
+            let snapshot = LibrarySnapshot {
+                library,
+                decks: Default::default(),
+                analysis: Default::default(),
+            };
+            worker
+                .jobs
+                .send(LibraryJob::Save(version, Box::new(snapshot)))
+                .unwrap();
+        }
+        drop(worker.jobs);
+        worker.handle.join().unwrap();
+        for expected in [1, 17] {
+            assert!(
+                matches!(worker.results.recv(),Ok(LibraryResult::Saved(version,Ok(()))) if version == expected)
+            );
+        }
+        let (library, ..) = crate_list::load_library_v4(&file).unwrap().unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(library.prepare, [PathBuf::from("17.wav")]);
+    }
+
+    #[test]
+    fn validation_finishes_before_shutdown_barrier() {
+        let worker = LibraryWorker::start().unwrap();
+        let path = PathBuf::from("Cargo.toml");
+        let expected = FileFingerprint::from_path(&path).unwrap();
+        let missing = PathBuf::from("target/nonexistent-validation-test-track.flac");
+        worker
+            .jobs
+            .send(LibraryJob::Validate(vec![
+                (path, expected),
+                (missing.clone(), expected),
+            ]))
+            .unwrap();
+        worker.jobs.send(LibraryJob::Barrier).unwrap();
+        let LibraryResult::Invalid(invalid) = worker.results.recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(invalid, vec![(missing, expected)]);
+        assert!(matches!(worker.results.recv(), Ok(LibraryResult::Barrier)));
+        drop(worker.jobs);
+        worker.handle.join().unwrap();
+    }
 
     #[test]
     fn meter_poll_and_decay_advance_without_pointer_events() {
