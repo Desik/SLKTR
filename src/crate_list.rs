@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CRATE_SCHEMA_VERSION: u32 = 3;
+/// Schema v4 adds the Unified Library document alongside the legacy per-deck crate trees.
+pub const CRATE_SCHEMA_VERSION_V4: u32 = 4;
 /// Default BPM match/filter window: ±6% around the straight, half and double reference tempo.
 pub const DEFAULT_BPM_WINDOW_PCT: f64 = 6.0;
 
@@ -33,6 +35,8 @@ pub struct CrateEntry {
     pub path: PathBuf,
     #[serde(default)]
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
     #[serde(default)]
     pub format: String,
     #[serde(default)]
@@ -53,6 +57,7 @@ impl CrateEntry {
         Some(Self {
             path,
             title,
+            artist: None,
             format,
             duration: None,
         })
@@ -2254,6 +2259,7 @@ pub fn virtual_crate_id(source: ImportSource, origin: Option<&Path>, name: &str)
 
 /// Saves both deck crates and the shared analysis cache to one JSON file. The cache lives at
 /// the root of the document, outside `decks.a` / `decks.b`.
+#[allow(dead_code)]
 pub fn save_crates_with_cache(
     a: &CrateList,
     b: &CrateList,
@@ -2311,6 +2317,7 @@ pub fn save_crates_with_cache(
 
 /// Loads both deck crates and the shared analysis cache. Legacy v1 single-crate files
 /// migrate into Deck A and Deck B starts empty.
+#[allow(dead_code)]
 pub fn load_crates_with_cache(
     path: &Path,
 ) -> Result<Option<(CrateList, CrateList, TrackAnalysisCache)>, String> {
@@ -2322,6 +2329,7 @@ pub fn load_crates_with_cache(
     parse_crates_json(&json).map(Some)
 }
 
+#[allow(dead_code)]
 pub fn save_default_crates_with_cache(
     a: &CrateList,
     b: &CrateList,
@@ -2330,9 +2338,172 @@ pub fn save_default_crates_with_cache(
     save_crates_with_cache(a, b, cache, &crate_path())
 }
 
+#[allow(dead_code)]
 pub fn load_default_crates_with_cache()
 -> Result<Option<(CrateList, CrateList, TrackAnalysisCache)>, String> {
     load_crates_with_cache(&crate_path())
+}
+
+// ── Unified Library schema v4 ───────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct DeckRefV4<'a> {
+    entries: &'a [CrateEntry],
+    folders: &'a [PathBuf],
+    selected: usize,
+    loaded: Option<usize>,
+    auto_next: bool,
+    #[serde(skip_serializing_if = "<[VirtualCrate]>::is_empty")]
+    virtual_crates: &'a [VirtualCrate],
+}
+
+impl<'a> From<&'a CrateList> for DeckRefV4<'a> {
+    fn from(list: &'a CrateList) -> Self {
+        Self {
+            entries: &list.entries,
+            folders: &list.folders,
+            selected: list.selected,
+            loaded: list.loaded,
+            auto_next: list.auto_next,
+            virtual_crates: &list.virtual_crates,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DecksRefV4<'a> {
+    a: DeckRefV4<'a>,
+    b: DeckRefV4<'a>,
+}
+
+#[derive(Serialize)]
+struct LibraryFileV4Ref<'a> {
+    schema_version: u32,
+    library: &'a crate::library::LibraryState,
+    decks: DecksRefV4<'a>,
+    #[serde(skip_serializing_if = "TrackAnalysisCache::is_empty")]
+    analysis: &'a TrackAnalysisCache,
+}
+
+#[derive(Deserialize)]
+struct LibraryFileV4 {
+    schema_version: u32,
+    #[serde(default)]
+    library: Option<crate::library::LibraryState>,
+    #[serde(default)]
+    decks: DeckCratesFile,
+    #[serde(default)]
+    analysis: TrackAnalysisCache,
+}
+
+#[derive(Deserialize)]
+struct SchemaVersionProbe {
+    schema_version: u32,
+}
+
+/// Saves the Unified Library plus legacy per-deck crate trees and shared analysis cache as
+/// schema v4. Runtime-only library state is omitted by `LibraryState`'s serde attributes.
+pub fn save_library_v4(
+    library: &crate::library::LibraryState,
+    a: &CrateList,
+    b: &CrateList,
+    cache: &TrackAnalysisCache,
+    path: &Path,
+) -> Result<(), String> {
+    crate::preset::save_json(
+        path,
+        &LibraryFileV4Ref {
+            schema_version: CRATE_SCHEMA_VERSION_V4,
+            library,
+            decks: DecksRefV4 {
+                a: a.into(),
+                b: b.into(),
+            },
+            analysis: cache,
+        },
+    )
+}
+
+/// Loads a Unified Library file. Schema v1–v3 files transparently migrate by merging their
+/// legacy decks into [`crate::library::LibraryState::from_legacy_crates`].
+pub fn load_library_v4(
+    path: &Path,
+) -> Result<
+    Option<(
+        crate::library::LibraryState,
+        CrateList,
+        CrateList,
+        TrackAnalysisCache,
+    )>,
+    String,
+> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let json = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    parse_library_v4_json(&json).map(Some)
+}
+
+pub fn save_default_library_v4(
+    library: &crate::library::LibraryState,
+    a: &CrateList,
+    b: &CrateList,
+    cache: &TrackAnalysisCache,
+) -> Result<(), String> {
+    save_library_v4(library, a, b, cache, &crate_path())
+}
+
+pub fn load_default_library_v4() -> Result<
+    Option<(
+        crate::library::LibraryState,
+        CrateList,
+        CrateList,
+        TrackAnalysisCache,
+    )>,
+    String,
+> {
+    load_library_v4(&crate_path())
+}
+
+fn parse_library_v4_json(
+    json: &str,
+) -> Result<
+    (
+        crate::library::LibraryState,
+        CrateList,
+        CrateList,
+        TrackAnalysisCache,
+    ),
+    String,
+> {
+    let probe: SchemaVersionProbe =
+        serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
+    if (1..=CRATE_SCHEMA_VERSION).contains(&probe.schema_version) {
+        let (a, b, cache) = parse_crates_json(json)?;
+        let library = crate::library::LibraryState::from_legacy_crates(&a, &b);
+        return Ok((library, a, b, cache));
+    }
+    if probe.schema_version == CRATE_SCHEMA_VERSION_V4 {
+        let file: LibraryFileV4 =
+            serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
+        if file.schema_version != CRATE_SCHEMA_VERSION_V4 {
+            return Err(format!(
+                "unsupported crate schema version {}",
+                file.schema_version
+            ));
+        }
+        let a = file.decks.a.into_list();
+        let b = file.decks.b.into_list();
+        let library = file
+            .library
+            .unwrap_or_else(|| crate::library::LibraryState::from_legacy_crates(&a, &b));
+        return Ok((library, a, b, file.analysis));
+    }
+    Err(format!(
+        "unsupported crate schema version {}",
+        probe.schema_version
+    ))
 }
 
 /// Compatibility save used by test fixtures. Production `State` calls

@@ -868,6 +868,8 @@ pub struct TrackAnalysis {
     pub fingerprint: FileFingerprint,
     #[serde(default)]
     pub source: AnalysisSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
 }
 
 impl TrackAnalysis {
@@ -1064,6 +1066,11 @@ impl TrackAnalysis {
         if self.downbeat_offset == 0.0 && other.downbeat_offset != 0.0 {
             self.downbeat_offset = other.downbeat_offset;
         }
+        if self.artist.is_none()
+            && let Some(artist) = other.artist.as_ref().filter(|a| !a.trim().is_empty())
+        {
+            self.artist = Some(artist.clone());
+        }
     }
 }
 
@@ -1206,6 +1213,109 @@ impl ImportedCrate {
     pub fn is_empty(&self) -> bool {
         self.playlists.is_empty()
     }
+}
+
+// ── Unified Library shared contracts (Phase 3) ────────────────────────────────────────────
+
+/// Active sidebar selection in the Unified Library.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LibrarySidebarSelection {
+    #[default]
+    AllTracks,
+    Prepare,
+    CustomCrate(String),
+    ImportedCrate {
+        crate_id: String,
+        playlist: Vec<usize>,
+    },
+    Folder(PathBuf),
+}
+
+/// Sortable columns in the Unified Library track table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LibrarySortColumn {
+    #[default]
+    Default,
+    Status,
+    Title,
+    Artist,
+    Bpm,
+    Key,
+    Time,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SortDirection {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl SortDirection {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+}
+
+/// Stable row identity in the Unified Library virtualized table.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LibraryRowId {
+    Local(usize),
+    Virtual {
+        crate_id: String,
+        playlist: Vec<usize>,
+        track: usize,
+    },
+}
+
+/// Cached filtered & sorted row list for O(1) virtualized table rendering.
+#[derive(Clone, Debug, Default)]
+pub struct LibraryViewCache {
+    pub rows: Vec<LibraryRowId>,
+    pub total_tracks: usize,
+    pub version: u64,
+}
+
+/// Track playback / availability status badge for a library table row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LibraryTrackStatus {
+    DeckA,
+    DeckB,
+    BothDecks,
+    Missing,
+    Played,
+    None,
+}
+
+/// Lightweight read-only view of one row for `ui/library_table.rs`.
+#[derive(Clone, Debug)]
+pub struct LibraryRowView {
+    pub id: LibraryRowId,
+    pub key: String,
+    pub path: PathBuf,
+    pub status: LibraryTrackStatus,
+    pub title: String,
+    pub artist: String,
+    pub bpm_text: String,
+    pub key_text: String,
+    pub harmonic: HarmonicMatch,
+    pub time_text: String,
+    pub missing: bool,
+    pub in_prepare: bool,
+}
+
+/// Lightweight sidebar entry for custom crates, imported trees, and folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibrarySidebarItem {
+    pub selection: LibrarySidebarSelection,
+    pub label: String,
+    pub count: usize,
+    pub depth: usize,
+    pub expandable: bool,
+    pub expanded: bool,
 }
 
 #[cfg(test)]

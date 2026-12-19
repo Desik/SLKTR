@@ -76,6 +76,7 @@ pub fn read_tags(path: &Path) -> Result<TagMetadata, String> {
     metadata.artist = find_tag_string(&tagged, |tag| {
         tag.artist().and_then(|artist| clean_tag_text(&artist))
     });
+    metadata.analysis.artist = metadata.artist.clone();
     let duration = tagged.properties().duration().as_secs_f64();
     if duration.is_finite() && duration > 0.0 {
         metadata.duration = Some(duration);

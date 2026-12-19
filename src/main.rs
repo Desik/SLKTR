@@ -11,6 +11,7 @@ mod audio;
 mod crate_list;
 mod drop_files;
 mod importers;
+mod library;
 mod midi;
 mod params;
 mod preset;
