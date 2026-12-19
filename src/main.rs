@@ -660,6 +660,8 @@ pub struct State {
     /// Unified Library engine & virtualized row cache (Phase 3).
     pub library: library::LibraryState,
     pub library_search_edit: TextEdit,
+    library_search_pending: bool,
+    library_view_revision: u64,
     pub library_view_cache: crate::track_meta::LibraryViewCache,
     pub library_selection: crate::track_meta::LibrarySidebarSelection,
     pub library_sort_column: crate::track_meta::LibrarySortColumn,
@@ -1043,6 +1045,8 @@ impl State {
             next_deck_load_id: 1,
             library,
             library_search_edit: TextEdit::default(),
+            library_search_pending: false,
+            library_view_revision: 0,
             library_view_cache: crate::track_meta::LibraryViewCache::default(),
             library_selection: crate::track_meta::LibrarySidebarSelection::AllTracks,
             library_sort_column: crate::track_meta::LibrarySortColumn::Default,
@@ -1641,7 +1645,13 @@ impl State {
         self.library.invalidate_indexes();
     }
 
+    pub fn library_search_changed(&mut self) {
+        self.library_search_pending = true;
+    }
+
     pub fn rebuild_library_cache(&mut self) {
+        self.library_search_pending = false;
+        self.library_view_revision = self.library_view_revision.wrapping_add(1);
         self.library.selection = self.library_selection.clone();
         self.library.sort_column = self.library_sort_column;
         self.library.sort_direction = self.library_sort_direction;
@@ -1671,8 +1681,8 @@ impl State {
     }
 
     pub fn set_library_search_text(&mut self, text: String) {
-        self.library_search_edit = TextEdit::new(text);
-        self.rebuild_library_cache();
+        self.library_search_edit.replace_text(text);
+        self.library_search_changed();
     }
 
     pub fn library_toggle_key_match(&mut self) {
@@ -5723,6 +5733,10 @@ impl State {
         }
         // A handled CC requests a redraw, but must not consume the housekeeping tick.
         let mut changed = midi_health_changed || midi_changed;
+        if self.library_search_pending {
+            self.rebuild_library_cache();
+            changed = true;
+        }
         changed |= self
             .auto_crossfade
             .after_midi(&self.params, crossfader_before_midi, elapsed);

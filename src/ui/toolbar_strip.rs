@@ -99,6 +99,7 @@ fn search_well(state: &State, p: &Palette) -> El {
     let has_text = !state.library_search_text().is_empty();
     let input_style = TextStyle::new(TYPE_BUTTON_SMALL, 600.0).mono();
     let mut well = row()
+        .key("library-search-well")
         .grow(1.0)
         .min_w(120.0)
         .h(26.0)
@@ -125,10 +126,7 @@ fn search_well(state: &State, p: &Palette) -> El {
                 .py(0.0)
                 .fill(p.well)
                 .on_edit(|state: &mut State| &mut state.library_search_edit)
-                .on_input_change(|state: &mut State, _| {
-                    let text = state.library_search_edit.text.clone();
-                    state.set_library_search_text(text);
-                }),
+                .on_input_change(|state: &mut State, _| state.library_search_changed()),
         );
     if has_text {
         well = well.child(search_clear_button(p));
