@@ -822,7 +822,9 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(params: Arc<ParamStore>) -> Self {
-        Self::new_with_output(params, None, PhonesOutput::Off).0
+        let (engine, _) = Self::new_with_output(params, None, PhonesOutput::Off);
+        let _ = engine.load_demo();
+        engine
     }
 
     /// Boots the engine directly on the persisted output and headphone routes so startup opens
@@ -855,7 +857,8 @@ impl Engine {
             output,
             input,
         };
-        let _ = engine.load_demo();
+        // The caller decides whether optional demo synthesis is needed after the persisted
+        // session has been inspected, so a real library can skip it during startup.
         eprintln!("slktr audio: {}", engine.output_note());
         (engine, selection)
     }

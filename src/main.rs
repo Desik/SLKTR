@@ -849,6 +849,10 @@ impl State {
         );
         #[cfg(debug_assertions)]
         apply_transport_stage(&params);
+        // Deserialize the session while device discovery and engine setup run.
+        let session = std::thread::Builder::new()
+            .name("slktr-session".into())
+            .spawn(crate_list::load_default_library_v4);
         let initial_output = settings.output_device.clone();
         let initial_phones = settings.phones_output.clone();
         let (engine, output_selection) = Engine::new_with_output(
@@ -876,6 +880,43 @@ impl State {
         };
         #[cfg(not(debug_assertions))]
         let source_override = false;
+        // Join the overlapped session deserialization before deciding whether optional demo
+        // synthesis is needed. Release builds with a real persisted library skip it; debug
+        // builds keep it for the headless staging fixtures.
+        let loaded_session = session.map_or_else(
+            |_| crate_list::load_default_library_v4(),
+            |thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err("Session loader stopped".into()))
+            },
+        );
+        let (library, mut crate_a, mut crate_b, analysis_cache, crate_error) = match loaded_session
+        {
+            Ok(Some((library, crate_a, crate_b, analysis_cache))) => {
+                (library, crate_a, crate_b, analysis_cache, None)
+            }
+            Ok(None) => (
+                library::LibraryState::new(),
+                CrateList::new(),
+                CrateList::new(),
+                TrackAnalysisCache::new(),
+                None,
+            ),
+            Err(error) => (
+                library::LibraryState::new(),
+                CrateList::new(),
+                CrateList::new(),
+                TrackAnalysisCache::new(),
+                Some(error),
+            ),
+        };
+        let demo_deferred = !cfg!(debug_assertions) && library.total_track_count() > 0;
+        let demo_loaded = if demo_deferred {
+            false
+        } else {
+            engine.load_demo_deck(0).is_ok()
+        };
         let deck_names = std::array::from_fn(|deck| engine.track_deck_name(deck));
         let deck_artists = std::array::from_fn(|deck| {
             if deck_names[deck].eq_ignore_ascii_case("SLKTR demo riddim") {
@@ -926,41 +967,28 @@ impl State {
                 None
             }
         };
-        let (library, mut crate_a, mut crate_b, analysis_cache, crate_error) =
-            match crate_list::load_default_library_v4() {
-                Ok(Some((library, crate_a, crate_b, analysis_cache))) => {
-                    (library, crate_a, crate_b, analysis_cache, None)
-                }
-                Ok(None) => (
-                    library::LibraryState::new(),
-                    CrateList::new(),
-                    CrateList::new(),
-                    TrackAnalysisCache::new(),
-                    None,
-                ),
-                Err(error) => (
-                    library::LibraryState::new(),
-                    CrateList::new(),
-                    CrateList::new(),
-                    TrackAnalysisCache::new(),
-                    Some(error),
-                ),
-            };
-        // The engine always boots onto its generated demo (Deck A) or an empty deck. A
-        // persisted `loaded` index describes the previous session, so never paint LOADED
+        // A persisted `loaded` index describes the previous session, so never paint LOADED
         // until this session has actually loaded that row.
         clear_session_crate_markers(&mut crate_a, &mut crate_b);
         let crate_load_failed = crate_error.is_some();
         let status = crate_error.map_or_else(
             || {
-                if settings.layout == LayoutMode::SingleDeck {
+                if !demo_loaded {
+                    "Library restored. Load a track onto Deck A or Deck B.".to_owned()
+                } else if settings.layout == LayoutMode::SingleDeck {
                     "Demo riddim loaded on Deck A. Start cutting bands.".to_owned()
                 } else {
                     "Demo riddim loaded on Deck A. Load Deck B, then start cutting bands."
                         .to_owned()
                 }
             },
-            |error| format!("Demo riddim loaded on Deck A. Crate unavailable: {error}"),
+            |error| {
+                if demo_loaded {
+                    format!("Demo riddim loaded on Deck A. Crate unavailable: {error}")
+                } else {
+                    format!("Library restored. Crate unavailable: {error}")
+                }
+            },
         );
         let initial_side_mode = MasterSideMode::for_console_mode(settings.console_mode);
         let mut state = Self {
