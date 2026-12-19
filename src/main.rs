@@ -1066,6 +1066,7 @@ impl State {
             apply_phase4_stage_env(&mut state);
             apply_phase5_stage_env(&mut state);
             apply_live_preview_env(&mut state);
+            apply_dj_stage_env(&mut state);
         }
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.
@@ -6838,6 +6839,209 @@ fn apply_live_preview_env(state: &mut State) {
     state.live_input_stats[0].set("UR 0 · OR 0");
     state.live_input_clip[0] = false;
     state.live_preset_active[0] = Some(3);
+}
+
+/// Snapshot / verification hook: `SLKTR_DJ_STAGE=1` launches headless in DJ Mode with both
+/// decks populated (140 BPM / 8A + 71.5 BPM / 8B), beatgrids, colored hot cues, loop overlay,
+/// realistic GR/meters and independent L/R clip state. Headless only; debug builds only.
+#[cfg(debug_assertions)]
+fn apply_dj_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_DJ_STAGE") else {
+        return;
+    };
+    let stage = stage.trim();
+    if stage.is_empty() {
+        return;
+    }
+
+    state.settings.console_mode = if stage.eq_ignore_ascii_case("selector") {
+        ConsoleMode::Selector
+    } else {
+        ConsoleMode::Dj
+    };
+    state.master_side_mode = [MasterSideMode::for_console_mode(state.settings.console_mode); 2];
+    if let Ok(lib) = std::env::var("SLKTR_DJ_LIBRARY") {
+        state.dj_library_open = !matches!(
+            lib.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        );
+    }
+    if let Ok(menu) = std::env::var("SLKTR_HAMBURGER_OPEN") {
+        state.hamburger_open = !matches!(
+            menu.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off" | "no"
+        );
+    }
+    let _ = state.engine.load_demo_deck(1);
+    let fingerprint = FileFingerprint::default();
+
+    let dur_a = state.engine.duration_deck_seconds(0).max(1.0);
+    let dur_b = state.engine.duration_deck_seconds(1).max(1.0);
+    state.deck_durations = [dur_a, dur_b];
+    state.deck_generations = [
+        state.engine.deck_load_generation(0),
+        state.engine.deck_load_generation(1),
+    ];
+    state.deck_names = [
+        "SLKTR demo riddim".to_owned(),
+        "King Tubby Meets Rockers".to_owned(),
+    ];
+    state.deck_artists = ["Desik".to_owned(), "King Tubby".to_owned()];
+
+    let pos_a = (dur_a * 0.36).clamp(0.4, (dur_a - 0.5).max(0.4));
+    let pos_b = (dur_b * 0.28).clamp(0.4, (dur_b - 0.5).max(0.4));
+    state.engine.seek_deck_seconds(0, pos_a);
+    state.engine.seek_deck_seconds(1, pos_b);
+    state.deck_positions = [pos_a, pos_b];
+    state.live_playhead_seconds[0].store(pos_a.to_bits(), Ordering::Relaxed);
+    state.live_playhead_seconds[1].store(pos_b.to_bits(), Ordering::Relaxed);
+    state.last_zoom_position = [pos_a, pos_b];
+
+    let cue_colors = [0x22E55E, 0xFF2E2E, 0x3FA9FF, 0xFFB000];
+    let cue_fractions_a = [0.12, 0.36, 0.64, 0.86];
+    let cue_labels_a = ["Intro", "Drop", "Break", "Outro"];
+    let path_a = PathBuf::from("staged://dj-deck-a.wav");
+    let mut analysis_a = TrackAnalysis::new(fingerprint);
+    analysis_a.set_bpm(140.0, 0.94);
+    analysis_a.beat_grid = BeatGrid::constant(140.0, 0.16);
+    analysis_a.downbeat_offset = 0.16;
+    if let Some(key) = MusicalKey::parse("8A") {
+        analysis_a.set_key(key, 0.90);
+    }
+    analysis_a.hot_cues = cue_fractions_a
+        .into_iter()
+        .zip(cue_colors)
+        .zip(cue_labels_a)
+        .enumerate()
+        .map(|(slot, ((fraction, color), label))| HotCue {
+            index: slot as u8,
+            position_seconds: dur_a * fraction,
+            label: Some(label.to_owned()),
+            color: Some(color),
+        })
+        .collect();
+    state
+        .analysis_cache
+        .insert(path_a.clone(), fingerprint, analysis_a);
+    state.deck_track_paths[0] = Some(path_a.clone());
+    state.publish_deck_analysis(0, &path_a);
+
+    let path_b = PathBuf::from("staged://dj-deck-b.wav");
+    let mut analysis_b = TrackAnalysis::new(fingerprint);
+    analysis_b.set_bpm(71.5, 0.89);
+    analysis_b.beat_grid = BeatGrid::constant(71.5, 0.22);
+    analysis_b.downbeat_offset = 0.22;
+    if let Some(key) = MusicalKey::parse("8B") {
+        analysis_b.set_key(key, 0.86);
+    }
+    analysis_b.hot_cues = [0.10, 0.34, 0.62, 0.84]
+        .into_iter()
+        .zip(cue_colors)
+        .enumerate()
+        .map(|(slot, (fraction, color))| HotCue {
+            index: slot as u8,
+            position_seconds: dur_b * fraction,
+            label: Some(format!("Cue {}", slot + 1)),
+            color: Some(color),
+        })
+        .collect();
+    state
+        .analysis_cache
+        .insert(path_b.clone(), fingerprint, analysis_b);
+    state.deck_track_paths[1] = Some(path_b.clone());
+    state.publish_deck_analysis(1, &path_b);
+
+    state.staged_clock = Some(ClockFrame {
+        available: true,
+        active_master: 0,
+        master_bpm: 140.0,
+        master_beat_phase: 0.36,
+        master_bar_phase: 0.09,
+        deck_bpm: [140.0, 71.5],
+        sync: [false, false],
+        key_lock: [false, true],
+        phase_locked: [true, false],
+        deck_beat_phase: [0.36, 0.72],
+        deck_bar_phase: [0.09, 0.43],
+        deck_phase_available: [true, true],
+        echo_clock_sync: false,
+    });
+    state.staged_meters = Some(MeterFrame {
+        peak_l: 0.78,
+        peak_r: 0.62,
+        rms_l: 0.56,
+        rms_r: 0.44,
+        gain_reduction_db: 0.6,
+        clipped: true,
+        clipped_l: true,
+        clipped_r: false,
+        ..MeterFrame::default()
+    });
+    state.last_active_master = 0;
+    state.last_phase_locked = [true, false];
+    state.live_clock_bpm[0].set("140.0 BPM");
+    state.live_clock_bpm[1].set("71.5 BPM");
+    state.params.set_bool(ParamId::DECK_MASTERS[0], true);
+    state.params.set_bool(ParamId::DECK_KEY_LOCKS[1], true);
+    state.params.set_bool(ParamId::DECK_MONITOR_CUES[0], true);
+    state.deck_quantize = [true; 2];
+    state.params.set_bool(ParamId::DECK_LOOP_ABS[1], true);
+    state
+        .params
+        .set(ParamId::DECK_LOOP_STARTS[1], (dur_b * 0.22) as f32);
+    state
+        .params
+        .set(ParamId::DECK_LOOP_ENDS[1], (dur_b * 0.52) as f32);
+    state.live_zoom_wave_rev[0].bump();
+    state.live_zoom_wave_rev[1].bump();
+
+    // Seed Unified Library fixture for headless verification (`SLKTR_DJ_STAGE=5000` seeds 5,142
+    // tracks for the 5,000+ track virtualization stress view; `dj`/`1` seeds a realistic 24-track
+    // dub/reggae collection).
+    let stress_count: Option<usize> = if stage.eq_ignore_ascii_case("5000") {
+        Some(5_142)
+    } else if let Ok(n) = stage.parse::<usize>()
+        && n >= 100
+    {
+        Some(n)
+    } else {
+        None
+    };
+    let seed_count = stress_count.unwrap_or(24);
+    state.library = library::LibraryState::new();
+    // Put Deck A and Deck B staged tracks at the top of the Unified Library so `DECK A` and
+    // `DECK B` status badges appear immediately on row 0 and row 1.
+    state.library.entries.push(CrateEntry {
+        path: path_a.clone(),
+        title: "SLKTR demo riddim".to_owned(),
+        artist: Some("Desik".to_owned()),
+        format: "WAV".to_owned(),
+        duration: Some(272.0),
+    });
+    state.library.entries.push(CrateEntry {
+        path: path_b.clone(),
+        title: "King Tubby Meets Rockers".to_owned(),
+        artist: Some("King Tubby".to_owned()),
+        format: "WAV".to_owned(),
+        duration: Some(198.0),
+    });
+    state
+        .library
+        .seed_stress_fixture(seed_count.saturating_sub(2), &mut state.analysis_cache);
+    if let Some(played_entry) = state.library.entries.get(4) {
+        let played_path = played_entry.path.clone();
+        state.library.mark_played(&played_path);
+    }
+    state.rebuild_library_cache();
+
+    state.status = if let Some(n) = stress_count {
+        format!("Phase 3 stress fixture active ({n} virtualized tracks, 140.0 BPM / 8A).")
+    } else {
+        "Phase 3 DJ stage active (140.0 BPM / 8A + 71.5 BPM / 8B).".into()
+    };
 }
 
 #[cfg(debug_assertions)]
