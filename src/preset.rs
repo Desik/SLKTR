@@ -76,6 +76,7 @@ impl SoundPreset {
     /// This is the legacy pre-0.1.5 behavior, retained strictly for debug `dev_state`
     /// hot-reload. Missing keys use defaults, unknown keys are ignored, and non-FX parameters are
     /// written too. User-facing sound presets must use `apply`.
+    #[allow(dead_code)]
     pub fn apply_full(&self, store: &ParamStore) -> Result<(), String> {
         self.validate()?;
         let mut values = ParamStore::default_values();

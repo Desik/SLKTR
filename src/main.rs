@@ -28,10 +28,10 @@ use crate::analysis::{AnalysisRequest, AnalysisWorker};
 use crate::art_cache::ArtCache;
 use crate::crate_list::{
     CrateActivation, CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
-    DEFAULT_BPM_WINDOW_PCT, MediaKind, VirtualTrackId, scan_folder,
+    DEFAULT_BPM_WINDOW_PCT, VirtualTrackId, scan_folder,
 };
 #[cfg(any(debug_assertions, test))]
-use crate::crate_list::{CrateEntry, VirtualCrate};
+use crate::crate_list::{CrateEntry, MediaKind, VirtualCrate};
 use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
     summarize_paths, target_label,
@@ -7228,6 +7228,7 @@ fn live_preview_waveform() -> [f32; INPUT_WAVEFORM_BINS] {
     })
 }
 
+#[cfg(debug_assertions)]
 fn apply_source_env(params: &ParamStore) -> bool {
     let mut overridden = false;
     for (deck, variable) in ["SLKTR_DECK_A_SOURCE", "SLKTR_DECK_B_SOURCE"]
