@@ -774,6 +774,8 @@ pub struct State {
     pub library_selection: crate::track_meta::LibrarySidebarSelection,
     pub library_sort_column: crate::track_meta::LibrarySortColumn,
     pub library_sort_direction: crate::track_meta::SortDirection,
+    library_anchor: Option<PathBuf>,
+    library_selected_paths: HashSet<PathBuf>,
     pub library_selected_row: Option<usize>,
     pub library_key_match_only: bool,
     pub library_bpm_window_active: bool,
@@ -1164,6 +1166,8 @@ impl State {
             library_selection: crate::track_meta::LibrarySidebarSelection::AllTracks,
             library_sort_column: crate::track_meta::LibrarySortColumn::Default,
             library_sort_direction: crate::track_meta::SortDirection::Asc,
+            library_anchor: None,
+            library_selected_paths: HashSet::new(),
             library_selected_row: None,
             library_key_match_only: false,
             library_bpm_window_active: false,
@@ -1775,6 +1779,7 @@ impl State {
     }
 
     pub fn library_search_changed(&mut self) {
+        self.clear_library_selection();
         self.library_search_pending = true;
     }
 
@@ -1799,9 +1804,14 @@ impl State {
             &mut self.library_view_cache,
         );
         if let Some(selected) = self.library_selected_row
-            && selected >= self.library_view_cache.rows.len()
+            && self
+                .library_path(selected)
+                .is_none_or(|p| !self.library_selected_paths.contains(&p))
         {
-            self.library_selected_row = None;
+            self.library_selected_row = (0..self.library_view_cache.rows.len()).find(|&i| {
+                self.library_path(i)
+                    .is_some_and(|p| self.library_selected_paths.contains(&p))
+            });
         }
     }
 
@@ -1815,11 +1825,13 @@ impl State {
     }
 
     pub fn library_toggle_key_match(&mut self) {
+        self.clear_library_selection();
         self.library_key_match_only = !self.library_key_match_only;
         self.rebuild_library_cache();
     }
 
     pub fn library_toggle_bpm_window(&mut self) {
+        self.clear_library_selection();
         self.library_bpm_window_active = !self.library_bpm_window_active;
         self.rebuild_library_cache();
     }
@@ -1849,7 +1861,7 @@ impl State {
     ) {
         if self.library_selection != selection {
             self.library_selection = selection;
-            self.library_selected_row = None;
+            self.clear_library_selection();
             self.rebuild_library_cache();
         }
     }
@@ -1907,6 +1919,62 @@ impl State {
         self.library_new_crate_edit = TextEdit::default();
     }
 
+    fn clear_library_selection(&mut self) {
+        self.library_anchor = None;
+        self.library_selected_paths.clear();
+        self.library_selected_row = None;
+    }
+
+    fn library_path(&self, index: usize) -> Option<PathBuf> {
+        match self.library_view_cache.rows.get(index)? {
+            track_meta::LibraryRowId::Local(i) => Some(self.library.entries.get(*i)?.path.clone()),
+            track_meta::LibraryRowId::Virtual {
+                crate_id,
+                playlist,
+                track,
+            } => {
+                let source = self
+                    .library
+                    .virtual_crates
+                    .iter()
+                    .find(|v| v.id == *crate_id)?;
+                let (first, rest) = playlist.split_first()?;
+                let mut node = source.playlists.get(*first)?;
+                for i in rest {
+                    node = node.children.get(*i)?;
+                }
+                Some(node.tracks.get(*track)?.path.clone())
+            }
+        }
+    }
+
+    fn select_library_row(&mut self, index: usize, shift: bool, ctrl: bool) {
+        let Some(path) = self.library_path(index) else {
+            return;
+        };
+        if !ctrl {
+            self.library_selected_paths.clear();
+        }
+        if shift
+            && let Some(anchor) = &self.library_anchor
+            && let Some(start) = (0..self.library_view_cache.rows.len())
+                .find(|&i| self.library_path(i).as_ref() == Some(anchor))
+        {
+            for i in start.min(index)..=start.max(index) {
+                if let Some(p) = self.library_path(i) {
+                    self.library_selected_paths.insert(p);
+                }
+            }
+        } else {
+            self.library_anchor = Some(path.clone());
+            if !ctrl || !self.library_selected_paths.remove(&path) {
+                self.library_selected_paths.insert(path.clone());
+            }
+        }
+        self.library_selected_row = self.library_selected_paths.contains(&path).then_some(index);
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+    }
+
     pub fn library_sort_by(&mut self, column: crate::track_meta::LibrarySortColumn) {
         if self.library_sort_column == column {
             self.library_sort_direction = self.library_sort_direction.toggle();
@@ -1918,9 +1986,7 @@ impl State {
     }
 
     pub fn library_select_row(&mut self, index: usize) {
-        if index < self.library_view_cache.rows.len() {
-            self.library_selected_row = Some(index);
-        }
+        self.select_library_row(index, false, false);
     }
 
     pub fn library_selected_row_key(&self) -> Option<String> {
@@ -1968,9 +2034,14 @@ impl State {
             self.status = format!("Track missing on disk: {}", row.title);
             return;
         }
-        self.library.mark_played(&row.path);
-        self.load_external_track_to(deck.min(1), row.path);
-        self.rebuild_library_cache();
+        self.load_library_path(deck, row.path);
+    }
+
+    fn load_library_path(&mut self, deck: usize, path: PathBuf) {
+        self.load_external_track_to(deck.min(1), path.clone());
+        self.library.mark_played(&path);
+        self.schedule_library_save();
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
     }
 
     pub fn library_toggle_row_prepare(&mut self, index: usize) {
@@ -1983,7 +2054,8 @@ impl State {
         } else {
             format!("Removed from Prepare: {}", row.title)
         };
-        self.save_crate();
+        self.rebuild_library_cache();
+        self.schedule_library_save();
     }
 
     pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
@@ -5255,7 +5327,7 @@ impl State {
             None if delta < 0 => count - 1,
             None => 0,
         };
-        self.library_select_row(index);
+        self.select_library_row(index, false, false);
         tx.scroll_into_view(self.library_row_key(index));
     }
 

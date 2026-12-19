@@ -247,9 +247,10 @@ fn render_row(state: &State, index: usize) -> El {
     };
     let p = palette(state.settings.theme);
     let accent = p.amber;
-    let selected = state.library_selected_row == Some(index);
+    let primary = state.library_selected_row == Some(index);
+    let selected = primary || state.library_selected_paths.contains(&view.path);
     let fill = if selected {
-        accent.alpha(0.14)
+        accent.alpha(if primary { 0.16 } else { 0.10 })
     } else if index % 2 == 1 {
         p.panel_hi.alpha(0.55)
     } else {
@@ -260,12 +261,21 @@ fn render_row(state: &State, index: usize) -> El {
     } else {
         p.control_hover
     };
+    let border = if primary {
+        accent
+    } else if selected {
+        accent.alpha(0.45)
+    } else {
+        Color::TRANSPARENT
+    };
     let data_color = if selected { p.ink } else { p.muted };
     let title_text = view.title;
     let artist_text = view.artist;
     let bpm_text = view.bpm_text;
     let key_text = view.key_text;
     let time_text = view.time_text;
+    let missing = view.missing;
+    let path = view.path;
 
     let status_cell = fixed_cell(STATUS_W).child(status_badge(p, view.status));
     let title = label(&title_text, TYPE_BUTTON_SMALL, 600.0, p.ink)
@@ -291,11 +301,13 @@ fn render_row(state: &State, index: usize) -> El {
     let time = fixed_cell(TIME_W)
         .justify_end()
         .child(mono(time_text, TYPE_META, 600.0, data_color).shrink_by(0.0));
-    let load = if view.missing {
+    let load = if missing {
         fixed_cell(LOAD_W)
             .justify_center()
             .child(relink_button(p, index))
     } else {
+        let load_a_path = path.clone();
+        let load_b_path = path.clone();
         fixed_cell(LOAD_W)
             .justify_center()
             .gap(3.0)
@@ -307,7 +319,7 @@ fn render_row(state: &State, index: usize) -> El {
                     "Load track to Deck A",
                     p.deck_a,
                     false,
-                    move |state| state.library_load_row_to_deck(index, 0),
+                    move |state| state.load_library_path(0, load_a_path.clone()),
                 )
                 .w(24.0)
                 .min_w(24.0),
@@ -320,7 +332,7 @@ fn render_row(state: &State, index: usize) -> El {
                     "Load track to Deck B",
                     p.deck_b,
                     false,
-                    move |state| state.library_load_row_to_deck(index, 1),
+                    move |state| state.load_library_path(1, load_b_path.clone()),
                 )
                 .w(24.0)
                 .min_w(24.0),
@@ -344,6 +356,7 @@ fn render_row(state: &State, index: usize) -> El {
     } else {
         format!("{} — {}", title_text, artist_text)
     };
+    let double_path = path.clone();
 
     row()
         .role("button")
@@ -358,11 +371,18 @@ fn render_row(state: &State, index: usize) -> El {
         .items_center()
         .radius(HARDWARE_RADIUS)
         .fill(fill)
-        .border(1.0, if selected { accent } else { Color::TRANSPARENT })
+        .border(1.0, border)
         .hover_fill(hover_fill)
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.library_select_row(index))
-        .on_double_press(move |state: &mut State| state.library_load_row_to_deck(index, 0))
+        .on_press(move |state: &mut State, tx: &mut Tx| {
+            let mods = tx.mods();
+            state.select_library_row(index, mods.shift, mods.ctrl);
+        })
+        .on_double_press(move |state: &mut State| {
+            if !missing {
+                state.load_library_path(0, double_path.clone());
+            }
+        })
         .child(status_cell)
         .child(title)
         .child(artist)
