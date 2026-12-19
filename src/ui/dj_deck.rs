@@ -165,7 +165,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
 /// FILE, LIVE and CRATE source switches. DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
-    let open = state.crate_open && state.active_crate_deck() == deck;
+    let open = state.library_visible;
     row()
         .gap(HEADER_BUTTON_GAP)
         .items_center()
@@ -194,7 +194,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                     "CRATE",
                     open,
                     accent,
-                    move |state| state.toggle_crate(deck),
+                    move |state| state.open_crate(deck),
                 )
                 .learn_press(state, MidiAction::CrateToggle),
             ]

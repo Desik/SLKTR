@@ -60,33 +60,13 @@ pub(crate) fn import_mapping(tx: &mut Tx) {
 
 pub(crate) fn choose_crate_folder(tx: &mut Tx) {
     let options = FileDialogOptions {
-        title: "Add a folder to the crate".into(),
+        title: "Add a folder to the library".into(),
         ..Default::default()
     };
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.add_crate_folder(path),
-        Ok(None) => state.status = "Crate folder selection cancelled.".into(),
+        Ok(None) => state.status = "Folder selection cancelled.".into(),
         Err(error) => state.status = format!("Folder dialog error: {error}"),
-    });
-}
-
-pub(crate) fn choose_crate_files(tx: &mut Tx) {
-    let options = FileDialogOptions::new()
-        .filter(
-            "Audio",
-            &[
-                "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif",
-            ],
-        )
-        .filter_label("Audio");
-    let options = FileDialogOptions {
-        title: "Add files to the crate".into(),
-        ..options
-    };
-    tx.open_files(options, |state: &mut State, result, _| match result {
-        Ok(Some(paths)) => state.add_crate_files(paths),
-        Ok(None) => state.status = "Crate file selection cancelled.".into(),
-        Err(error) => state.status = format!("File dialog error: {error}"),
     });
 }
 

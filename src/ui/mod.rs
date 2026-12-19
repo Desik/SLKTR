@@ -4,7 +4,6 @@
 pub(crate) mod actions;
 mod autodj_popover;
 mod controls;
-mod crate_panel;
 mod deck;
 mod dj_deck;
 mod dj_master;
@@ -22,31 +21,9 @@ mod sampler;
 mod theme;
 mod toolbar_strip;
 
-use crate::preset::{ConsoleMode, LayoutMode};
+use crate::preset::LayoutMode;
 use crate::{MIN_WINDOW_SIZE, State};
 use rune::{Color, Cx, El, col, el, row};
-
-fn with_crate(state: &State, area: El) -> El {
-    if state.crate_open {
-        // The scrim dims the console but stays inert, so deck and pad drop targets underneath
-        // still receive a desktop drag while the drawer is open. Presses on the empty console
-        // still close the drawer.
-        let p = theme::palette(state.settings.theme);
-        area.on_background_press(|state: &mut State| state.close_crate())
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .fill(p.bg.alpha(0.72))
-                    .inert(),
-            )
-            .child(if state.active_crate_deck() == 0 {
-                crate_panel::crate_panel(state).pin(Some(0.0), Some(0.0), None, Some(0.0))
-            } else {
-                crate_panel::crate_panel(state).pin(None, Some(0.0), Some(0.0), Some(0.0))
-            })
-    } else {
-        area
-    }
-}
 
 fn dropdown_position(
     [x, y, _w, h]: [f32; 4],
@@ -131,11 +108,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let layout = state.settings.layout;
     let edit_width = edit_bay_width(layout, width);
     let short = height < INLINE_SAMPLER_HEIGHT;
-    let show_sampler = !short && !state.settings.sampler_hidden;
+    let show_sampler = !short && state.sampler_visible();
     let drawer = short && state.sampler_drawer;
     let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
     let extra_height = (height - INLINE_SAMPLER_HEIGHT).max(0.0);
-    let show_isolators = state.console_mode() == ConsoleMode::Selector || !state.dj_library_open;
+    let show_isolators = !state.library_visible;
     let compact_bay = show_isolators && show_sampler && extra_height < 32.0;
     let gap = if short || compact_bay {
         4.0
@@ -219,10 +196,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
 
     let main = col().w_full().grow(1.0).min_h(0.0).gap(gap).child(top_row);
-    let library_active = state.console_mode() == ConsoleMode::Dj && state.dj_library_open;
+    let library_active = state.library_visible;
 
     let main = if library_active {
-        // When LIBRARY is open in DJ Mode, the Middle 3-Column Toolbar Strip (with the
+        // When LIBRARY is open, the Middle 3-Column Toolbar Strip (with the
         // persistent crossfader centered under Master) sits above the two-pane virtualized
         // Unified Library (left sidebar + right track table).
         let unified_library = row()
@@ -237,7 +214,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         main.child(toolbar_strip::toolbar_strip(state))
             .child(unified_library)
     } else {
-        // Whenever Isolators are visible (Selector Mode or DJ Mode with LIBRARY OFF), Decks
+        // Whenever Isolators are visible (LIBRARY toggled OFF), Decks
         // sit directly above Isolators with the 292 px COLOR/GLUE + bottom Crossfader column
         // centered between Deck A and Deck B Isolators.
         match layout {
@@ -290,7 +267,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         }
     };
-    let body = with_crate(state, main);
+    let body = main;
 
     // Overlay the lower rack without taking space from the faders or changing
     // the saved inline preference. Block presses through gaps between pads.

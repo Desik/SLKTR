@@ -761,7 +761,6 @@ pub struct State {
     pub crate_search_edits: [TextEdit; 2],
     /// Last master-relative reference derived per crate, used to resync filtered rows.
     last_crate_references: [CrateReference; 2],
-    pub crate_open: bool,
     crate_load_failed: bool,
     deck_load_request_id: [u64; 2],
     next_deck_load_id: u64,
@@ -769,6 +768,7 @@ pub struct State {
     pub library: library::LibraryState,
     pub library_search_edit: TextEdit,
     library_search_pending: bool,
+    library_focus_pending: bool,
     library_view_revision: u64,
     pub library_view_cache: crate::track_meta::LibraryViewCache,
     pub library_selection: crate::track_meta::LibrarySidebarSelection,
@@ -779,10 +779,10 @@ pub struct State {
     pub library_bpm_window_active: bool,
     pub library_creating_crate: bool,
     pub library_new_crate_edit: TextEdit,
-    pub dj_library_open: bool,
+    pub library_visible: bool,
     pub master_side_mode: [MasterSideMode; 2],
     sampler_drawer: bool,
-    /// The deck whose crate is active in the drawer and targeted by crate shortcuts.
+    /// Destination for library keyboard and MIDI loads.
     pub crate_deck: usize,
     pub crate_scanning: [bool; 2],
     crate_scan: [Option<Receiver<Result<CrateScanResult, String>>>; 2],
@@ -1152,13 +1152,13 @@ impl State {
             crate_b,
             crate_search_edits: std::array::from_fn(|_| TextEdit::default()),
             last_crate_references: [CrateReference::default(); 2],
-            crate_open: false,
             crate_load_failed,
             deck_load_request_id: [0, 0],
             next_deck_load_id: 1,
             library,
             library_search_edit: TextEdit::default(),
             library_search_pending: false,
+            library_focus_pending: false,
             library_view_revision: 0,
             library_view_cache: crate::track_meta::LibraryViewCache::default(),
             library_selection: crate::track_meta::LibrarySidebarSelection::AllTracks,
@@ -1169,7 +1169,7 @@ impl State {
             library_bpm_window_active: false,
             library_creating_crate: false,
             library_new_crate_edit: TextEdit::default(),
-            dj_library_open: true,
+            library_visible: true,
             master_side_mode: [initial_side_mode; 2],
             hamburger_open: false,
             hamburger_anchor: [0.0; 4],
@@ -1659,9 +1659,10 @@ impl State {
 
     pub fn toggle_dj_library(&mut self) {
         self.autodj_popover_open = false;
-        self.dj_library_open = !self.dj_library_open;
-        self.status = if self.dj_library_open {
-            "DJ library view active.".to_owned()
+        self.library_visible = !self.library_visible;
+        self.library_cancel_create_crate();
+        self.status = if self.library_visible {
+            "Library view active.".to_owned()
         } else {
             "Isolators and FX rack revealed.".to_owned()
         };
@@ -1713,6 +1714,10 @@ impl State {
             }
         }
         String::new()
+    }
+
+    fn sampler_visible(&self) -> bool {
+        !self.settings.sampler_hidden
     }
 
     // ── Unified Library UI contract methods (Phase 3) ─────────────────────────────────────
@@ -3486,7 +3491,7 @@ impl State {
             settings: AppSettings,
             selected_pad: usize,
             sampler_drawer: bool,
-            crate_open: bool,
+            library_visible: bool,
             crate_deck: usize,
             sample_kit: Option<usize>,
             preset: SoundPreset,
@@ -3495,7 +3500,7 @@ impl State {
             settings: self.settings.clone(),
             selected_pad: self.selected_pad,
             sampler_drawer: self.sampler_drawer,
-            crate_open: self.crate_open,
+            library_visible: self.library_visible,
             crate_deck: self.crate_deck,
             sample_kit: self.sample_kit,
             preset: SoundPreset::from_store(&self.params, "DevState"),
@@ -3510,7 +3515,7 @@ impl State {
             settings: AppSettings,
             selected_pad: usize,
             sampler_drawer: bool,
-            crate_open: bool,
+            library_visible: bool,
             crate_deck: usize,
             sample_kit: Option<usize>,
             preset: SoundPreset,
@@ -3521,7 +3526,7 @@ impl State {
         self.settings = snapshot.settings;
         self.selected_pad = snapshot.selected_pad.min(PAD_COUNT - 1);
         self.sampler_drawer = snapshot.sampler_drawer;
-        self.crate_open = snapshot.crate_open;
+        self.library_visible = snapshot.library_visible;
         self.crate_deck = snapshot.crate_deck.min(1);
         match restore_dev_preset(&self.params, &snapshot.preset) {
             Ok(()) => {
@@ -4449,7 +4454,7 @@ impl State {
         let snapshots = self.crate_for(deck).virtual_relink_snapshots();
         let (sender, receiver) = mpsc::channel();
         self.relink_job = Some(RelinkJob { deck, receiver });
-        self.crate_open = true;
+        self.library_visible = true;
         self.crate_deck = deck;
         self.status = format!("Relinking missing tracks below {}…", root.display());
         let spawned = std::thread::Builder::new()
@@ -4579,7 +4584,7 @@ impl State {
             pending: HashSet::new(),
             collector_done: false,
         });
-        self.crate_open = true;
+        self.library_visible = true;
         self.crate_deck = deck;
         self.status = format!(
             "Queuing analysis for crate {} ({} track(s))…",
@@ -4715,7 +4720,7 @@ impl State {
         self.import_rx = Some(receiver);
         self.import_busy = true;
         self.pending_import_deck = deck;
-        self.crate_open = true;
+        self.library_visible = true;
         self.crate_deck = deck;
         self.status = format!("Importing {display}…");
         let spawned = std::thread::Builder::new()
@@ -4962,7 +4967,7 @@ impl State {
                 let first_warning = imported.warnings.first().cloned();
                 self.prepare_imported_analysis(&imported);
                 let summary = self.crate_for_mut(deck).add_imported_crate(imported);
-                self.crate_open = true;
+                self.library_visible = true;
                 self.crate_deck = deck;
                 self.save_crate();
                 let mut status = if summary.tracks == 0 {
@@ -5188,39 +5193,23 @@ impl State {
     }
 
     pub fn toggle_crate(&mut self, deck: usize) {
-        let deck = self.crate_deck_target(deck);
-        self.close_dropdown();
-        if self.crate_open && self.crate_deck == deck {
-            self.crate_open = false;
-            self.status = "Crate closed.".into();
-            return;
-        }
-        self.crate_open = true;
-        self.crate_deck = deck;
-        self.sync_crate_query_selection(deck);
-        self.status = format!(
-            "Crate {} open. Up/Down moves the tree, Enter opens folders or loads tracks, Tab closes.",
-            if deck == 0 { "A" } else { "B" }
-        );
+        self.crate_deck = self.crate_deck_target(deck);
+        self.toggle_dj_library();
     }
 
     pub fn open_crate(&mut self, deck: usize) {
         self.close_dropdown();
-        self.crate_open = true;
+        self.autodj_popover_open = false;
+        self.library_visible = true;
+        self.library_focus_pending = true;
         self.crate_deck = self.crate_deck_target(deck);
-        self.sync_crate_query_selection(self.crate_deck);
     }
 
-    pub fn close_crate(&mut self) {
-        self.crate_open = false;
-    }
-
-    /// Switch the open drawer between Deck A's and Deck B's crates. Each keeps its own
-    /// selection and auto-next state.
+    /// Set the destination deck for keyboard and MIDI loads.
     pub fn select_crate_deck(&mut self, deck: usize) {
         self.close_dropdown();
         self.crate_deck = self.crate_deck_target(deck);
-        self.crate_open = true;
+        self.library_visible = true;
         self.sync_crate_query_selection(self.crate_deck);
         self.status = format!(
             "Crate {} active. Loads go to {}.",
@@ -5256,44 +5245,24 @@ impl State {
     }
 
     pub fn crate_step(&mut self, delta: i8, tx: &mut Tx) {
-        let deck = self.active_crate_deck();
-        self.crate_open = true;
-        let reference = self.crate_reference_for(deck);
-        let selected = {
-            let Self {
-                crate_a,
-                crate_b,
-                analysis_cache,
-                ..
-            } = self;
-            let list = if deck == 0 { crate_a } else { crate_b };
-            list.step_visible_with(if delta < 0 { -1 } else { 1 }, analysis_cache, reference)
-        };
-        if let Some(row) = selected {
-            tx.scroll_into_view(format!("crate-row-{deck}-{row}"));
-            if let Some(row) = self.crate_rows_for(deck).get(row) {
-                let name = if row.is_folder() {
-                    format!("folder {} ({} tracks)", row.label, row.track_count)
-                } else {
-                    row.label.clone()
-                };
-                self.status = format!("Crate {} selected: {name}", deck_label(deck));
-            }
-        } else if self.crate_for(deck).total_track_count() > 0 {
-            self.status = format!(
-                "No tracks match the crate {} filter.",
-                if deck == 0 { "A" } else { "B" }
-            );
-        } else {
-            self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
+        self.library_visible = true;
+        let count = self.library_view_cache.rows.len();
+        if count == 0 {
+            return;
         }
+        let index = match self.library_selected_row {
+            Some(i) => (i as isize + isize::from(delta)).rem_euclid(count as isize) as usize,
+            None if delta < 0 => count - 1,
+            None => 0,
+        };
+        self.library_select_row(index);
+        tx.scroll_into_view(self.library_row_key(index));
     }
 
-    /// Enter / double-click on the selected row: toggle a folder or load a track.
     pub fn load_crate_selected(&mut self) {
-        let deck = self.active_crate_deck();
-        self.sync_crate_query_selection(deck);
-        self.activate_crate_row(deck, self.crate_for(deck).selected_row);
+        if let Some(index) = self.library_selected_row {
+            self.library_load_row_to_deck(index, self.active_crate_deck());
+        }
     }
 
     /// Returns true when the row produced an action (folder toggle or track load).
@@ -5312,7 +5281,7 @@ impl State {
         };
         match activation {
             Some(CrateActivation::Folder { path, expanded }) => {
-                self.crate_open = true;
+                self.library_visible = true;
                 self.crate_deck = deck;
                 let state = if expanded { "expanded" } else { "collapsed" };
                 self.status = format!(
@@ -5331,7 +5300,7 @@ impl State {
                 playlist,
                 expanded,
             }) => {
-                self.crate_open = true;
+                self.library_visible = true;
                 self.crate_deck = deck;
                 let name = self.crate_for(deck).virtual_crate(&crate_id).map_or_else(
                     || crate_id.clone(),
@@ -5358,7 +5327,7 @@ impl State {
                 title,
                 missing,
             }) => {
-                self.crate_open = true;
+                self.library_visible = true;
                 self.crate_deck = deck;
                 if missing {
                     self.status = format!(
@@ -5514,7 +5483,7 @@ impl State {
     pub fn drag_hover_target(&self, target: DropTarget) -> bool {
         match target.normalized() {
             DropTarget::Deck(deck) => self.drag_hover.deck(deck),
-            DropTarget::Crate(_) => self.drag_hover.crate_drawer(),
+            DropTarget::Crate(_) => self.drag_hover.library(),
             DropTarget::SamplePad(pad) => self.drag_hover.pad(pad),
         }
     }
@@ -5582,7 +5551,7 @@ impl State {
 
         for folder in batch.folders {
             self.queue_crate_folder(deck, folder);
-            self.crate_open = true;
+            self.library_visible = true;
             self.crate_deck = deck;
             notes.push("indexing folder".to_owned());
         }
@@ -5603,7 +5572,7 @@ impl State {
 
     fn drop_batch_on_crate(&mut self, deck: usize, batch: DropBatch) {
         let deck = self.crate_deck_target(deck);
-        self.crate_open = true;
+        self.library_visible = true;
         self.crate_deck = deck;
         let crate_name = if deck == 0 { "A" } else { "B" };
         if batch.is_empty() {
@@ -5992,6 +5961,13 @@ impl State {
         }
         // A handled CC requests a redraw, but must not consume the housekeeping tick.
         let mut changed = midi_health_changed || midi_changed;
+        if std::mem::take(&mut self.library_focus_pending)
+            && self.library_visible
+            && !self.library_creating_crate
+        {
+            tx.focus("library-search-input", true);
+            changed = true;
+        }
         if self.library_search_pending {
             self.rebuild_library_cache();
             changed = true;
@@ -6073,7 +6049,7 @@ impl State {
                                 format!("Crate {crate_name} scan complete: {added} new track(s).")
                             } else {
                                 // An explicitly dropped empty folder must not add a dead
-                                // `0 TRK` root; explain why the drawer stayed unchanged.
+                                // `0 TRK` root; explain why the library stayed unchanged.
                                 format!(
                                     "Crate {crate_name}: no supported audio in {}; nothing added ({SUPPORTED_AUDIO_LABEL}).",
                                     folder.display()
@@ -7412,7 +7388,7 @@ fn apply_dj_stage_env(state: &mut State) {
     };
     state.master_side_mode = [MasterSideMode::for_console_mode(state.settings.console_mode); 2];
     if let Ok(lib) = std::env::var("SLKTR_DJ_LIBRARY") {
-        state.dj_library_open = !matches!(
+        state.library_visible = !matches!(
             lib.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         );
@@ -7723,7 +7699,7 @@ fn apply_crate_stage_env(state: &mut State) {
     {
         state.crate_for_mut(deck).select_visible(row);
     }
-    state.crate_open = true;
+    state.library_visible = true;
     state.crate_deck = deck;
     state.status = format!(
         "Crate {} staged: {added} track(s) from {root}",
@@ -7971,7 +7947,7 @@ fn apply_phase4_stage_env(state: &mut State) {
     crate_list.add_imported_crate(imported);
     crate_list.expand_all();
     state.crate_a = crate_list;
-    state.crate_open = !overlays_only;
+    state.library_visible = !overlays_only;
     state.crate_deck = 0;
 
     if !overlays_only {
@@ -8235,7 +8211,7 @@ fn apply_phase5_stage_env(state: &mut State) {
     }
 
     state.crate_a = crate_list;
-    state.crate_open = true;
+    state.library_visible = true;
     state.crate_deck = 0;
     state.staged_clock = Some(ClockFrame {
         available: true,
@@ -8265,30 +8241,6 @@ fn meter_px(amplitude: f32) -> f32 {
     normalized * 96.0
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextFocusedKeyAction {
-    CrateStep(i8),
-    LoadSelected,
-    BlurSearch,
-    PassThrough,
-}
-
-/// Routing for keys captured while an editable field has focus. Drawer row navigation and
-/// submit stay available, Escape blurs first, and everything else (typing, Backspace, arrows,
-/// Tab traversal, clipboard shortcuts) stays with the focused text field.
-fn text_focused_key_action(crate_open: bool, key: &Key) -> TextFocusedKeyAction {
-    if !crate_open {
-        return TextFocusedKeyAction::PassThrough;
-    }
-    match key {
-        Key::Up => TextFocusedKeyAction::CrateStep(-1),
-        Key::Down => TextFocusedKeyAction::CrateStep(1),
-        Key::Enter => TextFocusedKeyAction::LoadSelected,
-        Key::Escape => TextFocusedKeyAction::BlurSearch,
-        _ => TextFocusedKeyAction::PassThrough,
-    }
-}
-
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !state.show_exit_confirm && state.autodj_popover_open && matches!(event.key, Key::Escape) {
         state.autodj_popover_open = false;
@@ -8304,8 +8256,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state.hamburger_open = false;
         return true;
     }
-    if state.console_mode() == ConsoleMode::Dj
-        && state.dj_library_open
+    if state.library_visible
         && !tx.key_repeat()
         && (matches!(event.key, Key::Command('f'))
             || matches!(&event.key, Key::Text(t) if t.eq_ignore_ascii_case("f") && (event.mods.ctrl || event.mods.cmd)))
@@ -8338,30 +8289,23 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if tx.text_focused() {
-        return match text_focused_key_action(state.crate_open, &event.key) {
-            TextFocusedKeyAction::CrateStep(delta) => {
-                state.crate_step(delta, tx);
-                true
-            }
-            TextFocusedKeyAction::LoadSelected => {
-                state.load_crate_selected();
-                true
-            }
-            TextFocusedKeyAction::BlurSearch => {
-                tx.blur();
-                true
-            }
-            TextFocusedKeyAction::PassThrough => false,
-        };
+        if matches!(event.key, Key::Escape) {
+            tx.blur();
+            return true;
+        }
+        return false;
     }
     match &event.key {
         Key::Tab => {
-            let deck = state.active_crate_deck();
-            state.toggle_crate(deck);
-            if state.crate_open {
-                let selected = state.crate_for(deck).selected_row;
-                tx.scroll_into_view(format!("crate-row-{deck}-{selected}"));
-            }
+            state.toggle_dj_library();
+            true
+        }
+        Key::Up | Key::Down if state.library_visible => {
+            state.crate_step(if matches!(event.key, Key::Up) { -1 } else { 1 }, tx);
+            true
+        }
+        Key::Enter if state.library_visible && !tx.key_repeat() => {
+            state.load_crate_selected();
             true
         }
         Key::Escape if state.hamburger_open => {
@@ -8370,22 +8314,6 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape if state.sampler_drawer => {
             state.sampler_drawer = false;
-            true
-        }
-        Key::Escape if state.crate_open => {
-            state.close_crate();
-            true
-        }
-        Key::Up if state.crate_open => {
-            state.crate_step(-1, tx);
-            true
-        }
-        Key::Down if state.crate_open => {
-            state.crate_step(1, tx);
-            true
-        }
-        Key::Enter if state.crate_open => {
-            state.load_crate_selected();
             true
         }
         _ => false,
@@ -9114,36 +9042,6 @@ mod tests {
         assert_eq!(backlog[0].path, PathBuf::from("C:/Music/complete.wav"));
         assert!(!seen.contains_key(&path_cache_key(Path::new("C:/Music/current.wav"))));
         assert!(seen.contains_key(&path_cache_key(Path::new("C:/Music/complete.wav"))));
-    }
-
-    #[test]
-    fn text_focused_keys_keep_drawer_navigation_without_triggering_shortcuts() {
-        use super::TextFocusedKeyAction::*;
-
-        assert_eq!(text_focused_key_action(true, &Key::Up), CrateStep(-1));
-        assert_eq!(text_focused_key_action(true, &Key::Down), CrateStep(1));
-        assert_eq!(text_focused_key_action(true, &Key::Enter), LoadSelected);
-        assert_eq!(text_focused_key_action(true, &Key::Escape), BlurSearch);
-
-        // Typing/editing, Tab traversal and deck/sampler shortcut keys fall through to the field.
-        for key in [
-            Key::Text("s".into()),
-            Key::Text(" ".into()),
-            Key::Backspace,
-            Key::Delete,
-            Key::Left,
-            Key::Right,
-            Key::Tab,
-        ] {
-            assert_eq!(
-                text_focused_key_action(true, &key),
-                PassThrough,
-                "{key:?} must not trigger a global shortcut"
-            );
-        }
-        // With the drawer closed, focused text fields own every key.
-        assert_eq!(text_focused_key_action(false, &Key::Escape), PassThrough);
-        assert_eq!(text_focused_key_action(false, &Key::Down), PassThrough);
     }
 
     #[test]

@@ -1190,7 +1190,7 @@ fn deck_header_button(button: El) -> El {
 /// Four matching source and loading controls. FILE and LIVE reflect the input source.
 fn deck_header_controls(p: &Palette, state: &State, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
-    let open = state.crate_open && state.active_crate_deck() == deck;
+    let open = state.library_visible;
     row()
         .gap(DECK_HEADER_BUTTON_GAP)
         .items_center()
@@ -1219,7 +1219,7 @@ fn deck_header_controls(p: &Palette, state: &State, deck: usize, accent: Color) 
                     "CRATE",
                     open,
                     accent,
-                    move |state| state.toggle_crate(deck),
+                    move |state| state.open_crate(deck),
                 )
                 .learn_press(state, MidiAction::CrateToggle),
                 tiny_button_tx(
