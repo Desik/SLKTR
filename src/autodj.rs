@@ -1405,3 +1405,1020 @@ impl AutoDjEngine {
         format!("{label} ({scope})")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track_meta::BeatGrid;
+
+    fn assert_close(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() < 1.0e-3,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    fn assert_pitch(actual: Option<f32>, expected: f32, label: &str) {
+        let actual = actual.unwrap_or_else(|| panic!("{label}: expected a pitch match"));
+        assert!(
+            (actual - expected).abs() < 1.0e-3,
+            "{label}: expected {expected}%, got {actual}%"
+        );
+    }
+
+    fn bpm_analysis(bpm: f64) -> TrackAnalysis {
+        let mut analysis = TrackAnalysis::default();
+        analysis.set_bpm(bpm, 1.0);
+        analysis
+    }
+
+    #[test]
+    fn transition_duration_uses_bpm_grid_seconds_fallbacks_and_quick_cut() {
+        let at_140 = bpm_analysis(140.0);
+        let at_120 = bpm_analysis(120.0);
+        let expected_140_eight = 8.0 * 60.0 / 140.0;
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::Blend,
+                TransitionLength::Beats(8),
+                Some(&at_140),
+                0.0,
+            ),
+            expected_140_eight,
+            "8 beats at 140 BPM",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::BassSwap,
+                TransitionLength::Beats(4),
+                Some(&at_120),
+                0.0,
+            ),
+            2.0,
+            "4 beats at 120 BPM",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::EchoOut,
+                TransitionLength::Seconds(5.0),
+                Some(&at_140),
+                0.0,
+            ),
+            5.0,
+            "seconds length",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::FilterWash,
+                TransitionLength::Seconds(0.0),
+                Some(&at_140),
+                0.0,
+            ),
+            DEFAULT_TRANSITION_SECONDS,
+            "non-positive seconds fallback",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::FilterWash,
+                TransitionLength::Seconds(f32::NAN),
+                Some(&at_140),
+                0.0,
+            ),
+            DEFAULT_TRANSITION_SECONDS,
+            "NaN seconds fallback",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::Blend,
+                TransitionLength::Beats(8),
+                None,
+                0.0,
+            ),
+            4.0,
+            "beats fallback without BPM/grid",
+        );
+
+        // Grid-only analysis is valid too.
+        let grid_only = TrackAnalysis {
+            beat_grid: BeatGrid::constant(100.0, 0.0),
+            ..TrackAnalysis::default()
+        };
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::Blend,
+                TransitionLength::Beats(4),
+                Some(&grid_only),
+                0.0,
+            ),
+            2.4,
+            "grid-only beat length",
+        );
+
+        // Quick Cut ignores the length chips: one source beat, else 0.5 s.
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::QuickCut,
+                TransitionLength::Beats(16),
+                Some(&at_120),
+                0.0,
+            ),
+            0.5,
+            "one beat quick cut at 120 BPM",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::QuickCut,
+                TransitionLength::Seconds(12.0),
+                Some(&at_140),
+                0.0,
+            ),
+            60.0 / 140.0,
+            "quick cut one beat at 140 BPM",
+        );
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::QuickCut,
+                TransitionLength::Beats(8),
+                None,
+                0.0,
+            ),
+            0.5,
+            "quick cut fallback",
+        );
+
+        // Source pitch changes rendered beat length; invalid analyses fall back safely.
+        let pitched = transition_total_seconds(
+            TransitionStyle::Blend,
+            TransitionLength::Beats(8),
+            Some(&at_120),
+            12.0,
+        );
+        assert_close(pitched, 4.0 / 1.12, "pitched beat length");
+        let invalid = TrackAnalysis {
+            bpm: Some(f64::NAN),
+            ..TrackAnalysis::default()
+        };
+        assert_close(
+            transition_total_seconds(
+                TransitionStyle::Blend,
+                TransitionLength::Beats(8),
+                Some(&invalid),
+                0.0,
+            ),
+            4.0,
+            "invalid BPM fallback",
+        );
+        assert!(
+            transition_total_seconds(
+                TransitionStyle::Blend,
+                TransitionLength::Seconds(f32::INFINITY),
+                None,
+                0.0
+            ) >= MIN_TRANSITION_SECONDS
+        );
+        assert!(
+            transition_total_seconds(
+                TransitionStyle::Blend,
+                TransitionLength::Beats(0),
+                None,
+                0.0
+            ) > 0.0
+        );
+    }
+
+    #[test]
+    fn bpm_match_is_octave_aware_windowed_and_leaves_untouched_when_off_or_outside() {
+        assert_pitch(
+            matched_pitch_percent(140.0, 70.0, BpmMatchWindow::Percent8),
+            0.0,
+            "half-time target",
+        );
+        assert_pitch(
+            matched_pitch_percent(70.0, 140.0, BpmMatchWindow::Percent8),
+            0.0,
+            "double-time target",
+        );
+        assert_pitch(
+            matched_pitch_percent(140.0, 140.0, BpmMatchWindow::Percent8),
+            0.0,
+            "same tempo",
+        );
+        assert_pitch(
+            matched_pitch_percent(140.0, 73.0, BpmMatchWindow::Percent8),
+            (140.0 / 146.0 - 1.0) as f32 * 100.0,
+            "73 BPM matched as double time",
+        );
+        assert_pitch(
+            matched_pitch_percent(140.0, 149.0, BpmMatchWindow::Percent8),
+            (140.0 / 149.0 - 1.0) as f32 * 100.0,
+            "inside 8%",
+        );
+        assert_eq!(
+            matched_pitch_percent(140.0, 154.0, BpmMatchWindow::Percent8),
+            None,
+            "outside 8%"
+        );
+        assert_pitch(
+            matched_pitch_percent(140.0, 154.0, BpmMatchWindow::Percent12),
+            (140.0 / 154.0 - 1.0) as f32 * 100.0,
+            "inside 12%",
+        );
+        assert_eq!(
+            matched_pitch_percent(140.0, 160.0, BpmMatchWindow::Percent12),
+            None,
+            "outside 12%"
+        );
+        assert_eq!(
+            matched_pitch_percent(140.0, 175.0, BpmMatchWindow::Percent12),
+            None,
+            "175 against 140 is off tempo"
+        );
+        assert_pitch(
+            matched_pitch_percent(140.0 * 1.08, 140.0, BpmMatchWindow::Percent8),
+            8.0,
+            "positive 8% boundary",
+        );
+        assert_eq!(
+            matched_pitch_percent(140.0 * 1.0801, 140.0, BpmMatchWindow::Percent8),
+            None,
+            "past positive 8% boundary"
+        );
+        assert_pitch(
+            matched_pitch_percent(140.0 * 0.92, 140.0, BpmMatchWindow::Percent8),
+            -8.0,
+            "negative 8% boundary",
+        );
+        assert_eq!(
+            matched_pitch_percent(140.0, 140.0, BpmMatchWindow::Off),
+            None,
+            "Off never matches"
+        );
+        assert_eq!(
+            matched_pitch_percent(140.0, 70.0, BpmMatchWindow::Off),
+            None,
+            "Off never matches half-time"
+        );
+        for (source, target) in [
+            (0.0, 140.0),
+            (140.0, 0.0),
+            (f64::NAN, 140.0),
+            (140.0, f64::NAN),
+            (-140.0, 140.0),
+        ] {
+            assert_eq!(
+                matched_pitch_percent(source, target, BpmMatchWindow::Percent12),
+                None
+            );
+        }
+
+        // State-facing writer: Off / out-of-window / invalid never change the target pitch.
+        let params = ParamStore::new();
+        let target_pitch = ParamId::DECK_PITCHES[1];
+        params.set(target_pitch, 4.5);
+        assert!(!apply_target_pitch(
+            &params,
+            target_pitch,
+            140.0,
+            0.0,
+            140.0,
+            BpmMatchWindow::Off
+        ));
+        assert_eq!(params.get(target_pitch), 4.5);
+        assert!(!apply_target_pitch(
+            &params,
+            target_pitch,
+            140.0,
+            0.0,
+            175.0,
+            BpmMatchWindow::Percent12
+        ));
+        assert_eq!(params.get(target_pitch), 4.5);
+        assert!(!apply_target_pitch(
+            &params,
+            target_pitch,
+            0.0,
+            0.0,
+            140.0,
+            BpmMatchWindow::Percent8
+        ));
+        assert_eq!(params.get(target_pitch), 4.5);
+
+        // Source pitch is part of the source output tempo; a match writes absolute target pitch.
+        assert!(apply_target_pitch(
+            &params,
+            target_pitch,
+            140.0,
+            5.0,
+            140.0,
+            BpmMatchWindow::Percent8
+        ));
+        assert_close(params.get(target_pitch), 5.0, "source +5% matched");
+        assert!(apply_target_pitch(
+            &params,
+            target_pitch,
+            140.0,
+            0.0,
+            73.0,
+            BpmMatchWindow::Percent8
+        ));
+        assert_close(
+            params.get(target_pitch),
+            (140.0 / 146.0 - 1.0) as f32 * 100.0,
+            "half-time written target pitch",
+        );
+    }
+
+    #[test]
+    fn blend_and_quick_cut_glide_smoothly_and_restore_the_user_curve() {
+        for (style, total) in [
+            (TransitionStyle::Blend, 4.0_f32),
+            (TransitionStyle::QuickCut, 0.5_f32),
+        ] {
+            let params = ParamStore::new();
+            params.set(ParamId::CROSSFADER_CURVE, 1.0);
+            params.set(ParamId::CROSSFADER, -1.0);
+            let mut runtime = MacroRuntime::start(&params, style, 0, 1, total, 0.5);
+            assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 0.0);
+            assert!(runtime.apply(&params, 0.0).is_none());
+            assert_close(params.get(ParamId::CROSSFADER), -1.0, "start side");
+
+            let mut previous = -1.0;
+            for step in 1..=20 {
+                let progress = step as f32 / 20.0;
+                runtime.apply(&params, progress);
+                let position = params.get(ParamId::CROSSFADER);
+                assert!(
+                    position >= previous,
+                    "{} position must be monotonic",
+                    style.label()
+                );
+                assert!(
+                    (position - previous).abs() <= 0.15,
+                    "{} must not step: {previous} -> {position}",
+                    style.label()
+                );
+                previous = position;
+            }
+            assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+
+            // The midpoint lands on exact centre; with the Blend curve both decks carry equal power.
+            runtime.apply(&params, 0.5);
+            assert!(params.get(ParamId::CROSSFADER).abs() < 1.0e-6);
+            let angle = (params.get(ParamId::CROSSFADER) + 1.0) * std::f32::consts::FRAC_PI_4;
+            assert_close(
+                angle.cos(),
+                std::f32::consts::FRAC_1_SQRT_2,
+                "constant power A",
+            );
+            assert_close(
+                angle.sin(),
+                std::f32::consts::FRAC_1_SQRT_2,
+                "constant power B",
+            );
+
+            runtime.apply(&params, 1.0);
+            assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+            let saved = runtime.saved.clone();
+            saved.restore(&params);
+            assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
+            assert_eq!(
+                params.get(ParamId::CROSSFADER),
+                1.0,
+                "restoring the curve must not move the parked fader"
+            );
+        }
+    }
+
+    #[test]
+    fn mix_does_not_jump_from_a_partial_fade_to_the_source_edge() {
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, 0.32);
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::Blend, 1, 0, 4.0, 0.5);
+        runtime.apply(&params, 0.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), 0.32);
+    }
+
+    #[test]
+    fn bass_swap_dips_incoming_glides_to_centre_swaps_lows_and_restores() {
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        params.set(ParamId::BAND_GAINS[0][0], -1.0);
+        params.set(ParamId::BAND_GAINS[0][1], 2.0);
+        params.set(ParamId::BAND_GAINS[0][2], 3.5);
+        params.set(ParamId::BAND_GAINS[1][0], 4.0);
+        params.set(ParamId::BAND_GAINS[1][1], -2.0);
+        params.set(ParamId::BAND_GAINS[1][2], 1.5);
+
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::BassSwap, 0, 1, 4.0, 0.5);
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 0.0);
+        runtime.apply(&params, 0.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), 2.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), BASS_DIP_DB);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), BASS_DIP_DB);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][2]), 1.5);
+
+        runtime.apply(&params, 0.49);
+        let before_swap = params.get(ParamId::CROSSFADER);
+        assert!(before_swap < 0.0 && before_swap > -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), BASS_DIP_DB);
+
+        runtime.apply(&params, 0.5);
+        assert!(params.get(ParamId::CROSSFADER).abs() < 1.0e-6);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), BASS_DIP_DB);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), BASS_DIP_DB);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), 4.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), -2.0);
+        assert_eq!(
+            params.get(ParamId::BAND_GAINS[0][2]),
+            3.5,
+            "mid band stays untouched"
+        );
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][2]), 1.5);
+
+        runtime.apply(&params, 0.75);
+        let after_swap = params.get(ParamId::CROSSFADER);
+        assert!(after_swap > 0.0 && after_swap < 1.0);
+
+        runtime.apply(&params, 1.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+        let saved = runtime.saved.clone();
+        saved.restore(&params);
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), 2.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), 4.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), -2.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+    }
+
+    #[test]
+    fn bass_swap_centre_targets_nearest_downbeat_and_falls_back_to_midpoint() {
+        let grid = TrackAnalysis {
+            beat_grid: BeatGrid::constant(120.0, 0.0),
+            downbeat_offset: 0.0,
+            ..TrackAnalysis::default()
+        };
+        // 120 BPM: one bar (4 beats) = 2 s. Midpoint of a 4 s mix from 0.5 s is 2.5 s;
+        // the nearest downbeat is 2.0 s, 1.5 s later => 0.375 of the mix.
+        assert_close(
+            bass_swap_swap_fraction(Some(&grid), 0.5, 0.0, 4.0),
+            0.375,
+            "nearest downbeat centre",
+        );
+        assert_close(
+            bass_swap_swap_fraction(Some(&grid), 0.0, 0.0, 4.0),
+            0.5,
+            "aligned midpoint",
+        );
+        // Source pitch changes how fast track time passes relative to rendered time.
+        let pitched = bass_swap_swap_fraction(Some(&grid), 0.0, 10.0, 4.0);
+        assert!(
+            pitched < 0.5 && pitched > BASS_SWAP_MIN_FRACTION,
+            "pitched downbeat centre {pitched}"
+        );
+        assert_eq!(bass_swap_swap_fraction(None, 0.0, 0.0, 4.0), 0.5);
+
+        let mut variable = TrackAnalysis {
+            bpm: Some(120.0),
+            downbeat_offset: 1.0,
+            ..TrackAnalysis::default()
+        };
+        variable.beat_grid = Some(BeatGrid::variable(
+            120.0,
+            0.0,
+            vec![0.0, 0.5, 1.0],
+            vec![1.0, 5.0],
+            vec![1.0],
+        ));
+        // Midpoint 2 s is nearest the explicit 1 s downbeat => 1 s / 4 s = 0.25.
+        assert_close(
+            bass_swap_swap_fraction(Some(&variable), 0.0, 0.0, 4.0),
+            0.25,
+            "variable grid downbeat",
+        );
+        // A downbeat already behind the start clamps into the audible glide band.
+        variable.beat_grid.as_mut().unwrap().downbeats = vec![0.0, 10.0];
+        assert_eq!(
+            bass_swap_swap_fraction(Some(&variable), 0.0, 0.0, 4.0),
+            BASS_SWAP_MIN_FRACTION
+        );
+        // Invalid analysis falls back to the exact midpoint.
+        let invalid = TrackAnalysis {
+            bpm: Some(f64::NAN),
+            ..TrackAnalysis::default()
+        };
+        assert_eq!(bass_swap_swap_fraction(Some(&invalid), 0.0, 0.0, 4.0), 0.5);
+    }
+
+    #[test]
+    fn echo_out_ramps_outgoing_send_before_fader_and_restores_after_mute() {
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        params.set(ParamId::DECK_ECHO_SENDS[0], 0.25);
+        let target_send_before = params.get(ParamId::DECK_ECHO_SENDS[1]);
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::EchoOut, 0, 1, 4.0, 0.5);
+        runtime.apply(&params, 0.0);
+        assert_close(params.get(ParamId::DECK_ECHO_SENDS[0]), 0.25, "start send");
+        assert_eq!(params.get(ParamId::CROSSFADER), -1.0);
+
+        // Inside the lead-in: send is rising while the outgoing fader has not moved yet.
+        runtime.apply(&params, ECHO_LEAD_FRACTION * 0.5);
+        let half_lead_send = params.get(ParamId::DECK_ECHO_SENDS[0]);
+        assert!(
+            half_lead_send > 0.25 && half_lead_send < 1.0,
+            "send midway through lead: {half_lead_send}"
+        );
+        assert_close(half_lead_send, 0.625, "smoothstep half lead send");
+        assert_eq!(params.get(ParamId::CROSSFADER), -1.0);
+        assert_eq!(
+            params.get(ParamId::DECK_ECHO_SENDS[1]),
+            target_send_before,
+            "incoming send untouched"
+        );
+
+        runtime.apply(&params, ECHO_LEAD_FRACTION);
+        assert_eq!(params.get(ParamId::DECK_ECHO_SENDS[0]), 1.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), -1.0);
+
+        runtime.apply(&params, 0.625);
+        assert_eq!(params.get(ParamId::DECK_ECHO_SENDS[0]), 1.0);
+        assert!(params.get(ParamId::CROSSFADER).abs() < 1.0e-6);
+
+        runtime.apply(&params, 1.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+        assert_eq!(params.get(ParamId::DECK_ECHO_SENDS[0]), 1.0);
+
+        let saved = runtime.saved.clone();
+        // Before mute/cleanup the temporary send is deliberately still at its macro value.
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 0.0);
+        saved.restore(&params);
+        assert_close(
+            params.get(ParamId::DECK_ECHO_SENDS[0]),
+            0.25,
+            "restored send",
+        );
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+    }
+
+    #[test]
+    fn filter_wash_sweeps_outgoing_highpass_then_restores_curve() {
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::FilterWash, 0, 1, 4.0, 0.5);
+        let start_hz = runtime.apply(&params, 0.0).expect("wash start");
+        assert_close(start_hz, FILTER_HP_START_HZ, "wash start hz");
+        assert_eq!(params.get(ParamId::CROSSFADER), -1.0);
+
+        let mid_hz = runtime.apply(&params, 0.5).expect("wash mid");
+        let geometric_mid = (FILTER_HP_START_HZ * FILTER_HP_END_HZ).sqrt();
+        assert_close(mid_hz, geometric_mid, "log sweep midpoint");
+        assert!(mid_hz > start_hz && mid_hz < FILTER_HP_END_HZ);
+        assert!(params.get(ParamId::CROSSFADER).abs() < 1.0e-6);
+
+        let end_hz = runtime.apply(&params, 1.0).expect("wash end");
+        assert_close(end_hz, FILTER_HP_END_HZ, "wash end hz");
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+        assert_eq!(runtime.wash_deck(), Some(0));
+        assert_eq!(
+            MacroRuntime::start(&params, TransitionStyle::Blend, 0, 1, 4.0, 0.5).wash_deck(),
+            None
+        );
+
+        let saved = runtime.saved.clone();
+        saved.restore(&params);
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
+        assert_eq!(params.get(ParamId::CROSSFADER), 1.0);
+    }
+
+    #[test]
+    fn cleanup_restore_waits_for_mixer_mute_and_is_dropped_by_override() {
+        // Only a confirmed silent fader (or an engine that has never rendered) may restore.
+        assert!(!cleanup_allowed(false, 12.0));
+        assert!(cleanup_allowed(true, 12.0));
+        assert!(cleanup_allowed(false, 0.0));
+
+        // Post-mute cleanup restores every saved field exactly once.
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        params.set(ParamId::DECK_ECHO_SENDS[0], 0.3);
+        params.set(ParamId::BAND_GAINS[0][0], 1.5);
+        params.set(ParamId::BAND_GAINS[1][1], -3.0);
+        let mut echo = MacroRuntime::start(&params, TransitionStyle::EchoOut, 0, 1, 2.0, 0.5);
+        echo.apply(&params, 0.5);
+        let saved_echo = echo.saved.clone();
+        assert!(params.get(ParamId::DECK_ECHO_SENDS[0]) > 0.3);
+        let cleanup = CleanupRestore {
+            saved: saved_echo,
+            wash_deck: Some(0),
+        };
+        cleanup.saved.restore(&params);
+        assert_close(
+            params.get(ParamId::DECK_ECHO_SENDS[0]),
+            0.3,
+            "restored echo",
+        );
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
+
+        // Freezing a pending cleanup on manual takeover drops its restoration record.
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        let mut bass = MacroRuntime::start(&params, TransitionStyle::BassSwap, 0, 1, 4.0, 0.5);
+        bass.apply(&params, 0.25);
+        let saved_bass = bass.saved.clone();
+        let pending = CleanupPending {
+            source_deck: 0,
+            restore: CleanupRestore {
+                saved: saved_bass,
+                wash_deck: Some(0),
+            },
+        };
+        let mut dj = AutoDjEngine {
+            cleanup: Some(pending),
+            ..Default::default()
+        };
+        dj.disengage_manual_override();
+        assert!(dj.cleanup.is_none());
+        // Values stay frozen at the macro's current state instead of snapping back.
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 0.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), BASS_DIP_DB);
+    }
+
+    #[test]
+    fn manual_override_freezes_partial_macro_and_disables_auto() {
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        params.set(ParamId::BAND_GAINS[0][0], -1.0);
+        params.set(ParamId::BAND_GAINS[1][0], 4.0);
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::BassSwap, 0, 1, 4.0, 0.5);
+        runtime.apply(&params, 0.25);
+        let frozen_fader = params.get(ParamId::CROSSFADER);
+        let frozen_target_low = params.get(ParamId::BAND_GAINS[1][0]);
+        let frozen_source_low = params.get(ParamId::BAND_GAINS[0][0]);
+        assert!(frozen_fader < 0.0 && frozen_fader > -1.0);
+        assert_eq!(frozen_target_low, BASS_DIP_DB);
+        assert_eq!(frozen_source_low, -1.0);
+
+        let mut engine = AutoDjEngine {
+            config: AutoDjConfig {
+                auto_enabled: true,
+                mix_armed: true,
+                ..AutoDjConfig::default()
+            },
+            phase: AutoDjPhase::Transitioning {
+                elapsed_sec: 1.0,
+                total_sec: 4.0,
+                source_deck: 0,
+                target_deck: 1,
+            },
+            active_transition: Some(ActiveTransition {
+                runtime,
+                candidate: Some(CandidateInfo {
+                    path: PathBuf::from("queue/next.wav"),
+                    title: "Next".into(),
+                    origin: CandidateOrigin::Prepare,
+                }),
+            }),
+            preload: Some(PreloadState {
+                candidate: CandidateInfo {
+                    path: PathBuf::from("queue/preload.wav"),
+                    title: "Preload".into(),
+                    origin: CandidateOrigin::Library,
+                },
+                source_deck: 0,
+                target_deck: 1,
+                start_generation: 1,
+                request_id: 1,
+                ready_notified: false,
+            }),
+            cleanup: None,
+            failed_preloads: HashSet::from([path_cache_key(Path::new("queue/failed.wav"))]),
+            label_generation: 0,
+            next_label_cache: RefCell::new(None),
+        };
+        engine.disengage_manual_override();
+
+        assert!(!engine.config.auto_enabled, "manual override disables AUTO");
+        assert_eq!(engine.phase, AutoDjPhase::Idle);
+        assert!(engine.active_transition.is_none());
+        assert!(engine.preload.is_none());
+        assert!(engine.failed_preloads.is_empty());
+        // Frozen values: no old fader/curve/EQ value was written back.
+        assert_eq!(params.get(ParamId::CROSSFADER), frozen_fader);
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 0.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), frozen_source_low);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), frozen_target_low);
+    }
+
+    fn queue_row(path: &str, title: &str, played: bool, missing: bool, active: bool) -> QueueRow {
+        QueueRow {
+            path: PathBuf::from(path),
+            title: title.into(),
+            missing,
+            played,
+            active,
+        }
+    }
+
+    #[test]
+    fn queue_drains_prepare_fifo_skips_invalid_and_falls_back_to_active_rows() {
+        let p_played = "queue/played.wav";
+        let p_active = "queue/active.wav";
+        let p_missing = "queue/missing.wav";
+        let p_failed = "queue/failed.wav";
+        let p_prepare_one = "queue/prepare-one.wav";
+        let p_prepare_two = "queue/prepare-two.wav";
+        let p_row_active = "queue/row-active.wav";
+        let p_row_missing = "queue/row-missing.wav";
+        let p_row_played = "queue/row-played.wav";
+        let p_row_failed = "queue/row-failed.wav";
+        let p_row_one = "queue/row-one.wav";
+        let p_row_two = "queue/row-two.wav";
+
+        let mut prepare = vec![
+            PathBuf::from(p_played),
+            PathBuf::from(p_active),
+            PathBuf::from(p_missing),
+            PathBuf::from(p_prepare_one),
+            PathBuf::from(p_prepare_two),
+        ];
+        let active_keys: HashSet<String> =
+            [path_cache_key(Path::new(p_active))].into_iter().collect();
+        let failed_keys: HashSet<String> = [
+            path_cache_key(Path::new(p_failed)),
+            path_cache_key(Path::new(p_row_failed)),
+        ]
+        .into_iter()
+        .collect();
+        let rows = vec![
+            queue_row(p_row_active, "Row Active", false, false, true),
+            queue_row(p_row_missing, "Row Missing", false, true, false),
+            queue_row(p_row_played, "Row Played", true, false, false),
+            queue_row(p_row_failed, "Row Failed", false, false, false),
+            queue_row(p_row_one, "Row One", false, false, false),
+            queue_row(p_row_two, "Row Two", false, false, false),
+        ];
+        let meta = |path: &Path| match path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+        {
+            "played.wav" => PrepareMeta {
+                title: "Played".into(),
+                missing: false,
+                played: true,
+            },
+            "missing.wav" => PrepareMeta {
+                title: "Missing".into(),
+                missing: true,
+                played: false,
+            },
+            "prepare-one.wav" => PrepareMeta {
+                title: "First Up".into(),
+                missing: false,
+                played: false,
+            },
+            "prepare-two.wav" => PrepareMeta {
+                title: "Fallback Title".into(),
+                missing: false,
+                played: false,
+            },
+            _ => PrepareMeta {
+                title: String::new(),
+                missing: false,
+                played: false,
+            },
+        };
+
+        // Read-only peek (next_label) never drains the Prepare FIFO.
+        let peek = select_candidate(
+            &mut prepare,
+            false,
+            meta,
+            rows.clone(),
+            &active_keys,
+            &failed_keys,
+        )
+        .expect("prepare peek");
+        assert_eq!(peek.path, PathBuf::from(p_prepare_one));
+        assert_eq!(peek.origin, CandidateOrigin::Prepare);
+        assert_eq!(prepare.len(), 5, "peek must not drain");
+        assert_eq!(format_next_label(&peek), "NEXT: First Up (PREPARE)");
+
+        // Draining consumes skipped entries and the chosen head, leaving the rest in order.
+        let first = select_candidate(
+            &mut prepare,
+            true,
+            meta,
+            rows.clone(),
+            &active_keys,
+            &failed_keys,
+        )
+        .expect("prepare first");
+        assert_eq!(first.path, PathBuf::from(p_prepare_one));
+        assert_eq!(first.title, "First Up");
+        assert_eq!(prepare, vec![PathBuf::from(p_prepare_two)]);
+
+        let second = select_candidate(
+            &mut prepare,
+            true,
+            meta,
+            rows.clone(),
+            &active_keys,
+            &failed_keys,
+        )
+        .expect("prepare second");
+        assert_eq!(second.path, PathBuf::from(p_prepare_two));
+        assert_eq!(format_next_label(&second), "NEXT: Fallback Title (PREPARE)");
+        assert!(prepare.is_empty(), "Prepare FIFO fully drained");
+
+        // Once Prepare is empty, active filtered library rows are used in table order.
+        let first_row = select_candidate(
+            &mut prepare,
+            true,
+            meta,
+            rows.clone(),
+            &active_keys,
+            &failed_keys,
+        )
+        .expect("row first");
+        assert_eq!(first_row.path, PathBuf::from(p_row_one));
+        assert_eq!(first_row.origin, CandidateOrigin::Library);
+        assert_eq!(format_next_label(&first_row), "NEXT: Row One");
+
+        // Once a row candidate is loaded on a deck its path becomes active and is skipped.
+        let mut active_after_row = active_keys.clone();
+        active_after_row.insert(path_cache_key(Path::new(p_row_one)));
+        let second_row = select_candidate(
+            &mut prepare,
+            true,
+            meta,
+            rows.clone(),
+            &active_after_row,
+            &failed_keys,
+        )
+        .expect("row second");
+        assert_eq!(second_row.path, PathBuf::from(p_row_two));
+        assert_eq!(format_next_label(&second_row), "NEXT: Row Two");
+
+        // Failed paths are skipped as well; an empty queue reports no candidate / IDLE.
+        let mut failed_rows = rows;
+        failed_rows.retain(|row| row.path.as_path() == Path::new(p_row_failed));
+        assert!(
+            select_candidate(
+                &mut prepare,
+                true,
+                meta,
+                failed_rows,
+                &active_keys,
+                &failed_keys
+            )
+            .is_none()
+        );
+
+        // Empty titles fall back to the file stem for both sources.
+        let mut fallback_prepare = vec![PathBuf::from("queue/Fallback Song.wav")];
+        let fallback = select_candidate(
+            &mut fallback_prepare,
+            true,
+            |_| PrepareMeta {
+                title: String::new(),
+                missing: false,
+                played: false,
+            },
+            Vec::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .expect("stem fallback");
+        assert_eq!(
+            format_next_label(&fallback),
+            "NEXT: Fallback Song (PREPARE)"
+        );
+    }
+
+    #[test]
+    fn preload_generation_guard_waits_for_new_generation_and_rejects_failure_or_supersession() {
+        assert_eq!(
+            preload_status(5, 5, true, true),
+            PreloadStatus::Loading,
+            "still decoding"
+        );
+        assert_eq!(
+            preload_status(5, 6, false, true),
+            PreloadStatus::Ready,
+            "new generation, paused and ready"
+        );
+        assert_eq!(
+            preload_status(5, 5, false, true),
+            PreloadStatus::Failed,
+            "worker completed without publishing a new generation"
+        );
+        assert_eq!(
+            preload_status(5, 6, false, false),
+            PreloadStatus::Failed,
+            "superseded path must not publish as ready"
+        );
+        assert_eq!(
+            preload_status(5, 6, true, false),
+            PreloadStatus::Failed,
+            "newer request replaced the path while loading"
+        );
+    }
+
+    #[test]
+    fn unchanged_macro_writes_are_suppressed_and_wash_only_reports_changes() {
+        let params = ParamStore::new();
+        let id = ParamId::CROSSFADER;
+        params.set(id, 0.25);
+        assert!(
+            !write_param_if_changed(&params, id, 0.25),
+            "identical value must not be written"
+        );
+        assert!(
+            write_param_if_changed(&params, id, 0.5),
+            "changed value must be written"
+        );
+
+        // A stalled Echo Out/Blend tick keeps every macro parameter bit-identical.
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        params.set(ParamId::DECK_ECHO_SENDS[0], 0.4);
+        let mut echo = MacroRuntime::start(&params, TransitionStyle::EchoOut, 0, 1, 4.0, 0.5);
+        let _ = echo.apply(&params, 0.3);
+        let settled = params.snapshot();
+        let _ = echo.apply(&params, 0.3);
+        assert_eq!(params.snapshot(), settled);
+
+        // Filter Wash reports its cutoff only when it actually changes.
+        params.set(ParamId::CROSSFADER, -1.0);
+        let mut wash = MacroRuntime::start(&params, TransitionStyle::FilterWash, 0, 1, 4.0, 0.5);
+        assert!(wash.apply(&params, 0.25).is_some());
+        assert!(wash.apply(&params, 0.25).is_none());
+        assert!(wash.apply(&params, 0.5).is_some());
+    }
+
+    #[test]
+    fn tick_structure_detection_ignores_transition_motion_and_caches_by_revision() {
+        let moving = AutoDjPhase::Transitioning {
+            elapsed_sec: 1.0,
+            total_sec: 4.0,
+            source_deck: 0,
+            target_deck: 1,
+        };
+        let moved = AutoDjPhase::Transitioning {
+            elapsed_sec: 1.25,
+            total_sec: 4.0,
+            source_deck: 0,
+            target_deck: 1,
+        };
+        assert!(same_phase_structure(moving, moved));
+        assert!(!same_phase_structure(
+            moving,
+            AutoDjPhase::Transitioning {
+                elapsed_sec: 1.0,
+                total_sec: 4.0,
+                source_deck: 1,
+                target_deck: 0,
+            }
+        ));
+        assert!(!same_phase_structure(moving, AutoDjPhase::Idle));
+
+        let cached = NextLabelCache {
+            view_revision: 7,
+            label_generation: 2,
+            auto_enabled: true,
+            prepare_len: 3,
+            played_len: 1,
+            label: "NEXT: One".into(),
+        };
+        assert!(cached.matches(7, 2, true, 3, 1));
+        assert!(
+            !cached.matches(8, 2, true, 3, 1),
+            "view/queue/played revision"
+        );
+        assert!(
+            !cached.matches(7, 3, true, 3, 1),
+            "internal/preload generation"
+        );
+        assert!(!cached.matches(7, 2, false, 3, 1), "auto state");
+        assert!(!cached.matches(7, 2, true, 4, 1), "prepare queue length");
+        assert!(!cached.matches(7, 2, true, 3, 2), "played set length");
+
+        let mut engine = AutoDjEngine::default();
+        *engine.next_label_cache.borrow_mut() = Some(cached);
+        let generation = engine.label_generation;
+        engine.disengage_manual_override();
+        assert_ne!(engine.label_generation, generation);
+        assert!(engine.next_label_cache.borrow().is_none());
+    }
+}
