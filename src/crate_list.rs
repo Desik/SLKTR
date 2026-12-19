@@ -2423,19 +2423,26 @@ struct LibraryFileV4Ref<'a> {
 }
 
 #[derive(Deserialize)]
-struct LibraryFileV4 {
+struct LibraryDocument {
     schema_version: u32,
     #[serde(default)]
     library: Option<crate::library::LibraryState>,
     #[serde(default)]
-    decks: DeckCratesFile,
+    decks: Option<DeckCratesFile>,
+    #[serde(default)]
+    entries: Vec<CrateEntry>,
+    #[serde(default)]
+    folders: Vec<PathBuf>,
+    #[serde(default)]
+    selected: usize,
+    #[serde(default)]
+    loaded: Option<usize>,
+    #[serde(default)]
+    auto_next: bool,
+    #[serde(default)]
+    virtual_crates: Vec<VirtualCrate>,
     #[serde(default)]
     analysis: TrackAnalysisCache,
-}
-
-#[derive(Deserialize)]
-struct SchemaVersionProbe {
-    schema_version: u32,
 }
 
 /// Saves the Unified Library plus legacy per-deck crate trees and shared analysis cache as
@@ -2514,33 +2521,41 @@ fn parse_library_v4_json(
     ),
     String,
 > {
-    let probe: SchemaVersionProbe =
+    // One deserialization handles schema v1–v3 (legacy decks or a single top-level crate) and
+    // v4 (Unified Library document) so large files are never parsed twice just to read the
+    // version or check migration fields.
+    let file: LibraryDocument =
         serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
-    if (1..=CRATE_SCHEMA_VERSION).contains(&probe.schema_version) {
-        let (a, b, cache) = parse_crates_json(json)?;
+    let version = file.schema_version;
+    if (1..=CRATE_SCHEMA_VERSION).contains(&version) {
+        let analysis = file.analysis;
+        let (a, b) = match file.decks {
+            Some(decks) => (decks.a.into_list(), decks.b.into_list()),
+            None => (
+                CrateList::from_parts_with_virtual_crates(
+                    file.entries,
+                    file.folders,
+                    file.selected,
+                    file.loaded,
+                    file.auto_next,
+                    file.virtual_crates,
+                ),
+                CrateList::new(),
+            ),
+        };
         let library = crate::library::LibraryState::from_legacy_crates(&a, &b);
-        return Ok((library, a, b, cache));
+        return Ok((library, a, b, analysis));
     }
-    if probe.schema_version == CRATE_SCHEMA_VERSION_V4 {
-        let file: LibraryFileV4 =
-            serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
-        if file.schema_version != CRATE_SCHEMA_VERSION_V4 {
-            return Err(format!(
-                "unsupported crate schema version {}",
-                file.schema_version
-            ));
-        }
-        let a = file.decks.a.into_list();
-        let b = file.decks.b.into_list();
+    if version == CRATE_SCHEMA_VERSION_V4 {
+        let decks = file.decks.unwrap_or_default();
+        let a = decks.a.into_list();
+        let b = decks.b.into_list();
         let library = file
             .library
             .unwrap_or_else(|| crate::library::LibraryState::from_legacy_crates(&a, &b));
         return Ok((library, a, b, file.analysis));
     }
-    Err(format!(
-        "unsupported crate schema version {}",
-        probe.schema_version
-    ))
+    Err(format!("unsupported crate schema version {version}"))
 }
 
 /// Compatibility save used by test fixtures. Production `State` calls
@@ -3010,6 +3025,86 @@ mod tests {
         assert_eq!(b.loaded, None);
         assert!(!b.auto_next);
         assert!(cache.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn library_v4_loads_legacy_single_and_v2_documents_in_one_pass() {
+        let dir = temp_dir("library-legacy-v1-v2");
+        let alpha = dir.join("alpha.wav");
+        let beta = dir.join("beta.mp3");
+        write_file(&alpha);
+        write_file(&beta);
+        let mut legacy_cache = TrackAnalysisCache::new();
+        let mut analysis = TrackAnalysis::default();
+        analysis.set_bpm(140.0, 0.9);
+        legacy_cache.insert_analysis(alpha.clone(), analysis);
+
+        let v1_path = dir.join("v1.json");
+        let v1 = serde_json::json!({
+            "schema_version": 1,
+            "entries": [
+                {"path": beta, "title": "Beta", "format": "MP3"},
+                {"path": alpha, "title": "Alpha", "format": "WAV"}
+            ],
+            "folders": [dir.join("music")],
+            "selected": 1,
+            "auto_next": true,
+            "analysis": serde_json::to_value(&legacy_cache).unwrap()
+        });
+        std::fs::write(&v1_path, v1.to_string()).unwrap();
+        let (library, a, b, cache) = load_library_v4(&v1_path).unwrap().unwrap();
+        assert_eq!(
+            library
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>(),
+            vec![alpha.clone(), beta.clone()],
+            "legacy top-level crate migrates into the Unified Library and Deck A"
+        );
+        assert_eq!(a.entries.len(), 2);
+        assert_eq!(a.selected, 1);
+        assert!(a.auto_next);
+        assert!(b.entries.is_empty());
+        assert_eq!(cache.get(&alpha).unwrap().bpm, Some(140.0));
+
+        let v2_path = dir.join("v2.json");
+        let v2 = serde_json::json!({
+            "schema_version": 2,
+            "decks": {
+                "a": {
+                    "entries": [{"path": alpha, "title": "Alpha", "format": "WAV"}],
+                    "folders": [],
+                    "selected": 0,
+                    "loaded": 0,
+                    "auto_next": false
+                },
+                "b": {
+                    "entries": [{"path": beta, "title": "Beta", "format": "MP3"}],
+                    "folders": [],
+                    "selected": 0,
+                    "loaded": null,
+                    "auto_next": true
+                }
+            }
+        });
+        std::fs::write(&v2_path, v2.to_string()).unwrap();
+        let (library, a, b, cache) = load_library_v4(&v2_path).unwrap().unwrap();
+        assert_eq!(library.entries.len(), 2);
+        assert_eq!(a.entries.len(), 1);
+        assert_eq!(b.entries.len(), 1);
+        assert_eq!(a.loaded, Some(0));
+        assert!(b.auto_next);
+        assert!(cache.is_empty());
+
+        let v5_path = dir.join("v5.json");
+        std::fs::write(
+            &v5_path,
+            serde_json::json!({"schema_version": 5}).to_string(),
+        )
+        .unwrap();
+        assert!(load_library_v4(&v5_path).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
