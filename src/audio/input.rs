@@ -17,6 +17,10 @@ use super::track::ENGINE_RATE;
 use std::f32::consts::FRAC_1_SQRT_2;
 
 pub const MAX_INPUT_BLOCK_FRAMES: usize = 4_096;
+/// Maximum stale capture frames discarded in one render block after a source/session switch.
+/// A full four-second ring is drained over bounded blocks while the deck stays silent, so no
+/// render callback ever pays for draining the whole ring at once.
+const INPUT_DRAIN_FRAMES_PER_BLOCK: usize = MAX_INPUT_BLOCK_FRAMES;
 const INPUT_CHANNELS: usize = 2;
 pub const INPUT_RING_SAMPLES: usize = ENGINE_RATE as usize * INPUT_CHANNELS * 4; // 4 seconds stereo
 const _: () = assert!(INPUT_RING_SAMPLES.is_multiple_of(INPUT_CHANNELS));
@@ -376,6 +380,8 @@ pub struct InputBus {
     width: f32,
     /// InputStats session generation this bus has fully reset/drained for.
     session_generation: u64,
+    /// A session reset or teardown still has stale ring samples beyond this block's budget.
+    drain_pending: bool,
 }
 
 impl InputBus {
@@ -406,6 +412,7 @@ impl InputBus {
             hpf_wet: 0.0,
             width: 1.0,
             session_generation,
+            drain_pending: false,
         }
     }
 
@@ -492,9 +499,17 @@ impl InputBus {
         }
     }
 
-    /// Empties the ring completely (including any stray single sample) for teardown/reopen.
-    fn drain_ring(&mut self) {
-        while self.consumer.pop().is_ok() {}
+    /// Discards at most one block's worth of stale samples. Returns true when the ring is empty
+    /// (including any stray unpaired sample) after the drain.
+    fn drain_ring_bounded(&mut self) -> bool {
+        let mut budget = INPUT_DRAIN_FRAMES_PER_BLOCK * INPUT_CHANNELS;
+        while budget > 0 {
+            if self.consumer.pop().is_err() {
+                break;
+            }
+            budget -= 1;
+        }
+        self.consumer.slots() == 0
     }
 
     /// Rebuilds the HPF with zero z1/z2 state and finite sanitized coefficients, preserving its
@@ -514,11 +529,8 @@ impl InputBus {
         }
     }
 
-    /// Full clean reset when the capture session changes or a deck re-enters LIVE: drain every
-    /// stale ring sample, reset prefill/resampler/servo/fade/HPF/waveform, and acknowledge the
-    /// new generation so callbacks can safely begin filling a fresh session.
-    fn reset_session(&mut self, generation: u64) {
-        self.drain_ring();
+    /// Clears DSP/jitter state without touching the capture ring.
+    fn clear_state(&mut self) {
         self.frames = 0;
         self.primed = false;
         self.starved = false;
@@ -532,26 +544,21 @@ impl InputBus {
         self.last_out = [0.0, 0.0];
         self.muted_gain = if self.muted { 0.0 } else { 1.0 };
         self.reset_hpf_state();
+    }
+
+    /// Full clean reset when the capture session changes: clear DSP state and mark the stale
+    /// ring backlog for bounded draining across upcoming blocks. Render-ready is acknowledged
+    /// only once the ring has actually drained.
+    fn reset_session(&mut self, generation: u64) {
+        self.clear_state();
+        self.session_generation = generation;
+        self.drain_pending = true;
         self.stats.clear_waveform();
         self.stats.record_block(0.0, 0.0, 0.0);
-        self.session_generation = generation;
-        self.stats.mark_render_session(generation);
     }
 
     fn teardown(&mut self) {
-        self.drain_ring();
-        self.primed = false;
-        self.starved = false;
-        self.need_full_prefill = true;
-        self.outage_frames = 0;
-        self.prev = [0.0, 0.0];
-        self.cur = [0.0, 0.0];
-        self.phase = 0.0;
-        self.drift = 0.0;
-        self.fade = FadeState::Silent;
-        self.last_out = [0.0, 0.0];
-        self.muted_gain = if self.muted { 0.0 } else { 1.0 };
-        self.reset_hpf_state();
+        self.clear_state();
         self.stats.clear_waveform();
     }
 
@@ -568,7 +575,8 @@ impl InputBus {
     pub fn read_block(&mut self, frames: usize, enabled: bool) {
         // A new controller session always gets a fresh logical ring and DSP state. This also
         // covers rapid LIVE -> FILE -> LIVE toggles where the render thread never observed the
-        // intermediate disabled block.
+        // intermediate disabled block. Stale ring samples are drained with a strict per-block
+        // budget while output remains silent.
         let session = self.stats.session_generation();
         if session != self.session_generation {
             self.reset_session(session);
@@ -580,8 +588,25 @@ impl InputBus {
 
         if !enabled {
             self.teardown();
+            let empty = self.drain_ring_bounded();
+            self.drain_pending = !empty;
+            if empty && self.session_generation == self.stats.session_generation() {
+                self.stats.mark_render_session(self.session_generation);
+            }
             self.stats.record_block(0.0, 0.0, 0.0);
             return;
+        }
+
+        if self.drain_pending {
+            if !self.drain_ring_bounded() {
+                self.clear_state();
+                self.stats.record_block(0.0, 0.0, 0.0);
+                return;
+            }
+            self.drain_pending = false;
+            if self.session_generation == self.stats.session_generation() {
+                self.stats.mark_render_session(self.session_generation);
+            }
         }
 
         if frame_count == 0 {
@@ -2105,6 +2130,37 @@ mod tests {
         let out = render_block(&mut bus, 480);
         assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
         assert_eq!(stats.underruns(), 0);
+    }
+
+    #[test]
+    fn ring_reset_drains_stale_backlog_within_per_block_budget() {
+        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+        let generation = stats.begin_session();
+        let stale_frames = INPUT_DRAIN_FRAMES_PER_BLOCK + 512;
+        push_stereo(&mut producer, 0.9, -0.9, stale_frames);
+
+        let first = render_block(&mut bus, 480);
+        assert!(first.iter().all(|frame| frame == &[0.0, 0.0]));
+        assert_eq!(
+            bus.available_frames(),
+            stale_frames - INPUT_DRAIN_FRAMES_PER_BLOCK
+        );
+        assert!(!stats.render_ready_for(generation));
+
+        let second = render_block(&mut bus, 480);
+        assert!(second.iter().all(|frame| frame == &[0.0, 0.0]));
+        assert_eq!(bus.available_frames(), 0);
+        assert!(stats.render_ready_for(generation));
+
+        push_stereo(&mut producer, 0.3, -0.3, PREFILL_FRAMES);
+        let fresh = render_block(&mut bus, 480);
+        assert!(fresh.iter().any(|frame| frame[0].abs() > 0.05));
+        assert!(
+            fresh
+                .iter()
+                .all(|frame| frame[0].abs() < 0.5 && frame[1].abs() < 0.5),
+            "stale pre-reset samples leaked into the fresh block"
+        );
     }
 
     #[test]
