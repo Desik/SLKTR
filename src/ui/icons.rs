@@ -60,14 +60,15 @@ pub(super) static CUE: Icon = Icon {
     view: 12.0,
     body: r#"<path fill="currentColor" d="M5 0h2v12H5z"/>"#,
 };
-pub(super) static SET_CUE: Icon = Icon {
-    name: "slktr-set-cue",
-    view: 12.0,
-    body: r#"<path fill="currentColor" d="M0 0h2v12H0zM7 2h1.5v3.25H12v1.5H8.5V10H7V6.75H3.5v-1.5H7z"/>"#,
-};
 
 pub(super) static DECK_RECORD_MARK: Icon = Icon {
     name: "slktr-deck-record-mark",
     view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="0.8" fill="currentColor"/><path d="M11 5l1.8-1.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+    body: r#"<circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="0.35"/><circle cx="8" cy="8" r="0.8" fill="currentColor"/><path d="M11 5l1.8-1.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+pub(super) static MENU: Icon = Icon {
+    name: "slktr-menu",
+    view: 12.0,
+    body: r#"<path fill="currentColor" d="M1 2.25H11V3.65H1ZM1 5.3H11V6.7H1ZM1 8.35H11V9.75H1Z"/>"#,
 };

@@ -5,6 +5,7 @@ pub(crate) mod actions;
 mod controls;
 mod crate_panel;
 mod deck;
+mod dj_deck;
 mod dj_master;
 mod exit_modal;
 mod footer;
