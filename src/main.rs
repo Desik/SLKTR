@@ -8884,6 +8884,170 @@ mod tests {
         }
     }
 
+    // Use a child process so settings, artwork and the real shutdown writer never
+    // touch the user's session or change the environment of concurrent tests.
+    #[test]
+    fn unified_library_session() {
+        if std::env::var_os("SLKTR_LIBRARY_TEST_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("slktr-session-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::unified_library_session", "--nocapture"])
+                .env("APPDATA", &root)
+                .env("LOCALAPPDATA", &root)
+                .env("SLKTR_LIBRARY_TEST_CHILD", &root)
+                .env("RUST_MIN_STACK", "16777216")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        use LibraryAction::*;
+        use track_meta::LibrarySidebarSelection as Source;
+        let profile = PathBuf::from(std::env::var_os("SLKTR_LIBRARY_TEST_CHILD").unwrap());
+        assert!(
+            profile.starts_with(std::env::temp_dir()) && preset::config_dir().starts_with(&profile)
+        );
+        let mut state = State::new();
+        state.settings.sampler_hidden = false;
+        state.set_console_mode(ConsoleMode::Dj);
+        state.open_crate(1);
+        state.toggle_console_mode();
+        assert_eq!(state.console_mode(), ConsoleMode::Selector);
+        assert!(state.sampler_visible() && state.library_visible);
+        state.toggle_dj_library();
+        state.toggle_console_mode();
+        assert!(!state.library_visible && state.sampler_visible());
+        state.open_crate(0);
+
+        let folder = preset::config_dir().join("Music");
+        std::fs::create_dir_all(&folder).unwrap();
+        let files: Vec<_> = (0..15_000)
+            .map(|i| folder.join(format!("{i:05}.wav")))
+            .collect();
+        // A real decode workload at the front of a virtualized 15k folder.
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&files[0], spec).unwrap();
+        for _ in 0..96_000 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        for path in &files[1..32] {
+            std::fs::copy(&files[0], path).unwrap();
+        }
+        if std::env::var_os("SLKTR_FULL_FOLDER_TEST").is_some() {
+            // Keep the regular suite quick. In the full filesystem run every path
+            // exists, including the last two rows used for the second deck switch.
+            for path in &files[32..] {
+                let mut writer = hound::WavWriter::create(path, spec).unwrap();
+                writer.write_sample(0_i16).unwrap();
+                writer.finalize().unwrap();
+            }
+            let scan = scan_folder(&folder);
+            assert_eq!(scan.entries.len(), 15_000);
+            state.crate_a.add_scan(scan);
+            state.sync_crates_into_library();
+        } else {
+            state.library.folders.push(folder.clone());
+            state.library.entries = files
+                .iter()
+                .cloned()
+                .map(|p| CrateEntry::from_path(p).unwrap())
+                .collect();
+        }
+        state.library.invalidate_indexes();
+        state.library_select_sidebar(Source::Folder(folder.clone()));
+        assert_eq!(state.library_counts().0, 15_000);
+        let start = Instant::now();
+        state.library_action(AnalyzeSelection(AnalysisScope::View));
+        let enqueue = start.elapsed();
+        assert_eq!(state.analysis_progress().total, 15_000);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !state.analysis_worker.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            state.poll_analysis(0.);
+            std::thread::yield_now();
+        }
+        for round in 0..2 {
+            let generations = [
+                state.engine.deck_load_generation(0),
+                state.engine.deck_load_generation(1),
+            ];
+            for deck in 0..2 {
+                let first = if round == 1 && std::env::var_os("SLKTR_FULL_FOLDER_TEST").is_some() {
+                    14_998
+                } else {
+                    round * 2
+                };
+                state.library_load_row_to_deck(first + deck, deck);
+            }
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                state.poll_analysis(0.);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for (deck, generation) in generations.into_iter().enumerate() {
+                assert_eq!(state.engine.take_deck_load_error(deck), None);
+                assert!(state.engine.deck_load_generation(deck) > generation);
+            }
+        }
+        assert!(
+            state.analysis_progress().active
+                && state.library_visible
+                && state.library_menu.is_none()
+        );
+        while state.analysis_progress().done == 0 {
+            assert!(Instant::now() < deadline);
+            state.poll_analysis(0.);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let start = Instant::now();
+        state.library_action(CancelAnalysis);
+        eprintln!("15k enqueue {enqueue:?}, cancel {:?}", start.elapsed());
+        assert!(!state.analysis_progress().active && state.analysis_seen.is_empty());
+
+        state.select_library_row(0, false, false);
+        state.select_library_row(3, true, false);
+        state.select_library_row(2, false, true);
+        let paths = state.menu_paths(&files[0]);
+        assert_eq!(paths.len(), 3);
+        state.begin_crate_edit(None, paths.clone());
+        state.library_new_crate_edit = TextEdit::new("Old");
+        state.commit_library_edit();
+        state.library_action(RenameCrate("Old".into(), "Set".into()));
+        state.library_action(RemoveTracksFromCrate("Set".into(), vec![paths[0].clone()]));
+        state.library_action(AddTracksToCrate("Set".into(), vec![paths[0].clone()]));
+        assert!(state.persistence.pending.is_some());
+        state.persistence.pending = Some(std::time::Instant::now() - Duration::from_secs(1));
+        state.poll_library_io();
+        while state.persistence.writing.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            state.poll_library_io();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (saved, ..) = crate_list::load_default_library_v4().unwrap().unwrap();
+        assert_eq!(saved.custom_crates[0].name, "Set");
+        assert_eq!(saved.custom_crates[0].tracks.len(), 3);
+        state.library_action(DeleteCrate("Set".into()));
+        assert_eq!(state.library.entries.len(), 15_000);
+        state.library_action(RemoveFolder(folder));
+        drop(state);
+        let (saved, ..) = crate_list::load_default_library_v4().unwrap().unwrap();
+        assert!(saved.folders.is_empty() && saved.custom_crates.is_empty());
+    }
+
     #[test]
     fn library_edits_share_one_snapshot_deadline() {
         let mut io = LibraryIo::default();
