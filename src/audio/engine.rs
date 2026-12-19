@@ -526,6 +526,10 @@ impl DeckShared {
 }
 
 pub struct Shared {
+    rendered_frames: AtomicU64,
+    fader_muted: [AtomicBool; DECK_COUNT],
+    // Transient deck-local wash targets, independent of the shared music and master filters.
+    wash_hz: [AtomicU32; DECK_COUNT],
     pub params: Arc<ParamStore>,
     decks: [DeckShared; DECK_COUNT],
     /// Runtime-only momentary FX paddles. Never serialized and never a `ParamId`.
@@ -599,6 +603,9 @@ impl Shared {
             }),
             fx_tail_clear: AtomicU64::new(0),
             recording: Mutex::new(Recording::new()),
+            rendered_frames: AtomicU64::new(0),
+            fader_muted: Default::default(),
+            wash_hz: Default::default(),
             recorded_frames: AtomicU64::new(0),
         }
     }
@@ -937,7 +944,7 @@ impl Engine {
             }
             shared.keylock_generation[deck].fetch_add(1, ORDER);
         }
-        let state = &shared.decks[deck];
+        shared.wash_hz[deck].store(0, ORDER);
         state.position.store(0, ORDER);
         state.seek.store(0, ORDER);
         state.smoothed_seek.store(NO_SEEK, ORDER);
@@ -2162,7 +2169,19 @@ impl Engine {
         self.shared.meters.take()
     }
 
-    /// Latest master-clock snapshot for the UI. Pure atomic loads.
+    /// Output time advances only when the mixer renders audio.
+    pub fn rendered_seconds(&self) -> f64 {
+        self.shared.rendered_frames.load(ORDER) as f64 / f64::from(ENGINE_RATE)
+    }
+
+    pub fn fader_muted(&self, deck: usize) -> bool {
+        self.shared.fader_muted[deck].load(ORDER)
+    }
+
+    pub fn set_transition_highpass(&self, deck: usize, hz: f32) {
+        self.shared.wash_hz[deck].store(hz.to_bits(), ORDER);
+    }
+
     pub fn clock(&self) -> ClockFrame {
         self.shared.clock.snapshot()
     }
@@ -2345,6 +2364,7 @@ pub(crate) struct Dsp {
     reverb_type: Smoothed,
     reverb_gate: Smoothed,
     reverb_return: Smoothed,
+    wash: [DubFilter; DECK_COUNT],
     dub_filter_music: DubFilter,
     dub_filter_master: DubFilter,
     filter_routing: Smoothed,
@@ -2440,6 +2460,7 @@ impl Dsp {
             reverb_type: Smoothed::with_coeff(0.0, 0.001),
             reverb_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             reverb_return: Smoothed::with_coeff(0.55, PUNCH_SMOOTH_COEFF),
+            wash: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
             dub_filter_music: DubFilter::new(ENGINE_RATE as f32),
             dub_filter_master: DubFilter::new(ENGINE_RATE as f32),
             filter_routing: Smoothed::with_coeff(0.0, 0.002),
@@ -2924,6 +2945,10 @@ impl Dsp {
         self.limiter_ceiling.set(limiter_ceiling);
         self.reverb_type
             .set(if reverb_type == 0 { 0.0 } else { 1.0 });
+        for (filter, target) in self.wash.iter_mut().zip(&shared.wash_hz) {
+            let hz = f32::from_bits(target.load(ORDER));
+            filter.set_targets(hz, 0.707, FilterMode::High, hz > 0.0);
+        }
         self.dub_filter_music.set_targets(
             filter_cutoff,
             filter_resonance,
@@ -3067,6 +3092,9 @@ impl Dsp {
                     continue;
                 }
                 deck_output[deck] = self.decks[deck].next_sample(track);
+            }
+            for (filter, frame) in self.wash.iter_mut().zip(&mut deck_output) {
+                *frame = filter.process(*frame);
             }
             let deck_gain = [self.deck_gains[0].next(), self.deck_gains[1].next()];
             let deck_input = [
@@ -3420,6 +3448,15 @@ impl Dsp {
                 .store(self.decks[deck].position_frames(), ORDER);
         }
 
+        // Report silence after the gain smoother, so temporary EQ/FX can be restored
+        // without a last audible burst. Finish the exponential tail below -100 dB.
+        for (deck, gain) in self.crossfade.iter_mut().enumerate() {
+            let silent = crossfade[deck] == 0.0 && gain.current() < 1.0e-5;
+            if silent {
+                gain.snap(0.0);
+            }
+            shared.fader_muted[deck].store(silent, ORDER);
+        }
         let limiter_gain_reduction_db = if limiter_min_gain < 1.0 {
             -20.0 * limiter_min_gain.max(1.0e-6).log10()
         } else {
@@ -3429,6 +3466,7 @@ impl Dsp {
             .max(glue_gain_reduction_db)
             .max(limiter_gain_reduction_db);
 
+        shared.rendered_frames.fetch_add(frames as u64, ORDER);
         let frames = frames.max(1) as f64;
         shared.meters.publish(MeterFrame {
             bands: peaks_a,
@@ -3571,6 +3609,33 @@ mod tests {
         );
         assert_eq!(generation, shared.decks[1].load_generation.load(ORDER));
         assert!(!shared.deck_is_playing(1));
+    }
+
+    #[test]
+    fn transition_wash_attenuates_only_the_selected_deck() {
+        fn level(deck: usize, wash: bool) -> f32 {
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+            shared
+                .params
+                .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
+            Engine::publish_track(&shared, deck, test_sine_track(1), true, false).unwrap();
+            if wash {
+                shared.wash_hz[0].store(4000.0f32.to_bits(), ORDER);
+            }
+            let mut output = [0.0; 1024];
+            for _ in 0..24 {
+                dsp.render(&shared, &mut output, 2);
+            }
+            assert_eq!(shared.rendered_frames.load(ORDER), 24 * 512);
+            assert!(shared.fader_muted[1 - deck].load(ORDER));
+            output.iter().map(|v| v * v).sum::<f32>().sqrt()
+        }
+        let dry = level(0, false);
+        assert!(dry > 0.01 && level(0, true) < dry * 0.1);
+        let incoming = level(1, false);
+        assert!(incoming > 0.01 && (level(1, true) - incoming).abs() < 0.001);
     }
 
     #[test]
