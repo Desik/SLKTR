@@ -19,7 +19,7 @@ use crate::params::{
 };
 use crate::preset::{LayoutMode, ModuleKind};
 use crate::{DropdownId, State};
-use rune::{Color, Cursor, Drag, El, Phase, col, el, row};
+use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
@@ -108,6 +108,8 @@ fn card_root(children: impl IntoIterator<Item = El>) -> El {
 
 fn band_strip(state: &State, deck: usize, index: usize) -> El {
     let p = palette(state.settings.theme);
+    let live = state.live_controls();
+    live.publish_band(&state.params, deck, index);
     let band = Band::ALL[index];
     let accent = p.band_colors[index];
     let kill = state.params.get_bool(ParamId::BAND_KILLS[deck][index]);
@@ -118,6 +120,14 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
     let learned = super::learn::selection(state, ParamId::BAND_GAINS[deck][index]);
     let accent = learned.unwrap_or(accent);
     let single = state.settings.layout == LayoutMode::SingleDeck;
+    let gain_readout = text(gain_text)
+        .font(
+            TextStyle::new(TYPE_VALUE, 600.0)
+                .mono()
+                .features("'tnum' 1"),
+        )
+        .color(learned.unwrap_or(p.muted))
+        .live_text(&live.band_text[deck][index]);
 
     // Both layouts stack the band name over its dB readout, centred above the fader.
     let head = col()
@@ -133,12 +143,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
             800.0,
             accent,
         ))
-        .child(mono(
-            gain_text,
-            TYPE_VALUE,
-            600.0,
-            learned.unwrap_or(p.muted),
-        ));
+        .child(gain_readout);
 
     col()
         .key(format!("band-{deck}-{index}"))

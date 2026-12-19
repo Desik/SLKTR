@@ -75,7 +75,10 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
         .hover_border(if open { p.amber } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_layout(|state: &mut State, rect: [f32; 4]| state.set_hamburger_anchor(rect))
-        .on_press(|state: &mut State| state.toggle_hamburger())
+        .on_press(|state: &mut State| {
+            state.autodj_popover_open = false;
+            state.toggle_hamburger();
+        })
         .child(icon(&MENU, 11.0).color(if open { p.amber } else { p.ink }))
 }
 
@@ -242,7 +245,7 @@ fn global_stop_control(state: &State, p: &Palette) -> El {
             crate::GLOBAL_STOP_SHORTCUT
         ))
         .on_press(|state: &mut State| state.global_stop());
-    header_button(stop, 48.0).learn_press(state, MidiAction::GlobalStop)
+    header_button(stop, 54.0).learn_press(state, MidiAction::GlobalStop)
 }
 
 fn recording_controls(state: &State, p: &Palette) -> El {
@@ -286,7 +289,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
 }
 
 /// Slim 34 px left header wing strictly above Deck A:
-/// `SLKTR 0.1.5` · `[ ☰ ]` · `[ 1 DECK | 2 DECK ]` · `[ SELECTOR | DJ MODE ]` ... `[ BLEND / CUT ] [ FX | ISO ]`
+/// `SLKTR <version>` · `[ ☰ ]` · `[ 1 DECK | 2 DECK ]` · `[ SELECTOR | DJ MODE ]` ... `[ FX | ISO ]`
 pub(crate) fn left_header_wing(state: &State) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
@@ -309,7 +312,6 @@ pub(crate) fn left_header_wing(state: &State) -> El {
                 .child(layout_toggle(p, state))
                 .child(mode_toggle(p, state))
                 .child(el().grow(1.0).min_w(0.0))
-                .child(super::controls::crossfader_curve_button(state))
                 .child(recessed_side_toggle(p, state, 0)),
         )
 }
@@ -322,7 +324,7 @@ pub(crate) fn right_header_wing(state: &State, compact: bool) -> El {
         .w_full()
         .h_full()
         .items_center()
-        .gap(if compact { 2.0 } else { 3.0 })
+        .gap(if compact { 1.0 } else { 3.0 })
         .child(recessed_side_toggle(p, state, 1))
         .child(el().grow(1.0).min_w(0.0))
         .child(super::presets::preset_strip(state))
@@ -379,7 +381,6 @@ pub(crate) fn single_deck_header_wing(state: &State) -> El {
                 .child(recording_controls(state, p))
                 .child(rule(p))
                 .child(global_stop_control(state, p))
-                .child(super::controls::crossfader_curve_button(state))
                 .child(recessed_side_toggle(p, state, 0)),
         )
 }

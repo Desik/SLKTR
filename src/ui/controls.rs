@@ -13,10 +13,15 @@ use super::theme::{
 use crate::SegmentMeter;
 use crate::State;
 use crate::audio::Band;
-use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
+use crate::params::{
+    GAIN_UNITY_FADER, ParamId, ParamStore, format_gain_db, gain_db_from_fader, gain_db_to_fader,
+};
 use crate::preset::{ModuleKind, Theme};
 use crate::{DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS, SoundPresetChoice};
-use rune::{Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, Drag, El, Icon, Live, LiveText, Phase, ScrollSpec, TextStyle, col, el, icon,
+    row, text,
+};
 
 // One 12 pt grid and a 1.6 pt stroke for every selector chevron, so the preset steppers and
 // dropdown wells share the same optical weight instead of falling back to ASCII glyphs.
@@ -94,6 +99,11 @@ impl ChevronDirection {
 
 fn chevron(direction: ChevronDirection, size: f32, color: Color) -> El {
     icon(direction.icon(), size).color(color)
+}
+
+/// Shared down-pointing selector chevron for compact toolbar triggers.
+pub(super) fn down_chevron(size: f32, color: Color) -> El {
+    chevron(ChevronDirection::Down, size, color)
 }
 
 const PRESET_CONTROL_H: f32 = 23.0;
@@ -696,6 +706,13 @@ pub(crate) fn vertical_knob(
 /// Fallback drag sensitivity for a band fader. The live meter is published on a 0..200 point
 /// scale, so the LED ladder is bottom-anchored in its well.
 pub(crate) const BAND_FADER_TRAVEL: f32 = 200.0;
+const BAND_FADER_MIN_H: f32 = 48.0;
+const BAND_FILL_X: f32 = 15.0;
+const BAND_FILL_W: f32 = 8.0;
+const BAND_THUMB_X: f32 = 6.0;
+const BAND_THUMB_W: f32 = 28.0;
+const BAND_THUMB_H: f32 = 10.0;
+const BAND_FILL_FLOOR: f32 = 0.004;
 
 /// The three ballistics zones shared by every segmented ladder: the bottom half is the normal
 /// zone, the middle 28% is warning, and the top 22% is hot.
@@ -916,9 +933,9 @@ pub(crate) fn segmented_horizontal_flex(p: &Palette, meter: &SegmentMeter, heigh
 
 pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let p = super::theme::palette(state.settings.theme);
+    let live = state.live_controls();
+    live.publish_band(&state.params, deck, index);
     let id = ParamId::BAND_GAINS[deck][index];
-    let value = state.param(id);
-    let fraction = gain_db_to_fader(value);
     let learning = state.learn.is_selected(id);
     let accent = if learning {
         p.learn
@@ -932,22 +949,19 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .fill(p.well)
         .border(1.0, p.line);
 
-    let fill = col()
-        .absolute(15.0, 0.0)
-        .w(8.0)
+    let fill = el()
+        .absolute(BAND_FILL_X, 0.0)
+        .w(BAND_FILL_W)
         .h_full()
-        .justify_end()
-        .child(
-            el().w_full()
-                .h_frac(fraction.max(0.004))
-                .fill(accent.alpha(0.72))
-                .child(
-                    el().absolute(-9.0, -5.0)
-                        .size(28.0, 10.0)
-                        .fill(p.panel_hi)
-                        .border(1.0, accent),
-                ),
-        );
+        .origin(0.5, 1.0)
+        .live_h_frac(&live.band_fill[deck][index])
+        .fill(accent.alpha(0.72));
+    let thumb = el()
+        .absolute(BAND_THUMB_X, 0.0)
+        .size(BAND_THUMB_W, BAND_THUMB_H)
+        .fill(p.panel_hi)
+        .border(1.0, accent)
+        .live_rect(&live.band_thumb[deck][index]);
 
     let unity_mark = col()
         .absolute(24.0, 0.0)
@@ -992,8 +1006,16 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .focusable(true)
         .w(64.0)
         .grow(1.0)
-        .min_h(48.0)
+        .min_h(BAND_FADER_MIN_H)
         .cursor(Cursor::Pointer)
+        .on_layout_tx(
+            move |state: &mut State, rect: [f32; 4], tx: &mut rune::Tx| {
+                state
+                    .live_controls()
+                    .set_band_height(&state.params, deck, index, rect[3]);
+                tx.live_only();
+            },
+        )
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
                 drag.data = gain_db_to_fader(state.param(id));
@@ -1011,6 +1033,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         })
         .child(track)
         .child(fill)
+        .child(thumb)
         .child(unity_mark)
         .child(unity_label)
         .child(meter.absolute(54.0, 0.0))
@@ -1078,6 +1101,172 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
 const CROSSFADER_WIDGET_H: f32 = 38.0;
 const CROSSFADER_BUTTON_SIZE: f32 = 26.0;
 const CROSSFADER_GAP: f32 = 6.0;
+/// Slim flat hardware toggle row stacked above the crossfader slot.
+const CROSSFADER_TOGGLE_H: f32 = 14.0;
+const CROSSFADER_TOGGLE_GAP: f32 = 4.0;
+const CROSSFADER_STACK_GAP: f32 = 2.0;
+/// Shared inner width that fits both the toolbar centre panel and the COLOR / GLUE bay.
+const CROSSFADER_TOTAL_W: f32 = super::dj_master::PANEL_WIDTH - 16.0;
+const CROSSFADER_SLIDER_H: f32 = 18.0;
+const CROSSFADER_HANDLE_W: f32 = 26.0;
+const CROSSFADER_HANDLE_H: f32 = 16.0;
+
+fn crossfader_travel() -> f32 {
+    CROSSFADER_TOTAL_W - 2.0 * (CROSSFADER_BUTTON_SIZE + CROSSFADER_GAP)
+}
+
+fn crossfader_thumb_rect(fraction: f32) -> [f32; 4] {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let handle_left = fraction * (crossfader_travel() - CROSSFADER_HANDLE_W);
+    let handle_y = (CROSSFADER_SLIDER_H - CROSSFADER_HANDLE_H) * 0.5;
+    [
+        handle_left,
+        handle_y,
+        CROSSFADER_HANDLE_W,
+        CROSSFADER_HANDLE_H,
+    ]
+}
+
+fn band_thumb_rect(height: f32, fraction: f32) -> [f32; 4] {
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        BAND_FADER_MIN_H
+    };
+    let fill = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0).max(BAND_FILL_FLOOR)
+    } else {
+        BAND_FILL_FLOOR
+    };
+    [
+        BAND_THUMB_X,
+        height * (1.0 - fill) - BAND_THUMB_H * 0.5,
+        BAND_THUMB_W,
+        BAND_THUMB_H,
+    ]
+}
+
+/// Latest-wins presentation handles for the continuous controls AutoDJ moves. The handles live
+/// per `ParamStore` in a small registry so the toolbar and isolator views share them across
+/// rebuilds; [`State::publish_live_controls`] runs on the 30 Hz poll next to the meter updates,
+/// while layout callbacks record the faders' laid-out height so no fader motion needs a
+/// structural rebuild.
+pub(super) struct LiveControls {
+    pub(super) crossfader_thumb: Live<[f32; 4]>,
+    pub(super) band_fill: [[Live<f32>; 4]; 2],
+    pub(super) band_thumb: [[Live<[f32; 4]>; 4]; 2],
+    pub(super) band_height: [[Live<f32>; 4]; 2],
+    pub(super) band_text: [[LiveText; 4]; 2],
+}
+
+impl Default for LiveControls {
+    fn default() -> Self {
+        let rest_fraction = gain_db_to_fader(0.0);
+        Self {
+            crossfader_thumb: Live::new(crossfader_thumb_rect(0.5)),
+            band_fill: std::array::from_fn(|_| {
+                std::array::from_fn(|_| Live::new(rest_fraction.max(BAND_FILL_FLOOR)))
+            }),
+            band_thumb: std::array::from_fn(|_| {
+                std::array::from_fn(|_| Live::new(band_thumb_rect(BAND_FADER_MIN_H, rest_fraction)))
+            }),
+            band_height: std::array::from_fn(|_| {
+                std::array::from_fn(|_| Live::new(BAND_FADER_MIN_H))
+            }),
+            band_text: std::array::from_fn(|_| {
+                std::array::from_fn(|_| LiveText::new(format_gain_db(0.0)))
+            }),
+        }
+    }
+}
+
+impl LiveControls {
+    /// Publishes every continuous control value. Equal values do not wake the window.
+    pub(crate) fn publish(&self, params: &ParamStore) {
+        self.publish_crossfader(params);
+        for deck in 0..2 {
+            for index in 0..4 {
+                self.publish_band(params, deck, index);
+            }
+        }
+    }
+
+    pub(super) fn publish_crossfader(&self, params: &ParamStore) {
+        let value = params.get(ParamId::CROSSFADER).clamp(-1.0, 1.0);
+        self.crossfader_thumb
+            .set(crossfader_thumb_rect((value + 1.0) * 0.5));
+    }
+
+    pub(super) fn publish_band(&self, params: &ParamStore, deck: usize, index: usize) {
+        let value = params.get(ParamId::BAND_GAINS[deck][index]);
+        let fraction = gain_db_to_fader(value);
+        self.band_fill[deck][index].set(fraction.max(BAND_FILL_FLOOR));
+        let height = self.band_height[deck][index].get();
+        self.band_thumb[deck][index].set(band_thumb_rect(height, fraction));
+        self.band_text[deck][index].set(format_gain_db(value));
+    }
+
+    /// Records the laid-out fader height from `on_layout_tx` and keeps the thumb aligned with
+    /// the current gain without triggering a view rebuild.
+    pub(super) fn set_band_height(
+        &self,
+        params: &ParamStore,
+        deck: usize,
+        index: usize,
+        height: f32,
+    ) {
+        let height = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            BAND_FADER_MIN_H
+        };
+        self.band_height[deck][index].set(height);
+        self.publish_band(params, deck, index);
+    }
+}
+
+type LiveControlsKey = usize;
+type LiveControlsEntry = (
+    LiveControlsKey,
+    std::sync::Weak<ParamStore>,
+    std::sync::Arc<LiveControls>,
+);
+static LIVE_CONTROLS: std::sync::OnceLock<std::sync::Mutex<Vec<LiveControlsEntry>>> =
+    std::sync::OnceLock::new();
+
+fn live_controls_for(state: &State) -> std::sync::Arc<LiveControls> {
+    let registry = LIVE_CONTROLS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|(_, params, _)| params.strong_count() > 0);
+    let key = std::sync::Arc::as_ptr(&state.params) as LiveControlsKey;
+    if let Some((_, _, controls)) = entries.iter().find(|(entry, _, _)| *entry == key) {
+        return std::sync::Arc::clone(controls);
+    }
+    let controls = std::sync::Arc::new(LiveControls::default());
+    entries.push((
+        key,
+        std::sync::Arc::downgrade(&state.params),
+        std::sync::Arc::clone(&controls),
+    ));
+    controls
+}
+
+impl State {
+    pub(super) fn live_controls(&self) -> std::sync::Arc<LiveControls> {
+        live_controls_for(self)
+    }
+
+    /// Publishes continuous control values for the 30 Hz `Tx::live_only` poll path.
+    pub(crate) fn publish_live_controls(&self) {
+        live_controls_for(self).publish(&self.params);
+    }
+}
 
 fn crossfader_side_button(
     p: &Palette,
@@ -1112,62 +1301,60 @@ fn crossfader_side_button(
         )
 }
 
-pub(super) fn crossfader_curve_button(state: &State) -> El {
-    let p = super::theme::palette(state.settings.theme);
-    let cut = state.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
-    el().key("crossfader-curve")
+/// Slim flat hardware toggle used in the crossfader stack: a recessed matte key that lights
+/// with its accent fill only while active.
+fn crossfader_toggle(
+    p: &Palette,
+    key: &'static str,
+    caption: &str,
+    accessible: &str,
+    active: bool,
+    accent: Color,
+) -> El {
+    el().key(key)
         .role("button")
-        .label(if cut { "CUT" } else { "BLEND" })
+        .label(accessible)
+        .checked(active)
         .focusable(true)
-        .size(44.0, 20.0)
-        .px(5.0)
-        .shrink_by(0.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if cut { p.amber } else { p.panel_hi })
-        .border(1.0, if cut { p.amber } else { p.line })
-        .hover_fill(if cut { p.amber } else { p.control_hover })
-        .hover_border(if cut { p.amber } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(CROSSFADER_TOGGLE_H)
+        .min_h(CROSSFADER_TOGGLE_H)
         .center()
-        .on_press(|state: &mut State| state.toggle_crossfader_curve())
-        .learn_press(state, ParamId::CROSSFADER_CURVE)
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
         .child(super::theme::label(
-            if cut { "CUT" } else { "BLEND" },
+            caption,
             8.5,
             800.0,
-            if cut { p.bg } else { p.muted },
+            if active { p.bg } else { p.muted },
         ))
 }
 
-/// Reusable flat matte hardware crossfader sized for a slim toolbar strip: `A` auto-fade button
-/// on the left, horizontal slot with ticks and handle under the centered position readout,
-/// and `B` auto-fade button on the right.
+/// Reusable flat matte hardware crossfader shared by the DJ library toolbar (under Master)
+/// and the Selector COLOR / GLUE bay: 26 px square `A` / `B` auto-fade buttons flank a stack
+/// of slim hardware toggles (`BLEND/CUT`, teal `AUTO`, amber-armed `MIX: <style>`) above the
+/// full-width ticked slot and unobstructed thumb.
 pub(super) fn crossfader_widget(state: &State) -> El {
     let p = super::theme::palette(state.settings.theme);
+    state.publish_live_controls();
+    let live = state.live_controls();
     let value = state.param(ParamId::CROSSFADER).clamp(-1.0, 1.0);
     let fraction = (value + 1.0) * 0.5;
 
     let a_active = state.crossfader_button_active(-1.0);
     let b_active = state.crossfader_button_active(1.0);
-    let accent = if value < -0.02 {
-        p.deck_a
-    } else if value > 0.02 {
-        p.deck_b
-    } else {
-        p.ink
-    };
-    let readout = if value.abs() < 0.02 {
-        "CENTRE".to_owned()
-    } else {
-        ParamId::CROSSFADER.spec().format(value)
-    };
-    let total_width = super::dj_master::PANEL_WIDTH - 12.0;
-    let travel = total_width - 2.0 * (CROSSFADER_BUTTON_SIZE + CROSSFADER_GAP);
-    let slider_h = 18.0;
+    let total_width = CROSSFADER_TOTAL_W;
+    let travel = crossfader_travel();
+    let slider_h = CROSSFADER_SLIDER_H;
     let track_h = 6.0;
     let track_y = (slider_h - track_h) * 0.5;
-    let handle_w = 26.0;
-    let handle_h = 16.0;
+    let handle_w = CROSSFADER_HANDLE_W;
+    let handle_h = CROSSFADER_HANDLE_H;
     let handle_left = fraction * (travel - handle_w);
     let handle_y = (slider_h - handle_h) * 0.5;
 
@@ -1208,6 +1395,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
                 .fill(if centre { p.ink } else { p.muted }),
         );
     }
+    // Thumb is the last child so ticks and the slot never paint over or obstruct it.
     slider = slider.child(
         el().absolute(handle_left, handle_y)
             .size(handle_w, handle_h)
@@ -1215,14 +1403,71 @@ pub(super) fn crossfader_widget(state: &State) -> El {
             .radius(HARDWARE_RADIUS)
             .fill(p.panel_hi)
             .border(1.0, p.muted)
+            .live_rect(&live.crossfader_thumb)
             .child(el().size(2.0, 12.0).fill(p.ink)),
     );
 
-    let readout_el = text(readout)
-        .key("crossfader-value")
-        .font(TextStyle::new(8.0, 650.0).mono().features("'tnum' 1"))
-        .color(accent)
-        .shrink_by(0.0);
+    let cut = state.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
+    let curve = crossfader_toggle(
+        p,
+        "crossfader-curve",
+        if cut { "CUT" } else { "BLEND" },
+        "Toggle crossfader curve BLEND / CUT",
+        cut,
+        p.amber,
+    )
+    .on_press(|state: &mut State| state.toggle_crossfader_curve())
+    .learn_press(state, ParamId::CROSSFADER_CURVE)
+    .help("Crossfader curve: BLEND (equal power) / CUT (sharp drop)");
+
+    let auto_enabled = state.autodj.config.auto_enabled;
+    let auto = crossfader_toggle(
+        p,
+        "crossfader-auto",
+        "AUTO",
+        "Toggle AutoDJ AUTO",
+        auto_enabled,
+        super::theme::GREEN,
+    )
+    .on_press(|state: &mut State| state.toggle_auto_dj())
+    .help("AutoDJ: automatic transitions between decks");
+
+    let mix_armed = state.autodj.config.mix_armed;
+    let style = state.autodj.config.style;
+    let mix_caption = format!("MIX: {}", style.label());
+    let mix_accessible = format!(
+        "AutoDJ MIX {}, left-click toggles armed, right-click cycles style",
+        style.label()
+    );
+    let mix = crossfader_toggle(
+        p,
+        "crossfader-mix",
+        &mix_caption,
+        &mix_accessible,
+        mix_armed,
+        super::theme::AMBER,
+    )
+    .on_press(|state: &mut State| {
+        state.autodj.config.mix_armed = !state.autodj.config.mix_armed;
+    })
+    .on_secondary_press(
+        |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
+            state.autodj.config.style = state.autodj.config.style.next();
+        },
+    )
+    .help("AutoDJ MIX: left-click toggles armed; right-click cycles style");
+
+    let toggles = row()
+        .w(travel)
+        .min_w(travel)
+        .h(CROSSFADER_TOGGLE_H)
+        .min_h(CROSSFADER_TOGGLE_H)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(CROSSFADER_TOGGLE_GAP)
+        .child(curve)
+        .child(auto)
+        .child(mix);
 
     row()
         .key("crossfader-widget")
@@ -1245,17 +1490,13 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .child(
             col()
                 .w(travel)
+                .min_w(travel)
                 .shrink_by(0.0)
                 .h(CROSSFADER_WIDGET_H)
                 .justify_center()
                 .items_center()
-                .child(
-                    el().absolute(0.0, 0.0)
-                        .w(travel)
-                        .h((CROSSFADER_WIDGET_H - slider_h) * 0.5)
-                        .center()
-                        .child(readout_el),
-                )
+                .gap(CROSSFADER_STACK_GAP)
+                .child(toggles)
                 .child(slider),
         )
         .child(crossfader_side_button(
@@ -1453,7 +1694,10 @@ fn dropdown_trigger_impl(
         .hover_fill(p.control_hover)
         .hover_border(if open { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.toggle_dropdown(id))
+        .on_press(move |state: &mut State| {
+            state.autodj_popover_open = false;
+            state.toggle_dropdown(id);
+        })
         .on_layout(move |state: &mut State, rect: [f32; 4]| {
             state.set_dropdown_anchor(id, rect);
         });
@@ -1462,7 +1706,7 @@ fn dropdown_trigger_impl(
             // The skin face is a palette strip only: no value label and no chevron.
             return trigger
                 .justify_center()
-                .child(palette_swatches(p, colors, 9.0, 2.0));
+                .child(palette_swatches(p, colors, 8.0, 2.0));
         }
         trigger = trigger.justify_between().child(
             super::theme::label(&value, TYPE_BUTTON, 650.0, p.ink)

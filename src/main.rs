@@ -6711,6 +6711,9 @@ impl State {
         self.autodj_clock = clock;
         changed |= dj.tick(self, audio_elapsed);
         self.autodj = dj;
+        // Keep continuous control visuals (crossfader, isolators) live even when AutoDJ only
+        // moves parameters and the structural view rebuild flag stays false.
+        self.publish_live_controls();
         if changed {
             return true;
         }
