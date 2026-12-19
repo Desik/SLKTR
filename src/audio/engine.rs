@@ -468,6 +468,18 @@ impl<S: CaptureStore> Recording<S> {
     }
 }
 
+struct DecodeJob {
+    request: u64,
+    path: std::path::PathBuf,
+    autoplay: bool,
+}
+
+#[derive(Default)]
+struct DecodeQueue {
+    active: bool,
+    pending: Option<DecodeJob>,
+}
+
 struct DeckShared {
     playing: AtomicBool,
     track_ended: AtomicBool,
@@ -484,6 +496,7 @@ struct DeckShared {
     load_generation: AtomicU64,
     load_request: Mutex<u64>,
     load_error: Mutex<Option<String>>,
+    decode_queue: Mutex<DecodeQueue>,
     backspin_requested: AtomicBool,
     backspin_cancel: AtomicBool,
     backspinning: AtomicBool,
@@ -504,6 +517,7 @@ impl DeckShared {
             load_generation: AtomicU64::new(0),
             load_request: Mutex::new(0),
             load_error: Mutex::new(None),
+            decode_queue: Mutex::new(DecodeQueue::default()),
             backspin_requested: AtomicBool::new(false),
             backspin_cancel: AtomicBool::new(false),
             backspinning: AtomicBool::new(false),
@@ -967,63 +981,140 @@ impl Engine {
 
     /// Decodes a file on a worker thread and publishes it into the selected deck.
     pub fn load_deck_async(&self, deck: usize, path: std::path::PathBuf) -> Result<(), String> {
-        if deck >= DECK_COUNT {
-            return Err(format!("deck {deck} is out of range"));
-        }
-        if self.shared.decks[deck].loading.swap(true, ORDER) {
-            return Err("this deck is already loading".to_owned());
-        }
-        *self.shared.decks[deck]
-            .load_error
+        self.request_deck_load(deck, path, true)
+    }
+
+    fn deck_request_current(shared: &Shared, deck: usize, request: u64) -> bool {
+        *shared.decks[deck]
+            .load_request
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            == request
+    }
+
+    pub fn request_deck_load(
+        &self,
+        deck: usize,
+        path: std::path::PathBuf,
+        autoplay: bool,
+    ) -> Result<(), String> {
+        let Some(state) = self.shared.decks.get(deck) else {
+            return Err(format!("deck {deck} is out of range"));
+        };
+        let request = {
+            let mut current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
+            if !autoplay && state.loading.load(ORDER) {
+                return Err("this deck is already loading".into());
+            }
+            *current = current.wrapping_add(1);
+            state.loading.store(true, ORDER);
+            *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *current
+        };
+        let spawn_worker = {
+            let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.pending = Some(DecodeJob {
+                request,
+                path,
+                autoplay,
+            });
+            if queue.active {
+                false
+            } else {
+                queue.active = true;
+                true
+            }
+        };
+        if !spawn_worker {
+            return Ok(());
+        }
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            match Track::from_file_with_info(&path) {
-                Ok(decoded) => {
-                    let elapsed = started.elapsed();
-                    let source_frames = decoded.source_frames;
-                    let source_rate = decoded.source_rate;
-                    let source_channels = decoded.source_channels;
-                    let track = decoded.track;
-                    let name = track.name().to_owned();
-                    let output_frames = track.frames();
-                    let overview_buckets = track.overview_arc().len();
-                    if let Err(error) = Self::publish_track(&shared, deck, track, true, true) {
-                        *shared.decks[deck]
-                            .load_error
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(error);
-                        shared.decks[deck].loading.store(false, ORDER);
+        if let Err(error) = std::thread::Builder::new()
+            .name(format!("deck-{deck}-decode"))
+            .spawn(move || Self::run_deck_decode_worker(shared, deck))
+        {
+            let state = &self.shared.decks[deck];
+            let pending = {
+                let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue.active = false;
+                queue.pending.take()
+            };
+            let current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_some_and(|job| job.request == *current) {
+                *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(error.to_string());
+                state.loading.store(false, ORDER);
+            } else if *current == request {
+                state.loading.store(false, ORDER);
+            }
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    fn run_deck_decode_worker(shared: Arc<Shared>, deck: usize) {
+        loop {
+            let job = {
+                let state = &shared.decks[deck];
+                let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
+                match queue.pending.take() {
+                    Some(job) => job,
+                    None => {
+                        queue.active = false;
                         return;
                     }
-                    shared.decks[deck].loading.store(false, ORDER);
-                    eprintln!(
-                        "slktr audio: deck {} loaded '{name}' in {:.1} ms \
-                         ({source_frames} source frames @ {source_rate} Hz x{source_channels} \
-                         -> {output_frames} output frames, {overview_buckets} overview buckets)",
-                        if deck == 0 { "A" } else { "B" },
-                        elapsed.as_secs_f64() * 1_000.0
-                    );
                 }
-                Err(error) => {
-                    let elapsed = started.elapsed();
-                    eprintln!(
-                        "slktr audio: deck {} failed to load '{}' after {:.1} ms: {error}",
-                        if deck == 0 { "A" } else { "B" },
-                        path.display(),
-                        elapsed.as_secs_f64() * 1_000.0
-                    );
-                    *shared.decks[deck]
-                        .load_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
-                    shared.decks[deck].loading.store(false, ORDER);
-                }
+            };
+            if !Self::deck_request_current(&shared, deck, job.request) {
+                continue;
             }
-        });
-        Ok(())
+            let started = Instant::now();
+            let result = Track::from_file_with_info_cancellable(&job.path, || {
+                !Self::deck_request_current(&shared, deck, job.request)
+            })
+            .and_then(|decoded| {
+                let details = (
+                    decoded.source_frames,
+                    decoded.source_rate,
+                    decoded.source_channels,
+                    decoded.track.frames(),
+                    decoded.track.overview_arc().len(),
+                );
+                Self::publish_requested_track(
+                    &shared,
+                    deck,
+                    decoded.track,
+                    job.autoplay,
+                    true,
+                    Some(job.request),
+                )
+                .map(|summary| (summary, details))
+            });
+            let state = &shared.decks[deck];
+            let current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
+            if *current != job.request {
+                // A newer request is already queued. Do not report or clear its loading
+                // state; pick up the latest job on the next loop pass.
+                continue;
+            }
+            if let Err(error) = &result {
+                *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+            }
+            state.loading.store(false, ORDER);
+            drop(current);
+            let label = if deck == 0 { "A" } else { "B" };
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            match result {
+                Ok((summary, (frames, rate, channels, output, buckets))) => eprintln!(
+                    "slktr audio: deck {label} loaded '{}' in {ms:.1} ms ({frames} source frames @ {rate} Hz x{channels} -> {output} output frames, {buckets} overview buckets)",
+                    summary.name
+                ),
+                Err(error) => eprintln!(
+                    "slktr audio: deck {label} failed to load '{}' after {ms:.1} ms: {error}",
+                    job.path.display()
+                ),
+            }
+        }
     }
 
     pub fn load_track_async(&self, path: std::path::PathBuf) -> Result<(), String> {
@@ -3464,6 +3555,22 @@ mod tests {
             pcm.push(sample);
         }
         Track::from_pcm("cue-target", ENGINE_RATE, 2, &pcm).unwrap()
+    }
+
+    #[test]
+    fn superseded_preload_cannot_replace_a_newer_track_or_start_playback() {
+        let shared = test_shared();
+        *shared.decks[1].load_request.lock().unwrap() = 2;
+        Engine::publish_requested_track(&shared, 1, test_sine_track(1), false, false, Some(2))
+            .unwrap();
+        let generation = shared.decks[1].load_generation.load(ORDER);
+        assert!(!shared.deck_is_playing(1));
+        assert!(
+            Engine::publish_requested_track(&shared, 1, test_sine_track(2), true, false, Some(1))
+                .is_err()
+        );
+        assert_eq!(generation, shared.decks[1].load_generation.load(ORDER));
+        assert!(!shared.deck_is_playing(1));
     }
 
     #[test]

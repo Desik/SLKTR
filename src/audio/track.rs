@@ -38,7 +38,19 @@ impl Track {
 
     /// Decodes a file and keeps the source format alongside the normalized track.
     pub(crate) fn from_file_with_info(path: impl AsRef<Path>) -> Result<DecodedTrack, String> {
+        Self::from_file_with_info_cancellable(path, || false)
+    }
+
+    /// Decodes a file, checking `cancelled` before and during normalization so a superseded
+    /// worker stops before allocating the second full-length PCM buffer.
+    pub(crate) fn from_file_with_info_cancellable(
+        path: impl AsRef<Path>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<DecodedTrack, String> {
         let path = path.as_ref();
+        if cancelled() {
+            return Err("load superseded".into());
+        }
         let clip = AudioClip::from_file(path).map_err(|error| format!("{error}"))?;
         let name = path
             .file_stem()
@@ -48,9 +60,17 @@ impl Track {
         let source_rate = clip.sample_rate();
         let source_channels = clip.channels();
         let source_frames = clip.total_frames();
-        let track = Self::from_pcm(&name, source_rate, source_channels, clip.samples())?;
+        let check = || cancelled();
+        let (normalized, output_frames) =
+            normalize_pcm(clip.samples(), source_rate, source_channels, Some(&check))?;
+        // Release the decoded source buffer before converting normalized PCM into `Arc<[f32]>`,
+        // avoiding a third full-length PCM allocation at peak.
+        drop(clip);
+        if cancelled() {
+            return Err("load superseded".into());
+        }
         Ok(DecodedTrack {
-            track,
+            track: Self::from_normalized(&name, normalized, output_frames),
             source_frames,
             source_rate,
             source_channels,
@@ -63,43 +83,18 @@ impl Track {
         channels: u16,
         samples: &[f32],
     ) -> Result<Self, String> {
-        if samples.is_empty() || channels == 0 {
-            return Err("the track contains no audio".into());
-        }
-        if sample_rate == 0 {
-            return Err("the track has no sample rate".into());
-        }
-        let channel_count = usize::from(channels);
-        let source_frames = samples.len() / channel_count;
-        if source_frames == 0 {
-            return Err("the track contains no frames".into());
-        }
-        // A source shorter than one engine frame still has audio worth loading, so keep at
-        // least one output frame instead of rounding it away.
-        let output_frames = (((source_frames as f64) * f64::from(ENGINE_RATE)
-            / f64::from(sample_rate))
-        .round() as usize)
-            .max(1);
+        let (normalized, output_frames) = normalize_pcm(samples, sample_rate, channels, None)?;
+        Ok(Self::from_normalized(name, normalized, output_frames))
+    }
 
-        let normalized = if sample_rate == ENGINE_RATE {
-            copy_at_engine_rate(samples, channel_count, output_frames)?
-        } else {
-            resample_to_engine_rate(
-                samples,
-                sample_rate,
-                channel_count,
-                source_frames,
-                output_frames,
-            )?
-        };
-
-        Ok(Self {
+    fn from_normalized(name: &str, normalized: NormalizedPcm, frames: usize) -> Self {
+        Self {
             name: name.to_owned(),
             samples: normalized.samples.into(),
             overview: normalized.overview,
             zoom_peaks: normalized.zoom_peaks,
-            frames: output_frames as u64,
-        })
+            frames: frames as u64,
+        }
     }
 
     pub(crate) fn with_name(mut self, name: String) -> Self {
@@ -189,10 +184,60 @@ struct NormalizedPcm {
     zoom_peaks: Arc<[f32]>,
 }
 
+/// Frames between cancellation checks while normalizing long files.
+const CANCEL_CHECK_STRIDE: usize = 16_384;
+
+fn check_cancelled(cancelled: Option<&dyn Fn() -> bool>) -> Result<(), String> {
+    if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+        Err("load superseded".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn normalize_pcm(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<(NormalizedPcm, usize), String> {
+    if samples.is_empty() || channels == 0 {
+        return Err("the track contains no audio".into());
+    }
+    if sample_rate == 0 {
+        return Err("the track has no sample rate".into());
+    }
+    let channel_count = usize::from(channels);
+    let source_frames = samples.len() / channel_count;
+    if source_frames == 0 {
+        return Err("the track contains no frames".into());
+    }
+    // A source shorter than one engine frame still has audio worth loading, so keep at
+    // least one output frame instead of rounding it away.
+    let output_frames = (((source_frames as f64) * f64::from(ENGINE_RATE) / f64::from(sample_rate))
+        .round() as usize)
+        .max(1);
+    check_cancelled(cancelled)?;
+    let normalized = if sample_rate == ENGINE_RATE {
+        copy_at_engine_rate(samples, channel_count, output_frames, cancelled)?
+    } else {
+        resample_to_engine_rate(
+            samples,
+            sample_rate,
+            channel_count,
+            source_frames,
+            output_frames,
+            cancelled,
+        )?
+    };
+    Ok((normalized, output_frames))
+}
+
 fn copy_at_engine_rate(
     source: &[f32],
     channel_count: usize,
     frames: usize,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<NormalizedPcm, String> {
     let mut output = output_buffer(frames)?;
     let mut overview = PeakOverview::new(frames);
@@ -201,6 +246,9 @@ fn copy_at_engine_rate(
         .chunks_exact(channel_count)
         .enumerate()
     {
+        if frame.is_multiple_of(CANCEL_CHECK_STRIDE) {
+            check_cancelled(cancelled)?;
+        }
         let left = sanitize_pcm(samples[0]);
         // Mono duplicates, wider sources keep the first stereo pair.
         let right = samples.get(1).copied().map_or(left, sanitize_pcm);
@@ -228,6 +276,7 @@ fn resample_to_engine_rate(
     channel_count: usize,
     source_frames: usize,
     output_frames: usize,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<NormalizedPcm, String> {
     let mut output = output_buffer(output_frames)?;
     let mut overview = PeakOverview::new(output_frames);
@@ -237,6 +286,9 @@ fn resample_to_engine_rate(
     let mut position = 0u64;
 
     for frame in 0..output_frames {
+        if frame.is_multiple_of(CANCEL_CHECK_STRIDE) {
+            check_cancelled(cancelled)?;
+        }
         let index = (position >> 32).min(last_frame as u64) as usize;
         let frac = (position as u32) as f32 * FRAC_SCALE;
         let current = index * channel_count;
