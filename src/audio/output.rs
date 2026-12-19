@@ -20,6 +20,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::Consumer;
 use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -299,46 +300,145 @@ impl OutputFailure {
     }
 }
 
+type DspReturn = Receiver<StreamDsp>;
+
+/// Exclusive DSP ownership for one live output stream. While a stream is active the controller
+/// holds no handle to this value, so render callbacks never contend on a control-side DSP lock
+/// and can never fall back to silent output when another thread replaces a stream.
+struct StreamDsp {
+    shared: Arc<Shared>,
+    dsp: Mutex<Dsp>,
+}
+
+impl StreamDsp {
+    fn new(shared: Arc<Shared>, dsp: Dsp) -> Self {
+        Self {
+            shared,
+            dsp: Mutex::new(dsp),
+        }
+    }
+
+    fn render(&self, output: &mut [f32], channels: usize) {
+        // Only the sole owning stream enters here, so this lock is uncontended and cannot
+        // fail into silence. Recovery from a poisoned lock keeps teardown/reconfiguration sane.
+        let mut dsp = self
+            .dsp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dsp.render(&self.shared, output, channels);
+    }
+
+    fn into_dsp(self) -> Dsp {
+        self.dsp
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Moves the exclusive DSP ownership back to the controller when a stream callback closure is
+/// dropped. Sending a reference through the pre-allocated handoff channel avoids freeing DSP
+/// buffers on the audio/driver worker thread during teardown.
+struct RenderLease {
+    stream: Option<StreamDsp>,
+    retire: Option<SyncSender<StreamDsp>>,
+}
+
+impl RenderLease {
+    fn new(stream: StreamDsp, retire: SyncSender<StreamDsp>) -> Self {
+        Self {
+            stream: Some(stream),
+            retire: Some(retire),
+        }
+    }
+
+    fn render(&self, output: &mut [f32], channels: usize) {
+        if let Some(stream) = &self.stream {
+            stream.render(output, channels);
+        }
+    }
+}
+
+impl Drop for RenderLease {
+    fn drop(&mut self) {
+        let (Some(stream), Some(retire)) = (self.stream.take(), self.retire.take()) else {
+            return;
+        };
+        if let Err(error) = retire.try_send(stream) {
+            let stream = match error {
+                mpsc::TrySendError::Full(stream) | mpsc::TrySendError::Disconnected(stream) => {
+                    stream
+                }
+            };
+            // The controller is gone or its handoff slot is already occupied. Retire the DSP
+            // on a disposable thread instead of freeing its buffers on an audio thread.
+            if let Err(error) = std::thread::Builder::new()
+                .name("slktr-dsp-retire".into())
+                .spawn(move || drop(stream))
+            {
+                drop(error.into_inner());
+            }
+        }
+    }
+}
+
+fn recover_returned_dsp(retire: &DspReturn) -> Option<Dsp> {
+    retire
+        .recv_timeout(Duration::from_secs(1))
+        .ok()
+        .map(StreamDsp::into_dsp)
+}
+
 enum Backend {
     Rune(AudioOutput),
     Cpal { _stream: cpal::Stream },
 }
 
+type OpenedMain = (Backend, LostFlag, DspReturn);
+type OpenMainError = (String, Option<Box<Dsp>>);
+
 fn open_cpal_backend(
     key: StreamKey,
     shared: Arc<Shared>,
-    dsp: Arc<Mutex<Dsp>>,
+    dsp: Dsp,
     endpoint: &cpal::Device,
     config: cpal::StreamConfig,
-) -> Result<(Backend, LostFlag), String> {
+) -> Result<OpenedMain, OpenMainError> {
     let channels = usize::from(config.channels);
     let lost = Arc::new(Mutex::new(None));
     let error_lost = lost.clone();
-    let render_shared = shared;
-    let render_dsp = dsp;
-    let stream = endpoint
-        .build_output_stream::<f32, _, _>(
-            config,
-            move |output: &mut [f32], _| {
-                if let Ok(mut dsp) = render_dsp.try_lock() {
-                    dsp.render(&render_shared, output, channels);
-                } else {
-                    output.fill(0.0);
-                }
-            },
-            move |error| {
-                let mut slot = error_lost
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if slot.is_none() {
-                    *slot = Some((key, error.to_string()));
-                }
-            },
-            None,
-        )
-        .map_err(|error| format!("{error}"))?;
-    stream.play().map_err(|error| format!("{error}"))?;
-    Ok((Backend::Cpal { _stream: stream }, lost))
+    let (retire_tx, retire_rx) = mpsc::sync_channel(1);
+    let lease = RenderLease::new(StreamDsp::new(shared, dsp), retire_tx);
+    let stream = match endpoint.build_output_stream::<f32, _, _>(
+        config,
+        move |output: &mut [f32], _| {
+            lease.render(output, channels);
+        },
+        move |error| {
+            let mut slot = error_lost
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some((key, error.to_string()));
+            }
+        },
+        None,
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            return Err((
+                format!("{error}"),
+                recover_returned_dsp(&retire_rx).map(Box::new),
+            ));
+        }
+    };
+    if let Err(error) = stream.play() {
+        drop(stream);
+        return Err((
+            format!("{error}"),
+            recover_returned_dsp(&retire_rx).map(Box::new),
+        ));
+    }
+    Ok((Backend::Cpal { _stream: stream }, lost, retire_rx))
 }
 
 fn open_phone_stream(
@@ -392,7 +492,10 @@ pub(crate) struct OutputController {
     cue_route: Arc<AtomicU8>,
     cue_cmd_tx: Option<rtrb::Producer<Option<rtrb::Producer<f32>>>>,
     cue_retire_rx: Option<rtrb::Consumer<rtrb::Producer<f32>>>,
-    dsp: Arc<Mutex<Dsp>>,
+    /// Idle DSP ownership. `None` while a live main stream owns the DSP through `RenderLease`.
+    dsp: Option<Dsp>,
+    /// Handoff receiver for the DSP owned by the most recently retired main stream.
+    main_retire: Option<DspReturn>,
 }
 
 impl OutputController {
@@ -403,7 +506,7 @@ impl OutputController {
     /// failed dedicated phone route falls back to Off/Split while the main stream keeps playing.
     pub(crate) fn open(
         shared: Arc<Shared>,
-        dsp: Arc<Mutex<Dsp>>,
+        dsp: Dsp,
         device_name: Option<String>,
         phones: PhonesOutput,
     ) -> Self {
@@ -412,12 +515,9 @@ impl OutputController {
         controller
     }
 
-    fn closed(dsp: Arc<Mutex<Dsp>>) -> Self {
-        let (cue_route, cue_cmd_tx, cue_retire_rx) = {
-            let mut guard = dsp.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (tx, rx) = guard.take_cue_channels();
-            (guard.cue_route_handle(), tx, rx)
-        };
+    fn closed(mut dsp: Dsp) -> Self {
+        let (cue_cmd_tx, cue_retire_rx) = dsp.take_cue_channels();
+        let cue_route = dsp.cue_route_handle();
         Self {
             streams: Streams::default(),
             automatic_fallback: false,
@@ -435,8 +535,16 @@ impl OutputController {
             cue_route,
             cue_cmd_tx,
             cue_retire_rx,
-            dsp,
+            dsp: Some(dsp),
+            main_retire: None,
         }
+    }
+
+    #[cfg(test)]
+    fn idle_dsp_mut(&mut self) -> &mut Dsp {
+        self.dsp
+            .as_mut()
+            .expect("test controller has no live main stream")
     }
 
     fn send_cue_producer(&mut self, producer: Option<rtrb::Producer<f32>>) {
@@ -484,6 +592,12 @@ impl OutputController {
         }
     }
 
+    fn take_dsp(&mut self) -> Result<Dsp, String> {
+        self.dsp
+            .take()
+            .ok_or_else(|| "previous output stream is still retiring".to_owned())
+    }
+
     fn open_main(
         &mut self,
         shared: Arc<Shared>,
@@ -496,9 +610,17 @@ impl OutputController {
                 let endpoint =
                     resolve_endpoint(Some(name)).ok_or_else(|| "device not found".to_owned())?;
                 let config = select_main_config(&endpoint, if multichannel { 4 } else { 2 })?;
-                let (backend, lost) =
-                    open_cpal_backend(key, shared, self.dsp.clone(), &endpoint, config)?;
+                let dsp = self.take_dsp()?;
+                let (backend, lost, retire) =
+                    match open_cpal_backend(key, shared, dsp, &endpoint, config) {
+                        Ok(opened) => opened,
+                        Err((error, dsp)) => {
+                            self.dsp = dsp.map(|dsp| *dsp);
+                            return Err(error);
+                        }
+                    };
                 self.backend = Some(backend);
+                self.main_retire = Some(retire);
                 self.streams.main = Some(key);
                 self.selected = Some(name.to_owned());
                 self.endpoint_name = Some(name.to_owned());
@@ -518,9 +640,17 @@ impl OutputController {
                     .ok_or_else(|| "no System Default output".to_owned())?;
                 let name = self::device_name(&endpoint);
                 let config = select_main_config(&endpoint, 4)?;
-                let (backend, lost) =
-                    open_cpal_backend(key, shared, self.dsp.clone(), &endpoint, config)?;
+                let dsp = self.take_dsp()?;
+                let (backend, lost, retire) =
+                    match open_cpal_backend(key, shared, dsp, &endpoint, config) {
+                        Ok(opened) => opened,
+                        Err((error, dsp)) => {
+                            self.dsp = dsp.map(|dsp| *dsp);
+                            return Err(error);
+                        }
+                    };
                 self.backend = Some(backend);
+                self.main_retire = Some(retire);
                 self.streams.main = Some(key);
                 self.selected = None;
                 self.endpoint_name = name;
@@ -558,13 +688,24 @@ impl OutputController {
         let endpoint_name = cpal::default_host()
             .default_output_device()
             .and_then(|device| device_name(&device));
-        let (output, note) = open_rune_default(shared, self.dsp.clone());
-        self.backend = Some(Backend::Rune(output));
+        let Some(dsp) = self.dsp.take() else {
+            self.backend = None;
+            self.selected = None;
+            self.endpoint_name = endpoint_name;
+            self.main_channels = 0;
+            self.note = "Audio unavailable: previous output stream is still retiring".to_owned();
+            self.lost = None;
+            return;
+        };
+        let opened = open_rune_default(shared, dsp);
+        self.backend = Some(Backend::Rune(opened.output));
+        self.main_retire = opened.retire;
+        self.dsp = opened.idle_dsp;
         self.streams.main = Some(key);
         self.selected = None;
         self.endpoint_name = endpoint_name;
         self.main_channels = 2;
-        self.note = note;
+        self.note = opened.note;
         self.lost = None;
     }
 
@@ -724,6 +865,21 @@ impl OutputController {
         }
     }
 
+    fn reclaim_main_dsp(&mut self) {
+        if self.dsp.is_some() {
+            self.main_retire = None;
+            return;
+        }
+        let Some(retire) = self.main_retire.take() else {
+            return;
+        };
+        match retire.recv_timeout(Duration::from_secs(2)) {
+            Ok(stream) => self.dsp = Some(stream.into_dsp()),
+            Err(mpsc::RecvTimeoutError::Timeout) => self.main_retire = Some(retire),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+
     fn retire(&mut self, key: StreamKey) -> bool {
         if !self.streams.revoke(key) {
             return false;
@@ -738,6 +894,10 @@ impl OutputController {
                 if self.phones_selected == PhonesOutput::MainCh34 {
                     self.cue_route.store(CUE_ROUTE_OFF, ORDER);
                 }
+                // Reclaim the exclusive DSP only after the old backend's callback closure has
+                // been dropped and handed ownership back, so old and new streams never render
+                // concurrently and the next stream starts with the existing DSP state.
+                self.reclaim_main_dsp();
             }
             StreamKey::Phones(_) => {
                 self.cue_route.store(CUE_ROUTE_OFF, ORDER);
@@ -752,6 +912,8 @@ impl OutputController {
     pub(crate) fn stop(&mut self) {
         if let Some(key) = self.streams.main {
             self.retire(key);
+        } else {
+            self.reclaim_main_dsp();
         }
         self.detach_phones();
     }
@@ -772,19 +934,20 @@ fn main_note(selected: &Option<String>, multichannel: bool) -> String {
     }
 }
 
-fn open_rune_default(shared: Arc<Shared>, dsp: Arc<Mutex<Dsp>>) -> (AudioOutput, String) {
-    let render = {
-        let shared = shared.clone();
-        let dsp = dsp.clone();
-        move |output: &mut [f32], info: rune::AudioRenderInfo| {
-            let channels = usize::from(info.channels());
-            if let Ok(mut dsp) = dsp.try_lock() {
-                dsp.render(&shared, output, channels);
-            } else {
-                output.fill(0.0);
-            }
-            output.len() / channels.max(1)
-        }
+struct RuneOpened {
+    output: AudioOutput,
+    note: String,
+    retire: Option<DspReturn>,
+    idle_dsp: Option<Dsp>,
+}
+
+fn open_rune_default(shared: Arc<Shared>, dsp: Dsp) -> RuneOpened {
+    let (retire_tx, retire_rx) = mpsc::sync_channel(1);
+    let lease = RenderLease::new(StreamDsp::new(shared.clone(), dsp), retire_tx);
+    let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
+        let channels = usize::from(info.channels());
+        lease.render(output, channels);
+        output.len() / channels.max(1)
     };
     let spec = AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
         .target_latency(Duration::from_millis(12))
@@ -795,18 +958,33 @@ fn open_rune_default(shared: Arc<Shared>, dsp: Arc<Mutex<Dsp>>) -> (AudioOutput,
     match AudioOutput::open(spec) {
         Ok(output) => {
             output.play();
-            (output, "Audio engine running".to_owned())
+            RuneOpened {
+                output,
+                note: "Audio engine running".to_owned(),
+                retire: Some(retire_rx),
+                idle_dsp: None,
+            }
         }
         Err(error) => {
-            let render = {
-                let shared = shared.clone();
-                let dsp = dsp.clone();
-                move |output: &mut [f32], info: rune::AudioRenderInfo| {
-                    let channels = usize::from(info.channels());
-                    let mut dsp = dsp.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    dsp.render(&shared, output, channels);
-                    output.len() / channels.max(1)
-                }
+            let Some(dsp) = recover_returned_dsp(&retire_rx) else {
+                let output = AudioOutput::open_silent(
+                    AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
+                        .on_render(|output, _| output.len() / 2),
+                )
+                .expect("the silent audio sink is always available");
+                return RuneOpened {
+                    output,
+                    note: format!("Audio unavailable: {error}"),
+                    retire: None,
+                    idle_dsp: None,
+                };
+            };
+            let (retire_tx, retire_rx) = mpsc::sync_channel(1);
+            let lease = RenderLease::new(StreamDsp::new(shared, dsp), retire_tx);
+            let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
+                let channels = usize::from(info.channels());
+                lease.render(output, channels);
+                output.len() / channels.max(1)
             };
             let silent_spec = AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
                 .target_latency(Duration::from_millis(12))
@@ -816,15 +994,26 @@ fn open_rune_default(shared: Arc<Shared>, dsp: Arc<Mutex<Dsp>>) -> (AudioOutput,
             match AudioOutput::open_silent(silent_spec) {
                 Ok(output) => {
                     output.play();
-                    (output, format!("Silent output: {error}"))
+                    RuneOpened {
+                        output,
+                        note: format!("Silent output: {error}"),
+                        retire: Some(retire_rx),
+                        idle_dsp: None,
+                    }
                 }
                 Err(fallback_error) => {
+                    let idle_dsp = recover_returned_dsp(&retire_rx);
                     let output = AudioOutput::open_silent(
                         AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
                             .on_render(|output, _| output.len() / 2),
                     )
                     .expect("the silent audio sink is always available");
-                    (output, format!("Audio unavailable: {fallback_error}"))
+                    RuneOpened {
+                        output,
+                        note: format!("Audio unavailable: {fallback_error}"),
+                        retire: None,
+                        idle_dsp,
+                    }
                 }
             }
         }
@@ -839,7 +1028,120 @@ mod tests {
         use crate::audio::input::{InputBus, InputStats, input_ring};
         let buses =
             std::array::from_fn(|_| InputBus::new(input_ring().1, Arc::new(InputStats::default())));
-        OutputController::closed(Arc::new(Mutex::new(Dsp::new(buses))))
+        OutputController::closed(Dsp::new(buses))
+    }
+
+    #[test]
+    fn stream_owned_dsp_stress_never_silences_during_control_and_reconfiguration() {
+        use crate::audio::input::{InputBus, InputStats, input_ring};
+        use crate::audio::sampler::PAD_COUNT;
+        use crate::audio::track::{ENGINE_RATE, Track};
+        use crate::params::ParamId;
+        use std::sync::atomic::AtomicBool;
+
+        let shared = Arc::new(Shared::new(Arc::new(crate::params::ParamStore::new())));
+        shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        shared.params.set(ParamId::CROSSFADER, -1.0);
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        let frames = ENGINE_RATE as usize * 2;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            let sample =
+                (std::f32::consts::TAU * 220.0 * index as f32 / ENGINE_RATE as f32).sin() * 0.6;
+            pcm.push(sample);
+            pcm.push(sample);
+        }
+        shared.set_track(Track::from_pcm("stress", ENGINE_RATE, 2, &pcm).unwrap());
+        shared.set_playing(true);
+        let buses =
+            std::array::from_fn(|_| InputBus::new(input_ring().1, Arc::new(InputStats::default())));
+        let dsp = Dsp::new(buses);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let control_stop = stop.clone();
+        let control_shared = shared.clone();
+        let pads: Vec<Track> = (0..PAD_COUNT)
+            .map(|slot| {
+                Track::from_pcm(&format!("pad-{slot}"), ENGINE_RATE, 2, &[0.2, -0.2]).unwrap()
+            })
+            .collect();
+        let control = std::thread::spawn(move || {
+            let mut iteration = 0usize;
+            while !control_stop.load(Ordering::Relaxed) {
+                control_shared.params.set(
+                    ParamId::ECHO_RETURN,
+                    if iteration.is_multiple_of(2) {
+                        0.0
+                    } else {
+                        0.2
+                    },
+                );
+                control_shared.params.set(
+                    ParamId::REVERB_RETURN,
+                    if iteration.is_multiple_of(3) {
+                        0.1
+                    } else {
+                        0.0
+                    },
+                );
+                let slot = iteration % PAD_COUNT;
+                control_shared.params.set(ParamId::SAMPLE_GAIN[slot], 0.75);
+                if iteration < PAD_COUNT {
+                    control_shared.set_sample(slot, pads[slot].clone());
+                }
+                iteration += 1;
+                std::thread::yield_now();
+            }
+        });
+
+        let (retire_tx, retire_rx) = mpsc::sync_channel(1);
+        let lease = RenderLease::new(StreamDsp::new(shared.clone(), dsp), retire_tx);
+        let stream = std::thread::spawn(move || {
+            let mut output = vec![0.0f32; 128 * 2];
+            let mut silent_blocks = 0usize;
+            for block in 0..240 {
+                output.fill(0.0);
+                lease.render(&mut output, 2);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+                if block >= 20 {
+                    let energy: f32 = output.iter().map(|sample| sample * sample).sum();
+                    if energy < 1.0e-4 {
+                        silent_blocks += 1;
+                    }
+                }
+            }
+            drop(lease);
+            silent_blocks
+        });
+        let silent = stream.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        control.join().unwrap();
+        assert_eq!(
+            silent, 0,
+            "stream-owned DSP produced silence during control contention"
+        );
+        let returned = retire_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stream teardown must hand DSP ownership back without freeing on the worker");
+
+        let (retire_tx, retire_rx) = mpsc::sync_channel(1);
+        let lease = RenderLease::new(returned, retire_tx);
+        let mut output = vec![0.0f32; 128 * 2];
+        let mut silent = 0usize;
+        for block in 0..80 {
+            output.fill(0.0);
+            lease.render(&mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            if block >= 4 {
+                let energy: f32 = output.iter().map(|sample| sample * sample).sum();
+                if energy < 1.0e-4 {
+                    silent += 1;
+                }
+            }
+        }
+        drop(lease);
+        assert_eq!(silent, 0, "reconfigured stream lost the existing DSP state");
+        assert!(retire_rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]
@@ -867,7 +1169,7 @@ mod tests {
         let new = StreamKey::Phones(output.streams.issue());
         output.streams.phones = Some(new);
         let (producer, consumer) = cue_ring();
-        output.dsp.lock().unwrap().set_cue_producer(Some(producer));
+        output.idle_dsp_mut().set_cue_producer(Some(producer));
         output.cue_route.store(CUE_ROUTE_SEPARATE, ORDER);
         *old_errors.lock().unwrap() = Some((stale, "old endpoint".into()));
         output.phones_lost = Some(old_errors);
@@ -880,7 +1182,7 @@ mod tests {
         assert!(!failure.pauses_transport());
         // Simulate one render tick draining the lock-free cue detach command and UI retirement.
         let shared = Arc::new(Shared::new(Arc::new(crate::params::ParamStore::new())));
-        output.dsp.lock().unwrap().render(&shared, &mut [0.0; 8], 2);
+        output.idle_dsp_mut().render(&shared, &mut [0.0; 8], 2);
         if let Some(rx) = output.cue_retire_rx.as_mut() {
             while rx.pop().is_ok() {}
         }

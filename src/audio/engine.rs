@@ -739,10 +739,10 @@ impl Engine {
             [producer_a, producer_b],
             [stats_a.clone(), stats_b.clone()],
         )));
-        let dsp = Arc::new(Mutex::new(Dsp::new([
+        let dsp = Dsp::new([
             InputBus::new(consumer_a, stats_a),
             InputBus::new(consumer_b, stats_b),
-        ])));
+        ]);
         let controller = OutputController::open(shared.clone(), dsp, device, phones);
         let selection = Self::output_selection(&controller);
         let output = Mutex::new(controller);
