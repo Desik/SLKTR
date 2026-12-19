@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6 - 2026-12-19
+
+- **DJ Mode and Selector Mode.** Switch layouts from the header. DJ Mode puts both decks above a shared library with waveform zoom, beat jumps and beat loops.
+- **Unified Library.** Search tracks, artists and crates, filter by key or tempo, and queue tracks in PREPARE. Older crate files migrate when loaded.
+- **AutoDJ and one-button transitions.** AUTO plays PREPARE first, then follows the active library view. Arm MIX and press A or B for Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles. Move a fader or use transport controls to take over.
+- **Performance.** Large libraries use indexed search and cached sidebar counts. Transitions update live controls without rebuilding the whole view on every tick. Background workers handle library saves and artwork caching.
+
 ## 0.1.5 - 2026-12-16
 
 - **Live input audio overhaul.** Rebuilt the live-input capture pipeline with a 25 ms jitter-buffer

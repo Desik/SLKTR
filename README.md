@@ -25,23 +25,12 @@
 </p>
 </details>
 
-## What’s new in 0.1.5
+## What’s new in 0.1.6
 
-- **Live input audio & LIVE console overhaul.** Rebuilt live capture with jitter-buffer prefill,
-  drift-compensated resampling, click-free underrun recovery, multichannel virtual-bus support and
-  warm ramped `MUTE`, paired with a redesigned LIVE deck strip (`GAIN`, `HPF`, `WIDTH`, `BUF`,
-  stereo meters, health badge and four skin-matched LIVE preset pads).
-- **Waveform clarity & skin-matched hot-cue colors.** Short edge-anchored beat/bar grid ticks keep
-  waveforms and playheads dominant, and hot-cue slots 1–4 use distinct skin-matched defaults while
-  preserving imported Serato/Rekordbox cue colors.
-- **FX-only Sound Presets.** Loading a Sound Preset now updates only FX modules, Master Inserts and
-  their sends/switches—leaving isolators, transport, cues, pitch/sync, crossfader, master level and
-  headphone monitoring untouched.
-- **Global Stop / Panic & in-app exit modal.** Added a header `PANIC` button (`Shift+Backspace`,
-  learnable as MIDI action `global_stop`) to stop decks, sampler, live inputs and FX tails in one
-  hit, plus an in-app `EXIT SLKTR?` confirmation modal.
-- **Engine, UI & library performance.** Faster slice-based PCM rendering, shorter audio lock scopes,
-  bounded UI/MIDI/analysis batch drains, lower scan/sort allocations and streamed JSON saves.
+- **DJ Mode and Selector Mode.** Switch layouts from the header. DJ Mode puts both decks above a shared library with waveform zoom, beat jumps and beat loops.
+- **Unified Library.** Search tracks, artists and crates, filter by key or tempo, and queue tracks in PREPARE. Older crate files migrate when loaded.
+- **AutoDJ and one-button transitions.** AUTO plays PREPARE first, then follows the active library view. Arm MIX and press A or B for Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles. Move a fader or use transport controls to take over.
+- **Performance.** Large libraries use indexed search and cached sidebar counts. Transitions update live controls without rebuilding the whole view on every tick. Background workers handle library saves and artwork caching.
 
 ## Get started on Windows
 
