@@ -543,6 +543,21 @@ pub struct State {
     /// Last master-relative reference derived per crate, used to resync filtered rows.
     last_crate_references: [CrateReference; 2],
     pub crate_open: bool,
+    crate_load_failed: bool,
+    deck_load_request_id: [u64; 2],
+    next_deck_load_id: u64,
+    /// Unified Library engine & virtualized row cache (Phase 3).
+    pub library: library::LibraryState,
+    pub library_search_edit: TextEdit,
+    pub library_view_cache: crate::track_meta::LibraryViewCache,
+    pub library_selection: crate::track_meta::LibrarySidebarSelection,
+    pub library_sort_column: crate::track_meta::LibrarySortColumn,
+    pub library_sort_direction: crate::track_meta::SortDirection,
+    pub library_selected_row: Option<usize>,
+    pub library_key_match_only: bool,
+    pub library_bpm_window_active: bool,
+    pub library_creating_crate: bool,
+    pub library_new_crate_edit: TextEdit,
     pub dj_library_open: bool,
     pub master_side_mode: [MasterSideMode; 2],
     sampler_drawer: bool,
@@ -817,18 +832,20 @@ impl State {
                 None
             }
         };
-        let (mut crate_a, mut crate_b, analysis_cache, crate_error) =
-            match crate_list::load_default_crates_with_cache() {
-                Ok(Some((crate_a, crate_b, analysis_cache))) => {
-                    (crate_a, crate_b, analysis_cache, None)
+        let (library, mut crate_a, mut crate_b, analysis_cache, crate_error) =
+            match crate_list::load_default_library_v4() {
+                Ok(Some((library, crate_a, crate_b, analysis_cache))) => {
+                    (library, crate_a, crate_b, analysis_cache, None)
                 }
                 Ok(None) => (
+                    library::LibraryState::new(),
                     CrateList::new(),
                     CrateList::new(),
                     TrackAnalysisCache::new(),
                     None,
                 ),
                 Err(error) => (
+                    library::LibraryState::new(),
                     CrateList::new(),
                     CrateList::new(),
                     TrackAnalysisCache::new(),
@@ -839,6 +856,7 @@ impl State {
         // persisted `loaded` index describes the previous session, so never paint LOADED
         // until this session has actually loaded that row.
         clear_session_crate_markers(&mut crate_a, &mut crate_b);
+        let crate_load_failed = crate_error.is_some();
         let status = crate_error.map_or_else(
             || {
                 if settings.layout == LayoutMode::SingleDeck {
@@ -875,6 +893,20 @@ impl State {
             crate_search_edits: std::array::from_fn(|_| TextEdit::default()),
             last_crate_references: [CrateReference::default(); 2],
             crate_open: false,
+            crate_load_failed,
+            deck_load_request_id: [0, 0],
+            next_deck_load_id: 1,
+            library,
+            library_search_edit: TextEdit::default(),
+            library_view_cache: crate::track_meta::LibraryViewCache::default(),
+            library_selection: crate::track_meta::LibrarySidebarSelection::AllTracks,
+            library_sort_column: crate::track_meta::LibrarySortColumn::Default,
+            library_sort_direction: crate::track_meta::SortDirection::Asc,
+            library_selected_row: None,
+            library_key_match_only: false,
+            library_bpm_window_active: false,
+            library_creating_crate: false,
+            library_new_crate_edit: TextEdit::default(),
             dj_library_open: true,
             master_side_mode: [initial_side_mode; 2],
             hamburger_open: false,
@@ -1040,6 +1072,7 @@ impl State {
         if settings_normalized {
             let _ = preset::save_settings(&state.settings);
         }
+        state.rebuild_library_cache();
         state
     }
 
@@ -1359,6 +1392,319 @@ impl State {
 
     pub fn deck_artist(&self, deck: usize) -> &str {
         &self.deck_artists[deck.min(1)]
+    }
+
+    fn bump_deck_load_request(&mut self, deck: usize) -> u64 {
+        let deck = deck.min(1);
+        let id = self.next_deck_load_id;
+        self.next_deck_load_id = self.next_deck_load_id.wrapping_add(1).max(1);
+        self.deck_load_request_id[deck] = id;
+        id
+    }
+
+    fn resolve_artist_for_path(&self, deck: usize, path: &Path) -> String {
+        if let Some(artist) = self
+            .analysis_cache
+            .get(path)
+            .and_then(|analysis| analysis.artist.as_deref())
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+        {
+            return artist.to_owned();
+        }
+        for crate_list in [self.crate_for(deck), self.crate_for(1 - deck)] {
+            if let Some(artist) = crate_list
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .and_then(|entry| entry.artist.as_deref())
+                .map(str::trim)
+                .filter(|artist| !artist.is_empty())
+            {
+                return artist.to_owned();
+            }
+            for vcrate in &crate_list.virtual_crates {
+                for playlist in &vcrate.playlists {
+                    if let Some(track) = playlist
+                        .tracks
+                        .iter()
+                        .find(|track| track.path == path && !track.artist.trim().is_empty())
+                    {
+                        return track.artist.trim().to_owned();
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    // ── Unified Library UI contract methods (Phase 3) ─────────────────────────────────────
+
+    fn sync_crates_into_library(&mut self) {
+        let mut entry_keys: HashSet<String> = self
+            .library
+            .entries
+            .iter()
+            .map(|entry| track_meta::path_cache_key(&entry.path))
+            .collect();
+        let mut folder_keys: HashSet<String> = self
+            .library
+            .folders
+            .iter()
+            .map(|folder| track_meta::path_cache_key(folder))
+            .collect();
+        let mut vcrate_ids: HashSet<String> = self
+            .library
+            .virtual_crates
+            .iter()
+            .map(|vcrate| vcrate.id.clone())
+            .collect();
+        for list in [&self.crate_a, &self.crate_b] {
+            for entry in &list.entries {
+                if entry_keys.insert(track_meta::path_cache_key(&entry.path)) {
+                    self.library.entries.push(entry.clone());
+                }
+            }
+            for folder in &list.folders {
+                if folder_keys.insert(track_meta::path_cache_key(folder)) {
+                    self.library.folders.push(folder.clone());
+                }
+            }
+            for vcrate in &list.virtual_crates {
+                if vcrate_ids.insert(vcrate.id.clone()) {
+                    self.library.virtual_crates.push(vcrate.clone());
+                }
+            }
+        }
+        // Propagate any cached tag artist into local CrateEntry records.
+        for entry in &mut self.library.entries {
+            if entry.artist.is_none()
+                && let Some(artist) = self
+                    .analysis_cache
+                    .get(&entry.path)
+                    .and_then(|analysis| analysis.artist.as_ref())
+                    .filter(|artist| !artist.trim().is_empty())
+            {
+                entry.artist = Some(artist.clone());
+            }
+        }
+    }
+
+    pub fn rebuild_library_cache(&mut self) {
+        self.library.selection = self.library_selection.clone();
+        self.library.sort_column = self.library_sort_column;
+        self.library.sort_direction = self.library_sort_direction;
+        self.library.search_text = self.library_search_edit.text.clone();
+        self.library.key_match_only = self.library_key_match_only;
+        self.library.bpm_window_pct = self
+            .library_bpm_window_active
+            .then_some(DEFAULT_BPM_WINDOW_PCT);
+        let reference = self.crate_reference_for(0);
+        let deck_paths = [&self.deck_track_paths[0], &self.deck_track_paths[1]];
+        self.library.rebuild_view_cache(
+            &self.analysis_cache,
+            reference,
+            deck_paths,
+            self.settings.key_notation,
+            &mut self.library_view_cache,
+        );
+        if let Some(selected) = self.library_selected_row
+            && selected >= self.library_view_cache.rows.len()
+        {
+            self.library_selected_row = None;
+        }
+    }
+
+    pub fn library_search_text(&self) -> &str {
+        self.library_search_edit.text.as_str()
+    }
+
+    pub fn set_library_search_text(&mut self, text: String) {
+        self.library_search_edit = TextEdit::new(text);
+        self.rebuild_library_cache();
+    }
+
+    pub fn library_toggle_key_match(&mut self) {
+        self.library_key_match_only = !self.library_key_match_only;
+        self.rebuild_library_cache();
+    }
+
+    pub fn library_toggle_bpm_window(&mut self) {
+        self.library_bpm_window_active = !self.library_bpm_window_active;
+        self.rebuild_library_cache();
+    }
+
+    pub fn library_reference_key_label(&self) -> Option<String> {
+        self.crate_reference_for(0)
+            .key
+            .map(|key| key.notation(self.settings.key_notation))
+    }
+
+    pub fn library_reference_bpm_label(&self) -> Option<String> {
+        self.crate_reference_for(0)
+            .bpm
+            .map(|bpm| format!("{bpm:.1}"))
+    }
+
+    pub fn library_counts(&self) -> (usize, usize) {
+        (
+            self.library_view_cache.rows.len(),
+            self.library_view_cache.total_tracks,
+        )
+    }
+
+    pub fn library_select_sidebar(
+        &mut self,
+        selection: crate::track_meta::LibrarySidebarSelection,
+    ) {
+        if self.library_selection != selection {
+            self.library_selection = selection;
+            self.library_selected_row = None;
+            self.rebuild_library_cache();
+        }
+    }
+
+    pub fn library_toggle_sidebar_expand(
+        &mut self,
+        selection: &crate::track_meta::LibrarySidebarSelection,
+    ) {
+        if !self.library.expanded_nodes.remove(selection) {
+            self.library.expanded_nodes.insert(selection.clone());
+        }
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+    }
+
+    pub fn library_all_tracks_count(&self) -> usize {
+        self.library.total_track_count()
+    }
+
+    pub fn library_prepare_count(&self) -> usize {
+        self.library.prepare.len()
+    }
+
+    pub fn library_custom_crates(&self) -> Vec<crate::track_meta::LibrarySidebarItem> {
+        self.library.sidebar_custom_crates()
+    }
+
+    pub fn library_imported_items(&self) -> Vec<crate::track_meta::LibrarySidebarItem> {
+        self.library.sidebar_imported_items()
+    }
+
+    pub fn library_folder_items(&self) -> Vec<crate::track_meta::LibrarySidebarItem> {
+        self.library.sidebar_folder_items()
+    }
+
+    pub fn library_begin_create_crate(&mut self) {
+        self.library_creating_crate = true;
+        self.library_new_crate_edit = TextEdit::default();
+    }
+
+    pub fn library_commit_create_crate(&mut self, name: String) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && self.library.create_custom_crate(trimmed) {
+            self.library_selection =
+                crate::track_meta::LibrarySidebarSelection::CustomCrate(trimmed.to_owned());
+            self.status = format!("Created crate: {trimmed}");
+            self.save_crate();
+        }
+        self.library_creating_crate = false;
+        self.library_new_crate_edit = TextEdit::default();
+        self.rebuild_library_cache();
+    }
+
+    pub fn library_cancel_create_crate(&mut self) {
+        self.library_creating_crate = false;
+        self.library_new_crate_edit = TextEdit::default();
+    }
+
+    pub fn library_sort_by(&mut self, column: crate::track_meta::LibrarySortColumn) {
+        if self.library_sort_column == column {
+            self.library_sort_direction = self.library_sort_direction.toggle();
+        } else {
+            self.library_sort_column = column;
+            self.library_sort_direction = crate::track_meta::SortDirection::Asc;
+        }
+        self.rebuild_library_cache();
+    }
+
+    pub fn library_select_row(&mut self, index: usize) {
+        if index < self.library_view_cache.rows.len() {
+            self.library_selected_row = Some(index);
+        }
+    }
+
+    pub fn library_selected_row_key(&self) -> Option<String> {
+        let index = self.library_selected_row?;
+        (index < self.library_view_cache.rows.len()).then(|| self.library_row_key(index))
+    }
+
+    pub fn library_row_key(&self, index: usize) -> String {
+        match self.library_view_cache.rows.get(index) {
+            Some(crate::track_meta::LibraryRowId::Local(i)) => format!("lib-local-{i}"),
+            Some(crate::track_meta::LibraryRowId::Virtual {
+                crate_id,
+                playlist,
+                track,
+            }) => {
+                let path = playlist
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                format!("lib-virt-{crate_id}-{path}-{track}")
+            }
+            None => format!("lib-row-{index}"),
+        }
+    }
+
+    pub fn library_row_view(&self, index: usize) -> Option<crate::track_meta::LibraryRowView> {
+        let row_id = self.library_view_cache.rows.get(index)?;
+        let reference = self.crate_reference_for(0);
+        let deck_paths = [&self.deck_track_paths[0], &self.deck_track_paths[1]];
+        self.library.row_view(
+            row_id,
+            &self.analysis_cache,
+            reference,
+            deck_paths,
+            self.settings.key_notation,
+        )
+    }
+
+    pub fn library_load_row_to_deck(&mut self, index: usize, deck: usize) {
+        let Some(row) = self.library_row_view(index) else {
+            return;
+        };
+        if row.missing {
+            self.status = format!("Track missing on disk: {}", row.title);
+            return;
+        }
+        self.library.mark_played(&row.path);
+        self.load_external_track_to(deck.min(1), row.path);
+        self.rebuild_library_cache();
+    }
+
+    pub fn library_toggle_row_prepare(&mut self, index: usize) {
+        let Some(row) = self.library_row_view(index) else {
+            return;
+        };
+        let added = self.library.toggle_prepare(&row.path);
+        self.status = if added {
+            format!("Added to Prepare: {}", row.title)
+        } else {
+            format!("Removed from Prepare: {}", row.title)
+        };
+        self.save_crate();
+    }
+
+    pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
+        if let Some(row) = self.library_row_view(index) {
+            self.status = format!("Choose folder to relink missing track: {}", row.title);
+        }
+        ui::actions::relink_crate(tx);
+    }
+
+    pub fn library_analyze_visible(&mut self) {
+        self.toggle_crate_analysis();
     }
 
     /// High-resolution 128-frame peak envelope for zoomed waveforms, zero-copy shared slice.
@@ -4299,10 +4645,17 @@ impl State {
             let list = if deck == 0 { crate_a } else { crate_b };
             list.reveal_virtual_track_with(&id, analysis_cache, reference);
         }
+        let artist = self
+            .crate_for(deck)
+            .virtual_track(&id)
+            .map(|track| track.artist.trim().to_owned())
+            .filter(|artist| !artist.is_empty())
+            .unwrap_or_else(|| self.resolve_artist_for_path(deck, &path));
         self.pending_crate_load[deck] = None;
         self.pending_virtual_load[deck] = Some(id);
         self.pending_analysis_path[deck] = Some(path.clone());
         self.deck_track_paths[deck] = Some(path.clone());
+        self.deck_artists[deck] = artist;
         self.engine.set_deck_analysis(deck, None);
         self.crate_for_mut(deck).loaded = None;
         self.crate_for_mut(deck).loaded_virtual = None;
@@ -4315,6 +4668,7 @@ impl State {
                 self.pending_virtual_load[deck] = None;
                 self.pending_analysis_path[deck] = None;
                 self.deck_track_paths[deck] = None;
+                self.deck_artists[deck].clear();
                 self.engine.set_deck_analysis(deck, None);
                 self.status = format!("Could not load imported track: {error}");
             }
@@ -4612,6 +4966,7 @@ impl State {
         self.pending_virtual_load[deck] = None;
         self.pending_analysis_path[deck] = Some(entry.path.clone());
         self.deck_track_paths[deck] = Some(entry.path.clone());
+        self.deck_artists[deck] = self.resolve_artist_for_path(deck, &entry.path);
         self.engine.set_deck_analysis(deck, None);
         self.crate_for_mut(deck).loaded_virtual = None;
         match self.engine.load_deck_async(deck, entry.path) {
@@ -4628,6 +4983,7 @@ impl State {
                 self.pending_crate_load[deck] = None;
                 self.pending_analysis_path[deck] = None;
                 self.deck_track_paths[deck] = None;
+                self.deck_artists[deck].clear();
                 self.engine.set_deck_analysis(deck, None);
                 self.status = format!("Could not load crate track: {error}");
             }
@@ -4914,7 +5270,13 @@ impl State {
     }
 
     fn save_crate(&mut self) {
-        if let Err(error) = crate_list::save_default_crates_with_cache(
+        self.sync_crates_into_library();
+        self.rebuild_library_cache();
+        if rune::is_headless() || self.crate_load_failed {
+            return;
+        }
+        if let Err(error) = crate_list::save_default_library_v4(
+            &self.library,
             &self.crate_a,
             &self.crate_b,
             &self.analysis_cache,
@@ -4925,11 +5287,13 @@ impl State {
 
     pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
         let deck = deck.min(1);
+        let _req = self.bump_deck_load_request(deck);
         self.validate_analysis_cache_for(&path);
         self.pending_crate_load[deck] = None;
         self.pending_virtual_load[deck] = None;
         self.pending_analysis_path[deck] = Some(path.clone());
         self.deck_track_paths[deck] = Some(path.clone());
+        self.deck_artists[deck] = self.resolve_artist_for_path(deck, &path);
         self.engine.set_deck_analysis(deck, None);
         self.crate_for_mut(deck).loaded = None;
         self.crate_for_mut(deck).loaded_virtual = None;
@@ -4942,6 +5306,7 @@ impl State {
             Err(error) => {
                 self.pending_analysis_path[deck] = None;
                 self.deck_track_paths[deck] = None;
+                self.deck_artists[deck].clear();
                 self.engine.set_deck_analysis(deck, None);
                 self.status = format!("Could not load that file: {error}");
             }
@@ -5295,6 +5660,7 @@ impl State {
                 self.pending_virtual_load[deck] = None;
                 self.pending_analysis_path[deck] = None;
                 self.deck_track_paths[deck] = None;
+                self.deck_artists[deck].clear();
                 self.engine.set_deck_analysis(deck, None);
                 self.crate_for_mut(deck).loaded = None;
                 self.crate_for_mut(deck).loaded_virtual = None;
@@ -5305,6 +5671,13 @@ impl State {
             if generation != self.deck_generations[deck] {
                 self.deck_generations[deck] = generation;
                 self.deck_names[deck] = self.engine.track_deck_name(deck);
+                if self.deck_names[deck].eq_ignore_ascii_case("SLKTR demo riddim") {
+                    self.deck_artists[deck] = "SLKTR".to_owned();
+                } else if self.deck_names[deck].is_empty()
+                    || self.deck_names[deck] == "No track loaded"
+                {
+                    self.deck_artists[deck].clear();
+                }
                 self.params.set_bool(ParamId::DECK_LOOP_ABS[deck], false);
                 self.params.set(ParamId::DECK_LOOP_STARTS[deck], 0.0);
                 self.params.set(ParamId::DECK_LOOP_ENDS[deck], 0.0);
@@ -5830,7 +6203,11 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if let Err(error) = crate_list::save_default_crates_with_cache(
+        if rune::is_headless() || self.crate_load_failed {
+            return;
+        }
+        if let Err(error) = crate_list::save_default_library_v4(
+            &self.library,
             &self.crate_a,
             &self.crate_b,
             &self.analysis_cache,
@@ -7164,6 +7541,15 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         tx.toggle_full_screen();
         state.hamburger_open = false;
+        return true;
+    }
+    if state.console_mode() == ConsoleMode::Dj
+        && state.dj_library_open
+        && !tx.key_repeat()
+        && (matches!(event.key, Key::Command('f'))
+            || matches!(&event.key, Key::Text(t) if t.eq_ignore_ascii_case("f") && (event.mods.ctrl || event.mods.cmd)))
+    {
+        tx.focus("library-search-input", true);
         return true;
     }
     if state.show_exit_confirm {
