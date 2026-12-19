@@ -7613,6 +7613,13 @@ fn apply_dj_stage_env(state: &mut State) {
             "" | "0" | "false" | "off" | "no"
         );
     }
+    state.settings.sampler_hidden = false;
+    if stage == "empty" {
+        state.library = library::LibraryState::new();
+        state.rebuild_library_cache();
+        state.status = "Add a folder or import crates to get started.".into();
+        return;
+    }
     let _ = state.engine.load_demo_deck(1);
     let fingerprint = FileFingerprint::default();
 
@@ -7779,10 +7786,28 @@ fn apply_dj_stage_env(state: &mut State) {
     }
     state.rebuild_library_cache();
 
+    if stage == "analysis" {
+        state.select_library_row(2, false, false);
+        state.library_menu = state
+            .library_path(2)
+            .map(|path| (LibraryMenu::Track(path), 838., 480.));
+        state.bulk_analysis = Some(BulkAnalysisJob {
+            deck: 0,
+            receiver: None,
+            candidates: VecDeque::new(),
+            total_hint: 24,
+            total: 24,
+            completed: 9,
+            pending: HashSet::from(["fixture".into()]),
+            collector_done: true,
+        });
+        state.status = "Analyzing library tracks.".into();
+        return;
+    }
     state.status = if let Some(n) = stress_count {
         format!("Phase 3 stress fixture active ({n} virtualized tracks, 140.0 BPM / 8A).")
     } else {
-        "Phase 3 DJ stage active (140.0 BPM / 8A + 71.5 BPM / 8B).".into()
+        "Library ready.".into()
     };
 }
 
