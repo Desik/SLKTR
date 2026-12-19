@@ -36,6 +36,9 @@ pub struct LibraryState {
     /// Scanned local root folders.
     #[serde(default)]
     pub folders: Vec<PathBuf>,
+    /// Subtrees removed under retained roots. Tracks stay in All Tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_folders: Vec<PathBuf>,
     /// Imported Rekordbox/Serato/M3U trees.
     #[serde(default)]
     pub virtual_crates: Vec<VirtualCrate>,
@@ -85,6 +88,7 @@ impl Clone for LibraryState {
         Self {
             entries: self.entries.clone(),
             folders: self.folders.clone(),
+            excluded_folders: self.excluded_folders.clone(),
             virtual_crates: self.virtual_crates.clone(),
             prepare: self.prepare.clone(),
             custom_crates: self.custom_crates.clone(),
@@ -189,6 +193,152 @@ impl LibraryState {
             }
             custom.tracks.push(path);
         }
+        self.invalidate_indexes();
+        true
+    }
+
+    /// Renames a user custom crate in place, keeping its tracks and order. Returns false when the
+    /// source crate is missing, the trimmed name is empty or unchanged, or another crate already
+    /// uses it (case-insensitive). Shared local and imported tracks are never touched.
+    pub fn rename_custom_crate(&mut self, old_name: &str, new_name: &str) -> bool {
+        let Some(index) = self.custom_crate_index(old_name) else {
+            return false;
+        };
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let current = self.custom_crates[index].name.clone();
+        if current == trimmed {
+            return false;
+        }
+        let needle = trimmed.to_lowercase();
+        if self
+            .custom_crates
+            .iter()
+            .enumerate()
+            .any(|(other, custom)| other != index && custom.name.to_lowercase() == needle)
+        {
+            return false;
+        }
+        self.custom_crates[index].name = trimmed.to_owned();
+        let previous_key = current.trim().to_lowercase();
+        if let LibrarySidebarSelection::CustomCrate(selected) = &self.selection
+            && selected.trim().to_lowercase() == previous_key
+        {
+            self.selection = LibrarySidebarSelection::CustomCrate(trimmed.to_owned());
+        }
+        self.invalidate_indexes();
+        true
+    }
+
+    /// Deletes one user custom crate. Returns false when no such crate exists. The shared tracks
+    /// (`entries`, imported `virtual_crates`, `prepare` and other crates) stay untouched.
+    pub fn delete_custom_crate(&mut self, name: &str) -> bool {
+        let Some(index) = self.custom_crate_index(name) else {
+            return false;
+        };
+        let removed_key = self.custom_crates.remove(index).name.trim().to_lowercase();
+        if let LibrarySidebarSelection::CustomCrate(selected) = &self.selection
+            && selected.trim().to_lowercase() == removed_key
+        {
+            self.selection = LibrarySidebarSelection::AllTracks;
+        }
+        self.expanded_nodes.retain(|selection| {
+            !matches!(
+                selection,
+                LibrarySidebarSelection::CustomCrate(selected)
+                    if selected.trim().to_lowercase() == removed_key
+            )
+        });
+        self.invalidate_indexes();
+        true
+    }
+
+    /// Appends tracks to a user custom crate, skipping empty paths and duplicates already in the
+    /// crate. Returns true when at least one track was added.
+    pub fn add_tracks_to_crate(&mut self, crate_name: &str, paths: Vec<PathBuf>) -> bool {
+        let Some(index) = self.custom_crate_index(crate_name) else {
+            return false;
+        };
+        let mut seen: HashSet<String> = self.custom_crates[index]
+            .tracks
+            .iter()
+            .map(|track| path_cache_key(track))
+            .collect();
+        let mut added = false;
+        for path in paths {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            if seen.insert(path_cache_key(&path)) {
+                self.custom_crates[index].tracks.push(path);
+                added = true;
+            }
+        }
+        if added {
+            self.invalidate_indexes();
+        }
+        added
+    }
+
+    /// Removes the listed tracks from a user custom crate without deleting them from the shared
+    /// library or any other crate. Returns true when at least one membership was removed.
+    pub fn remove_tracks_from_crate(&mut self, crate_name: &str, paths: Vec<PathBuf>) -> bool {
+        let Some(index) = self.custom_crate_index(crate_name) else {
+            return false;
+        };
+        let keys: HashSet<String> = paths
+            .iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path_cache_key(path))
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let custom = &mut self.custom_crates[index];
+        let before = custom.tracks.len();
+        custom
+            .tracks
+            .retain(|track| !keys.contains(&path_cache_key(track)));
+        if custom.tracks.len() == before {
+            return false;
+        }
+        self.invalidate_indexes();
+        true
+    }
+
+    pub fn folder_includes(&self, root: &Path, path: &Path) -> bool {
+        path.starts_with(root) && !self.excluded_folders.iter().any(|p| path.starts_with(p))
+    }
+
+    pub fn restore_folder(&mut self, folder: &Path) {
+        let before = self.excluded_folders.len();
+        self.excluded_folders.retain(|p| !folder.starts_with(p));
+        if before != self.excluded_folders.len() {
+            self.invalidate_indexes();
+        }
+    }
+
+    /// Keep sibling branches and shared tracks when removing a nested source.
+    pub fn remove_folder(&mut self, folder: &Path) -> bool {
+        if folder.as_os_str().is_empty()
+            || !self
+                .folders
+                .iter()
+                .any(|root| self.folder_includes(root, folder))
+        {
+            return false;
+        }
+        self.folders.retain(|root| !root.starts_with(folder));
+        self.excluded_folders.retain(|p| !p.starts_with(folder));
+        if self.folders.iter().any(|root| folder.starts_with(root)) {
+            self.excluded_folders.push(folder.to_owned());
+        }
+        if matches!(&self.selection, LibrarySidebarSelection::Folder(p) if p.starts_with(folder)) {
+            self.selection = LibrarySidebarSelection::AllTracks;
+        }
+        self.expanded_nodes.retain(|selection|!matches!(selection,LibrarySidebarSelection::Folder(p) if p.starts_with(folder)));
         self.invalidate_indexes();
         true
     }
@@ -446,7 +596,7 @@ impl LibraryState {
                 } else {
                     let mut order = 0_usize;
                     for (local_index, entry) in self.entries.iter().enumerate() {
-                        if entry.path.starts_with(folder) {
+                        if self.folder_includes(folder, &entry.path) {
                             if let Some(candidate) = filter.local_candidate(local_index, order) {
                                 candidates.push(candidate);
                             }
@@ -1029,7 +1179,7 @@ impl LibraryState {
         for (index, entry) in self.entries.iter().enumerate() {
             let Some(root) = folder_roots
                 .iter()
-                .find(|root| entry.path.starts_with(root))
+                .find(|root| self.folder_includes(root, &entry.path))
             else {
                 continue;
             };
@@ -2845,5 +2995,103 @@ mod tests {
             &mut view,
         );
         assert_eq!(view.rows.len(), 2);
+    }
+
+    #[test]
+    fn crate_mutations_invalidate_indexes_and_preserve_shared_tracks() {
+        let mut library = LibraryState::new();
+        library.entries = vec![
+            local_entry("Music/one.wav", "One", "Artist", "WAV", Some(120.0)),
+            local_entry("Music/two.wav", "Two", "Artist", "WAV", Some(180.0)),
+        ];
+        library.folders = vec![PathBuf::from("Music")];
+        assert!(library.create_custom_crate("Dub"));
+        assert!(library.create_custom_crate("Jungle"));
+        let one = PathBuf::from("Music/one.wav");
+        let two = PathBuf::from("Music/two.wav");
+        assert!(library.add_tracks_to_crate("dub", vec![one.clone(), two.clone()]));
+        assert!(library.prepare.is_empty());
+        assert!(library.toggle_prepare(&one));
+        assert!(!library.indexes.borrow().built);
+
+        // Add skips duplicates and empty paths; removing a membership keeps the shared track.
+        assert!(!library.add_tracks_to_crate("Dub", vec![one.clone(), PathBuf::new()]));
+        assert!(!library.add_tracks_to_crate("Missing", vec![two.clone()]));
+        assert!(library.remove_tracks_from_crate("DUB", vec![two.clone()]));
+        assert_eq!(library.custom_crates[0].tracks, vec![one.clone()]);
+        assert!(!library.remove_tracks_from_crate("Dub", vec![two]));
+        assert_eq!(library.entries.len(), 2);
+        assert_eq!(library.prepare, vec![one.clone()]);
+        assert!(!library.indexes.borrow().built);
+
+        // Rename validates uniqueness, updates the active selection and refreshes the sidebar.
+        library.selection = LibrarySidebarSelection::CustomCrate("Dub".to_owned());
+        assert!(!library.rename_custom_crate("Dub", "  "));
+        assert!(!library.rename_custom_crate("Dub", "jungle"));
+        assert!(!library.rename_custom_crate("Dub", "Dub"));
+        assert!(!library.rename_custom_crate("Missing", "Other"));
+        assert!(library.rename_custom_crate("Dub", "  Peak Time  "));
+        assert_eq!(library.custom_crates[0].name, "Peak Time");
+        assert_eq!(library.custom_crates[0].tracks, vec![one.clone()]);
+        assert_eq!(
+            library.selection,
+            LibrarySidebarSelection::CustomCrate("Peak Time".to_owned())
+        );
+        assert_eq!(
+            library
+                .sidebar_custom_crates()
+                .into_iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>(),
+            vec!["Peak Time".to_owned(), "Jungle".to_owned()]
+        );
+
+        // Delete only drops the crate and falls back to All Tracks when it was selected.
+        assert!(library.delete_custom_crate("peak time"));
+        assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
+        assert_eq!(library.entries.len(), 2);
+        assert_eq!(library.folders, vec![PathBuf::from("Music")]);
+        assert_eq!(library.prepare, vec![one]);
+        assert_eq!(library.custom_crates.len(), 1);
+        assert_eq!(library.custom_crates[0].name, "Jungle");
+        assert!(!library.delete_custom_crate("Peak Time"));
+        assert!(!library.indexes.borrow().built);
+    }
+
+    #[test]
+    fn remove_folder_keeps_shared_tracks_and_prunes_stale_selection() {
+        let mut library = LibraryState::new();
+        library.entries = vec![
+            local_entry("Library/Dub/one.flac", "One", "Artist", "FLAC", None),
+            local_entry("Other/two.wav", "Two", "Artist", "WAV", None),
+        ];
+        library.folders = vec![PathBuf::from("Library"), PathBuf::from("Other")];
+        let nested = PathBuf::from("Library/Dub");
+        library.selection = LibrarySidebarSelection::Folder(nested.clone());
+        library
+            .expanded_nodes
+            .insert(LibrarySidebarSelection::Folder(nested.clone()));
+        let folders = library.sidebar_folder_items();
+        assert_eq!(folders.len(), 2);
+
+        assert!(library.remove_folder(&nested));
+        assert_eq!(library.folders.len(), 2);
+        assert_eq!(library.entries.len(), 2);
+        assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
+        assert!(library.expanded_nodes.is_empty());
+        assert!(!library.indexes.borrow().built);
+        let json = serde_json::to_vec(&library).unwrap();
+        let mut library: LibraryState = serde_json::from_slice(&json).unwrap();
+        let root = Path::new("Library");
+        assert!(!library.folder_includes(root, &nested));
+        assert!(library.folder_includes(root, Path::new("Library/Dubstep/two.wav")));
+        assert!(!library.remove_folder(&nested));
+        library.restore_folder(&nested);
+        assert!(library.folder_includes(root, &nested));
+        assert!(library.remove_folder(root));
+        assert!(library.remove_folder(&PathBuf::from("Other")));
+        assert!(library.folders.is_empty());
+        assert_eq!(library.entries.len(), 2);
+        assert!(!library.remove_folder(&PathBuf::from("Other")));
     }
 }
