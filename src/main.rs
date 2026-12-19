@@ -1637,6 +1637,8 @@ impl State {
                 entry.artist = Some(artist.clone());
             }
         }
+        // Any pushes or artist propagation above invalidate cached search/sidebar indexes.
+        self.library.invalidate_indexes();
     }
 
     pub fn rebuild_library_cache(&mut self) {
@@ -3756,6 +3758,9 @@ impl State {
         let seen_before = self.analysis_seen.len();
         self.analysis_seen.retain(|key, _| keep.contains(key));
         let seen_changed = self.analysis_seen.len() != seen_before;
+        if removed > 0 {
+            self.library.invalidate_indexes();
+        }
         if removed > 0 || seen_changed {
             self.analysis_cache_dirty = true;
             for (deck, loaded) in self.deck_track_paths.iter().enumerate() {
@@ -4187,6 +4192,7 @@ impl State {
             let multiplier = analysis.cycle_bpm_multiplier();
             let bpm = analysis.bpm_text();
             self.republish_analysis_for_path(&path);
+            self.library.invalidate_indexes();
             self.analysis_cache_dirty = true;
             self.save_crate();
             self.status = if bpm == "—" {
@@ -4202,6 +4208,7 @@ impl State {
                 .virtual_track_analysis_mut(&id)
                 .map(TrackAnalysis::cycle_bpm_multiplier);
             if let Some(multiplier) = multiplier {
+                self.library.invalidate_indexes();
                 self.save_crate();
                 self.status = format!("BPM multiplier: {}.", multiplier.label());
                 return;
@@ -4582,6 +4589,8 @@ impl State {
                 self.queue_analysis(track.path.clone(), fingerprint, None);
             }
         }
+        // Cached analysis fields (BPM/key/artist) feed library filters, sorting and search.
+        self.library.invalidate_indexes();
     }
 
     /// Queues one path for background analysis. Returns true when this call added a new
@@ -4662,6 +4671,7 @@ impl State {
                         edits,
                     );
                     self.republish_analysis_for_path(&path);
+                    self.library.invalidate_indexes();
                     self.analysis_cache_dirty = true;
                     changed = true;
                 }

@@ -257,19 +257,24 @@ fn render_row(state: &State, index: usize) -> El {
         p.control_hover
     };
     let data_color = if selected { p.ink } else { p.muted };
+    let title_text = view.title;
+    let artist_text = view.artist;
+    let bpm_text = view.bpm_text;
+    let key_text = view.key_text;
+    let time_text = view.time_text;
 
     let status_cell = fixed_cell(STATUS_W).child(status_badge(p, view.status));
-    let title = label(&view.title, TYPE_BUTTON_SMALL, 600.0, p.ink)
+    let title = label(&title_text, TYPE_BUTTON_SMALL, 600.0, p.ink)
         .truncate()
         .grow(3.0)
         .min_w(0.0);
-    let artist = label(&view.artist, TYPE_META, 550.0, p.muted)
+    let artist = label(&artist_text, TYPE_META, 550.0, p.muted)
         .truncate()
         .grow(2.0)
         .min_w(0.0);
     let bpm = fixed_cell(BPM_W)
         .justify_end()
-        .child(mono(view.bpm_text.clone(), TYPE_META, 650.0, data_color).shrink_by(0.0));
+        .child(mono(bpm_text, TYPE_META, 650.0, data_color).shrink_by(0.0));
     let key_cell = fixed_cell(KEY_W)
         .gap(4.0)
         .child(
@@ -278,10 +283,10 @@ fn render_row(state: &State, index: usize) -> El {
                 .fill(harmonic_dot_color(p, view.harmonic))
                 .shrink_by(0.0),
         )
-        .child(mono(view.key_text.clone(), TYPE_META, 700.0, data_color).shrink_by(0.0));
+        .child(mono(key_text, TYPE_META, 700.0, data_color).shrink_by(0.0));
     let time = fixed_cell(TIME_W)
         .justify_end()
-        .child(mono(view.time_text.clone(), TYPE_META, 600.0, data_color).shrink_by(0.0));
+        .child(mono(time_text, TYPE_META, 600.0, data_color).shrink_by(0.0));
     let load = if view.missing {
         fixed_cell(LOAD_W)
             .justify_center()
@@ -330,10 +335,10 @@ fn render_row(state: &State, index: usize) -> El {
                 .min_w(32.0),
             )
     };
-    let accessible = if view.artist.trim().is_empty() {
-        view.title.clone()
+    let accessible = if artist_text.trim().is_empty() {
+        title_text
     } else {
-        format!("{} — {}", view.title, view.artist)
+        format!("{} — {}", title_text, artist_text)
     };
 
     row()

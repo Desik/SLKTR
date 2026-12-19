@@ -13,6 +13,7 @@ use crate::track_meta::{
     TrackAnalysisCache, bpm_matches_window, path_cache_key,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ pub struct CustomCrate {
 
 /// Complete Unified Library state. Persisted fields round-trip through schema v4; runtime-only
 /// fields always start fresh after a load.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LibraryState {
     /// Unified, deduplicated local tracks across every folder and legacy crate.
     #[serde(default)]
@@ -68,11 +69,52 @@ pub struct LibraryState {
     /// Runtime-only BPM window tolerance percentage when active.
     #[serde(skip)]
     pub bpm_window_pct: Option<f64>,
+    /// Runtime-only normalized search/sidebar/folder index data.
+    #[serde(skip)]
+    indexes: RefCell<LibraryIndexes>,
+    /// Runtime-only memoized filtered/sorted view rows.
+    #[serde(skip)]
+    view_memo: RefCell<Option<ViewMemo>>,
+    /// Runtime-only data revision bumped whenever cached derived data is invalidated.
+    #[serde(skip)]
+    data_revision: u64,
+}
+
+impl Clone for LibraryState {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            folders: self.folders.clone(),
+            virtual_crates: self.virtual_crates.clone(),
+            prepare: self.prepare.clone(),
+            custom_crates: self.custom_crates.clone(),
+            played_tracks: self.played_tracks.clone(),
+            expanded_nodes: self.expanded_nodes.clone(),
+            selection: self.selection.clone(),
+            sort_column: self.sort_column,
+            sort_direction: self.sort_direction,
+            search_text: self.search_text.clone(),
+            key_match_only: self.key_match_only,
+            bpm_window_pct: self.bpm_window_pct,
+            indexes: RefCell::new(LibraryIndexes::default()),
+            view_memo: RefCell::new(None),
+            data_revision: self.data_revision,
+        }
+    }
 }
 
 impl LibraryState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drops all derived search, sidebar, folder and path caches. Call this after mutating the
+    /// public persisted/runtime fields directly (or after changing the shared analysis cache);
+    /// LibraryState's own mutating methods invalidate automatically.
+    pub fn invalidate_indexes(&mut self) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+        *self.indexes.get_mut() = LibraryIndexes::default();
+        *self.view_memo.get_mut() = None;
     }
 
     /// Merges two legacy deck crates into one Unified Library, deduplicating entries by
@@ -124,6 +166,7 @@ impl LibraryState {
             name: trimmed.to_owned(),
             tracks: Vec::new(),
         });
+        self.invalidate_indexes();
         true
     }
 
@@ -135,15 +178,18 @@ impl LibraryState {
             return false;
         };
         let key = path_cache_key(&path);
-        let custom = &mut self.custom_crates[index];
-        if custom
-            .tracks
-            .iter()
-            .any(|track| path_cache_key(track) == key)
         {
-            return false;
+            let custom = &mut self.custom_crates[index];
+            if custom
+                .tracks
+                .iter()
+                .any(|track| path_cache_key(track) == key)
+            {
+                return false;
+            }
+            custom.tracks.push(path);
         }
-        custom.tracks.push(path);
+        self.invalidate_indexes();
         true
     }
 
@@ -153,17 +199,17 @@ impl LibraryState {
             return false;
         }
         let key = path_cache_key(path);
-        if let Some(position) = self
-            .prepare
-            .iter()
-            .position(|prepared| path_cache_key(prepared) == key)
-        {
+        self.ensure_indexes();
+        let existing = { self.indexes.borrow().prepare_position.get(&key).copied() };
+        let added = if let Some(position) = existing {
             self.prepare.remove(position);
             false
         } else {
             self.prepare.push(path.to_path_buf());
             true
-        }
+        };
+        self.invalidate_indexes();
+        added
     }
 
     pub fn is_in_prepare(&self, path: &Path) -> bool {
@@ -174,14 +220,13 @@ impl LibraryState {
     }
 
     fn is_in_prepare_key(&self, path_key: &str) -> bool {
-        self.prepare
-            .iter()
-            .any(|prepared| path_cache_key(prepared) == path_key)
+        self.ensure_indexes();
+        self.indexes.borrow().prepare_keys.contains(path_key)
     }
 
     pub fn mark_played(&mut self, path: &Path) {
-        if !path.as_os_str().is_empty() {
-            self.played_tracks.insert(path_cache_key(path));
+        if !path.as_os_str().is_empty() && self.played_tracks.insert(path_cache_key(path)) {
+            self.invalidate_indexes();
         }
     }
 
@@ -194,11 +239,15 @@ impl LibraryState {
     /// Pure in-memory: no filesystem access.
     pub fn set_thumb_hash(&mut self, path: &Path, thumb_hash: Option<String>) -> bool {
         let key = path_cache_key(path);
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| path_cache_key(&entry.path) == key)
-        else {
+        self.ensure_indexes();
+        let entry_index = {
+            self.indexes
+                .borrow()
+                .local_by_key
+                .get(&key)
+                .map(|slots| slots.first)
+        };
+        let Some(entry) = entry_index.and_then(|index| self.entries.get_mut(index)) else {
             return false;
         };
         if entry.thumb_hash == thumb_hash {
@@ -213,10 +262,15 @@ impl LibraryState {
     /// Pure in-memory: no filesystem access.
     pub fn thumb_hash_for_path(&self, path: &Path) -> Option<&str> {
         let key = path_cache_key(path);
-        self.entries
-            .iter()
-            .find(|entry| path_cache_key(&entry.path) == key)
-            .and_then(|entry| entry.thumb_hash.as_deref())
+        self.ensure_indexes();
+        let entry_index = {
+            self.indexes
+                .borrow()
+                .local_by_key
+                .get(&key)
+                .map(|slots| slots.first)
+        };
+        entry_index.and_then(|index| self.entries[index].thumb_hash.as_deref())
     }
 
     /// Total local + imported tracks in the library independent of selection and filters.
@@ -240,74 +294,193 @@ impl LibraryState {
         _key_notation: KeyNotation,
         cache: &mut LibraryViewCache,
     ) {
+        self.ensure_indexes();
         let deck_keys = [
             deck_paths[0].as_ref().map(|path| path_cache_key(path)),
             deck_paths[1].as_ref().map(|path| path_cache_key(path)),
         ];
         let needle = self.search_text.trim().to_lowercase();
-        let matching_crate_paths = self
-            .custom_crates
-            .iter()
-            .filter(|c| !needle.is_empty() && c.name.to_lowercase().contains(&needle))
-            .flat_map(|c| c.tracks.iter().map(|path| path_cache_key(path)))
-            .collect();
-        let context = ViewContext {
-            analysis_cache,
-            reference,
-            deck_keys,
-            needle,
-            matching_crate_paths,
+        let memo_key = ViewMemoKey {
+            revision: self.data_revision,
+            selection: self.selection.clone(),
+            sort_column: self.sort_column,
+            sort_direction: self.sort_direction,
+            needle: needle.clone(),
             key_match_only: self.key_match_only,
             bpm_window_pct: self.bpm_window_pct,
-            played: &self.played_tracks,
+            reference,
+            deck_keys: deck_keys.clone(),
+        };
+        if let Some(memo) = self.view_memo.borrow().as_ref()
+            && memo.key == memo_key
+        {
+            let indexes = self.indexes.borrow();
+            cache.rows.clear();
+            cache.rows.reserve(memo.rows.len());
+            for &row in &memo.rows {
+                cache.rows.push(materialize_row(&indexes, self, row));
+            }
+            cache.total_tracks = memo.total_tracks;
+            cache.version = cache.version.wrapping_add(1);
+            return;
+        }
+
+        let (has_missing_artist, sort_needs_analysis) = {
+            let indexes = self.indexes.borrow();
+            (
+                indexes.has_missing_artist,
+                matches!(
+                    self.sort_column,
+                    LibrarySortColumn::Bpm | LibrarySortColumn::Key
+                ),
+            )
+        };
+        let filter_active = self.key_match_only || self.bpm_window_pct.is_some();
+        let filter_possible = (!self.key_match_only || reference.key.is_some())
+            && (self.bpm_window_pct.is_none() || reference.bpm.is_some());
+        let need_snapshot = sort_needs_analysis
+            || (filter_active && filter_possible)
+            || (has_missing_artist
+                && (!needle.is_empty() || self.sort_column == LibrarySortColumn::Artist));
+        if need_snapshot {
+            self.ensure_analysis_snapshot(analysis_cache);
+        }
+
+        let indexes = self.indexes.borrow();
+        let snapshot = indexes.analysis.as_ref();
+        let mut matching_mask = 0_u64;
+        let mut matching_fallback: Option<HashSet<String>> = None;
+        if !needle.is_empty() {
+            if indexes.custom_crates.len() <= 64 {
+                for (index, custom) in indexes.custom_crates.iter().enumerate() {
+                    if custom.name_lower.contains(&needle) {
+                        matching_mask |= 1_u64 << index;
+                    }
+                }
+            } else {
+                let mut keys = HashSet::new();
+                for (index, custom) in indexes.custom_crates.iter().enumerate() {
+                    if custom.name_lower.contains(&needle) {
+                        for path in &self.custom_crates[index].tracks {
+                            keys.insert(path_cache_key(path));
+                        }
+                    }
+                }
+                matching_fallback = Some(keys);
+            }
+        }
+        let filter = ViewFilter {
+            library: self,
+            indexes: &indexes,
+            snapshot,
+            needle: needle.as_str(),
+            matching_mask,
+            matching_fallback: matching_fallback.as_ref(),
+            reference,
+            deck_keys: &deck_keys,
+            key_match_only: self.key_match_only,
+            bpm_window_pct: self.bpm_window_pct,
+            sort_column: self.sort_column,
         };
 
-        let mut ids = Vec::new();
+        let mut candidates: Vec<TrackCandidate<'_>> = Vec::new();
+        let total_tracks;
         match &self.selection {
             LibrarySidebarSelection::AllTracks => {
-                ids.extend((0..self.entries.len()).map(LibraryRowId::Local));
-            }
-            LibrarySidebarSelection::Prepare => self.collect_path_rows(&self.prepare, &mut ids),
-            LibrarySidebarSelection::CustomCrate(name) => {
-                if let Some(index) = self.custom_crate_index(name) {
-                    self.collect_path_rows(&self.custom_crates[index].tracks, &mut ids);
-                }
-            }
-            LibrarySidebarSelection::ImportedCrate { crate_id, playlist } => {
-                self.collect_imported_selection_rows(crate_id, playlist, &mut ids);
-            }
-            LibrarySidebarSelection::Folder(folder) => {
-                for (index, entry) in self.entries.iter().enumerate() {
-                    if entry.path.starts_with(folder) {
-                        ids.push(LibraryRowId::Local(index));
+                total_tracks = self.entries.len();
+                for index in 0..self.entries.len() {
+                    if let Some(candidate) = filter.local_candidate(index, index) {
+                        candidates.push(candidate);
                     }
                 }
             }
-        }
-
-        let total_tracks = ids.len();
-        let mut candidates = Vec::new();
-        for (order, id) in ids.into_iter().enumerate() {
-            let candidate = match &id {
-                LibraryRowId::Local(index) => self.local_candidate(*index, order, &context),
-                LibraryRowId::Virtual {
-                    crate_id,
-                    playlist,
-                    track,
-                } => self.virtual_candidate(crate_id, playlist, *track, order, &context),
-            };
-            if let Some(candidate) = candidate {
-                candidates.push(candidate);
+            LibrarySidebarSelection::Prepare => {
+                total_tracks = indexes.prepare_rows.len();
+                for (order, row) in indexes.prepare_rows.iter().enumerate() {
+                    if let Some(candidate) = filter.row_candidate(*row, order) {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+            LibrarySidebarSelection::CustomCrate(name) => {
+                let rows = self
+                    .custom_crate_index(name)
+                    .map(|index| indexes.custom_crates[index].row_refs.as_slice())
+                    .unwrap_or(&[]);
+                total_tracks = rows.len();
+                for (order, &row) in rows.iter().enumerate() {
+                    if let Some(candidate) = filter.row_candidate(row, order) {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+            LibrarySidebarSelection::ImportedCrate { crate_id, playlist } => {
+                let range = indexes
+                    .virtual_crate_by_id
+                    .get(crate_id.as_str())
+                    .and_then(|&crate_index| {
+                        indexes.virtual_ranges[crate_index].get(playlist.as_slice())
+                    })
+                    .copied();
+                match range {
+                    Some((start, end)) => {
+                        total_tracks = end - start;
+                        for (order, virtual_index) in (start..end).enumerate() {
+                            if let Some(candidate) = filter.virtual_candidate(virtual_index, order)
+                            {
+                                candidates.push(candidate);
+                            }
+                        }
+                    }
+                    None => total_tracks = 0,
+                }
+            }
+            LibrarySidebarSelection::Folder(folder) => {
+                if let Some(rows) = indexes.folder_entry_rows.get(folder) {
+                    total_tracks = rows.len();
+                    for (order, &local_index) in rows.iter().enumerate() {
+                        if let Some(candidate) = filter.local_candidate(local_index, order) {
+                            candidates.push(candidate);
+                        }
+                    }
+                } else {
+                    let mut order = 0_usize;
+                    for (local_index, entry) in self.entries.iter().enumerate() {
+                        if entry.path.starts_with(folder) {
+                            if let Some(candidate) = filter.local_candidate(local_index, order) {
+                                candidates.push(candidate);
+                            }
+                            order += 1;
+                        }
+                    }
+                    total_tracks = order;
+                }
             }
         }
-        candidates.sort_by(|left, right| {
-            compare_candidates(left, right, self.sort_column, self.sort_direction)
-        });
 
-        cache.rows = candidates
-            .into_iter()
-            .map(|candidate| candidate.id)
-            .collect();
+        let sort_column = self.sort_column;
+        let sort_direction = self.sort_direction;
+        if sort_column != LibrarySortColumn::Default {
+            candidates.sort_unstable_by(|left, right| {
+                compare_candidates(left, right, sort_column, sort_direction)
+            });
+        }
+        let mut ordered_rows = Vec::with_capacity(candidates.len());
+        if sort_column == LibrarySortColumn::Default && sort_direction == SortDirection::Desc {
+            ordered_rows.extend(candidates.iter().rev().map(|candidate| candidate.row));
+        } else {
+            ordered_rows.extend(candidates.iter().map(|candidate| candidate.row));
+        }
+        cache.rows.clear();
+        cache.rows.reserve(ordered_rows.len());
+        for &row in &ordered_rows {
+            cache.rows.push(materialize_row(&indexes, self, row));
+        }
+        *self.view_memo.borrow_mut() = Some(ViewMemo {
+            key: memo_key,
+            rows: ordered_rows,
+            total_tracks,
+        });
         cache.total_tracks = total_tracks;
         cache.version = cache.version.wrapping_add(1);
     }
@@ -410,88 +583,45 @@ impl LibraryState {
     }
 
     pub fn sidebar_custom_crates(&self) -> Vec<LibrarySidebarItem> {
-        if self.custom_crates.is_empty() {
-            return Vec::new();
-        }
-        let local_by_key = self.local_entry_index_by_key();
-        let mut virtual_keys: Option<HashSet<String>> = None;
-        let mut items = Vec::with_capacity(self.custom_crates.len());
-        for custom in &self.custom_crates {
-            let mut seen = HashSet::new();
-            let mut count = 0;
-            for path in &custom.tracks {
-                let key = path_cache_key(path);
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                if local_by_key.contains_key(&key) {
-                    count += 1;
-                } else {
-                    let keys = virtual_keys.get_or_insert_with(|| self.virtual_path_keys());
-                    if keys.contains(&key) {
-                        count += 1;
-                    }
-                }
-            }
-            items.push(LibrarySidebarItem {
-                selection: LibrarySidebarSelection::CustomCrate(custom.name.clone()),
-                label: custom.name.clone(),
-                count,
-                depth: 0,
-                expandable: false,
-                expanded: false,
-            });
-        }
-        items
+        self.ensure_indexes();
+        self.indexes.borrow().custom_items.clone()
     }
 
     pub fn sidebar_imported_items(&self) -> Vec<LibrarySidebarItem> {
-        let mut crates = self.virtual_crates.iter().collect::<Vec<_>>();
-        crates.sort_by_key(|virtual_crate| {
-            (virtual_crate.name.to_lowercase(), virtual_crate.id.clone())
-        });
+        self.ensure_indexes();
+        let indexes = self.indexes.borrow();
+        if indexes.imported_roots.is_empty() {
+            return Vec::new();
+        }
         let mut items = Vec::new();
-        for virtual_crate in crates {
-            let root_selection = LibrarySidebarSelection::ImportedCrate {
-                crate_id: virtual_crate.id.clone(),
-                playlist: Vec::new(),
-            };
-            let expandable = !virtual_crate.playlists.is_empty();
-            let expanded = expandable && self.expanded_nodes.contains(&root_selection);
-            items.push(LibrarySidebarItem {
-                selection: root_selection,
-                label: virtual_crate.name.clone(),
-                count: virtual_crate
-                    .playlists
-                    .iter()
-                    .map(ImportedPlaylist::track_count)
-                    .sum(),
-                depth: 0,
-                expandable,
-                expanded,
-            });
-            if expanded {
-                for (index, playlist) in virtual_crate.playlists.iter().enumerate() {
-                    let mut path = vec![index];
-                    push_imported_sidebar_items(
-                        &mut items,
-                        &self.expanded_nodes,
-                        &virtual_crate.id,
-                        playlist,
-                        &mut path,
-                        1,
-                    );
-                }
-            }
+        for &root in &indexes.imported_roots {
+            push_imported_sidebar_items_from_index(
+                &mut items,
+                &self.virtual_crates,
+                &self.expanded_nodes,
+                &indexes,
+                root,
+                0,
+            );
         }
         items
     }
 
     pub fn sidebar_folder_items(&self) -> Vec<LibrarySidebarItem> {
+        self.ensure_indexes();
+        let indexes = self.indexes.borrow();
+        if indexes.folder_node_roots.is_empty() {
+            return Vec::new();
+        }
         let mut items = Vec::new();
-        for root in self.folder_roots() {
-            let counts = self.folder_tree_counts(&root);
-            push_folder_sidebar_items(&mut items, &self.expanded_nodes, &counts, &root, 0);
+        for &root in &indexes.folder_node_roots {
+            push_folder_sidebar_items_from_index(
+                &mut items,
+                &self.expanded_nodes,
+                &indexes,
+                root,
+                0,
+            );
         }
         items
     }
@@ -736,6 +866,292 @@ impl LibraryState {
                 self.prepare.push(path.clone());
             }
         }
+        self.invalidate_indexes();
+    }
+
+    fn ensure_indexes(&self) {
+        if self.indexes.borrow().built {
+            return;
+        }
+        let built = self.build_indexes();
+        *self.indexes.borrow_mut() = built;
+    }
+
+    fn build_indexes(&self) -> LibraryIndexes {
+        let mut indexes = LibraryIndexes {
+            built: true,
+            ..LibraryIndexes::default()
+        };
+        let mut has_missing_artist = false;
+
+        indexes.local.reserve(self.entries.len());
+        for (index, entry) in self.entries.iter().enumerate() {
+            let path_key = path_cache_key(&entry.path);
+            let slots = indexes
+                .local_by_key
+                .entry(path_key.clone())
+                .or_insert(LocalKeySlots {
+                    first: index,
+                    last: index,
+                });
+            slots.last = index;
+            let title = display_title(&entry.title, &entry.path);
+            let artist_lower = effective_artist(entry.artist.as_deref(), None).to_lowercase();
+            if artist_lower.is_empty() {
+                has_missing_artist = true;
+            }
+            let format = effective_format(&entry.format, &entry.path);
+            indexes.local.push(LocalIndexEntry {
+                path_key,
+                path_lower: entry.path.to_string_lossy().to_lowercase(),
+                title_lower: title.to_lowercase(),
+                artist_lower,
+                format_lower: format.to_lowercase(),
+                crate_mask: 0,
+            });
+        }
+
+        indexes.virtual_ranges = vec![HashMap::new(); self.virtual_crates.len()];
+        for (crate_index, virtual_crate) in self.virtual_crates.iter().enumerate() {
+            indexes
+                .virtual_crate_by_id
+                .entry(virtual_crate.id.clone())
+                .or_insert(crate_index);
+            let root_start = indexes.virtual_entries.len();
+            let mut playlist_path = Vec::new();
+            for (playlist_index, playlist) in virtual_crate.playlists.iter().enumerate() {
+                playlist_path.push(playlist_index);
+                build_virtual_playlist_index(
+                    crate_index,
+                    playlist,
+                    &mut playlist_path,
+                    &mut indexes.virtual_entries,
+                    &mut indexes.virtual_by_key,
+                    &mut indexes.virtual_ranges[crate_index],
+                    &mut has_missing_artist,
+                );
+                playlist_path.pop();
+            }
+            let root_end = indexes.virtual_entries.len();
+            indexes.virtual_ranges[crate_index].insert(Vec::new(), (root_start, root_end));
+        }
+        indexes.has_missing_artist = has_missing_artist;
+
+        let custom_count = self.custom_crates.len();
+        let mut mask_by_key: HashMap<String, u64> = HashMap::new();
+        indexes.custom_crates.reserve(custom_count);
+        for (crate_index, custom) in self.custom_crates.iter().enumerate() {
+            let mut seen = HashSet::new();
+            let mut row_refs = Vec::new();
+            for path in &custom.tracks {
+                let key = path_cache_key(path);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                if crate_index < 64 {
+                    *mask_by_key.entry(key.clone()).or_insert(0) |= 1_u64 << crate_index;
+                }
+                if let Some(slots) = indexes.local_by_key.get(&key) {
+                    row_refs.push(RowRef::Local(slots.last));
+                } else if let Some(&virtual_index) = indexes.virtual_by_key.get(&key) {
+                    row_refs.push(RowRef::Virtual(virtual_index));
+                }
+            }
+            indexes.custom_crates.push(CustomCrateIndex {
+                name_lower: custom.name.to_lowercase(),
+                row_refs,
+            });
+        }
+        if !mask_by_key.is_empty() {
+            for entry in &mut indexes.local {
+                if let Some(&mask) = mask_by_key.get(&entry.path_key) {
+                    entry.crate_mask = mask;
+                }
+            }
+            for entry in &mut indexes.virtual_entries {
+                if let Some(&mask) = mask_by_key.get(&entry.path_key) {
+                    entry.crate_mask = mask;
+                }
+            }
+        }
+        indexes.custom_items = self
+            .custom_crates
+            .iter()
+            .zip(&indexes.custom_crates)
+            .map(|(custom, indexed)| LibrarySidebarItem {
+                selection: LibrarySidebarSelection::CustomCrate(custom.name.clone()),
+                label: custom.name.clone(),
+                count: indexed.row_refs.len(),
+                depth: 0,
+                expandable: false,
+                expanded: false,
+            })
+            .collect();
+
+        let mut prepare_seen = HashSet::new();
+        for (position, path) in self.prepare.iter().enumerate() {
+            let key = path_cache_key(path);
+            indexes
+                .prepare_position
+                .entry(key.clone())
+                .or_insert(position);
+            indexes.prepare_keys.insert(key.clone());
+            if !prepare_seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(slots) = indexes.local_by_key.get(&key) {
+                indexes.prepare_rows.push(RowRef::Local(slots.last));
+            } else if let Some(&virtual_index) = indexes.virtual_by_key.get(&key) {
+                indexes.prepare_rows.push(RowRef::Virtual(virtual_index));
+            }
+        }
+
+        let mut roots = self.folders.clone();
+        roots.retain(|path| !path.as_os_str().is_empty());
+        roots.sort_by_key(|path| (path.to_string_lossy().to_ascii_lowercase(), path.clone()));
+        roots.dedup();
+        let mut folder_roots: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if folder_roots
+                .iter()
+                .any(|parent| root == *parent || root.starts_with(parent))
+            {
+                continue;
+            }
+            folder_roots.push(root);
+        }
+        let mut counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut rows_by_folder: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for root in &folder_roots {
+            counts.insert(root.clone(), 0);
+            rows_by_folder.entry(root.clone()).or_default();
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            let Some(root) = folder_roots
+                .iter()
+                .find(|root| entry.path.starts_with(root))
+            else {
+                continue;
+            };
+            *counts.entry(root.clone()).or_insert(0) += 1;
+            rows_by_folder.entry(root.clone()).or_default().push(index);
+            if let Some(parent) = entry.path.parent()
+                && let Ok(relative) = parent.strip_prefix(root)
+            {
+                let mut current = root.clone();
+                for component in relative.components() {
+                    current.push(component.as_os_str());
+                    *counts.entry(current.clone()).or_insert(0) += 1;
+                    rows_by_folder
+                        .entry(current.clone())
+                        .or_default()
+                        .push(index);
+                }
+            }
+        }
+        let mut children_by_parent: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for path in counts.keys() {
+            if let Some(parent) = path.parent() {
+                children_by_parent
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+        for children in children_by_parent.values_mut() {
+            children.sort_by_key(|path| (folder_label(path).to_ascii_lowercase(), path.clone()));
+        }
+        let mut folder_nodes = Vec::new();
+        let mut folder_node_roots = Vec::with_capacity(folder_roots.len());
+        for root in &folder_roots {
+            folder_node_roots.push(build_folder_node(
+                root,
+                &counts,
+                &children_by_parent,
+                &mut folder_nodes,
+            ));
+        }
+
+        let mut sorted_crates: Vec<usize> = (0..self.virtual_crates.len()).collect();
+        sorted_crates.sort_by_key(|&index| {
+            let virtual_crate = &self.virtual_crates[index];
+            (virtual_crate.name.to_lowercase(), virtual_crate.id.clone())
+        });
+        let mut imported_nodes = Vec::new();
+        let mut imported_roots = Vec::with_capacity(sorted_crates.len());
+        for crate_index in sorted_crates {
+            let virtual_crate = &self.virtual_crates[crate_index];
+            let node_index = imported_nodes.len();
+            imported_nodes.push(ImportedSidebarNode {
+                crate_idx: crate_index,
+                playlist: Vec::new(),
+                label: virtual_crate.name.clone(),
+                count: 0,
+                children: Vec::new(),
+            });
+            let mut children = Vec::with_capacity(virtual_crate.playlists.len());
+            let mut count = 0;
+            for (playlist_index, playlist) in virtual_crate.playlists.iter().enumerate() {
+                let mut playlist_path = vec![playlist_index];
+                let (child, child_count) = build_imported_playlist_node(
+                    crate_index,
+                    playlist,
+                    &mut playlist_path,
+                    &mut imported_nodes,
+                );
+                children.push(child);
+                count += child_count;
+            }
+            imported_nodes[node_index].count = count;
+            imported_nodes[node_index].children = children;
+            imported_roots.push(node_index);
+        }
+
+        indexes.folder_entry_rows = rows_by_folder;
+        indexes.folder_nodes = folder_nodes;
+        indexes.folder_node_roots = folder_node_roots;
+        indexes.imported_nodes = imported_nodes;
+        indexes.imported_roots = imported_roots;
+        indexes
+    }
+
+    fn ensure_analysis_snapshot(&self, analysis_cache: &TrackAnalysisCache) {
+        if self.indexes.borrow().analysis.is_some() {
+            return;
+        }
+        let snapshot = {
+            let indexes = self.indexes.borrow();
+            let mut local = Vec::with_capacity(self.entries.len());
+            for (index, entry) in self.entries.iter().enumerate() {
+                let capture_artist = indexes
+                    .local
+                    .get(index)
+                    .is_some_and(|entry| entry.artist_lower.is_empty());
+                local.push(analysis_value(
+                    analysis_cache.get(&entry.path),
+                    capture_artist,
+                ));
+            }
+            let mut virtual_entries = Vec::with_capacity(indexes.virtual_entries.len());
+            for entry in &indexes.virtual_entries {
+                let track =
+                    virtual_playlist_ref(&self.virtual_crates[entry.crate_idx], &entry.playlist)
+                        .and_then(|playlist| playlist.tracks.get(entry.track));
+                let value = match track {
+                    Some(track) => analysis_value(
+                        analysis_cache.get(&track.path).or(Some(&track.analysis)),
+                        entry.artist_lower.is_empty(),
+                    ),
+                    None => AnalysisValue::default(),
+                };
+                virtual_entries.push(value);
+            }
+            AnalysisSnapshot {
+                local,
+                virtual_entries,
+            }
+        };
+        self.indexes.borrow_mut().analysis = Some(snapshot);
     }
 
     fn custom_crate_index(&self, name: &str) -> Option<usize> {
@@ -750,226 +1166,304 @@ impl LibraryState {
                     .position(|custom| custom.name.to_lowercase() == needle)
             })
     }
+}
 
-    fn local_entry_index_by_key(&self) -> HashMap<String, usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| (path_cache_key(&entry.path), index))
-            .collect()
-    }
+#[derive(Debug, Default)]
+struct LibraryIndexes {
+    built: bool,
+    local: Vec<LocalIndexEntry>,
+    local_by_key: HashMap<String, LocalKeySlots>,
+    virtual_entries: Vec<VirtualIndexEntry>,
+    virtual_by_key: HashMap<String, usize>,
+    virtual_crate_by_id: HashMap<String, usize>,
+    virtual_ranges: Vec<HashMap<Vec<usize>, (usize, usize)>>,
+    has_missing_artist: bool,
+    prepare_keys: HashSet<String>,
+    prepare_position: HashMap<String, usize>,
+    prepare_rows: Vec<RowRef>,
+    custom_crates: Vec<CustomCrateIndex>,
+    custom_items: Vec<LibrarySidebarItem>,
+    folder_entry_rows: HashMap<PathBuf, Vec<usize>>,
+    folder_nodes: Vec<FolderNode>,
+    folder_node_roots: Vec<usize>,
+    imported_nodes: Vec<ImportedSidebarNode>,
+    imported_roots: Vec<usize>,
+    analysis: Option<AnalysisSnapshot>,
+}
 
-    fn collect_path_rows(&self, paths: &[PathBuf], out: &mut Vec<LibraryRowId>) {
-        let local_by_key = self.local_entry_index_by_key();
-        let mut seen = HashSet::new();
-        for path in paths {
-            let key = path_cache_key(path);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if let Some(&index) = local_by_key.get(&key) {
-                out.push(LibraryRowId::Local(index));
-            } else if let Some(id) = self.find_virtual_track_by_key(&key) {
-                out.push(id);
-            }
-        }
-    }
+#[derive(Debug)]
+struct LocalIndexEntry {
+    path_key: String,
+    path_lower: String,
+    title_lower: String,
+    artist_lower: String,
+    format_lower: String,
+    crate_mask: u64,
+}
 
-    fn collect_imported_selection_rows(
+#[derive(Debug)]
+struct LocalKeySlots {
+    first: usize,
+    last: usize,
+}
+
+#[derive(Debug)]
+struct VirtualIndexEntry {
+    crate_idx: usize,
+    playlist: Vec<usize>,
+    track: usize,
+    path_key: String,
+    path_lower: String,
+    title_lower: String,
+    artist_lower: String,
+    format_lower: String,
+    duration: Option<f64>,
+    missing: bool,
+    crate_mask: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowRef {
+    Local(usize),
+    Virtual(usize),
+}
+
+#[derive(Debug)]
+struct CustomCrateIndex {
+    name_lower: String,
+    row_refs: Vec<RowRef>,
+}
+
+#[derive(Debug)]
+struct FolderNode {
+    path: PathBuf,
+    label: String,
+    count: usize,
+    children: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct ImportedSidebarNode {
+    crate_idx: usize,
+    playlist: Vec<usize>,
+    label: String,
+    count: usize,
+    children: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+struct AnalysisSnapshot {
+    local: Vec<AnalysisValue>,
+    virtual_entries: Vec<AnalysisValue>,
+}
+
+#[derive(Debug, Default)]
+struct AnalysisValue {
+    bpm: Option<f64>,
+    key: Option<MusicalKey>,
+    artist_lower: Option<String>,
+}
+
+#[derive(Debug)]
+struct ViewMemo {
+    key: ViewMemoKey,
+    rows: Vec<RowRef>,
+    total_tracks: usize,
+}
+
+#[derive(Debug, PartialEq)]
+struct ViewMemoKey {
+    revision: u64,
+    selection: LibrarySidebarSelection,
+    sort_column: LibrarySortColumn,
+    sort_direction: SortDirection,
+    needle: String,
+    key_match_only: bool,
+    bpm_window_pct: Option<f64>,
+    reference: CrateReference,
+    deck_keys: [Option<String>; 2],
+}
+
+struct TrackCandidate<'a> {
+    order: usize,
+    row: RowRef,
+    sort_key: CandidateSortKey<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum CandidateSortKey<'a> {
+    None,
+    Text(Option<&'a str>),
+    Status(Option<u8>),
+    Bpm(Option<f64>),
+    Key(Option<MusicalKey>),
+    Duration(Option<f64>),
+}
+
+#[derive(Clone, Copy)]
+struct ViewFilter<'a> {
+    library: &'a LibraryState,
+    indexes: &'a LibraryIndexes,
+    snapshot: Option<&'a AnalysisSnapshot>,
+    needle: &'a str,
+    matching_mask: u64,
+    matching_fallback: Option<&'a HashSet<String>>,
+    reference: CrateReference,
+    deck_keys: &'a [Option<String>; 2],
+    key_match_only: bool,
+    bpm_window_pct: Option<f64>,
+    sort_column: LibrarySortColumn,
+}
+
+impl<'a> ViewFilter<'a> {
+    fn matches(
         &self,
-        crate_id: &str,
-        playlist_path: &[usize],
-        out: &mut Vec<LibraryRowId>,
-    ) {
-        let Some(virtual_crate) = self
-            .virtual_crates
-            .iter()
-            .find(|virtual_crate| virtual_crate.id == crate_id)
-        else {
-            return;
-        };
-        if playlist_path.is_empty() {
-            for (index, playlist) in virtual_crate.playlists.iter().enumerate() {
-                let mut path = vec![index];
-                collect_playlist_rows(&virtual_crate.id, playlist, &mut path, out);
-            }
-            return;
-        }
-        let Some(playlist) = virtual_playlist_ref(virtual_crate, playlist_path) else {
-            return;
-        };
-        let mut path = playlist_path.to_vec();
-        collect_playlist_rows(&virtual_crate.id, playlist, &mut path, out);
-    }
-
-    fn find_virtual_track_by_key(&self, path_key: &str) -> Option<LibraryRowId> {
-        for virtual_crate in &self.virtual_crates {
-            let mut path = Vec::new();
-            if let Some(id) = find_virtual_track_in_playlists(
-                &virtual_crate.id,
-                &virtual_crate.playlists,
-                path_key,
-                &mut path,
-            ) {
-                return Some(id);
-            }
-        }
-        None
-    }
-
-    fn virtual_path_keys(&self) -> HashSet<String> {
-        let mut keys = HashSet::new();
-        for virtual_crate in &self.virtual_crates {
-            collect_playlist_path_keys(&virtual_crate.playlists, &mut keys);
-        }
-        keys
-    }
-
-    fn local_candidate(
-        &self,
-        index: usize,
-        order: usize,
-        context: &ViewContext<'_>,
-    ) -> Option<TrackCandidate> {
-        let entry = self.entries.get(index)?;
-        let analysis = context.analysis_cache.get(&entry.path);
-        let title = display_title(&entry.title, &entry.path);
-        let artist = effective_artist(
-            entry.artist.as_deref(),
-            analysis.and_then(|analysis| analysis.artist.as_deref()),
-        );
-        let format = effective_format(&entry.format, &entry.path);
-        let bpm = analysis.and_then(TrackAnalysis::effective_bpm);
-        let key = analysis.and_then(|analysis| analysis.key);
-        if !candidate_matches(context, &title, &artist, &entry.path, &format, bpm, key) {
-            return None;
-        }
-        let path_key = path_cache_key(&entry.path);
-        let status = track_status_for(&context.deck_keys, context.played, &path_key, false);
-        Some(TrackCandidate {
-            order,
-            id: LibraryRowId::Local(index),
-            title_sort: sort_text_key(&title),
-            artist_sort: sort_text_key(&artist),
-            bpm,
-            key,
-            duration: entry.duration,
-            status,
-        })
-    }
-
-    fn virtual_candidate(
-        &self,
-        crate_id: &str,
-        playlist_path: &[usize],
-        track_index: usize,
-        order: usize,
-        context: &ViewContext<'_>,
-    ) -> Option<TrackCandidate> {
-        let virtual_crate = self
-            .virtual_crates
-            .iter()
-            .find(|virtual_crate| virtual_crate.id == crate_id)?;
-        let playlist = virtual_playlist_ref(virtual_crate, playlist_path)?;
-        let track = playlist.tracks.get(track_index)?;
-        let analysis = context
-            .analysis_cache
-            .get(&track.path)
-            .or(Some(&track.analysis));
-        let title = display_title(&track.title, &track.path);
-        let artist = effective_artist(
-            Some(track.artist.as_str()),
-            analysis.and_then(|analysis| analysis.artist.as_deref()),
-        );
-        let format = format_from_path(&track.path);
-        let bpm = analysis.and_then(TrackAnalysis::effective_bpm);
-        let key = analysis.and_then(|analysis| analysis.key);
-        if !candidate_matches(context, &title, &artist, &track.path, &format, bpm, key) {
-            return None;
-        }
-        let path_key = path_cache_key(&track.path);
-        let status = track_status_for(&context.deck_keys, context.played, &path_key, track.missing);
-        Some(TrackCandidate {
-            order,
-            id: LibraryRowId::Virtual {
-                crate_id: crate_id.to_owned(),
-                playlist: playlist_path.to_vec(),
-                track: track_index,
-            },
-            title_sort: sort_text_key(&title),
-            artist_sort: sort_text_key(&artist),
-            bpm,
-            key,
-            duration: track.duration,
-            status,
-        })
-    }
-
-    fn folder_roots(&self) -> Vec<PathBuf> {
-        let mut roots = self.folders.clone();
-        roots.retain(|path| !path.as_os_str().is_empty());
-        roots.sort_by_key(|path| (path.to_string_lossy().to_ascii_lowercase(), path.clone()));
-        roots.dedup();
-        let mut kept: Vec<PathBuf> = Vec::new();
-        for root in roots {
-            if kept
-                .iter()
-                .any(|parent| root == *parent || root.starts_with(parent))
-            {
-                continue;
-            }
-            kept.push(root);
-        }
-        kept
-    }
-
-    fn folder_tree_counts(&self, root: &Path) -> BTreeMap<PathBuf, usize> {
-        let mut counts = BTreeMap::new();
-        counts.insert(root.to_path_buf(), 0);
-        for entry in &self.entries {
-            if !entry.path.starts_with(root) {
-                continue;
-            }
-            *counts.entry(root.to_path_buf()).or_insert(0) += 1;
-            if let Some(parent) = entry.path.parent()
-                && let Ok(relative) = parent.strip_prefix(root)
-            {
-                let mut current = root.to_path_buf();
-                for component in relative.components() {
-                    current.push(component.as_os_str());
-                    *counts.entry(current.clone()).or_insert(0) += 1;
+        title_lower: &str,
+        artist_lower: &str,
+        path_lower: &str,
+        format_lower: &str,
+        path_key: &str,
+        crate_mask: u64,
+    ) -> bool {
+        if !self.needle.is_empty() {
+            let field_match = title_lower.contains(self.needle)
+                || artist_lower.contains(self.needle)
+                || path_lower.contains(self.needle)
+                || format_lower.contains(self.needle);
+            if !field_match {
+                let crate_match = (self.matching_mask != 0
+                    && (crate_mask & self.matching_mask) != 0)
+                    || self
+                        .matching_fallback
+                        .is_some_and(|keys| keys.contains(path_key));
+                if !crate_match {
+                    return false;
                 }
             }
         }
-        counts
+        true
+    }
+
+    fn matches_analysis(&self, value: Option<&AnalysisValue>) -> bool {
+        if self.key_match_only {
+            let Some(reference_key) = self.reference.key else {
+                return false;
+            };
+            let key = value.and_then(|value| value.key);
+            if !key.is_some_and(|key| key.harmonic_match(reference_key).is_compatible()) {
+                return false;
+            }
+        }
+        if let Some(window_pct) = self.bpm_window_pct {
+            let Some(reference_bpm) = self.reference.bpm else {
+                return false;
+            };
+            let bpm = value.and_then(|value| value.bpm);
+            if !bpm.is_some_and(|bpm| bpm_matches_window(bpm, reference_bpm, window_pct)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn row_candidate(&self, row: RowRef, order: usize) -> Option<TrackCandidate<'a>> {
+        match row {
+            RowRef::Local(index) => self.local_candidate(index, order),
+            RowRef::Virtual(index) => self.virtual_candidate(index, order),
+        }
+    }
+
+    fn local_candidate(&self, local_index: usize, order: usize) -> Option<TrackCandidate<'a>> {
+        let entry = self.library.entries.get(local_index)?;
+        let indexed = self.indexes.local.get(local_index)?;
+        let value = self
+            .snapshot
+            .and_then(|snapshot| snapshot.local.get(local_index));
+        let artist_lower = effective_artist_lower(
+            &indexed.artist_lower,
+            value.and_then(|value| value.artist_lower.as_deref()),
+        );
+        if !self.matches(
+            &indexed.title_lower,
+            artist_lower,
+            &indexed.path_lower,
+            &indexed.format_lower,
+            &indexed.path_key,
+            indexed.crate_mask,
+        ) {
+            return None;
+        }
+        if (self.key_match_only || self.bpm_window_pct.is_some()) && !self.matches_analysis(value) {
+            return None;
+        }
+        let sort_key = match self.sort_column {
+            LibrarySortColumn::Default => CandidateSortKey::None,
+            LibrarySortColumn::Status => CandidateSortKey::Status(status_rank(track_status_for(
+                self.deck_keys,
+                &self.library.played_tracks,
+                &indexed.path_key,
+                false,
+            ))),
+            LibrarySortColumn::Title => CandidateSortKey::Text(sort_text(&indexed.title_lower)),
+            LibrarySortColumn::Artist => CandidateSortKey::Text(sort_text(artist_lower)),
+            LibrarySortColumn::Bpm => CandidateSortKey::Bpm(value.and_then(|value| value.bpm)),
+            LibrarySortColumn::Key => CandidateSortKey::Key(value.and_then(|value| value.key)),
+            LibrarySortColumn::Time => CandidateSortKey::Duration(entry.duration),
+        };
+        Some(TrackCandidate {
+            order,
+            row: RowRef::Local(local_index),
+            sort_key,
+        })
+    }
+
+    fn virtual_candidate(&self, virtual_index: usize, order: usize) -> Option<TrackCandidate<'a>> {
+        let indexed = self.indexes.virtual_entries.get(virtual_index)?;
+        let value = self
+            .snapshot
+            .and_then(|snapshot| snapshot.virtual_entries.get(virtual_index));
+        let artist_lower = effective_artist_lower(
+            &indexed.artist_lower,
+            value.and_then(|value| value.artist_lower.as_deref()),
+        );
+        if !self.matches(
+            &indexed.title_lower,
+            artist_lower,
+            &indexed.path_lower,
+            &indexed.format_lower,
+            &indexed.path_key,
+            indexed.crate_mask,
+        ) {
+            return None;
+        }
+        if (self.key_match_only || self.bpm_window_pct.is_some()) && !self.matches_analysis(value) {
+            return None;
+        }
+        let sort_key = match self.sort_column {
+            LibrarySortColumn::Default => CandidateSortKey::None,
+            LibrarySortColumn::Status => CandidateSortKey::Status(status_rank(track_status_for(
+                self.deck_keys,
+                &self.library.played_tracks,
+                &indexed.path_key,
+                indexed.missing,
+            ))),
+            LibrarySortColumn::Title => CandidateSortKey::Text(sort_text(&indexed.title_lower)),
+            LibrarySortColumn::Artist => CandidateSortKey::Text(sort_text(artist_lower)),
+            LibrarySortColumn::Bpm => CandidateSortKey::Bpm(value.and_then(|value| value.bpm)),
+            LibrarySortColumn::Key => CandidateSortKey::Key(value.and_then(|value| value.key)),
+            LibrarySortColumn::Time => CandidateSortKey::Duration(indexed.duration),
+        };
+        Some(TrackCandidate {
+            order,
+            row: RowRef::Virtual(virtual_index),
+            sort_key,
+        })
     }
 }
 
-struct ViewContext<'a> {
-    analysis_cache: &'a TrackAnalysisCache,
-    reference: CrateReference,
-    deck_keys: [Option<String>; 2],
-    needle: String,
-    matching_crate_paths: HashSet<String>,
-    key_match_only: bool,
-    bpm_window_pct: Option<f64>,
-    played: &'a HashSet<String>,
-}
-
-struct TrackCandidate {
-    order: usize,
-    id: LibraryRowId,
-    title_sort: Option<String>,
-    artist_sort: Option<String>,
-    bpm: Option<f64>,
-    key: Option<MusicalKey>,
-    duration: Option<f64>,
-    status: LibraryTrackStatus,
-}
-
 fn compare_candidates(
-    left: &TrackCandidate,
-    right: &TrackCandidate,
+    left: &TrackCandidate<'_>,
+    right: &TrackCandidate<'_>,
     column: LibrarySortColumn,
     direction: SortDirection,
 ) -> Ordering {
@@ -982,43 +1476,85 @@ fn compare_candidates(
             ordering
         };
     }
-    let ordering = match column {
-        LibrarySortColumn::Default => Ordering::Equal,
-        LibrarySortColumn::Status => compare_option_known_first(
-            status_rank(left.status),
-            status_rank(right.status),
-            descending,
-            |left, right| left.cmp(&right),
-        ),
-        LibrarySortColumn::Title => compare_option_known_first(
-            left.title_sort.as_deref(),
-            right.title_sort.as_deref(),
-            descending,
-            |left, right| left.cmp(right),
-        ),
-        LibrarySortColumn::Artist => compare_option_known_first(
-            left.artist_sort.as_deref(),
-            right.artist_sort.as_deref(),
-            descending,
-            |left, right| left.cmp(right),
-        ),
-        LibrarySortColumn::Bpm => {
-            compare_option_known_first(left.bpm, right.bpm, descending, |left, right| {
+    let ordering = match (column, left.sort_key, right.sort_key) {
+        (
+            LibrarySortColumn::Status,
+            CandidateSortKey::Status(left),
+            CandidateSortKey::Status(right),
+        ) => compare_option_known_first(left, right, descending, |left, right| left.cmp(&right)),
+        (
+            LibrarySortColumn::Title | LibrarySortColumn::Artist,
+            CandidateSortKey::Text(left),
+            CandidateSortKey::Text(right),
+        ) => compare_option_known_first(left, right, descending, |left, right| left.cmp(right)),
+        (LibrarySortColumn::Bpm, CandidateSortKey::Bpm(left), CandidateSortKey::Bpm(right)) => {
+            compare_option_known_first(left, right, descending, |left, right| {
                 left.total_cmp(&right)
             })
         }
-        LibrarySortColumn::Key => {
-            compare_option_known_first(left.key, right.key, descending, |left, right| {
+        (LibrarySortColumn::Key, CandidateSortKey::Key(left), CandidateSortKey::Key(right)) => {
+            compare_option_known_first(left, right, descending, |left, right| {
                 key_sort_key(left).cmp(&key_sort_key(right))
             })
         }
-        LibrarySortColumn::Time => {
-            compare_option_known_first(left.duration, right.duration, descending, |left, right| {
-                left.total_cmp(&right)
-            })
-        }
+        (
+            LibrarySortColumn::Time,
+            CandidateSortKey::Duration(left),
+            CandidateSortKey::Duration(right),
+        ) => compare_option_known_first(left, right, descending, |left, right| {
+            left.total_cmp(&right)
+        }),
+        _ => Ordering::Equal,
     };
     ordering.then_with(|| left.order.cmp(&right.order))
+}
+
+fn materialize_row(indexes: &LibraryIndexes, library: &LibraryState, row: RowRef) -> LibraryRowId {
+    match row {
+        RowRef::Local(index) => LibraryRowId::Local(index),
+        RowRef::Virtual(index) => {
+            let entry = &indexes.virtual_entries[index];
+            LibraryRowId::Virtual {
+                crate_id: library.virtual_crates[entry.crate_idx].id.clone(),
+                playlist: entry.playlist.clone(),
+                track: entry.track,
+            }
+        }
+    }
+}
+
+fn effective_artist_lower<'a>(primary: &'a str, fallback: Option<&'a str>) -> &'a str {
+    if primary.is_empty() {
+        fallback.unwrap_or("")
+    } else {
+        primary
+    }
+}
+
+fn sort_text(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn analysis_value(analysis: Option<&TrackAnalysis>, capture_artist: bool) -> AnalysisValue {
+    let Some(analysis) = analysis else {
+        return AnalysisValue::default();
+    };
+    let artist_lower = if capture_artist {
+        analysis
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_lowercase)
+    } else {
+        None
+    };
+    AnalysisValue {
+        bpm: analysis.effective_bpm(),
+        key: analysis.key,
+        artist_lower,
+    }
 }
 
 fn compare_option_known_first<T: Copy>(
@@ -1079,46 +1615,6 @@ fn track_status_for(
     } else {
         LibraryTrackStatus::None
     }
-}
-
-fn candidate_matches(
-    context: &ViewContext<'_>,
-    title: &str,
-    artist: &str,
-    path: &Path,
-    format: &str,
-    bpm: Option<f64>,
-    key: Option<MusicalKey>,
-) -> bool {
-    if !context.needle.is_empty() {
-        let path_text = path.to_string_lossy();
-        let fields = [title, artist, path_text.as_ref(), format];
-        if !fields
-            .iter()
-            .any(|field| field.to_lowercase().contains(&context.needle))
-            && (context.matching_crate_paths.is_empty()
-                || !context.matching_crate_paths.contains(&path_cache_key(path)))
-        {
-            return false;
-        }
-    }
-    if context.key_match_only {
-        let Some(reference_key) = context.reference.key else {
-            return false;
-        };
-        if !key.is_some_and(|key| key.harmonic_match(reference_key).is_compatible()) {
-            return false;
-        }
-    }
-    if let Some(window_pct) = context.bpm_window_pct {
-        let Some(reference_bpm) = context.reference.bpm else {
-            return false;
-        };
-        if !bpm.is_some_and(|bpm| bpm_matches_window(bpm, reference_bpm, window_pct)) {
-            return false;
-        }
-    }
-    true
 }
 
 fn row_key(row_id: &LibraryRowId) -> String {
@@ -1193,11 +1689,6 @@ fn format_from_path(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn sort_text_key(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
-}
-
 fn folder_label(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.to_string_lossy().into_owned(),
@@ -1216,130 +1707,169 @@ fn virtual_playlist_ref<'a>(
     Some(current)
 }
 
-fn collect_playlist_rows(
-    crate_id: &str,
+fn build_virtual_playlist_index(
+    crate_idx: usize,
     playlist: &ImportedPlaylist,
     playlist_path: &mut Vec<usize>,
-    out: &mut Vec<LibraryRowId>,
+    entries: &mut Vec<VirtualIndexEntry>,
+    by_key: &mut HashMap<String, usize>,
+    ranges: &mut HashMap<Vec<usize>, (usize, usize)>,
+    has_missing_artist: &mut bool,
 ) {
-    for track_index in 0..playlist.tracks.len() {
-        out.push(LibraryRowId::Virtual {
-            crate_id: crate_id.to_owned(),
+    let start = entries.len();
+    for (track_index, track) in playlist.tracks.iter().enumerate() {
+        let path_key = path_cache_key(&track.path);
+        let title = display_title(&track.title, &track.path);
+        let artist_lower = effective_artist(Some(track.artist.as_str()), None).to_lowercase();
+        if artist_lower.is_empty() {
+            *has_missing_artist = true;
+        }
+        let index = entries.len();
+        entries.push(VirtualIndexEntry {
+            crate_idx,
             playlist: playlist_path.clone(),
             track: track_index,
+            path_key: path_key.clone(),
+            path_lower: track.path.to_string_lossy().to_lowercase(),
+            title_lower: title.to_lowercase(),
+            artist_lower,
+            format_lower: format_from_path(&track.path).to_lowercase(),
+            duration: track.duration,
+            missing: track.missing,
+            crate_mask: 0,
         });
+        by_key.entry(path_key).or_insert(index);
     }
     for (child_index, child) in playlist.children.iter().enumerate() {
         playlist_path.push(child_index);
-        collect_playlist_rows(crate_id, child, playlist_path, out);
+        build_virtual_playlist_index(
+            crate_idx,
+            child,
+            playlist_path,
+            entries,
+            by_key,
+            ranges,
+            has_missing_artist,
+        );
         playlist_path.pop();
     }
+    let end = entries.len();
+    ranges.insert(playlist_path.clone(), (start, end));
 }
 
-fn find_virtual_track_in_playlists(
-    crate_id: &str,
-    playlists: &[ImportedPlaylist],
-    path_key: &str,
-    playlist_path: &mut Vec<usize>,
-) -> Option<LibraryRowId> {
-    for (playlist_index, playlist) in playlists.iter().enumerate() {
-        playlist_path.push(playlist_index);
-        for (track_index, track) in playlist.tracks.iter().enumerate() {
-            if path_cache_key(&track.path) == path_key {
-                let id = LibraryRowId::Virtual {
-                    crate_id: crate_id.to_owned(),
-                    playlist: playlist_path.clone(),
-                    track: track_index,
-                };
-                playlist_path.pop();
-                return Some(id);
-            }
-        }
-        if let Some(id) =
-            find_virtual_track_in_playlists(crate_id, &playlist.children, path_key, playlist_path)
-        {
-            playlist_path.pop();
-            return Some(id);
-        }
-        playlist_path.pop();
+fn build_folder_node(
+    path: &Path,
+    counts: &BTreeMap<PathBuf, usize>,
+    children_by_parent: &HashMap<PathBuf, Vec<PathBuf>>,
+    nodes: &mut Vec<FolderNode>,
+) -> usize {
+    let node_index = nodes.len();
+    nodes.push(FolderNode {
+        path: path.to_path_buf(),
+        label: folder_label(path),
+        count: counts.get(path).copied().unwrap_or(0),
+        children: Vec::new(),
+    });
+    let child_paths = children_by_parent
+        .get(path)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut children = Vec::with_capacity(child_paths.len());
+    for child in child_paths {
+        children.push(build_folder_node(child, counts, children_by_parent, nodes));
     }
-    None
+    nodes[node_index].children = children;
+    node_index
 }
 
-fn collect_playlist_path_keys(playlists: &[ImportedPlaylist], keys: &mut HashSet<String>) {
-    for playlist in playlists {
-        for track in &playlist.tracks {
-            keys.insert(path_cache_key(&track.path));
-        }
-        collect_playlist_path_keys(&playlist.children, keys);
-    }
-}
-
-fn push_imported_sidebar_items(
-    items: &mut Vec<LibrarySidebarItem>,
-    expanded_nodes: &HashSet<LibrarySidebarSelection>,
-    crate_id: &str,
+fn build_imported_playlist_node(
+    crate_idx: usize,
     playlist: &ImportedPlaylist,
     playlist_path: &mut Vec<usize>,
+    nodes: &mut Vec<ImportedSidebarNode>,
+) -> (usize, usize) {
+    let node_index = nodes.len();
+    nodes.push(ImportedSidebarNode {
+        crate_idx,
+        playlist: playlist_path.clone(),
+        label: playlist.name.clone(),
+        count: 0,
+        children: Vec::new(),
+    });
+    let mut children = Vec::with_capacity(playlist.children.len());
+    let mut count = playlist.tracks.len();
+    for (child_index, child) in playlist.children.iter().enumerate() {
+        playlist_path.push(child_index);
+        let (child_node, child_count) =
+            build_imported_playlist_node(crate_idx, child, playlist_path, nodes);
+        playlist_path.pop();
+        children.push(child_node);
+        count += child_count;
+    }
+    nodes[node_index].count = count;
+    nodes[node_index].children = children;
+    (node_index, count)
+}
+
+fn push_imported_sidebar_items_from_index(
+    items: &mut Vec<LibrarySidebarItem>,
+    virtual_crates: &[VirtualCrate],
+    expanded_nodes: &HashSet<LibrarySidebarSelection>,
+    indexes: &LibraryIndexes,
+    node_index: usize,
     depth: usize,
 ) {
+    let node = &indexes.imported_nodes[node_index];
     let selection = LibrarySidebarSelection::ImportedCrate {
-        crate_id: crate_id.to_owned(),
-        playlist: playlist_path.clone(),
+        crate_id: virtual_crates[node.crate_idx].id.clone(),
+        playlist: node.playlist.clone(),
     };
-    let expandable = !playlist.children.is_empty();
+    let expandable = !node.children.is_empty();
     let expanded = expandable && expanded_nodes.contains(&selection);
     items.push(LibrarySidebarItem {
         selection,
-        label: playlist.name.clone(),
-        count: playlist.track_count(),
+        label: node.label.clone(),
+        count: node.count,
         depth,
         expandable,
         expanded,
     });
     if expanded {
-        for (index, child) in playlist.children.iter().enumerate() {
-            playlist_path.push(index);
-            push_imported_sidebar_items(
+        for &child in &node.children {
+            push_imported_sidebar_items_from_index(
                 items,
+                virtual_crates,
                 expanded_nodes,
-                crate_id,
+                indexes,
                 child,
-                playlist_path,
                 depth + 1,
             );
-            playlist_path.pop();
         }
     }
 }
 
-fn push_folder_sidebar_items(
+fn push_folder_sidebar_items_from_index(
     items: &mut Vec<LibrarySidebarItem>,
     expanded_nodes: &HashSet<LibrarySidebarSelection>,
-    counts: &BTreeMap<PathBuf, usize>,
-    folder: &Path,
+    indexes: &LibraryIndexes,
+    node_index: usize,
     depth: usize,
 ) {
-    let selection = LibrarySidebarSelection::Folder(folder.to_path_buf());
-    let mut children = counts
-        .keys()
-        .filter(|path| path.as_path() != folder && path.parent() == Some(folder))
-        .cloned()
-        .collect::<Vec<_>>();
-    children.sort_by_key(|path| (folder_label(path).to_ascii_lowercase(), path.clone()));
-    let expandable = !children.is_empty();
+    let node = &indexes.folder_nodes[node_index];
+    let selection = LibrarySidebarSelection::Folder(node.path.clone());
+    let expandable = !node.children.is_empty();
     let expanded = expandable && expanded_nodes.contains(&selection);
     items.push(LibrarySidebarItem {
         selection,
-        label: folder_label(folder),
-        count: counts.get(folder).copied().unwrap_or(0),
+        label: node.label.clone(),
+        count: node.count,
         depth,
         expandable,
         expanded,
     });
     if expanded {
-        for child in children {
-            push_folder_sidebar_items(items, expanded_nodes, counts, &child, depth + 1);
+        for &child in &node.children {
+            push_folder_sidebar_items_from_index(items, expanded_nodes, indexes, child, depth + 1);
         }
     }
 }
@@ -2040,5 +2570,280 @@ mod tests {
         assert!(!restored.set_thumb_hash(&dir.join("missing.wav"), Some("x".to_owned())));
         assert_eq!(restored.thumb_hash_for_path(&dir.join("missing.wav")), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indexed_sidebar_prepare_search_caches_refresh_after_mutations() {
+        let mut library = LibraryState::new();
+        library.entries = vec![
+            local_entry(
+                "Library/Dub/Alpha.flac",
+                "Alpha Dub",
+                "King Tubby",
+                "FLAC",
+                Some(200.0),
+            ),
+            local_entry(
+                "Library/Dub/Beta.wav",
+                "Beta Stepper",
+                "Scientist",
+                "WAV",
+                Some(300.0),
+            ),
+            local_entry("Library/Jungle/Gamma.flac", "Gamma Echo", "", "", None),
+        ];
+        library.folders = vec![PathBuf::from("Library")];
+        let mut delta = crate::track_meta::ImportedTrack::new(PathBuf::from("Imported/Delta.wav"));
+        delta.title = "Delta Dub".to_owned();
+        delta.artist = "Augustus Pablo".to_owned();
+        let mut nested = ImportedPlaylist::new("Nested");
+        nested.tracks.push(delta.clone());
+        let mut warmup = ImportedPlaylist::new("Warmup");
+        warmup.tracks.push(delta);
+        warmup.children.push(nested);
+        library.virtual_crates = vec![VirtualCrate {
+            id: "m3u:imported".to_owned(),
+            name: "Imported Set".to_owned(),
+            source: crate::track_meta::ImportSource::M3u,
+            origin: None,
+            playlists: vec![warmup],
+        }];
+        let mut cache = TrackAnalysisCache::new();
+        insert_analysis(
+            &mut cache,
+            "Library/Jungle/Gamma.flac",
+            Some(128.0),
+            Some(MusicalKey::minor(6)),
+        );
+        if let Some(analysis) = cache.get_mut(Path::new("Library/Jungle/Gamma.flac")) {
+            analysis.artist = Some("Mad Professor".to_owned());
+        }
+
+        assert!(library.create_custom_crate("Dub Weapons"));
+        assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Alpha.flac".into()));
+        assert!(library.add_to_custom_crate("Dub Weapons", "Imported/Delta.wav".into()));
+        assert!(library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
+        assert!(library.toggle_prepare(Path::new("Imported/Delta.wav")));
+        assert!(library.is_in_prepare(Path::new("Imported/Delta.wav")));
+        assert!(!library.is_in_prepare(Path::new("Library/Dub/Beta.wav")));
+
+        let custom = library.sidebar_custom_crates();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].label, "Dub Weapons");
+        assert_eq!(custom[0].count, 2);
+
+        let folders = library.sidebar_folder_items();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(
+            (folders[0].label.as_str(), folders[0].count),
+            ("Library", 3)
+        );
+        assert!(folders[0].expandable && !folders[0].expanded);
+        library
+            .expanded_nodes
+            .insert(LibrarySidebarSelection::Folder(PathBuf::from("Library")));
+        let folders = library.sidebar_folder_items();
+        assert_eq!(
+            folders
+                .iter()
+                .map(|item| (item.label.as_str(), item.count, item.depth))
+                .collect::<Vec<_>>(),
+            vec![("Library", 3, 0), ("Dub", 2, 1), ("Jungle", 1, 1)]
+        );
+
+        let imported = library.sidebar_imported_items();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(
+            (
+                imported[0].label.as_str(),
+                imported[0].count,
+                imported[0].expandable
+            ),
+            ("Imported Set", 2, true)
+        );
+        let root_selection = LibrarySidebarSelection::ImportedCrate {
+            crate_id: "m3u:imported".to_owned(),
+            playlist: Vec::new(),
+        };
+        library.expanded_nodes.insert(root_selection);
+        let imported = library.sidebar_imported_items();
+        assert_eq!(
+            imported
+                .iter()
+                .map(|item| (item.label.as_str(), item.count, item.depth))
+                .collect::<Vec<_>>(),
+            vec![("Imported Set", 2, 0), ("Warmup", 2, 1)]
+        );
+        library
+            .expanded_nodes
+            .insert(LibrarySidebarSelection::ImportedCrate {
+                crate_id: "m3u:imported".to_owned(),
+                playlist: vec![0],
+            });
+        assert_eq!(library.sidebar_imported_items().len(), 3);
+
+        let no_deck = None::<PathBuf>;
+        let deck_paths = [&no_deck, &no_deck];
+        let mut view = LibraryViewCache::default();
+        library.sort_column = LibrarySortColumn::Title;
+        library.sort_direction = SortDirection::Asc;
+        library.search_text = "mad professor".to_owned();
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference::default(),
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(
+            view.rows,
+            vec![LibraryRowId::Local(2)],
+            "analysis artist fallback participates in search"
+        );
+
+        library.selection = LibrarySidebarSelection::CustomCrate("Dub Weapons".to_owned());
+        library.search_text = "dub weapons".to_owned();
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference::default(),
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(
+            view.rows,
+            vec![
+                LibraryRowId::Local(0),
+                LibraryRowId::Virtual {
+                    crate_id: "m3u:imported".to_owned(),
+                    playlist: vec![0],
+                    track: 0,
+                }
+            ]
+        );
+
+        library.search_text.clear();
+        library.selection = LibrarySidebarSelection::Prepare;
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference::default(),
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(
+            view.rows,
+            vec![
+                LibraryRowId::Local(0),
+                LibraryRowId::Virtual {
+                    crate_id: "m3u:imported".to_owned(),
+                    playlist: vec![0],
+                    track: 0,
+                }
+            ]
+        );
+        assert!(!library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
+        assert!(!library.is_in_prepare(Path::new("Library/Dub/Alpha.flac")));
+        assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Beta.wav".into()));
+        assert_eq!(library.sidebar_custom_crates()[0].count, 3);
+
+        // External persisted data and analysis-cache edits require the parent to invalidate.
+        library.entries[2].artist = Some("New Artist".to_owned());
+        library.search_text = "new artist".to_owned();
+        library.selection = LibrarySidebarSelection::AllTracks;
+        library.invalidate_indexes();
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference::default(),
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(view.rows, vec![LibraryRowId::Local(2)]);
+        let version_before = view.version;
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference::default(),
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(view.rows, vec![LibraryRowId::Local(2)]);
+        assert_eq!(view.version, version_before.wrapping_add(1));
+    }
+
+    #[test]
+    fn external_analysis_and_library_invalidation_refreshes_filters_and_sidebar() {
+        let mut library = LibraryState::new();
+        library.entries = vec![local_entry(
+            "Music/one.flac",
+            "One",
+            "Artist",
+            "FLAC",
+            Some(180.0),
+        )];
+        library.folders = vec![PathBuf::from("Music")];
+        let mut cache = TrackAnalysisCache::new();
+        insert_analysis(
+            &mut cache,
+            "Music/one.flac",
+            Some(140.0),
+            Some(MusicalKey::minor(9)),
+        );
+        let no_deck = None::<PathBuf>;
+        let deck_paths = [&no_deck, &no_deck];
+        let mut view = LibraryViewCache::default();
+        library.key_match_only = false;
+        library.bpm_window_pct = Some(6.0);
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference {
+                key: Some(MusicalKey::minor(9)),
+                bpm: Some(140.0),
+            },
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(view.rows, vec![LibraryRowId::Local(0)]);
+        insert_analysis(
+            &mut cache,
+            "Music/one.flac",
+            Some(100.0),
+            Some(MusicalKey::minor(9)),
+        );
+        library.invalidate_indexes();
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference {
+                key: Some(MusicalKey::minor(9)),
+                bpm: Some(140.0),
+            },
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert!(
+            view.rows.is_empty(),
+            "stale BPM snapshot must be invalidated"
+        );
+        library.bpm_window_pct = None;
+        library.entries.push(local_entry(
+            "Music/two.wav",
+            "Two",
+            "Artist",
+            "WAV",
+            Some(120.0),
+        ));
+        library.invalidate_indexes();
+        assert_eq!(library.sidebar_folder_items()[0].count, 2);
+        library.rebuild_view_cache(
+            &cache,
+            CrateReference::default(),
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        assert_eq!(view.rows.len(), 2);
     }
 }
