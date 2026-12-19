@@ -366,6 +366,8 @@ const KNOB_LABEL_GAP: f32 = 3.0;
 
 pub(super) enum KnobLayout {
     Stacked(f32),
+    /// Compact stacked dial for dense toolbars: tighter caption and 9 pt value readout.
+    StackedCompact(f32, f32),
     /// Caption above the dial, value below — used by the dedicated 1-deck gain/pitch panel.
     Vertical,
     Inline,
@@ -373,6 +375,55 @@ pub(super) enum KnobLayout {
         dial_slot: f32,
         dial_on_right: bool,
     },
+}
+
+/// The rotary sweep shared by every knob: 270 degrees centred on twelve o'clock.
+const KNOB_SWEEP: f32 = std::f32::consts::FRAC_PI_4 * 3.0;
+
+/// The shared matte rotary dial face: scale ring, raised face and accent pointer. Learn mode
+/// passes `p.learn` as the accent so the scale ring lights with the pointer.
+fn knob_dial(p: &Palette, angle: f32, accent: Color, size: f32) -> El {
+    el().size(size, size)
+        .shrink_by(0.0)
+        .child(
+            icon(&KNOB_SCALE, size)
+                .color(if accent == p.learn {
+                    p.learn
+                } else {
+                    p.muted.alpha(0.6)
+                })
+                .absolute(0.0, 0.0),
+        )
+        .child(icon(&KNOB_FACE, size).color(p.panel_hi).absolute(0.0, 0.0))
+        .child(
+            icon(&KNOB_POINTER, size)
+                .color(accent)
+                .absolute(0.0, 0.0)
+                .origin(0.5, 0.5)
+                .rotate(angle),
+        )
+}
+
+/// The vertical rhythm shared by the compact stacked knobs.
+fn stacked_compact_stack(
+    p: &Palette,
+    dial: El,
+    caption: &'static str,
+    value_text: String,
+    slot_width: f32,
+) -> El {
+    col()
+        .w(slot_width)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(1.0)
+        .child(dial)
+        .child(
+            super::theme::label(caption, TYPE_KNOB - 1.0, 700.0, p.muted)
+                .truncate()
+                .max_w(slot_width),
+        )
+        .child(super::theme::mono(value_text, 9.0, 600.0, p.dim))
 }
 
 pub(super) fn knob(
@@ -417,31 +468,10 @@ where
     let spec = id.spec();
     let value = state.param(id);
     let fraction = spec.normalize(value);
-    let sweep = std::f32::consts::FRAC_PI_4 * 3.0;
-    let angle = (fraction * 2.0 - 1.0) * sweep;
+    let angle = (fraction * 2.0 - 1.0) * KNOB_SWEEP;
     let learning = state.learn.is_selected(id);
     let accent = if learning { p.learn } else { accent };
-
-    let dial = el()
-        .size(size, size)
-        .shrink_by(0.0)
-        .child(
-            icon(&KNOB_SCALE, size)
-                .color(if learning {
-                    p.learn
-                } else {
-                    p.muted.alpha(0.6)
-                })
-                .absolute(0.0, 0.0),
-        )
-        .child(icon(&KNOB_FACE, size).color(p.panel_hi).absolute(0.0, 0.0))
-        .child(
-            icon(&KNOB_POINTER, size)
-                .color(accent)
-                .absolute(0.0, 0.0)
-                .origin(0.5, 0.5)
-                .rotate(angle),
-        );
+    let dial = knob_dial(p, angle, accent, size);
 
     let caption_el = super::theme::label(caption, TYPE_KNOB, 700.0, p.muted);
     let value_size = if matches!(layout, KnobLayout::SideLabel { .. }) {
@@ -454,7 +484,8 @@ where
     } else {
         p.dim
     };
-    let value_el = super::theme::mono(format(value), value_size, 600.0, value_color);
+    let value_text = format(value);
+    let value_el = super::theme::mono(value_text.clone(), value_size, 600.0, value_color);
     let control = match layout {
         KnobLayout::Stacked(width) => col()
             .w(width)
@@ -463,6 +494,14 @@ where
             .child(dial)
             .child(caption_el.truncate().max_w(width))
             .child(value_el),
+        KnobLayout::StackedCompact(width, slot_height) => {
+            let dial = if slot_height > size {
+                el().w_full().h(slot_height).center().child(dial)
+            } else {
+                dial
+            };
+            stacked_compact_stack(p, dial, caption, value_text, width)
+        }
         KnobLayout::Vertical => col()
             .items_center()
             .gap(KNOB_LABEL_GAP)
@@ -573,6 +612,62 @@ pub(crate) fn stacked_knob(
         size,
         KnobLayout::Stacked((size + 26.0).max(54.0)),
     )
+}
+
+/// A compact stacked knob with tighter caption and 9 pt readout rhythm for dense toolbars.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stacked_compact_knob(
+    state: &State,
+    key: impl Into<String>,
+    caption: &'static str,
+    id: ParamId,
+    accent: Color,
+    dial_size: f32,
+    slot_width: f32,
+) -> El {
+    knob(
+        state,
+        key,
+        caption,
+        id,
+        accent,
+        dial_size,
+        KnobLayout::StackedCompact(slot_width, dial_size),
+    )
+}
+
+/// A compact stacked knob for controls not backed by a `ParamId` (such as the deck zoom dial),
+/// using the shared compact stack with caller-owned drag and reset handlers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn custom_stacked_compact_knob(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    value_text: impl Into<String>,
+    fraction: f32,
+    accent: Color,
+    dial_size: f32,
+    slot_width: f32,
+    on_drag: impl Fn(&mut State, f32) + 'static,
+    on_reset: impl Fn(&mut State) + 'static,
+) -> El {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let angle = (fraction * 2.0 - 1.0) * KNOB_SWEEP;
+    let dial = knob_dial(p, angle, accent, dial_size);
+    stacked_compact_stack(p, dial, caption, value_text.into(), slot_width)
+        .key(key)
+        .role("slider")
+        .label(caption)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
+            if drag.phase == Phase::Down {
+                drag.data = fraction;
+            }
+            let next = (drag.data - drag.dy / 150.0).clamp(0.0, 1.0);
+            on_drag(state, next);
+        })
+        .on_double_press(move |state: &mut State| on_reset(state))
 }
 
 pub(crate) fn inline_knob(
@@ -919,6 +1014,259 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .child(unity_mark)
         .child(unity_label)
         .child(meter.absolute(54.0, 0.0))
+}
+
+/// One master channel strip: clickable `CLIP` latch, vertical segmented LED ladder and `L`/`R`
+/// caption. `channel` is clamped to 0 (left) or 1 (right).
+pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) -> El {
+    let ch = channel.min(1);
+    let p = super::theme::palette(state.settings.theme);
+    let clip = state.clip_hold_lr[ch];
+    let clip_label = if ch == 0 {
+        "Reset left master clip hold"
+    } else {
+        "Reset right master clip hold"
+    };
+    let caption = if ch == 0 { "L" } else { "R" };
+    let column_width = width.max(24.0);
+
+    let clip_pill = el()
+        .key(if ch == 0 {
+            "master-clip-l"
+        } else {
+            "master-clip-r"
+        })
+        .role("button")
+        .label(clip_label)
+        .focusable(true)
+        .size(24.0, 14.0)
+        .min_w(24.0)
+        .min_h(13.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if clip { p.red } else { p.well })
+        .border(1.0, if clip { p.red } else { p.line })
+        .hover_fill(if clip { p.red } else { p.control_hover })
+        .hover_border(if clip { p.red } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(move |state: &mut State| state.reset_clip_channel(ch))
+        .child(
+            text("CLIP")
+                .font(TextStyle::new(8.0, 800.0))
+                .color(if clip { p.bg } else { p.dim }),
+        );
+
+    let meter = segmented_vertical(p, &state.live_master_segments[ch], width, 160.0)
+        .h_full()
+        .grow(1.0)
+        .min_h(80.0);
+
+    col()
+        .h_full()
+        .w(column_width)
+        .min_w(column_width)
+        .items_center()
+        .gap(3.0)
+        .shrink_by(0.0)
+        .child(clip_pill)
+        .child(meter)
+        .child(super::theme::mono(caption.to_owned(), 9.0, 800.0, p.muted).shrink_by(0.0))
+}
+
+/// Crossfader toolbar widget height, end-button size, and gap.
+const CROSSFADER_WIDGET_H: f32 = 38.0;
+const CROSSFADER_BUTTON_SIZE: f32 = 26.0;
+const CROSSFADER_GAP: f32 = 6.0;
+
+fn crossfader_side_button(
+    p: &Palette,
+    key: &'static str,
+    letter: &'static str,
+    label: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w(CROSSFADER_BUTTON_SIZE)
+        .h(CROSSFADER_BUTTON_SIZE)
+        .min_w(CROSSFADER_BUTTON_SIZE)
+        .min_h(CROSSFADER_BUTTON_SIZE)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(
+            text(letter)
+                .font(TextStyle::new(12.0, 800.0))
+                .color(if active { p.bg } else { accent }),
+        )
+}
+
+pub(super) fn crossfader_curve_button(state: &State) -> El {
+    let p = super::theme::palette(state.settings.theme);
+    let cut = state.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
+    el().key("crossfader-curve")
+        .role("button")
+        .label(if cut { "CUT" } else { "BLEND" })
+        .focusable(true)
+        .size(44.0, 20.0)
+        .px(5.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if cut { p.amber } else { p.panel_hi })
+        .border(1.0, if cut { p.amber } else { p.line })
+        .hover_fill(if cut { p.amber } else { p.control_hover })
+        .hover_border(if cut { p.amber } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(|state: &mut State| state.toggle_crossfader_curve())
+        .learn_press(state, ParamId::CROSSFADER_CURVE)
+        .child(super::theme::label(
+            if cut { "CUT" } else { "BLEND" },
+            8.5,
+            800.0,
+            if cut { p.bg } else { p.muted },
+        ))
+}
+
+/// Reusable flat matte hardware crossfader sized for a slim toolbar strip: `A` auto-fade button
+/// on the left, horizontal slot with ticks and handle under the centered position readout,
+/// and `B` auto-fade button on the right.
+pub(super) fn crossfader_widget(state: &State) -> El {
+    let p = super::theme::palette(state.settings.theme);
+    let value = state.param(ParamId::CROSSFADER).clamp(-1.0, 1.0);
+    let fraction = (value + 1.0) * 0.5;
+
+    let a_active = state.crossfader_button_active(-1.0);
+    let b_active = state.crossfader_button_active(1.0);
+    let accent = if value < -0.02 {
+        p.deck_a
+    } else if value > 0.02 {
+        p.deck_b
+    } else {
+        p.ink
+    };
+    let readout = if value.abs() < 0.02 {
+        "CENTRE".to_owned()
+    } else {
+        ParamId::CROSSFADER.spec().format(value)
+    };
+    let total_width = super::dj_master::PANEL_WIDTH - 12.0;
+    let travel = total_width - 2.0 * (CROSSFADER_BUTTON_SIZE + CROSSFADER_GAP);
+    let slider_h = 18.0;
+    let track_h = 6.0;
+    let track_y = (slider_h - track_h) * 0.5;
+    let handle_w = 26.0;
+    let handle_h = 16.0;
+    let handle_left = fraction * (travel - handle_w);
+    let handle_y = (slider_h - handle_h) * 0.5;
+
+    let mut slider = el()
+        .learn_area(super::learn::selection(state, ParamId::CROSSFADER))
+        .key("crossfader")
+        .role("slider")
+        .label("Crossfader, minus one Deck A to plus one Deck B")
+        .focusable(true)
+        .size(travel, slider_h)
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .on_drag(|state: &mut State, drag: &mut Drag, _| {
+            if drag.w > 0.0 {
+                let position = (drag.x / drag.w).clamp(0.0, 1.0) * 2.0 - 1.0;
+                state.set_param(ParamId::CROSSFADER, position);
+            }
+        })
+        .on_double_press(State::reset_crossfader)
+        .child(
+            el().absolute(0.0, track_y)
+                .size(travel, track_h)
+                .radius(1.0)
+                .fill(p.well)
+                .border(1.0, p.line),
+        );
+    // Sparse calibration ticks sit just above the slot; the centre detent is twice as wide and
+    // runs the full slot height so it stays readable as the cap travels away from centre.
+    for step in 0..=6 {
+        let x = handle_w * 0.5 + (travel - handle_w) * step as f32 / 6.0;
+        let centre = step == 3;
+        slider = slider.child(
+            el().absolute(x - if centre { 1.0 } else { 0.5 }, track_y - 4.0)
+                .size(
+                    if centre { 2.0 } else { 1.0 },
+                    if centre { 12.0 } else { 4.0 },
+                )
+                .fill(if centre { p.ink } else { p.muted }),
+        );
+    }
+    slider = slider.child(
+        el().absolute(handle_left, handle_y)
+            .size(handle_w, handle_h)
+            .center()
+            .radius(HARDWARE_RADIUS)
+            .fill(p.panel_hi)
+            .border(1.0, p.muted)
+            .child(el().size(2.0, 12.0).fill(p.ink)),
+    );
+
+    let readout_el = text(readout)
+        .key("crossfader-value")
+        .font(TextStyle::new(8.0, 650.0).mono().features("'tnum' 1"))
+        .color(accent)
+        .shrink_by(0.0);
+
+    row()
+        .key("crossfader-widget")
+        .w(total_width)
+        .min_w(total_width)
+        .h(CROSSFADER_WIDGET_H)
+        .min_h(CROSSFADER_WIDGET_H)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(CROSSFADER_GAP)
+        .child(crossfader_side_button(
+            p,
+            "crossfader-a",
+            "A",
+            "Auto-crossfade to Deck A",
+            a_active,
+            p.deck_a,
+            |state| state.start_auto_crossfade(-1.0),
+        ))
+        .child(
+            col()
+                .w(travel)
+                .shrink_by(0.0)
+                .h(CROSSFADER_WIDGET_H)
+                .justify_center()
+                .items_center()
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .w(travel)
+                        .h((CROSSFADER_WIDGET_H - slider_h) * 0.5)
+                        .center()
+                        .child(readout_el),
+                )
+                .child(slider),
+        )
+        .child(crossfader_side_button(
+            p,
+            "crossfader-b",
+            "B",
+            "Auto-crossfade to Deck B",
+            b_active,
+            p.deck_b,
+            |state| state.start_auto_crossfade(1.0),
+        ))
 }
 
 /// A floating hardware menu. The root overlay positions `el` at the trigger anchor; the

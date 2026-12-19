@@ -1,0 +1,465 @@
+//! Unified center master module: a compact, divider-free five-slice strip with switchable
+//! `FX | ISO` Deck A/B side columns flanking the L/R clip meters, top-center GR readout/ladder,
+//! the master/phones/mic/cue-mix knobs, and the inline headphone cue pills at the bottom.
+
+use super::controls::{KnobLayout, knob, master_channel_meter, stacked_compact_knob};
+use super::learn::LearnControl;
+use super::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label, palette, panel_col};
+use crate::midi::mapping::MidiAction;
+use crate::params::ParamId;
+use crate::preset::LayoutMode;
+use crate::{MasterSideMode, State};
+use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
+
+/// Fixed outer width of the unified master module, matched by the lower COLOR/GLUE bay.
+pub(super) const PANEL_WIDTH: f32 = 292.0;
+/// Fixed width of each deck side column.
+const SIDE_COLUMN_WIDTH: f32 = 60.0;
+/// Fixed width of the center master column.
+const CENTER_COLUMN_WIDTH: f32 = 92.0;
+/// Slot width for the four center knobs.
+const CENTER_KNOB_SLOT_WIDTH: f32 = 72.0;
+/// Enlarged dial diameter (~25% larger) for all four center knobs in the tall Master panel.
+const CENTER_DIAL_SIZE: f32 = 27.0;
+/// Enlarged dial diameter (~25% larger) for all four side-column knobs in both FX and ISO modes.
+const SIDE_DIAL_SIZE: f32 = 30.0;
+/// Enlarged width of each vertical LED channel meter bar.
+const METER_WIDTH: f32 = 14.0;
+/// Horizontal GR ladder geometry in the top-center readout chip.
+const GR_BAR_W: f32 = 76.0;
+const GR_BAR_H: f32 = 5.0;
+/// Micro pill geometry shared by cue and FX toggle controls.
+const CUE_PILL_H: f32 = 15.0;
+const MICRO_PILL_FONT: f32 = 7.5;
+/// Dim factor applied to the Deck B side column in single-deck mode.
+const INACTIVE_DECK_OPACITY: f32 = 0.45;
+
+/// Isolator rows top-to-bottom: HIGH, MID, LOW, SUB map to band indices 3..=0.
+const ISOLATOR_BANDS: [(&str, &str, usize); 4] = [
+    ("HIGH", "high", 3),
+    ("MID", "mid", 2),
+    ("LOW", "low", 1),
+    ("SUB", "sub", 0),
+];
+
+fn micro_pill<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    height: f32,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .checked(active)
+        .focusable(true)
+        .h(height)
+        .min_h(height)
+        .px(3.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(label(
+            caption,
+            MICRO_PILL_FONT,
+            800.0,
+            if active { p.bg } else { p.muted },
+        ))
+}
+
+/// Classic hardware paddle-style momentary FX HOLD button with top LED lamp bar.
+fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    let held = state.fx_hold_active(deck);
+    let width = 27.0;
+    let height = 20.0;
+    let font = 6.5;
+    let travel = if held { 1.0 } else { 0.0 };
+    let lamp = el()
+        .absolute((width - 14.0) / 2.0, 2.5 + travel)
+        .size(14.0, 4.0)
+        .fill(if held { accent } else { p.dim.alpha(0.35) })
+        .border(1.0, p.well);
+    let caption = el()
+        .absolute(0.0, 9.5 + travel)
+        .size(width, font)
+        .center()
+        .child(
+            text("HOLD")
+                .font(TextStyle::new(font, 800.0).lh(font))
+                .color(if held { p.ink } else { p.muted }),
+        );
+
+    el().key(format!("dj-master-deck-{deck}-hold"))
+        .role("button")
+        .label(if deck == 0 {
+            "Deck A FX HOLD (momentary)"
+        } else {
+            "Deck B FX HOLD (momentary)"
+        })
+        .focusable(true)
+        .size(width, height)
+        .shrink_by(0.0)
+        .fill(if held { p.panel_hi } else { p.control_hover })
+        .border(1.0, p.control_hover_line)
+        .radius(HARDWARE_RADIUS)
+        .cursor(Cursor::Pointer)
+        .on_drag(
+            move |state: &mut State, drag: &mut Drag, _| match drag.phase {
+                Phase::Down => state.hold_fx(deck, true),
+                Phase::Up => state.hold_fx(deck, false),
+                Phase::Move => {}
+            },
+        )
+        .child(lamp)
+        .child(caption)
+        .learn_face(super::learn::selection(state, MidiAction::DeckFxHold(deck)))
+}
+
+/// Classic hardware `A [FX] ON` / `B [FX] ON` toggle with the paddle-style `HOLD` button
+/// directly underneath it.
+fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
+    let accent = if deck == 0 { p.deck_a } else { p.deck_b };
+    let fx_id = ParamId::DECK_FX_ENABLED[deck];
+    let enabled = state.params.get_bool(fx_id);
+
+    let fx_badge = el()
+        .key(format!("dj-master-deck-{deck}-fx"))
+        .role("button")
+        .label(if deck == 0 { "Deck A FX" } else { "Deck B FX" })
+        .checked(enabled)
+        .focusable(true)
+        .size(22.0, 20.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if enabled { accent } else { p.panel_hi })
+        .border(1.0, if enabled { accent } else { p.line })
+        .hover_fill(if enabled { accent } else { p.control_hover })
+        .hover_border(if enabled {
+            accent
+        } else {
+            p.control_hover_line
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| state.toggle_param(fx_id))
+        .child(label(
+            "FX",
+            9.5,
+            800.0,
+            if enabled { p.bg } else { p.muted },
+        ))
+        .learn_press(state, fx_id);
+
+    let fx_row = row()
+        .w_full()
+        .items_center()
+        .gap(3.0)
+        .child(col().grow(1.0).min_w(0.0).items_end().child(label(
+            if deck == 0 { "A" } else { "B" },
+            9.5,
+            800.0,
+            accent,
+        )))
+        .child(fx_badge)
+        .child(col().grow(1.0).min_w(0.0).items_start().child(label(
+            if enabled { "ON" } else { "OFF" },
+            9.0,
+            800.0,
+            if enabled { accent } else { p.dim },
+        )));
+
+    col()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .child(fx_row)
+        .child(fx_hold_paddle(state, p, deck, accent))
+}
+
+fn side_column(state: &State, p: &Palette, deck: usize) -> El {
+    let deck_key = if deck == 0 { "a" } else { "b" };
+    let knobs = match state.master_side_mode(deck) {
+        MasterSideMode::Fx => col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .justify_between()
+            .child(stacked_compact_knob(
+                state,
+                format!("dj-master-deck-{deck_key}-echo"),
+                "ECHO",
+                ParamId::DECK_ECHO_SENDS[deck],
+                p.green,
+                SIDE_DIAL_SIZE,
+                SIDE_COLUMN_WIDTH,
+            ))
+            .child(stacked_compact_knob(
+                state,
+                format!("dj-master-deck-{deck_key}-verb"),
+                "VERB",
+                ParamId::DECK_REVERB_SENDS[deck],
+                p.violet,
+                SIDE_DIAL_SIZE,
+                SIDE_COLUMN_WIDTH,
+            ))
+            .child(stacked_compact_knob(
+                state,
+                format!("dj-master-deck-{deck_key}-filter"),
+                "FILTER",
+                ParamId::FILTER_CUTOFF_HZ,
+                p.amber,
+                SIDE_DIAL_SIZE,
+                SIDE_COLUMN_WIDTH,
+            ))
+            .child(stacked_compact_knob(
+                state,
+                format!("dj-master-deck-{deck_key}-res"),
+                "RES",
+                ParamId::FILTER_RESONANCE,
+                p.amber,
+                SIDE_DIAL_SIZE,
+                SIDE_COLUMN_WIDTH,
+            )),
+        MasterSideMode::Iso => col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .justify_between()
+            .children(ISOLATOR_BANDS.into_iter().map(|(caption, slug, index)| {
+                stacked_compact_knob(
+                    state,
+                    format!("dj-master-deck-{deck_key}-{slug}"),
+                    caption,
+                    ParamId::BAND_GAINS[deck][index],
+                    p.band_colors[index],
+                    SIDE_DIAL_SIZE,
+                    SIDE_COLUMN_WIDTH,
+                )
+            })),
+    };
+
+    col()
+        .w(SIDE_COLUMN_WIDTH)
+        .min_w(SIDE_COLUMN_WIDTH)
+        .shrink_by(0.0)
+        .h_full()
+        .items_center()
+        .gap(10.0)
+        .pb(2.0)
+        .child(side_column_header(state, p, deck))
+        .child(knobs)
+}
+
+/// Top-center `MASTER` label + gain-reduction readout and live segmented GR bar, flanked by L/R CLIP LEDs.
+fn gr_strip(state: &State, p: &Palette) -> El {
+    col()
+        .key("dj-master-gr")
+        .h(46.0)
+        .justify_between()
+        .w_full()
+        .gap(2.0)
+        .items_center()
+        .child(label("MASTER", TYPE_META, 800.0, p.ink))
+        .child(
+            col()
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .gap(2.0)
+                .items_center()
+                .radius(HARDWARE_RADIUS)
+                .fill(p.well)
+                .border(1.0, p.line)
+                .child(
+                    text(state.live_gr.get().to_string())
+                        .key("dj-master-gr-text")
+                        .font(
+                            TextStyle::new(TYPE_META - 0.5, 700.0)
+                                .mono()
+                                .features("'tnum' 1"),
+                        )
+                        .color(p.muted)
+                        .live_text(&state.live_gr),
+                )
+                .child(
+                    row()
+                        .w(GR_BAR_W)
+                        .h(GR_BAR_H)
+                        .gap(1.0)
+                        .children((0..24).map(|i| {
+                            let distance = if i < 12 { 11 - i } else { i - 12 };
+                            let color = match distance {
+                                0..=5 => p.green,
+                                6..=9 => p.amber,
+                                _ => p.red,
+                            };
+                            el().grow(1.0).h_full().fill(p.panel_hi).child(
+                                el().w_full()
+                                    .h_full()
+                                    .fill(color)
+                                    .live_opacity(&state.live_gr_cells[distance]),
+                            )
+                        }))
+                        .key("dj-master-gr-meter"),
+                ),
+        )
+}
+
+fn phones(state: &State, p: &Palette, d: usize) -> El {
+    static HP: rune::Icon = rune::Icon {
+        name: "master-hp",
+        view: 24.,
+        body: r#"<path fill="currentColor" d="M2 12a10 10 0 0 1 20 0v6a3 3 0 0 1-3 3h-3v-9h3.5a7.5 7.5 0 0 0-15 0H8v9H5a3 3 0 0 1-3-3z"/>"#,
+    };
+    let id = ParamId::DECK_MONITOR_CUES[d];
+    let on = state.params.get_bool(id);
+    let accent = if d == 0 { p.deck_a } else { p.deck_b };
+    el().key(if d == 0 {
+        "dj-master-cue-a"
+    } else {
+        "dj-master-cue-b"
+    })
+    .role("button")
+    .label(if d == 0 { "Cue deck A" } else { "Cue deck B" })
+    .checked(on)
+    .focusable(true)
+    .cursor(Cursor::Pointer)
+    .hover_border(p.control_hover_line)
+    .size(21., 21.)
+    .center()
+    .radius(HARDWARE_RADIUS)
+    .fill(p.panel_hi)
+    .border(1., p.line)
+    .child(rune::icon(&HP, 15.).color(if on { accent } else { p.dim }))
+    .on_press(move |s: &mut State| s.toggle_headphone_cue(d))
+    .learn_press(state, id)
+}
+fn cue_pills(state: &State, p: &Palette) -> El {
+    row().w_full().justify_center().child(
+        micro_pill(
+            p,
+            "dj-master-cue-split",
+            "SPLIT",
+            state.params.get_bool(ParamId::CUE_SPLIT_MONO),
+            p.amber,
+            CUE_PILL_H,
+            |s| s.toggle_cue_split(),
+        )
+        .w(44.)
+        .learn_press(state, ParamId::CUE_SPLIT_MONO),
+    )
+}
+
+fn center_column(state: &State, p: &Palette) -> El {
+    let control = |key: &'static str, caption: &'static str, id, accent| {
+        knob(
+            state,
+            key,
+            caption,
+            id,
+            accent,
+            CENTER_DIAL_SIZE,
+            KnobLayout::StackedCompact(CENTER_KNOB_SLOT_WIDTH, SIDE_DIAL_SIZE),
+        )
+    };
+    let cue_row = col()
+        .w_full()
+        .items_center()
+        .child(control(
+            "dj-master-cue-mix",
+            "CUE MIX",
+            ParamId::CUE_MIX,
+            p.amber,
+        ))
+        .child(phones(state, p, 0).absolute(3.0, 4.5))
+        .child(phones(state, p, 1).absolute(68.0, 4.5));
+    col()
+        .w(CENTER_COLUMN_WIDTH)
+        .min_w(CENTER_COLUMN_WIDTH)
+        .shrink_by(0.0)
+        .h_full()
+        .items_center()
+        .child(gr_strip(state, p))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_between()
+                .pt(9.0)
+                .pb(3.0)
+                .child(control(
+                    "dj-master-gain",
+                    "MASTER",
+                    ParamId::MASTER_GAIN,
+                    p.green,
+                ))
+                .child(control(
+                    "dj-master-mic",
+                    "MIC",
+                    ParamId::INPUT_GAIN,
+                    p.violet,
+                ))
+                .child(control(
+                    "dj-phones-level",
+                    "PHONES",
+                    ParamId::PHONES_LEVEL,
+                    p.amber,
+                ))
+                .child(cue_row),
+        )
+        .child(cue_pills(state, p))
+}
+
+/// Unified center master module shared by Selector and DJ Mode: compact five-slice strip with no
+/// internal header, no crossfader and no column dividers. Each side column switches independently
+/// via the header `FX | ISO` toggle between `FX` (ECHO / VERB / FILTER / RES) and `ISO`
+/// (HIGH / MID / LOW / SUB).
+pub(crate) fn dj_master_panel(state: &State) -> El {
+    let p = palette(state.settings.theme);
+    let single_deck = state.settings.layout == LayoutMode::SingleDeck;
+    let right_col = if single_deck {
+        side_column(state, p, 1).opacity(INACTIVE_DECK_OPACITY)
+    } else {
+        side_column(state, p, 1)
+    };
+    panel_col(p)
+        .key("dj-master")
+        .w(PANEL_WIDTH)
+        .min_w(PANEL_WIDTH)
+        .shrink_by(0.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(0.0)
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .px(6.0)
+                .pt(8.0)
+                .pb(6.0)
+                .gap(4.0)
+                .items_stretch()
+                .justify_between()
+                .child(side_column(state, p, 0))
+                .child(master_channel_meter(state, 0, METER_WIDTH).pt(3.0))
+                .child(center_column(state, p))
+                .child(master_channel_meter(state, 1, METER_WIDTH).pt(3.0))
+                .child(right_col),
+        )
+}
