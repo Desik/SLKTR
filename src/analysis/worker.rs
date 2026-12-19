@@ -11,16 +11,21 @@ use crate::audio::track::{ENGINE_RATE, Track};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, FileFingerprint, MusicalKey, TrackAnalysis, is_valid_bpm,
 };
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use stratum_dsp::{AnalysisConfig, AnalysisResult};
 
-/// Bounded job queue. One in-flight job plus this many queued jobs is the most the worker can
-/// track; `submit` returns the request once the queue is full instead of blocking the UI.
+/// Each priority has a bounded queue. A busy or full queue returns the request for retry.
 const QUEUE_CAPACITY: usize = 8;
+
+/// How long the worker waits between checks while bulk analysis is deferred because a deck is
+/// decoding a track for playback.
+const BULK_DEFER_POLL_MS: u64 = 5;
 
 /// Analysis is capped at ten minutes of mono audio (28.8 million samples, about 115 MB) so a
 /// long DJ set cannot balloon memory on the worker thread. Tempo and key are stable enough
@@ -51,74 +56,191 @@ pub struct AnalysisOutcome {
 }
 
 pub struct AnalysisWorker {
-    requests: Option<SyncSender<AnalysisRequest>>,
-    outcomes: Receiver<AnalysisOutcome>,
-    pending: Arc<AtomicUsize>,
-    busy: Arc<AtomicBool>,
+    shared: Arc<WorkerShared>,
+    worker_alive: bool,
+    outcomes: Receiver<WorkerOutcome>,
     handle: Option<JoinHandle<()>>,
+}
+
+struct WorkerShared {
+    queues: Mutex<QueueState>,
+    ready: Condvar,
+    pending: AtomicUsize,
+    busy: AtomicBool,
+    bulk_generation: AtomicU64,
+}
+
+struct QueueState {
+    regular: VecDeque<AnalysisRequest>,
+    bulk: VecDeque<BulkRequest>,
+    generation: u64,
+    in_flight_bulk: Option<u64>,
+    closed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct BulkRequest {
+    generation: u64,
+    request: AnalysisRequest,
+}
+
+enum WorkerOutcome {
+    Regular(AnalysisOutcome),
+    Bulk {
+        generation: u64,
+        outcome: AnalysisOutcome,
+    },
+}
+
+enum WorkerJob {
+    Regular(AnalysisRequest),
+    Bulk(BulkRequest),
+}
+
+enum QueueDecision {
+    Job(WorkerJob),
+    Wait { poll_bulk: bool },
+    Closed,
+}
+
+impl QueueState {
+    // The UI can cancel while the worker owns the queue. The next lock holder
+    // retires old requests before taking or submitting another bulk job.
+    fn sync_generation(&mut self, shared: &WorkerShared) {
+        let current = shared.bulk_generation.load(Ordering::SeqCst);
+        if self.generation != current {
+            self.generation = current;
+            let removed = self.bulk.len() + usize::from(self.in_flight_bulk.take().is_some());
+            self.bulk.clear();
+            shared.pending.fetch_sub(removed, Ordering::SeqCst);
+        }
+    }
+}
+
+impl WorkerShared {
+    fn new() -> Self {
+        Self {
+            queues: Mutex::new(QueueState {
+                regular: VecDeque::with_capacity(QUEUE_CAPACITY),
+                bulk: VecDeque::with_capacity(QUEUE_CAPACITY + 1),
+                generation: 0,
+                in_flight_bulk: None,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            pending: AtomicUsize::new(0),
+            busy: AtomicBool::new(false),
+            bulk_generation: AtomicU64::new(0),
+        }
+    }
+}
+
+fn lock_queues(shared: &WorkerShared) -> MutexGuard<'_, QueueState> {
+    shared
+        .queues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl AnalysisWorker {
     pub fn new() -> Self {
-        let (request_sender, request_receiver) = sync_channel::<AnalysisRequest>(QUEUE_CAPACITY);
-        let (outcome_sender, outcome_receiver) = mpsc::channel::<AnalysisOutcome>();
-        let pending = Arc::new(AtomicUsize::new(0));
-        let busy = Arc::new(AtomicBool::new(false));
-        let worker_pending = Arc::clone(&pending);
-        let worker_busy = Arc::clone(&busy);
+        let (outcome_sender, outcome_receiver) = mpsc::channel::<WorkerOutcome>();
+        let shared = Arc::new(WorkerShared::new());
+        let worker_shared = Arc::clone(&shared);
 
         let handle = thread::Builder::new()
             .name("slktr-analysis".to_owned())
-            .spawn(move || {
-                worker_loop(
-                    request_receiver,
-                    outcome_sender,
-                    worker_pending,
-                    worker_busy,
-                )
-            });
+            .spawn(move || worker_loop(worker_shared, outcome_sender));
 
         match handle {
             Ok(handle) => Self {
-                requests: Some(request_sender),
+                shared,
+                worker_alive: true,
                 outcomes: outcome_receiver,
-                pending,
-                busy,
                 handle: Some(handle),
             },
             Err(_) => {
                 // No thread means no analysis; keep the API usable and let `submit` fail.
-                drop(request_sender);
                 Self {
-                    requests: None,
+                    shared,
+                    worker_alive: false,
                     outcomes: outcome_receiver,
-                    pending,
-                    busy,
                     handle: None,
                 }
             }
         }
     }
 
-    /// Return the original request for retry if the queue is full or disconnected.
+    /// Return the original request for retry if the regular queue is full or disconnected.
     pub fn submit(&mut self, request: AnalysisRequest) -> Result<(), AnalysisRequest> {
-        let Some(sender) = self.requests.as_ref() else {
+        if !self.worker_alive {
+            return Err(request);
+        }
+        let Ok(mut state) = self.shared.queues.try_lock() else {
             return Err(request);
         };
-        // Count before sending so a fast worker cannot decrement below zero.
-        self.pending.fetch_add(1, Ordering::SeqCst);
-        match sender.try_send(request) {
-            Ok(()) => Ok(()),
-            Err(mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request)) => {
-                self.pending.fetch_sub(1, Ordering::SeqCst);
-                Err(request)
-            }
+        if state.closed || state.regular.len() >= QUEUE_CAPACITY {
+            return Err(request);
         }
+        // Count before publishing so a fast worker cannot decrement below zero.
+        self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        state.regular.push_back(request);
+        drop(state);
+        self.shared.ready.notify_one();
+        Ok(())
     }
 
-    /// Take one finished job, if any. Never blocks.
+    /// Submit a cancellable bulk request. Bulk work runs only when no regular request is waiting
+    /// and no deck is decoding a track for playback. Returns the request if the bulk queue is
+    /// full or the worker is unavailable.
+    pub fn submit_bulk(&mut self, request: AnalysisRequest) -> Result<(), AnalysisRequest> {
+        if !self.worker_alive {
+            return Err(request);
+        }
+        let Ok(mut state) = self.shared.queues.try_lock() else {
+            return Err(request);
+        };
+        if state.closed || state.bulk.len() >= QUEUE_CAPACITY {
+            return Err(request);
+        }
+        state.sync_generation(&self.shared);
+        let generation = state.generation;
+        self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        state.bulk.push_back(BulkRequest {
+            generation,
+            request,
+        });
+        drop(state);
+        self.shared.ready.notify_one();
+        Ok(())
+    }
+
+    /// Instantly invalidate every queued and in-flight bulk request. Regular requests are kept,
+    /// and outcomes from the canceled bulk generation are discarded.
+    pub fn cancel_bulk(&mut self) {
+        self.shared.bulk_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut state) = self.shared.queues.try_lock() {
+            state.sync_generation(&self.shared);
+        }
+        self.shared.ready.notify_one();
+    }
+
+    /// Take one finished job, if any. Never blocks. Outcomes from canceled bulk work are dropped.
     pub fn try_recv(&mut self) -> Option<AnalysisOutcome> {
-        self.outcomes.try_recv().ok()
+        loop {
+            match self.outcomes.try_recv() {
+                Ok(WorkerOutcome::Regular(outcome)) => return Some(outcome),
+                Ok(WorkerOutcome::Bulk {
+                    generation,
+                    outcome,
+                }) => {
+                    if generation == self.shared.bulk_generation.load(Ordering::SeqCst) {
+                        return Some(outcome);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
     }
 
     /// Bounded request channel capacity. Callers that queue many paths can use this to pace
@@ -129,12 +251,12 @@ impl AnalysisWorker {
 
     /// Queued plus in-flight jobs.
     pub fn pending(&self) -> usize {
-        self.pending.load(Ordering::SeqCst)
+        self.shared.pending.load(Ordering::SeqCst)
     }
 
     /// True while the worker thread is analyzing a job.
     pub fn busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst)
+        self.shared.busy.load(Ordering::SeqCst)
     }
 }
 
@@ -146,43 +268,251 @@ impl Default for AnalysisWorker {
 
 impl Drop for AnalysisWorker {
     fn drop(&mut self) {
-        // Closing the request channel makes the worker finish the current job, drain the
-        // queue and exit. Do not join: analysis of a long track must not delay app shutdown.
-        self.requests.take();
+        // Invalidate remaining work so the worker finishes any current job and exits promptly.
+        // Do not join: analysis of a long track must not delay app shutdown.
+        {
+            let mut state = lock_queues(&self.shared);
+            state.closed = true;
+            state.generation = state.generation.wrapping_add(1);
+            self.shared
+                .bulk_generation
+                .store(state.generation, Ordering::SeqCst);
+            let mut removed = state.regular.len() + state.bulk.len();
+            state.regular.clear();
+            state.bulk.clear();
+            if state.in_flight_bulk.take().is_some() {
+                removed += 1;
+            }
+            if removed > 0 {
+                self.shared.pending.fetch_sub(removed, Ordering::SeqCst);
+            }
+        }
+        self.shared.ready.notify_all();
         self.handle.take();
     }
 }
 
-fn worker_loop(
-    requests: Receiver<AnalysisRequest>,
-    outcomes: Sender<AnalysisOutcome>,
-    pending: Arc<AtomicUsize>,
-    busy: Arc<AtomicBool>,
-) {
-    while let Ok(request) = requests.recv() {
-        busy.store(true, Ordering::SeqCst);
-        // A DSP panic must not poison the queue: report it as a normal failure so pending and
-        // busy still settle.
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analyze_request(&request)))
-                .unwrap_or_else(|_| Err("audio analysis panicked".to_owned()));
-        busy.store(false, Ordering::SeqCst);
-        // Decrement before publishing so a caller that receives the outcome sees a settled
-        // pending count immediately.
-        pending.fetch_sub(1, Ordering::SeqCst);
-        let outcome = AnalysisOutcome {
-            path: request.path,
-            fingerprint: request.fingerprint,
-            result,
+fn take_next_job(
+    state: &mut QueueState,
+    playback_decode_active: bool,
+    pending: &AtomicUsize,
+) -> QueueDecision {
+    if let Some(request) = state.regular.pop_front() {
+        return QueueDecision::Job(WorkerJob::Regular(request));
+    }
+    if state.closed {
+        return QueueDecision::Closed;
+    }
+    loop {
+        let Some(front_generation) = state.bulk.front().map(|request| request.generation) else {
+            return QueueDecision::Wait { poll_bulk: false };
         };
-        if outcomes.send(outcome).is_err() {
-            break; // The receiver was dropped; nothing left to do.
+        if front_generation != state.generation {
+            state.bulk.pop_front();
+            pending.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        if playback_decode_active {
+            return QueueDecision::Wait { poll_bulk: true };
+        }
+        let bulk = state.bulk.pop_front().expect("front exists");
+        state.in_flight_bulk = Some(bulk.generation);
+        return QueueDecision::Job(WorkerJob::Bulk(bulk));
+    }
+}
+
+fn next_job(shared: &Arc<WorkerShared>) -> Option<WorkerJob> {
+    let mut state = lock_queues(shared);
+    loop {
+        state.sync_generation(shared);
+        match take_next_job(
+            &mut state,
+            crate::audio::track::playback_decode_active(),
+            &shared.pending,
+        ) {
+            QueueDecision::Job(job) => return Some(job),
+            QueueDecision::Closed => return None,
+            QueueDecision::Wait { poll_bulk } => {
+                state = if poll_bulk {
+                    let (guard, _) = shared
+                        .ready
+                        .wait_timeout(state, Duration::from_millis(BULK_DEFER_POLL_MS))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                } else {
+                    shared
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+            }
         }
     }
-    busy.store(false, Ordering::SeqCst);
+}
+
+fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
+    while let Some(job) = next_job(&shared) {
+        match job {
+            WorkerJob::Regular(request) => {
+                shared.busy.store(true, Ordering::SeqCst);
+                // A DSP panic must not poison the queue: report it as a normal failure so pending
+                // and busy still settle.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    analyze_request(&request)
+                }))
+                .unwrap_or_else(|_| Err("audio analysis panicked".to_owned()));
+                shared.busy.store(false, Ordering::SeqCst);
+                // Decrement before publishing so a caller that receives the outcome sees a
+                // settled pending count immediately.
+                shared.pending.fetch_sub(1, Ordering::SeqCst);
+                let outcome = AnalysisOutcome {
+                    path: request.path,
+                    fingerprint: request.fingerprint,
+                    result,
+                };
+                if outcomes.send(WorkerOutcome::Regular(outcome)).is_err() {
+                    break; // The receiver was dropped; nothing left to do.
+                }
+            }
+            WorkerJob::Bulk(bulk) => {
+                shared.busy.store(true, Ordering::SeqCst);
+                let generation = bulk.generation;
+                let request = bulk.request;
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let control = BulkControl {
+                        shared: shared.as_ref(),
+                        generation,
+                    };
+                    analyze_request_with_control(&request, Some(&control))
+                }))
+                .unwrap_or_else(|_| {
+                    AnalysisRun::completed(Err("audio analysis panicked".to_owned()))
+                });
+                shared.busy.store(false, Ordering::SeqCst);
+                match run {
+                    AnalysisRun::Completed(result) => {
+                        let publish = {
+                            let mut state = lock_queues(&shared);
+                            if state.in_flight_bulk == Some(generation) {
+                                state.in_flight_bulk = None;
+                                shared.pending.fetch_sub(1, Ordering::SeqCst);
+                                state.generation == generation
+                            } else {
+                                false
+                            }
+                        };
+                        if publish {
+                            let outcome = AnalysisOutcome {
+                                path: request.path,
+                                fingerprint: request.fingerprint,
+                                result: *result,
+                            };
+                            if outcomes
+                                .send(WorkerOutcome::Bulk {
+                                    generation,
+                                    outcome,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    AnalysisRun::Deferred => {
+                        let mut state = lock_queues(&shared);
+                        if state.in_flight_bulk == Some(generation) {
+                            state.in_flight_bulk = None;
+                            if state.generation == generation && !state.closed {
+                                state.bulk.push_front(BulkRequest {
+                                    generation,
+                                    request,
+                                });
+                            } else {
+                                shared.pending.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    AnalysisRun::Cancelled => {
+                        let mut state = lock_queues(&shared);
+                        if state.in_flight_bulk == Some(generation) {
+                            // Cancellation normally settles this in cancel_bulk/drop.
+                            state.in_flight_bulk = None;
+                            shared.pending.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    shared.busy.store(false, Ordering::SeqCst);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkStop {
+    Deferred,
+    Cancelled,
+}
+
+struct BulkControl<'a> {
+    shared: &'a WorkerShared,
+    generation: u64,
+}
+
+impl BulkControl<'_> {
+    fn stop_reason(&self) -> Option<BulkStop> {
+        if self.shared.bulk_generation.load(Ordering::SeqCst) != self.generation {
+            Some(BulkStop::Cancelled)
+        } else if crate::audio::track::playback_decode_active() {
+            Some(BulkStop::Deferred)
+        } else {
+            None
+        }
+    }
+}
+
+enum AnalysisRun {
+    Completed(Box<Result<TrackAnalysis, String>>),
+    Deferred,
+    Cancelled,
+}
+
+impl AnalysisRun {
+    fn completed(result: Result<TrackAnalysis, String>) -> Self {
+        Self::Completed(Box::new(result))
+    }
+
+    fn stopped(stop: BulkStop) -> Self {
+        match stop {
+            BulkStop::Deferred => Self::Deferred,
+            BulkStop::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+enum AudioAnalysisError {
+    Failed(String),
+    Stopped(BulkStop),
+}
+
+fn check_control(control: Option<&BulkControl<'_>>) -> Option<BulkStop> {
+    control.and_then(|control| control.stop_reason())
 }
 
 fn analyze_request(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
+    match analyze_request_with_control(request, None) {
+        AnalysisRun::Completed(result) => *result,
+        AnalysisRun::Deferred => Err("audio analysis deferred".to_owned()),
+        AnalysisRun::Cancelled => Err("audio analysis cancelled".to_owned()),
+    }
+}
+
+fn analyze_request_with_control(
+    request: &AnalysisRequest,
+    control: Option<&BulkControl<'_>>,
+) -> AnalysisRun {
+    if let Some(stop) = check_control(control) {
+        return AnalysisRun::stopped(stop);
+    }
     // Tags come first: a fully tagged Rekordbox/Serato file skips decoding and DSP entirely.
     let mut tag_analysis = match tags::read_tags(&request.path) {
         Ok(metadata) => {
@@ -199,15 +529,18 @@ fn analyze_request(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
             TrackAnalysis::new(request.fingerprint)
         }
     };
+    if let Some(stop) = check_control(control) {
+        return AnalysisRun::stopped(stop);
+    }
     // The caller's fingerprint is authoritative for cache validity.
     tag_analysis.fingerprint = request.fingerprint;
 
     if tag_analysis_is_complete(&tag_analysis) {
         tag_analysis.source = AnalysisSource::Tags;
-        return Ok(tag_analysis);
+        return AnalysisRun::completed(Ok(tag_analysis));
     }
 
-    match analyze_audio(request) {
+    match analyze_audio(request, control) {
         Ok(audio) => {
             let audio_contributed = analysis_has_audio_fields(&audio);
             let mut merged = merge_tag_and_audio(&tag_analysis, audio);
@@ -219,9 +552,10 @@ fn analyze_request(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
             } else {
                 AnalysisSource::Unknown
             };
-            Ok(merged)
+            AnalysisRun::completed(Ok(merged))
         }
-        Err(error) => {
+        Err(AudioAnalysisError::Stopped(stop)) => AnalysisRun::stopped(stop),
+        Err(AudioAnalysisError::Failed(error)) => {
             // A failed decode/DSP must not throw away usable tag metadata.
             if analysis_has_music_data(&tag_analysis) {
                 eprintln!(
@@ -229,9 +563,9 @@ fn analyze_request(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
                     request.path.display()
                 );
                 tag_analysis.source = AnalysisSource::Tags;
-                Ok(tag_analysis)
+                AnalysisRun::completed(Ok(tag_analysis))
             } else {
-                Err(error)
+                AnalysisRun::completed(Err(error))
             }
         }
     }
@@ -270,23 +604,75 @@ fn merge_tag_and_audio(tags: &TrackAnalysis, mut audio: TrackAnalysis) -> TrackA
     audio
 }
 
-fn analyze_audio(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
+fn analyze_audio(
+    request: &AnalysisRequest,
+    control: Option<&BulkControl<'_>>,
+) -> Result<TrackAnalysis, AudioAnalysisError> {
+    if let Some(stop) = check_control(control) {
+        return Err(AudioAnalysisError::Stopped(stop));
+    }
     let mono = match &request.pcm {
-        Some(pcm) => downmix_stereo(pcm),
+        Some(pcm) => {
+            let mono = downmix_stereo(pcm);
+            if let Some(stop) = check_control(control) {
+                return Err(AudioAnalysisError::Stopped(stop));
+            }
+            mono
+        }
         None => {
             // Reuse the crate's decoder, which already normalizes to 48 kHz stereo. Tags were
             // read above from the same path; this is the only decode of the file.
-            let track = Track::from_file(&request.path)?;
+            let track = match control {
+                Some(control) => {
+                    let stop_seen = std::cell::Cell::new(None);
+                    let decoded = Track::from_file_with_info_cancellable(&request.path, || {
+                        if let Some(stop) = control.stop_reason() {
+                            stop_seen.set(Some(stop));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    match decoded {
+                        Ok(decoded) => {
+                            if let Some(stop) = stop_seen.get() {
+                                return Err(AudioAnalysisError::Stopped(stop));
+                            }
+                            decoded.track
+                        }
+                        Err(error) => {
+                            let stop = stop_seen.get().or_else(|| check_control(Some(control)));
+                            return Err(match stop {
+                                Some(stop) => AudioAnalysisError::Stopped(stop),
+                                None => AudioAnalysisError::Failed(error),
+                            });
+                        }
+                    }
+                }
+                None => Track::from_file(&request.path).map_err(AudioAnalysisError::Failed)?,
+            };
             let samples = track.samples_shared();
-            downmix_stereo(&samples)
+            let mono = downmix_stereo(&samples);
+            if let Some(stop) = check_control(control) {
+                return Err(AudioAnalysisError::Stopped(stop));
+            }
+            mono
         }
     };
     if mono.is_empty() {
-        return Err("the track contains no audio".to_owned());
+        return Err(AudioAnalysisError::Failed(
+            "the track contains no audio".to_owned(),
+        ));
+    }
+    if let Some(stop) = check_control(control) {
+        return Err(AudioAnalysisError::Stopped(stop));
     }
 
     let result = stratum_dsp::analyze_audio(&mono, ENGINE_RATE, &AnalysisConfig::default())
-        .map_err(|error| format!("audio analysis failed: {error}"))?;
+        .map_err(|error| AudioAnalysisError::Failed(format!("audio analysis failed: {error}")))?;
+    if let Some(stop) = check_control(control) {
+        return Err(AudioAnalysisError::Stopped(stop));
+    }
     Ok(analysis_from_result(&result, request.fingerprint))
 }
 
@@ -471,7 +857,6 @@ mod tests {
     use lofty::prelude::TagExt;
     use std::borrow::Cow;
     use std::f32::consts::TAU;
-    use std::time::Duration;
 
     fn temp_wav(name: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -578,26 +963,60 @@ mod tests {
         }
     }
 
+    fn enqueue(worker: &mut AnalysisWorker, mut request: AnalysisRequest, bulk: bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = if bulk {
+                worker.submit_bulk(request)
+            } else {
+                worker.submit(request)
+            };
+            match result {
+                Ok(()) => return,
+                Err(retry) => request = retry,
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+    }
+
+    fn recv_outcome(worker: &AnalysisWorker, timeout: Duration) -> AnalysisOutcome {
+        loop {
+            match worker
+                .outcomes
+                .recv_timeout(timeout)
+                .expect("worker should publish an outcome")
+            {
+                WorkerOutcome::Regular(outcome) => return outcome,
+                WorkerOutcome::Bulk {
+                    generation,
+                    outcome,
+                } => {
+                    if generation == worker.shared.bulk_generation.load(Ordering::SeqCst) {
+                        return outcome;
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn worker_analyzes_a_synthetic_120_bpm_track() {
         let mut worker = AnalysisWorker::new();
         let path = temp_wav("synthetic-120-bpm");
         let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
-        assert!(
-            worker
-                .submit(AnalysisRequest {
-                    path: path.clone(),
-                    fingerprint: fingerprint(),
-                    pcm: Some(pcm),
-                })
-                .is_ok()
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(pcm),
+            },
+            false,
         );
         assert_eq!(worker.pending(), 1);
 
-        let outcome = worker
-            .outcomes
-            .recv_timeout(Duration::from_secs(120))
-            .expect("worker should publish an outcome");
+        let outcome = recv_outcome(&worker, Duration::from_secs(120));
         assert_eq!(outcome.path, path);
         assert_eq!(outcome.fingerprint, fingerprint());
         let analysis = outcome
@@ -646,21 +1065,18 @@ mod tests {
         let mut worker = AnalysisWorker::new();
         let path = temp_wav("silent-buffer");
         let pcm: Arc<[f32]> = Arc::from(vec![0.0f32; 2_048].into_boxed_slice());
-        assert!(
-            worker
-                .submit(AnalysisRequest {
-                    path: path.clone(),
-                    fingerprint: fingerprint(),
-                    pcm: Some(pcm),
-                })
-                .is_ok()
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(pcm),
+            },
+            false,
         );
         assert_eq!(worker.pending(), 1);
 
-        let outcome = worker
-            .outcomes
-            .recv_timeout(Duration::from_secs(30))
-            .expect("silence should still produce an outcome");
+        let outcome = recv_outcome(&worker, Duration::from_secs(30));
         assert_eq!(outcome.path, path);
         assert_eq!(worker.pending(), 0);
         assert!(!worker.busy());
@@ -753,19 +1169,16 @@ mod tests {
         // Valid 120 BPM PCM. If the worker incorrectly ran audio analysis, the measured BPM
         // (and its confidence/source) would replace the tagged 128 BPM.
         let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
-        assert!(
-            worker
-                .submit(AnalysisRequest {
-                    path: path.clone(),
-                    fingerprint: fingerprint(),
-                    pcm: Some(pcm),
-                })
-                .is_ok()
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(pcm),
+            },
+            false,
         );
-        let outcome = worker
-            .outcomes
-            .recv_timeout(Duration::from_secs(30))
-            .expect("complete tags should produce an outcome");
+        let outcome = recv_outcome(&worker, Duration::from_secs(30));
         let analysis = outcome
             .result
             .expect("complete tags should skip audio analysis");
@@ -803,19 +1216,16 @@ mod tests {
 
         let mut worker = AnalysisWorker::new();
         let pcm: Arc<[f32]> = Arc::from(Vec::<f32>::new().into_boxed_slice());
-        assert!(
-            worker
-                .submit(AnalysisRequest {
-                    path: path.clone(),
-                    fingerprint: fingerprint(),
-                    pcm: Some(pcm),
-                })
-                .is_ok()
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(pcm),
+            },
+            false,
         );
-        let outcome = worker
-            .outcomes
-            .recv_timeout(Duration::from_secs(30))
-            .expect("partial tags should produce an outcome");
+        let outcome = recv_outcome(&worker, Duration::from_secs(30));
         let analysis = outcome
             .result
             .expect("tag metadata should survive an audio failure");
@@ -911,6 +1321,127 @@ mod tests {
             Some(MusicalKey::minor(9))
         );
         assert_eq!(key_from_stratum(None, 0.7), (None, 0.0));
+    }
+
+    #[test]
+    fn cancel_bulk_discards_stale_bulk_results_and_preserves_regular_requests() {
+        let mut worker = AnalysisWorker::new();
+        let bulk_path = temp_wav("bulk-cancel");
+        let regular_path = temp_wav("regular-kept");
+        let pcm: Arc<[f32]> = Arc::from(vec![0.0f32; 2_048].into_boxed_slice());
+
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: bulk_path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(Arc::clone(&pcm)),
+            },
+            true,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while worker.pending() > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        worker.cancel_bulk();
+        assert!(
+            worker.try_recv().is_none(),
+            "a completed result from the canceled bulk generation must be dropped"
+        );
+        assert_eq!(worker.pending(), 0);
+
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: bulk_path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(Arc::clone(&pcm)),
+            },
+            true,
+        );
+        enqueue(
+            &mut worker,
+            AnalysisRequest {
+                path: regular_path.clone(),
+                fingerprint: fingerprint(),
+                pcm: Some(pcm),
+            },
+            false,
+        );
+        worker.cancel_bulk();
+
+        let outcome = recv_outcome(&worker, Duration::from_secs(30));
+        assert_eq!(
+            outcome.path, regular_path,
+            "canceling bulk analysis must not drop regular requests"
+        );
+        assert!(worker.try_recv().is_none());
+        assert_eq!(worker.pending(), 0);
+        let _ = std::fs::remove_file(bulk_path);
+        let _ = std::fs::remove_file(regular_path);
+    }
+
+    #[test]
+    fn contended_queue_returns_bulk_request_and_accepts_cancellation() {
+        let mut worker = AnalysisWorker::new();
+        let shared = worker.shared.clone();
+        let _guard = lock_queues(&shared);
+        let request = AnalysisRequest {
+            path: "busy.wav".into(),
+            fingerprint: fingerprint(),
+            pcm: None,
+        };
+        assert!(worker.submit_bulk(request).is_err());
+        worker.cancel_bulk();
+        assert_eq!(shared.bulk_generation.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn queue_serves_regular_before_bulk_and_defers_bulk_during_playback_decode() {
+        let pending = AtomicUsize::new(2);
+        let regular_path = PathBuf::from("regular.wav");
+        let bulk_path = PathBuf::from("bulk.wav");
+        let mut state = QueueState {
+            regular: VecDeque::from([AnalysisRequest {
+                path: regular_path.clone(),
+                fingerprint: fingerprint(),
+                pcm: None,
+            }]),
+            bulk: VecDeque::from([BulkRequest {
+                generation: 0,
+                request: AnalysisRequest {
+                    path: bulk_path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: None,
+                },
+            }]),
+            generation: 0,
+            in_flight_bulk: None,
+            closed: false,
+        };
+
+        match take_next_job(&mut state, true, &pending) {
+            QueueDecision::Job(WorkerJob::Regular(request)) => {
+                assert_eq!(request.path, regular_path);
+            }
+            _ => panic!("regular work should be served while playback decode is active"),
+        }
+        match take_next_job(&mut state, true, &pending) {
+            QueueDecision::Wait { poll_bulk: true } => {}
+            _ => panic!("bulk work should wait while playback decode is active"),
+        }
+        assert_eq!(state.bulk.len(), 1);
+        assert_eq!(pending.load(Ordering::SeqCst), 2);
+
+        match take_next_job(&mut state, false, &pending) {
+            QueueDecision::Job(WorkerJob::Bulk(bulk)) => {
+                assert_eq!(bulk.request.path, bulk_path);
+                assert_eq!(state.in_flight_bulk, Some(0));
+            }
+            _ => panic!("bulk work should resume once playback decode is idle"),
+        }
+        assert_eq!(pending.load(Ordering::SeqCst), 2);
     }
 
     #[test]
