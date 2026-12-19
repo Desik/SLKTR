@@ -38,10 +38,10 @@ use crate::drop_files::{
 };
 use crate::track_meta::{
     ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
-    ImportedCrate, TrackAnalysis, TrackAnalysisCache, path_cache_key,
+    ImportedCrate, ImportedPlaylist, TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
 #[cfg(any(debug_assertions, test))]
-use crate::track_meta::{BeatGrid, ImportSource, ImportedPlaylist, ImportedTrack, MusicalKey};
+use crate::track_meta::{BeatGrid, ImportSource, ImportedTrack, MusicalKey};
 use audio::clock::{ClockFrame, MASTER_NONE};
 use audio::input::{
     DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_WIDTH_PCT, INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS,
@@ -404,9 +404,14 @@ struct ManualAnalysisEdits {
     hot_cues: bool,
 }
 
+struct RelinkResult {
+    crates: Vec<(String, ImportedCrate)>,
+    fingerprints: HashMap<PathBuf, FileFingerprint>,
+}
+
 struct RelinkJob {
     deck: usize,
-    receiver: Receiver<Result<Vec<(String, ImportedCrate)>, String>>,
+    receiver: Receiver<Result<RelinkResult, String>>,
 }
 
 struct BulkAnalysisJob {
@@ -424,6 +429,23 @@ struct BulkAnalysisJob {
 /// cache (isolation handled by [`ArtCache::new`]) so neither extraction nor cache I/O ever runs
 /// on the UI or real-time audio threads.
 const ART_WORKER_QUEUE_CAPACITY: usize = 16;
+
+// Import metadata often lacks fingerprints. Resolve them alongside relinking,
+// before the worker hands the tree back to the event loop.
+fn fingerprint_import(playlists: &mut [ImportedPlaylist]) {
+    for list in playlists {
+        for track in &mut list.tracks {
+            if !track.missing
+                && track.analysis.fingerprint.is_empty()
+                && crate_list::is_supported_audio(&track.path)
+                && let Some(fingerprint) = FileFingerprint::from_path(&track.path)
+            {
+                track.analysis.fingerprint = fingerprint;
+            }
+        }
+        fingerprint_import(&mut list.children);
+    }
+}
 
 struct ArtRequest {
     path: PathBuf,
@@ -4245,11 +4267,24 @@ impl State {
             .name("slktr-relink".to_owned())
             .spawn(move || {
                 let mut relinked = Vec::with_capacity(snapshots.len());
+                let mut fingerprints = HashMap::new();
                 for (crate_id, mut imported) in snapshots {
+                    let missing: Vec<_> = imported.all_tracks().iter().map(|t| t.missing).collect();
                     importers::relink_missing_tracks(&mut imported, Some(&root));
+                    for (was_missing, track) in missing.into_iter().zip(imported.all_tracks()) {
+                        if was_missing
+                            && !track.missing
+                            && let Some(fp) = FileFingerprint::from_path(&track.path)
+                        {
+                            fingerprints.insert(track.path.clone(), fp);
+                        }
+                    }
                     relinked.push((crate_id, imported));
                 }
-                let _ = sender.send(Ok(relinked));
+                let _ = sender.send(Ok(RelinkResult {
+                    crates: relinked,
+                    fingerprints,
+                }));
             });
         if spawned.is_err() {
             self.relink_job = None;
@@ -4277,11 +4312,11 @@ impl State {
             Ok(relinked) => {
                 let resolved = self
                     .crate_for_mut(deck)
-                    .apply_relinked_virtual_crates(relinked);
+                    .apply_relinked_virtual_crates(relinked.crates);
                 let still_missing = self.crate_for(deck).missing_virtual_track_count();
                 let mut queued = 0;
                 for path in &resolved {
-                    if let Some(fingerprint) = FileFingerprint::from_path(path)
+                    if let Some(&fingerprint) = relinked.fingerprints.get(path)
                         && self.queue_analysis(path.clone(), fingerprint, None)
                     {
                         queued += 1;
@@ -4504,6 +4539,7 @@ impl State {
                             .warnings
                             .push(format!("Relinked {relinked} missing track(s)."));
                     }
+                    fingerprint_import(&mut imported.playlists);
                     imported
                 });
                 let _ = sender.send(result);
@@ -4523,14 +4559,10 @@ impl State {
             if track.missing || !crate_list::is_supported_audio(&track.path) {
                 continue;
             }
-            let fingerprint = if track.analysis.fingerprint.is_empty() {
-                FileFingerprint::from_path(&track.path)
-            } else {
-                Some(track.analysis.fingerprint)
-            };
-            let Some(fingerprint) = fingerprint else {
+            let fingerprint = track.analysis.fingerprint;
+            if fingerprint.is_empty() {
                 continue;
-            };
+            }
             if self.analysis_cache.is_current(&track.path, fingerprint) {
                 if let Some(existing) = self.analysis_cache.get_mut(&track.path) {
                     existing.fill_missing_from(&track.analysis);
