@@ -5802,6 +5802,7 @@ impl State {
                 self.deck_track_paths[deck] = None;
                 self.deck_artists[deck].clear();
                 self.engine.set_deck_analysis(deck, None);
+                self.deck_loading[deck] = false;
                 self.status = format!("Could not load that file: {error}");
             }
         }

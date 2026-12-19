@@ -3,6 +3,7 @@
 //!
 //! Control values cross the UI/audio boundary through atomics; only the immutable track is
 //! swapped with `arc-swap`. The render callback never allocates.
+#![forbid(unsafe_code)]
 
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
 use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
@@ -23,7 +24,7 @@ use super::sampler::{PAD_COUNT, PadPlayMode, SampleBank, Sampler};
 use super::siren::{Siren, SirenLfoShape, SirenWaveform};
 use super::spring_reverb::SpringReverb;
 use super::tape_echo::{TapeEcho, division_seconds};
-use super::track::{ENGINE_RATE, Track};
+use super::track::{ENGINE_RATE, PlaybackDecodeGuard, Track};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
 use crate::preset::PhonesOutput;
 use crate::track_meta::TrackAnalysis;
@@ -523,6 +524,21 @@ impl DeckShared {
             backspinning: AtomicBool::new(false),
         }
     }
+
+    /// Marks `request` terminal only if it is still the deck's latest request, recording any
+    /// decode error and clearing loading while holding the request lock so a concurrent newer
+    /// request cannot be cleared or overwritten.
+    fn finish_request(&self, request: u64, error: Option<String>) -> bool {
+        let current = self.load_request.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != request {
+            return false;
+        }
+        if let Some(error) = error {
+            *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        }
+        self.loading.store(false, Ordering::Release);
+        true
+    }
 }
 
 pub struct Shared {
@@ -985,7 +1001,10 @@ impl Engine {
         if deck >= DECK_COUNT {
             return Err(format!("deck {deck} is out of range"));
         }
-        let track = Track::from_file(path)?;
+        let track = {
+            let _decode_guard = PlaybackDecodeGuard::enter();
+            Track::from_file(path)?
+        };
         Self::publish_track(&self.shared, deck, track, true, true)
     }
 
@@ -1008,16 +1027,25 @@ impl Engine {
         path: std::path::PathBuf,
         autoplay: bool,
     ) -> Result<(), String> {
-        let Some(state) = self.shared.decks.get(deck) else {
+        Self::request_deck_load_shared(&self.shared, deck, path, autoplay)
+    }
+
+    fn request_deck_load_shared(
+        shared: &Arc<Shared>,
+        deck: usize,
+        path: std::path::PathBuf,
+        autoplay: bool,
+    ) -> Result<(), String> {
+        let Some(state) = shared.decks.get(deck) else {
             return Err(format!("deck {deck} is out of range"));
         };
         let request = {
             let mut current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
-            if !autoplay && state.loading.load(ORDER) {
+            if !autoplay && state.loading.load(Ordering::Acquire) {
                 return Err("this deck is already loading".into());
             }
             *current = current.wrapping_add(1);
-            state.loading.store(true, ORDER);
+            state.loading.store(true, Ordering::Release);
             *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *current
         };
@@ -1038,26 +1066,25 @@ impl Engine {
         if !spawn_worker {
             return Ok(());
         }
-        let shared = self.shared.clone();
+        let worker_shared = shared.clone();
         if let Err(error) = std::thread::Builder::new()
             .name(format!("deck-{deck}-decode"))
-            .spawn(move || Self::run_deck_decode_worker(shared, deck))
+            .spawn(move || Self::run_deck_decode_worker(worker_shared, deck))
         {
-            let state = &self.shared.decks[deck];
+            let state = &shared.decks[deck];
             let pending = {
                 let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
                 queue.active = false;
                 queue.pending.take()
             };
-            let current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.is_some_and(|job| job.request == *current) {
-                *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(error.to_string());
-                state.loading.store(false, ORDER);
-            } else if *current == request {
-                state.loading.store(false, ORDER);
+            let current_request = *state.load_request.lock().unwrap_or_else(|e| e.into_inner());
+            let message = error.to_string();
+            if pending.is_some_and(|job| job.request == current_request) {
+                state.finish_request(current_request, Some(message.clone()));
+            } else if current_request == request {
+                state.finish_request(request, Some(message.clone()));
             }
-            return Err(error.to_string());
+            return Err(message);
         }
         Ok(())
     }
@@ -1079,39 +1106,37 @@ impl Engine {
                 continue;
             }
             let started = Instant::now();
-            let result = Track::from_file_with_info_cancellable(&job.path, || {
-                !Self::deck_request_current(&shared, deck, job.request)
-            })
-            .and_then(|decoded| {
-                let details = (
-                    decoded.source_frames,
-                    decoded.source_rate,
-                    decoded.source_channels,
-                    decoded.track.frames(),
-                    decoded.track.overview_arc().len(),
-                );
-                Self::publish_requested_track(
-                    &shared,
-                    deck,
-                    decoded.track,
-                    job.autoplay,
-                    true,
-                    Some(job.request),
-                )
-                .map(|summary| (summary, details))
-            });
+            let result = {
+                let _decode_guard = PlaybackDecodeGuard::enter();
+                Track::from_file_with_info_cancellable(&job.path, || {
+                    !Self::deck_request_current(&shared, deck, job.request)
+                })
+                .and_then(|decoded| {
+                    let details = (
+                        decoded.source_frames,
+                        decoded.source_rate,
+                        decoded.source_channels,
+                        decoded.track.frames(),
+                        decoded.track.overview_arc().len(),
+                    );
+                    Self::publish_requested_track(
+                        &shared,
+                        deck,
+                        decoded.track,
+                        job.autoplay,
+                        true,
+                        Some(job.request),
+                    )
+                    .map(|summary| (summary, details))
+                })
+            };
             let state = &shared.decks[deck];
-            let current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
-            if *current != job.request {
+            let error = result.as_ref().err().cloned();
+            if !state.finish_request(job.request, error) {
                 // A newer request is already queued. Do not report or clear its loading
                 // state; pick up the latest job on the next loop pass.
                 continue;
             }
-            if let Err(error) = &result {
-                *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
-            }
-            state.loading.store(false, ORDER);
-            drop(current);
             let label = if deck == 0 { "A" } else { "B" };
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             match result {
@@ -1135,7 +1160,7 @@ impl Engine {
         self.shared
             .decks
             .get(deck)
-            .is_some_and(|state| state.loading.load(ORDER))
+            .is_some_and(|state| state.loading.load(Ordering::Acquire))
     }
 
     pub fn is_loading(&self) -> bool {
@@ -1904,7 +1929,11 @@ impl Engine {
         let shared = self.shared.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                shared.finish_sample(slot, request, Track::from_file(path));
+                let track = {
+                    let _decode_guard = PlaybackDecodeGuard::enter();
+                    Track::from_file(path)
+                };
+                shared.finish_sample(slot, request, track);
             })
             .map_err(|error| {
                 self.shared.sample_loading[slot].store(false, Ordering::Release);
@@ -4750,5 +4779,81 @@ mod tests {
         // 45 ms target (2160 frames) minus the 10 ms block just drained = ~35 ms post-block.
         let fill = stats_a.buffer_ms();
         assert!((33.0..37.0).contains(&fill), "45 ms target fill {fill} ms");
+    }
+
+    fn wait_deck_decode_idle(shared: &Shared, deck: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let idle = !shared.decks[deck].loading.load(Ordering::Acquire)
+                && !shared.decks[deck]
+                    .decode_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active;
+            if idle {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "deck {deck} decode did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn decode_failures_clear_deck_state_and_retry_on_both_decks() {
+        let shared = Arc::new(test_shared());
+        let dir = std::env::temp_dir().join(format!("slktr-deck-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: ENGINE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&good, spec).unwrap();
+        for frame in 0..4_800i16 {
+            let sample = (frame % 100) * 64;
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(-sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let bad = dir.join("bad.wav");
+        std::fs::write(&bad, b"not an audio file").unwrap();
+
+        for deck in 0..DECK_COUNT {
+            Engine::request_deck_load_shared(&shared, deck, bad.clone(), true).unwrap();
+            wait_deck_decode_idle(&shared, deck);
+            assert!(!shared.decks[deck].loading.load(Ordering::Acquire));
+            assert!(
+                shared.decks[deck]
+                    .load_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .is_some(),
+                "deck {deck} decode failure was not reported"
+            );
+            assert!(shared.decks[deck].track.load().is_none());
+            assert_eq!(*shared.decks[deck].load_request.lock().unwrap(), 1);
+
+            Engine::request_deck_load_shared(&shared, deck, good.clone(), true).unwrap();
+            wait_deck_decode_idle(&shared, deck);
+            assert!(
+                shared.decks[deck]
+                    .load_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none(),
+                "deck {deck} retry reported an error"
+            );
+            let track = shared.decks[deck].track.load_full().expect("retry track");
+            assert_eq!(track.frames(), 4_800);
+            assert!(shared.decks[deck].playing.load(ORDER));
+            assert_eq!(*shared.decks[deck].load_request.lock().unwrap(), 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
