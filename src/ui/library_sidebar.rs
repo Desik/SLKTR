@@ -1,0 +1,495 @@
+//! Unified Library left sidebar: collection, crates, imported trees, folders and drop targets.
+
+use super::actions::choose_crate_folder;
+use super::theme::{
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono, palette,
+    panel_col,
+};
+use crate::State;
+use crate::drop_files::{DropTarget, accepts_folder_or_audio};
+use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
+use rune::{
+    Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row,
+    text_input,
+};
+
+static LIBRARY_CHEVRON_DOWN: Icon = Icon {
+    name: "slktr-library-chevron-down",
+    view: 12.0,
+    body: r#"<path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static LIBRARY_CHEVRON_RIGHT: Icon = Icon {
+    name: "slktr-library-chevron-right",
+    view: 12.0,
+    body: r#"<path d="M4.5 3L7.5 6L4.5 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static LIBRARY_FOLDER: Icon = Icon {
+    name: "slktr-library-folder",
+    view: 12.0,
+    body: r#"<path d="M2.5 3.5H5L6.2 5H9.5V9H2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
+};
+
+/// Compact sidebar row height; keeps dense trees readable at 720 pt.
+const SIDEBAR_ROW_H: f32 = 26.0;
+/// Per-level tree indent for imported playlists and nested folders.
+const TREE_INDENT: f32 = 10.0;
+const TREE_INDENT_MAX_DEPTH: usize = 8;
+/// Disclosure chevron button width; leaves reserve the same slot so labels line up.
+const TREE_CHEVRON_W: f32 = 14.0;
+
+fn tree_indent(depth: usize) -> f32 {
+    depth.min(TREE_INDENT_MAX_DEPTH) as f32 * TREE_INDENT
+}
+
+fn sidebar_key(selection: &LibrarySidebarSelection) -> String {
+    match selection {
+        LibrarySidebarSelection::AllTracks => "library-sidebar-all-tracks".to_owned(),
+        LibrarySidebarSelection::Prepare => "library-sidebar-prepare".to_owned(),
+        LibrarySidebarSelection::CustomCrate(name) => format!("library-sidebar-crate-{name}"),
+        LibrarySidebarSelection::ImportedCrate { crate_id, playlist } => {
+            use std::fmt::Write as _;
+            let mut key = format!("library-sidebar-imported-{crate_id}");
+            for index in playlist {
+                let _ = write!(key, "-{index}");
+            }
+            key
+        }
+        LibrarySidebarSelection::Folder(path) => {
+            format!("library-sidebar-folder-{}", path.display())
+        }
+    }
+}
+
+fn section_header(p: &Palette, title: &str) -> El {
+    label(title, TYPE_META, 750.0, p.muted).px(6.0)
+}
+
+fn empty_hint(p: &Palette, text: &str) -> El {
+    label(text, TYPE_META, 550.0, p.dim).px(6.0).py(2.0)
+}
+
+fn sidebar_row_shell(p: &Palette, key: String, accessible: String, selected: bool) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(accessible)
+        .focusable(true)
+        .w_full()
+        .h(SIDEBAR_ROW_H)
+        .min_h(SIDEBAR_ROW_H)
+        .gap(5.0)
+        .items_center()
+        .px(6.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if selected {
+            p.deck_a.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border_sides(
+            [0.0, 0.0, 0.0, 2.0],
+            if selected {
+                p.deck_a
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if selected {
+            p.deck_a.alpha(0.20)
+        } else {
+            p.control_hover
+        })
+        .cursor(Cursor::Pointer)
+}
+
+fn count_text(p: &Palette, count: usize, selected: bool) -> El {
+    mono(
+        count.to_string(),
+        TYPE_META,
+        if selected { 700.0 } else { 600.0 },
+        if selected { p.deck_a } else { p.dim },
+    )
+    .shrink_by(0.0)
+}
+
+fn nav_row(
+    state: &State,
+    p: &Palette,
+    selection: LibrarySidebarSelection,
+    caption: &str,
+    count: usize,
+) -> El {
+    let selected = state.library_selection == selection;
+    let key = sidebar_key(&selection);
+    let accessible = format!("{caption}, {count} tracks");
+    let selection_for_press = selection;
+    sidebar_row_shell(p, key, accessible, selected)
+        .on_press(move |state: &mut State| {
+            state.library_select_sidebar(selection_for_press.clone());
+        })
+        .child(
+            label(
+                caption,
+                TYPE_BUTTON_SMALL,
+                if selected { 750.0 } else { 600.0 },
+                if selected { p.ink } else { p.muted },
+            )
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(count_text(p, count, selected))
+}
+
+fn expand_button(p: &Palette, row_key: &str, item: &LibrarySidebarItem, selected: bool) -> El {
+    let chevron = if item.expanded {
+        &LIBRARY_CHEVRON_DOWN
+    } else {
+        &LIBRARY_CHEVRON_RIGHT
+    };
+    let selection_for_toggle = item.selection.clone();
+    el().key(format!("{row_key}-expand"))
+        .role("button")
+        .label(format!(
+            "{} {}",
+            if item.expanded { "Collapse" } else { "Expand" },
+            item.label
+        ))
+        .focusable(true)
+        .size(TREE_CHEVRON_W, 18.0)
+        .min_w(TREE_CHEVRON_W)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.control_hover)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| {
+            state.library_toggle_sidebar_expand(&selection_for_toggle);
+        })
+        .child(icon(chevron, 9.0).color(if selected { p.deck_a } else { p.muted }))
+}
+
+enum TreeRowKind {
+    Imported,
+    Folder,
+}
+
+fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRowKind) -> El {
+    let selected = state.library_selection == item.selection;
+    let key = sidebar_key(&item.selection);
+    let accessible = format!("{}, {} tracks", item.label, item.count);
+    let selection_for_press = item.selection.clone();
+    let mut row_el = sidebar_row_shell(p, key.clone(), accessible, selected)
+        .on_press(move |state: &mut State| {
+            state.library_select_sidebar(selection_for_press.clone());
+        })
+        .child(el().w(tree_indent(item.depth)).shrink_by(0.0));
+
+    match kind {
+        TreeRowKind::Imported => {
+            if item.expandable {
+                row_el = row_el.child(expand_button(p, &key, item, selected));
+            } else {
+                row_el = row_el.child(el().w(TREE_CHEVRON_W).shrink_by(0.0));
+            }
+        }
+        TreeRowKind::Folder => {
+            if item.expandable {
+                row_el = row_el.child(expand_button(p, &key, item, selected));
+            }
+            row_el = row_el.child(icon(&LIBRARY_FOLDER, 11.0).color(p.amber).shrink_by(0.0));
+        }
+    }
+
+    row_el
+        .child(
+            label(
+                &item.label,
+                TYPE_BUTTON_SMALL,
+                if selected { 750.0 } else { 600.0 },
+                if selected { p.ink } else { p.muted },
+            )
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(count_text(p, item.count, selected))
+}
+
+fn small_icon_button(
+    p: &Palette,
+    key: &'static str,
+    accessible: &'static str,
+    glyph: &'static str,
+    glyph_color: Color,
+    width: f32,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(accessible)
+        .focusable(true)
+        .size(width, 22.0)
+        .min_w(width)
+        .min_h(22.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
+        .child(label(glyph, TYPE_META, 800.0, glyph_color))
+}
+
+fn create_crate_row(state: &State, p: &Palette) -> El {
+    let style = TextStyle::new(TYPE_BUTTON_SMALL, 600.0);
+    let input = text_input(&state.library_new_crate_edit, style)
+        .key("library-new-crate-input")
+        .label("New crate name")
+        .single_line()
+        .placeholder("Crate name...", p.dim)
+        .color(p.ink)
+        .caret_color(p.deck_a)
+        .selection_color(p.deck_a.alpha(0.30))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(20.0)
+        .px(2.0)
+        .py(0.0)
+        .fill(p.well)
+        .on_edit(|state: &mut State| &mut state.library_new_crate_edit)
+        .on_submit(|state: &mut State, tx: &mut Tx| {
+            let name = state.library_new_crate_edit.text.clone();
+            state.library_commit_create_crate(name);
+            tx.blur();
+        })
+        .on_input_key(|state: &mut State, event: &KeyEvent, tx: &mut Tx| {
+            if event.key == Key::Escape {
+                state.library_cancel_create_crate();
+                tx.blur();
+                true
+            } else {
+                false
+            }
+        });
+
+    row()
+        .key("library-new-crate-row")
+        .w_full()
+        .h(24.0)
+        .min_h(24.0)
+        .gap(3.0)
+        .items_center()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h(24.0)
+                .min_h(24.0)
+                .items_center()
+                .px(3.0)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.well)
+                .border(1.0, p.line)
+                .child(input),
+        )
+        .child(small_icon_button(
+            p,
+            "library-new-crate-confirm",
+            "Create crate",
+            "OK",
+            p.deck_a,
+            24.0,
+            |state, tx| {
+                let name = state.library_new_crate_edit.text.clone();
+                state.library_commit_create_crate(name);
+                tx.blur();
+            },
+        ))
+        .child(small_icon_button(
+            p,
+            "library-new-crate-cancel",
+            "Cancel new crate",
+            "×",
+            p.muted,
+            22.0,
+            |state, tx| {
+                state.library_cancel_create_crate();
+                tx.blur();
+            },
+        ))
+}
+
+fn collection_section(state: &State, p: &Palette) -> El {
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(section_header(p, "COLLECTION"))
+        .child(nav_row(
+            state,
+            p,
+            LibrarySidebarSelection::AllTracks,
+            "ALL TRACKS",
+            state.library_all_tracks_count(),
+        ))
+        .child(nav_row(
+            state,
+            p,
+            LibrarySidebarSelection::Prepare,
+            "PREPARE",
+            state.library_prepare_count(),
+        ))
+}
+
+fn crates_section(state: &State, p: &Palette) -> El {
+    let crates = state.library_custom_crates();
+    let mut section = col().w_full().gap(2.0).child(section_header(p, "CRATES"));
+    if state.library_creating_crate {
+        section = section.child(create_crate_row(state, p));
+    }
+    if crates.is_empty() {
+        if !state.library_creating_crate {
+            section = section.child(empty_hint(p, "No crates yet"));
+        }
+    } else {
+        section = section.children(
+            crates
+                .iter()
+                .map(|item| nav_row(state, p, item.selection.clone(), &item.label, item.count)),
+        );
+    }
+    section
+}
+
+fn imported_section(state: &State, p: &Palette) -> El {
+    let items = state.library_imported_items();
+    let mut section = col().w_full().gap(2.0).child(section_header(p, "IMPORTED"));
+    if items.is_empty() {
+        section = section.child(empty_hint(p, "No imported trees"));
+    } else {
+        section = section.children(
+            items
+                .iter()
+                .map(|item| tree_row(state, p, item, TreeRowKind::Imported)),
+        );
+    }
+    section
+}
+
+fn folders_section(state: &State, p: &Palette) -> El {
+    let items = state.library_folder_items();
+    let mut section = col().w_full().gap(2.0).child(section_header(p, "FOLDERS"));
+    if items.is_empty() {
+        section = section.child(empty_hint(p, "Drop folder or + FOLDER"));
+    } else {
+        section = section.children(
+            items
+                .iter()
+                .map(|item| tree_row(state, p, item, TreeRowKind::Folder)),
+        );
+    }
+    section
+}
+
+fn action_button(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    accessible: &'static str,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(accessible)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(SIDEBAR_ROW_H)
+        .min_h(SIDEBAR_ROW_H)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
+        .child(label(caption, TYPE_BUTTON_SMALL, 750.0, p.muted))
+}
+
+pub(crate) fn library_sidebar(state: &State) -> El {
+    let p = palette(state.settings.theme);
+    let drop_hover = state.drag_hover_target(DropTarget::Crate(0));
+
+    panel_col(p)
+        .key("library-sidebar")
+        .w(212.0)
+        .min_w(196.0)
+        .shrink_by(0.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(8.0)
+        .fill(if drop_hover { p.control_hover } else { p.panel })
+        .border(
+            if drop_hover { 2.0 } else { 1.0 },
+            if drop_hover { p.deck_a } else { p.line },
+        )
+        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_file_drop(DropTarget::Crate(0), paths);
+            },
+        )
+        .on_drop_rejected(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_rejected_drop(DropTarget::Crate(0), paths);
+            },
+        )
+        .on_drop_hover(|state: &mut State, over: bool, _: &mut Tx| {
+            state.set_drag_hover(DropTarget::Crate(0), over);
+        })
+        .child(
+            col()
+                .key("library-sidebar-sections")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .scroll(ScrollSpec::default())
+                .child(collection_section(state, p))
+                .child(crates_section(state, p))
+                .child(imported_section(state, p))
+                .child(folders_section(state, p)),
+        )
+        .child(divider(p))
+        .child(
+            row()
+                .key("library-sidebar-actions")
+                .w_full()
+                .gap(4.0)
+                .items_center()
+                .child(action_button(
+                    p,
+                    "library-sidebar-new-crate",
+                    "+ CRATE",
+                    "Create new crate",
+                    |state, tx| {
+                        state.library_begin_create_crate();
+                        tx.focus("library-new-crate-input", true);
+                    },
+                ))
+                .child(action_button(
+                    p,
+                    "library-sidebar-add-folder",
+                    "+ FOLDER",
+                    "Add folder to library",
+                    |_, tx| choose_crate_folder(tx),
+                )),
+        )
+}

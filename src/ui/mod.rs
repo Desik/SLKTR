@@ -12,11 +12,14 @@ mod footer;
 mod header;
 mod icons;
 mod learn;
+mod library_sidebar;
+mod library_table;
 mod master;
 mod panels;
 mod presets;
 mod sampler;
 mod theme;
+mod toolbar_strip;
 
 use crate::preset::LayoutMode;
 use crate::{MIN_WINDOW_SIZE, State};
