@@ -11,12 +11,15 @@ pub const ENGINE_RATE: u32 = 48_000;
 /// read an `Arc<[f32]>` alongside the PCM. 384 buckets give the widest deck well a crisp
 /// waveform without making a rebuild expensive.
 pub const TRACK_OVERVIEW_BUCKETS: usize = 384;
+/// Frames aggregated per high-resolution zoomed waveform peak bucket (~2.67 ms at 48 kHz).
+pub const ZOOM_PEAK_STRIDE_FRAMES: usize = 128;
 
 #[derive(Clone)]
 pub struct Track {
     name: String,
     samples: Arc<[f32]>,
     overview: Arc<[f32]>,
+    zoom_peaks: Arc<[f32]>,
     frames: u64,
 }
 
@@ -78,7 +81,7 @@ impl Track {
         .round() as usize)
             .max(1);
 
-        let (output, overview) = if sample_rate == ENGINE_RATE {
+        let normalized = if sample_rate == ENGINE_RATE {
             copy_at_engine_rate(samples, channel_count, output_frames)?
         } else {
             resample_to_engine_rate(
@@ -92,8 +95,9 @@ impl Track {
 
         Ok(Self {
             name: name.to_owned(),
-            samples: output.into(),
-            overview,
+            samples: normalized.samples.into(),
+            overview: normalized.overview,
+            zoom_peaks: normalized.zoom_peaks,
             frames: output_frames as u64,
         })
     }
@@ -124,6 +128,17 @@ impl Track {
     /// Cheap shared handle to the same overview for the UI.
     pub fn overview_arc(&self) -> Arc<[f32]> {
         self.overview.clone()
+    }
+
+    /// High-resolution peak envelope quantized in [`ZOOM_PEAK_STRIDE_FRAMES`] steps.
+    #[cfg(test)]
+    pub fn zoom_peaks(&self) -> &[f32] {
+        &self.zoom_peaks
+    }
+
+    /// Cheap shared handle to [`Self::zoom_peaks`] for zero-allocation zoomed waveform rendering.
+    pub fn zoom_peaks_arc(&self) -> Arc<[f32]> {
+        self.zoom_peaks.clone()
     }
 
     /// Cheap shared handle to the interleaved 48 kHz stereo PCM.
@@ -168,13 +183,20 @@ impl Track {
 }
 
 /// Direct 48 kHz normalization: interleaved copies with no interpolation.
+struct NormalizedPcm {
+    samples: Vec<f32>,
+    overview: Arc<[f32]>,
+    zoom_peaks: Arc<[f32]>,
+}
+
 fn copy_at_engine_rate(
     source: &[f32],
     channel_count: usize,
     frames: usize,
-) -> Result<(Vec<f32>, Arc<[f32]>), String> {
+) -> Result<NormalizedPcm, String> {
     let mut output = output_buffer(frames)?;
     let mut overview = PeakOverview::new(frames);
+    let mut zoom_peaks = ZoomPeaks::new(frames);
     for (frame, samples) in source[..frames * channel_count]
         .chunks_exact(channel_count)
         .enumerate()
@@ -185,8 +207,13 @@ fn copy_at_engine_rate(
         output.push(left);
         output.push(right);
         overview.observe(frame, left, right);
+        zoom_peaks.observe(frame, left, right);
     }
-    Ok((output, overview.finish()))
+    Ok(NormalizedPcm {
+        samples: output,
+        overview: overview.finish(),
+        zoom_peaks: zoom_peaks.finish(),
+    })
 }
 
 /// Linear resampling to 48 kHz stereo using a u32.32 fixed-point source position.
@@ -201,9 +228,10 @@ fn resample_to_engine_rate(
     channel_count: usize,
     source_frames: usize,
     output_frames: usize,
-) -> Result<(Vec<f32>, Arc<[f32]>), String> {
+) -> Result<NormalizedPcm, String> {
     let mut output = output_buffer(output_frames)?;
     let mut overview = PeakOverview::new(output_frames);
+    let mut zoom_peaks = ZoomPeaks::new(output_frames);
     let last_frame = source_frames - 1;
     let step = (u64::from(sample_rate) << 32) / u64::from(ENGINE_RATE);
     let mut position = 0u64;
@@ -231,9 +259,14 @@ fn resample_to_engine_rate(
         output.push(left);
         output.push(right);
         overview.observe(frame, left, right);
+        zoom_peaks.observe(frame, left, right);
         position = position.saturating_add(step);
     }
-    Ok((output, overview.finish()))
+    Ok(NormalizedPcm {
+        samples: output,
+        overview: overview.finish(),
+        zoom_peaks: zoom_peaks.finish(),
+    })
 }
 
 /// `2^-32`, the fractional part of one fixed-point source frame.
@@ -323,6 +356,34 @@ impl PeakOverview {
             }
             let peak = &mut self.peaks[self.bucket];
             *peak = peak.max(magnitude);
+        }
+    }
+
+    fn finish(self) -> Arc<[f32]> {
+        self.peaks.into()
+    }
+}
+
+/// Fixed-stride peak envelope paired with [`PeakOverview`] during single-pass decode.
+struct ZoomPeaks {
+    peaks: Vec<f32>,
+}
+
+impl ZoomPeaks {
+    fn new(frames: usize) -> Self {
+        Self {
+            peaks: vec![0.0; frames.div_ceil(ZOOM_PEAK_STRIDE_FRAMES)],
+        }
+    }
+
+    #[inline]
+    fn observe(&mut self, frame: usize, left: f32, right: f32) {
+        let magnitude = left.abs().max(right.abs());
+        if magnitude.is_nan() {
+            return;
+        }
+        if let Some(bucket) = self.peaks.get_mut(frame / ZOOM_PEAK_STRIDE_FRAMES) {
+            *bucket = bucket.max(magnitude.min(1.0));
         }
     }
 
@@ -736,6 +797,29 @@ mod tests {
         let expected = peak_overview(&normalized, track.frames() as usize);
         assert_eq!(track.overview(), &expected[..]);
         assert_overview_invariants(track.overview());
+    }
+
+    #[test]
+    fn zoom_peaks_capture_localized_impulses_within_bounds() {
+        let frames = ZOOM_PEAK_STRIDE_FRAMES * 4 + 17;
+        let mut source = vec![0.0f32; frames * 2];
+        // Peak above 1.0 on R inside bucket 2 should clamp to 1.0 without spilling over.
+        source[(ZOOM_PEAK_STRIDE_FRAMES * 2 + 5) * 2 + 1] = -1.75;
+        // NaN should be sanitized instead of poisoning bucket 1.
+        source[ZOOM_PEAK_STRIDE_FRAMES * 2] = f32::NAN;
+        let track = Track::from_pcm("zoom", ENGINE_RATE, 2, &source).unwrap();
+        let peaks = track.zoom_peaks();
+        assert_eq!(peaks.len(), frames.div_ceil(ZOOM_PEAK_STRIDE_FRAMES));
+        assert!(
+            peaks
+                .iter()
+                .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak))
+        );
+        assert_eq!(peaks[0], 0.0);
+        assert_eq!(peaks[1], 0.0);
+        assert_eq!(peaks[2], 1.0);
+        assert_eq!(peaks[3], 0.0);
+        assert_eq!(track.zoom_peaks_arc().as_ref(), peaks);
     }
 
     /// Builds a deterministic, music-like stereo source without random state.

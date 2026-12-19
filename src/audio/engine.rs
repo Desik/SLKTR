@@ -1644,6 +1644,16 @@ impl Engine {
         })
     }
 
+    pub fn track_deck_zoom_peaks(&self, deck: usize) -> Option<Arc<[f32]>> {
+        self.shared.decks.get(deck).and_then(|state| {
+            state
+                .track
+                .load()
+                .as_ref()
+                .map(|track| track.zoom_peaks_arc())
+        })
+    }
+
     /// Returns the decoded 48 kHz stereo PCM for a deck without copying it. The analysis worker
     /// downmixes this on its own thread, avoiding a second decode when the deck already holds
     /// the track.
