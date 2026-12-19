@@ -386,13 +386,12 @@ impl MappingTable {
         self.bindings.push(learned);
     }
 
-    pub fn dispatch(&self, event: MidiEvent, params: &ParamStore) -> Dispatch {
+    fn binding_for(&self, event: MidiEvent) -> Option<&Binding> {
         let (kind, number) = match event {
             MidiEvent::Control { controller, .. } => (BindingKind::Cc, controller),
             MidiEvent::Note { note, .. } => (BindingKind::Note, note),
         };
-        let Some(binding) = self
-            .bindings
+        self.bindings
             .iter()
             .filter(|b| {
                 b.kind == kind
@@ -400,7 +399,17 @@ impl MappingTable {
                     && b.channel.is_none_or(|c| c == event.channel())
             })
             .max_by_key(|b| b.channel.is_some())
-        else {
+    }
+
+    pub fn mapped_param(&self, event: MidiEvent) -> Option<ParamId> {
+        match self.binding_for(event)?.target {
+            Target::Param { id, .. } => Some(id),
+            Target::Action(_) => None,
+        }
+    }
+
+    pub fn dispatch(&self, event: MidiEvent, params: &ParamStore) -> Dispatch {
+        let Some(binding) = self.binding_for(event) else {
             return Dispatch::Unhandled;
         };
 

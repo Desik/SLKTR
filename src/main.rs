@@ -9,6 +9,7 @@ compile_error!(
 mod analysis;
 mod art_cache;
 mod audio;
+mod autodj;
 mod crate_list;
 mod drop_files;
 mod importers;
@@ -958,6 +959,10 @@ pub struct State {
     last_remaining_secs: [i64; 2],
     last_elapsed_tenths: [i64; 2],
     last_remaining_tenths: [i64; 2],
+    autodj: autodj::AutoDjEngine,
+    autodj_clock: f64,
+    autodj_popover_open: bool,
+    autodj_anchor: [f32; 4],
     auto_crossfade: AutoCrossfade,
 }
 
@@ -1309,6 +1314,10 @@ impl State {
             last_remaining_secs: [i64::MIN; 2],
             last_elapsed_tenths: [i64::MIN; 2],
             last_remaining_tenths: [i64::MIN; 2],
+            autodj: Default::default(),
+            autodj_clock: 0.0,
+            autodj_popover_open: false,
+            autodj_anchor: [0.; 4],
             auto_crossfade: AutoCrossfade::default(),
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -1357,9 +1366,8 @@ impl State {
         if self.arm_learn(id) {
             return;
         }
-        if id == ParamId::CROSSFADER {
-            // Any direct drag is a manual takeover; the auto ramp must not fight it.
-            self.auto_crossfade.cancel();
+        if Self::manual_control(id) {
+            self.disengage_manual_override();
         }
         self.sound_preset_active = None;
         self.params.set(id, value);
@@ -1475,6 +1483,7 @@ impl State {
     }
 
     pub fn toggle_play(&mut self, deck: usize) {
+        self.disengage_manual_override();
         self.engine.toggle_play_deck(deck);
         self.deck_playing[deck] = self.engine.is_playing_deck(deck);
         let label = deck_label(deck);
@@ -1490,6 +1499,7 @@ impl State {
     /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
     /// during MIDI learn (it writes parameters directly and never arms learn).
     pub fn global_stop(&mut self) {
+        self.disengage_manual_override();
         for deck in 0..2 {
             if self.engine.is_backspinning(deck) || self.deck_backspinning[deck] {
                 // play_deck is the engine's public path that requests backspin cancellation;
@@ -1575,6 +1585,7 @@ impl State {
     }
 
     pub fn toggle_band_kill(&mut self, deck: usize, index: usize) {
+        self.disengage_manual_override();
         let id = ParamId::BAND_KILLS[deck][index];
         if self.arm_learn(id) {
             return;
@@ -1583,6 +1594,7 @@ impl State {
     }
 
     pub fn set_band_momentary_kill(&mut self, deck: usize, index: usize, active: bool) {
+        self.disengage_manual_override();
         let id = ParamId::BAND_KILL_MOMENTARIES[deck][index];
         if self.arm_learn(id) {
             return;
@@ -1591,6 +1603,7 @@ impl State {
     }
 
     pub fn set_layout(&mut self, layout: LayoutMode) {
+        self.disengage_manual_override();
         self.close_dropdown();
         self.settings.layout = layout;
         if layout == LayoutMode::SingleDeck {
@@ -1613,6 +1626,7 @@ impl State {
     }
 
     pub fn set_console_mode(&mut self, mode: ConsoleMode) {
+        self.autodj_popover_open = false;
         self.close_dropdown();
         self.settings.console_mode = mode;
         self.master_side_mode = [MasterSideMode::for_console_mode(mode); 2];
@@ -1644,6 +1658,7 @@ impl State {
     }
 
     pub fn toggle_dj_library(&mut self) {
+        self.autodj_popover_open = false;
         self.dj_library_open = !self.dj_library_open;
         self.status = if self.dj_library_open {
             "DJ library view active.".to_owned()
@@ -2270,6 +2285,7 @@ impl State {
     }
 
     pub fn beat_loop(&mut self, deck: usize, resize: i8) {
+        self.disengage_manual_override();
         let id = ParamId::DECK_LOOP_ABS[deck];
         let active = self.params.get_bool(id);
         if self.arm_learn(id) {
@@ -2326,6 +2342,7 @@ impl State {
     }
 
     pub fn jump_to_cue(&mut self, deck: usize) {
+        self.disengage_manual_override();
         let cue = f64::from(self.param(ParamId::DECK_CUE_POINTS[deck]));
         self.engine.seek_deck_seconds(deck, cue);
         self.deck_positions[deck] = cue;
@@ -2349,6 +2366,7 @@ impl State {
     }
 
     pub fn toggle_loop_ab(&mut self, deck: usize) {
+        self.disengage_manual_override();
         self.toggle_param(ParamId::DECK_LOOP_ABS[deck]);
         self.status = if self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]) {
             format!("{} A/B loop enabled", deck_label(deck))
@@ -2358,6 +2376,7 @@ impl State {
     }
 
     pub fn toggle_deck_loop(&mut self, deck: usize) {
+        self.disengage_manual_override();
         self.toggle_param(ParamId::DECK_LOOPS[deck]);
     }
 
@@ -2366,6 +2385,7 @@ impl State {
         if self.arm_learn(id) {
             return;
         }
+        self.disengage_manual_override();
         let value = if active {
             f32::from(direction.signum()) * NUDGE_PERCENT
         } else {
@@ -2387,11 +2407,37 @@ impl State {
         };
     }
 
+    fn manual_control(id: ParamId) -> bool {
+        id == ParamId::CROSSFADER
+            || ParamId::DECK_PITCHES.contains(&id)
+            || ParamId::DECK_NUDGES.contains(&id)
+            || ParamId::DECK_CUE_POINTS.contains(&id)
+            || ParamId::BAND_GAINS.iter().any(|bands| bands.contains(&id))
+            || ParamId::BAND_KILLS.iter().any(|bands| bands.contains(&id))
+            || ParamId::BAND_KILL_MOMENTARIES
+                .iter()
+                .any(|bands| bands.contains(&id))
+    }
+
+    pub fn disengage_manual_override(&mut self) {
+        self.auto_crossfade.cancel();
+        self.autodj.disengage_manual_override();
+    }
+
+    pub fn toggle_auto_dj(&mut self) {
+        if self.autodj.config.auto_enabled {
+            self.disengage_manual_override();
+        } else {
+            self.auto_crossfade.cancel();
+            self.autodj.config.auto_enabled = true;
+        }
+    }
+
     pub fn reset_crossfader(&mut self) {
         if self.arm_learn(ParamId::CROSSFADER) {
             return;
         }
-        self.auto_crossfade.cancel();
+        self.disengage_manual_override();
         self.params.set(ParamId::CROSSFADER, 0.0);
         self.status = "Crossfader centred.".into();
     }
@@ -2403,6 +2449,15 @@ impl State {
             return;
         }
         let side = if target < 0.0 { -1.0 } else { 1.0 };
+        if self.autodj.config.mix_armed {
+            self.auto_crossfade.cancel();
+            let mut dj = std::mem::take(&mut self.autodj);
+            self.autodj_clock = self.engine.rendered_seconds();
+            dj.trigger(self, usize::from(side > 0.0));
+            self.autodj = dj;
+            return;
+        }
+        self.disengage_manual_override();
         self.auto_crossfade.start(side);
         self.sound_preset_active = None;
         self.status = format!(
@@ -2413,6 +2468,9 @@ impl State {
 
     /// Drives the A/B crossfader buttons: lit while ramping to that side or parked there.
     pub fn crossfader_button_active(&self, side: f32) -> bool {
+        if let autodj::AutoDjPhase::Transitioning { target_deck, .. } = self.autodj.phase {
+            return target_deck == usize::from(side > 0.0);
+        }
         if let Some(target) = self.auto_crossfade.target() {
             return (target - side).abs() < 0.5;
         }
@@ -2729,6 +2787,7 @@ impl State {
     }
 
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
+        self.disengage_manual_override();
         self.close_dropdown();
         let result = self.engine.set_deck_source(deck, live);
         // Switching source always starts from an unmuted runtime state: LIVE begins audible,
@@ -2986,6 +3045,7 @@ impl State {
     }
 
     pub fn trigger_backspin(&mut self, deck: usize) {
+        self.disengage_manual_override();
         let action = if deck == 0 {
             MidiAction::DeckARewind
         } else {
@@ -3015,6 +3075,7 @@ impl State {
     }
 
     pub fn seek_fraction(&mut self, deck: usize, fraction: f32) {
+        self.disengage_manual_override();
         let fraction = fraction.clamp(0.0, 1.0);
         self.engine.seek_deck_fraction(deck, fraction);
         let duration = self.deck_durations[deck];
@@ -3033,6 +3094,7 @@ impl State {
     }
 
     pub fn seek_relative(&mut self, deck: usize, seconds: f64) {
+        self.disengage_manual_override();
         let position = self.deck_positions[deck];
         let duration = self.deck_durations[deck].max(0.001);
         let fraction = ((position + seconds) / duration).clamp(0.0, 1.0) as f32;
@@ -4131,6 +4193,7 @@ impl State {
     /// Triggers a populated hot cue. Play/pause is preserved by the engine: playing decks use
     /// `Deck::seek_smoothed`, paused decks land directly and stay paused.
     pub fn trigger_hot_cue(&mut self, deck: usize, slot: usize) {
+        self.disengage_manual_override();
         let deck = deck.min(1);
         if slot >= HOT_CUE_SLOTS as usize {
             self.status = format!("Hot cue slots are 1–{HOT_CUE_SLOTS}.");
@@ -5049,6 +5112,7 @@ impl State {
         path: PathBuf,
         title: String,
     ) {
+        self.disengage_manual_override();
         let deck = deck.min(1);
         self.bump_deck_load_request(deck);
         let reference = self.crate_reference_for(deck);
@@ -5363,6 +5427,7 @@ impl State {
     }
 
     pub fn load_crate_index_for(&mut self, deck: usize, index: usize) {
+        self.disengage_manual_override();
         let deck = deck.min(1);
         let Some(entry) = self.crate_for(deck).entries.get(index).cloned() else {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
@@ -5704,6 +5769,16 @@ impl State {
     }
 
     pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
+        self.disengage_manual_override();
+        self.request_external_track(deck, path, true);
+    }
+
+    // Preloads must publish paused, even if the UI is delayed by a slow frame.
+    fn load_track_internal(&mut self, deck: usize, path: PathBuf) {
+        self.request_external_track(deck, path, false);
+    }
+
+    fn request_external_track(&mut self, deck: usize, path: PathBuf, autoplay: bool) {
         let deck = deck.min(1);
         let _req = self.bump_deck_load_request(deck);
         self.pending_crate_load[deck] = None;
@@ -5716,7 +5791,7 @@ impl State {
         self.crate_for_mut(deck).loaded_virtual = None;
         let label = path.display().to_string();
         let art_path = path.clone();
-        match self.engine.load_deck_async(deck, path) {
+        match self.engine.request_deck_load(deck, path, autoplay) {
             Ok(()) => {
                 self.deck_loading[deck] = true;
                 self.request_art_for_path(&art_path);
@@ -5792,6 +5867,16 @@ impl State {
             learned = true;
         }
 
+        if (self.autodj.config.auto_enabled
+            || matches!(self.autodj.phase, autodj::AutoDjPhase::Transitioning { .. })
+            || self.auto_crossfade.target().is_some())
+            && self
+                .mapping
+                .mapped_param(event)
+                .is_some_and(Self::manual_control)
+        {
+            self.disengage_manual_override();
+        }
         match self.mapping.dispatch(event, &self.params) {
             Dispatch::Handled => true,
             Dispatch::Action(action) => {
@@ -6034,7 +6119,9 @@ impl State {
         ];
         changed |= ended[0] || ended[1];
         for (deck, &deck_ended) in ended.iter().enumerate() {
-            if !deck_ended
+            if self.autodj.config.auto_enabled
+                || matches!(self.autodj.phase, autodj::AutoDjPhase::Transitioning { .. })
+                || !deck_ended
                 || !self.crate_for(deck).auto_next
                 || self.params.get_bool(ParamId::DECK_LOOPS[deck])
                 || self.params.get_bool(ParamId::DECK_LOOP_ABS[deck])
@@ -6251,6 +6338,7 @@ impl State {
             self.settings.output_device = selection.device;
             self.settings.phones_output = selection.phones_output;
             if failure.pauses_transport() {
+                self.disengage_manual_override();
                 self.output_devices = self.engine.output_devices();
             }
             self.phones_output_devices = self.engine.phones_output_devices();
@@ -6616,6 +6704,13 @@ impl State {
             };
             self.live_time_warning[deck].set(pulse);
         }
+        // Dispatch only after MIDI, load completions and both audio playheads are current.
+        let mut dj = std::mem::take(&mut self.autodj);
+        let clock = self.engine.rendered_seconds();
+        let audio_elapsed = (clock - self.autodj_clock).max(0.0) as f32;
+        self.autodj_clock = clock;
+        changed |= dj.tick(self, audio_elapsed);
+        self.autodj = dj;
         if changed {
             return true;
         }
@@ -8191,6 +8286,10 @@ fn text_focused_key_action(crate_open: bool, key: &Key) -> TextFocusedKeyAction 
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if !state.show_exit_confirm && state.autodj_popover_open && matches!(event.key, Key::Escape) {
+        state.autodj_popover_open = false;
+        return true;
+    }
     if matches!(event.key, Key::Function(11))
         && !event.mods.ctrl
         && !event.mods.cmd
