@@ -23,11 +23,13 @@ cpal = "0.18"
 hound = "3.5"
 lofty = "0.26"
 midir = "0.11"
+opuscule = "0.2.2"
 quick-xml = "0.42"
 rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 stratum-dsp = "2.2"
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "aiff", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 timestretch = { version = "0.17", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]

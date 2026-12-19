@@ -8663,6 +8663,48 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires ffmpeg and enough memory to decode a long stereo mix"]
+    fn high_rate_flac_mix() {
+        for (rate, seconds) in [(88_200, 1), (96_000, 1), (192_000, 1), (96_000, 706)] {
+            let path = std::env::temp_dir().join(format!(
+                "slktr-{}-{rate}-{seconds}.flac",
+                std::process::id()
+            ));
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency=440:sample_rate={rate}:duration={seconds}"),
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "flac",
+                    "-y",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let decoded = audio::track::Track::from_file_with_info(&path);
+            std::fs::remove_file(path).unwrap();
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.source_rate, rate);
+            assert_eq!(decoded.track.frames(), seconds * 48_000);
+            let pcm = decoded.track.samples_shared();
+            let cycles = pcm[..96_000]
+                .as_chunks::<2>()
+                .0
+                .windows(2)
+                .filter(|pair| pair[0][0] <= 0.0 && pair[1][0] > 0.0)
+                .count();
+            assert!((439..=441).contains(&cycles));
+        }
+    }
+
+    #[test]
     fn library_edits_share_one_snapshot_deadline() {
         let mut io = LibraryIo::default();
         io.schedule();

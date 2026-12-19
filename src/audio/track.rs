@@ -1,10 +1,42 @@
 //! Decoded tracks, normalized to the engine's stereo 48 kHz format.
+#![forbid(unsafe_code)]
 
-use rune::AudioClip;
 use std::path::Path;
 use std::sync::Arc;
-
+use std::sync::atomic::{AtomicUsize, Ordering};
 pub const ENGINE_RATE: u32 = 48_000;
+/// Maximum interleaved stereo `f32` samples kept in one decoded [`Track`] (1 GiB of PCM).
+pub const MAX_DECODED_SAMPLES: usize = 268_435_456;
+const MAX_DECODED_FRAMES: usize = MAX_DECODED_SAMPLES / 2;
+
+static PLAYBACK_DECODES: AtomicUsize = AtomicUsize::new(0);
+
+/// True while any deck or sample-pad playback decode is running on a worker/control thread.
+///
+/// Analysis workers consult this to yield bulk decoding while playback is loading a track. This
+/// only covers playback decodes, never analysis' own decode work, and never touches the audio
+/// thread.
+pub(crate) fn playback_decode_active() -> bool {
+    PLAYBACK_DECODES.load(Ordering::Acquire) > 0
+}
+
+/// RAII guard for one playback decode; `Drop` clears the count even on errors or cancellation.
+pub(crate) struct PlaybackDecodeGuard {
+    _private: (),
+}
+
+impl PlaybackDecodeGuard {
+    pub(crate) fn enter() -> Self {
+        PLAYBACK_DECODES.fetch_add(1, Ordering::AcqRel);
+        Self { _private: () }
+    }
+}
+
+impl Drop for PlaybackDecodeGuard {
+    fn drop(&mut self) {
+        PLAYBACK_DECODES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// Fixed resolution of the stereo peak envelope carried with every decoded [`Track`].
 ///
 /// The overview is built on the decoding thread, so the audio callback and Rune UI only ever
@@ -41,39 +73,68 @@ impl Track {
         Self::from_file_with_info_cancellable(path, || false)
     }
 
-    /// Decodes a file, checking `cancelled` before and during normalization so a superseded
-    /// worker stops before allocating the second full-length PCM buffer.
+    /// Decodes a file, checking `cancelled` before and during streaming decode/resampling so a
+    /// superseded worker stops promptly. Only the normalized output is buffered; raw source PCM
+    /// flows through packet-sized buffers directly into the resampler.
     pub(crate) fn from_file_with_info_cancellable(
         path: impl AsRef<Path>,
         cancelled: impl Fn() -> bool,
     ) -> Result<DecodedTrack, String> {
         let path = path.as_ref();
-        if cancelled() {
-            return Err("load superseded".into());
-        }
-        let clip = AudioClip::from_file(path).map_err(|error| format!("{error}"))?;
         let name = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("Untitled")
             .to_owned();
-        let source_rate = clip.sample_rate();
-        let source_channels = clip.channels();
-        let source_frames = clip.total_frames();
         let check = || cancelled();
-        let (normalized, output_frames) =
-            normalize_pcm(clip.samples(), source_rate, source_channels, Some(&check))?;
-        // Release the decoded source buffer before converting normalized PCM into `Arc<[f32]>`,
-        // avoiding a third full-length PCM allocation at peak.
-        drop(clip);
+        if check() {
+            return Err("load superseded".into());
+        }
+        let mut sample_rate = 0;
+        let mut channels = 0;
+        let mut source_frames = 0u64;
+        let mut resampler = None;
+        let mut output = StreamOutput::new(None, &check)?;
+        super::packets::read_packets(path, &check, |rate, count, samples, estimate| {
+            if count == 0 || rate == 0 || rate > 768_000 {
+                return Err("Unsupported audio stream format".into());
+            }
+            if resampler.is_none() {
+                sample_rate = rate;
+                channels = count;
+                let frames = estimate.map(|n| {
+                    (n as f64 * f64::from(ENGINE_RATE) / f64::from(rate)).round() as usize
+                });
+                output = StreamOutput::new(frames, &check)?;
+                resampler = Some(StreamingResampler::new(rate)?);
+            } else if rate != sample_rate || count != channels {
+                return Err("Audio stream format changed mid-track".into());
+            }
+            let processor = resampler.as_mut().expect("initialized above");
+            for frame in samples.chunks_exact(usize::from(count)) {
+                let left = sanitize_pcm(frame[0]);
+                let right = frame.get(1).copied().map_or(left, sanitize_pcm);
+                processor.push_frame([left, right], &mut |l, r| output.push(l, r))?;
+                source_frames += 1;
+            }
+            Ok(())
+        })?;
+        let Some(mut processor) = resampler else {
+            return Err("the track contains no audio".into());
+        };
+        {
+            let mut emit = |left, right| output.push(left, right);
+            processor.finish(&mut emit)?;
+        }
         if cancelled() {
             return Err("load superseded".into());
         }
+        let (normalized, output_frames) = output.into_normalized()?;
         Ok(DecodedTrack {
             track: Self::from_normalized(&name, normalized, output_frames),
             source_frames,
-            source_rate,
-            source_channels,
+            source_rate: sample_rate,
+            source_channels: channels,
         })
     }
 
@@ -187,10 +248,550 @@ struct NormalizedPcm {
 /// Frames between cancellation checks while normalizing long files.
 const CANCEL_CHECK_STRIDE: usize = 16_384;
 
+fn decoded_limit_error() -> String {
+    format!("the track exceeds the decoded sample limit of {MAX_DECODED_SAMPLES} samples")
+}
+
 fn check_cancelled(cancelled: Option<&dyn Fn() -> bool>) -> Result<(), String> {
     if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
         Err("load superseded".into())
     } else {
+        Ok(())
+    }
+}
+
+fn ensure_decoded_frame_limit(frames: usize) -> Result<(), String> {
+    if frames > MAX_DECODED_FRAMES {
+        Err(decoded_limit_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn target_output_frames(source_frames: usize, sample_rate: u32) -> Result<usize, String> {
+    let frames = ((source_frames as f64) * f64::from(ENGINE_RATE) / f64::from(sample_rate)).round();
+    if !frames.is_finite() || frames > MAX_DECODED_FRAMES as f64 {
+        return Err(decoded_limit_error());
+    }
+    Ok((frames as usize).max(1))
+}
+
+/// Fixed-size normalized output used by in-memory normalization; enforces the decoded cap and
+/// fuses overview/zoom peak collection into the single normalization pass.
+struct DecodeOutput<'a> {
+    samples: Vec<f32>,
+    overview: PeakOverview,
+    zoom_peaks: ZoomPeaks,
+    frames: usize,
+    expected_frames: usize,
+    cancelled: Option<&'a dyn Fn() -> bool>,
+}
+
+impl<'a> DecodeOutput<'a> {
+    fn new(frames: usize, cancelled: Option<&'a dyn Fn() -> bool>) -> Result<Self, String> {
+        let samples = output_buffer(frames)?;
+        Ok(Self {
+            samples,
+            overview: PeakOverview::new(frames),
+            zoom_peaks: ZoomPeaks::new(frames),
+            frames: 0,
+            expected_frames: frames,
+            cancelled,
+        })
+    }
+
+    #[inline]
+    fn push(&mut self, left: f32, right: f32) -> Result<(), String> {
+        if self.frames.is_multiple_of(CANCEL_CHECK_STRIDE) {
+            check_cancelled(self.cancelled)?;
+        }
+        if self.frames >= self.expected_frames {
+            return Err("the track is too long to decode".into());
+        }
+        self.samples.push(left);
+        self.samples.push(right);
+        self.overview.observe(self.frames, left, right);
+        self.zoom_peaks.observe(self.frames, left, right);
+        self.frames += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(NormalizedPcm, usize), String> {
+        if self.frames != self.expected_frames {
+            return Err("audio decode produced an unexpected frame count".into());
+        }
+        Ok((
+            NormalizedPcm {
+                samples: self.samples,
+                overview: self.overview.finish(),
+                zoom_peaks: self.zoom_peaks.finish(),
+            },
+            self.frames,
+        ))
+    }
+}
+
+/// Append-only normalized output for streaming decode where the final frame count is only known
+/// at end-of-stream. Capacity grows in bounded steps up to the decoded cap and peaks are built in
+/// one post-decode pass over the already-normalized stereo buffer.
+struct StreamOutput<'a> {
+    samples: Vec<f32>,
+    frames: usize,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> StreamOutput<'a> {
+    fn new(
+        estimated_frames: Option<usize>,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        let mut samples = Vec::new();
+        if let Some(frames) = estimated_frames {
+            ensure_decoded_frame_limit(frames)?;
+            let capacity = frames
+                .checked_mul(2)
+                .ok_or_else(|| "the track is too long to decode".to_owned())?;
+            samples
+                .try_reserve_exact(capacity)
+                .map_err(|_| "not enough memory to decode the track".to_owned())?;
+        }
+        Ok(Self {
+            samples,
+            frames: 0,
+            cancelled,
+        })
+    }
+
+    #[inline]
+    fn push(&mut self, left: f32, right: f32) -> Result<(), String> {
+        if self.frames >= MAX_DECODED_FRAMES {
+            return Err(decoded_limit_error());
+        }
+        if self.frames.is_multiple_of(CANCEL_CHECK_STRIDE) && (self.cancelled)() {
+            return Err("load superseded".into());
+        }
+        if self.samples.len() + 2 > self.samples.capacity() {
+            let len = self.samples.len();
+            let headroom = MAX_DECODED_SAMPLES - len;
+            let grow = self
+                .samples
+                .capacity()
+                .max(64)
+                .saturating_mul(2)
+                .min(headroom)
+                .max(2);
+            self.samples
+                .try_reserve_exact(grow)
+                .map_err(|_| "not enough memory to decode the track".to_owned())?;
+        }
+        self.samples.push(left);
+        self.samples.push(right);
+        self.frames += 1;
+        Ok(())
+    }
+
+    fn into_normalized(self) -> Result<(NormalizedPcm, usize), String> {
+        if self.frames == 0 {
+            return Err("the track contains no audio".into());
+        }
+        let (overview, zoom_peaks) = envelopes_from_stereo(&self.samples, self.frames);
+        Ok((
+            NormalizedPcm {
+                samples: self.samples,
+                overview,
+                zoom_peaks,
+            },
+            self.frames,
+        ))
+    }
+}
+
+/// Builds both peak envelopes from an already-normalized stereo buffer.
+fn envelopes_from_stereo(samples: &[f32], frames: usize) -> (Arc<[f32]>, Arc<[f32]>) {
+    let frames = frames.min(samples.len() / 2);
+    let mut overview = PeakOverview::new(frames);
+    let mut zoom_peaks = ZoomPeaks::new(frames);
+    for frame in 0..frames {
+        let offset = frame * 2;
+        let left = samples[offset];
+        let right = samples[offset + 1];
+        overview.observe(frame, left, right);
+        zoom_peaks.observe(frame, left, right);
+    }
+    (overview.finish(), zoom_peaks.finish())
+}
+
+/// High-quality streaming resampler selection.
+///
+/// - 48 kHz sources pass straight through.
+/// - Higher-rate sources (88.2/96/192 kHz and other downsampling ratios) use a windowed-sinc
+///   polyphase FIR low-pass, computed while decoding so raw PCM never accumulates.
+/// - Lower rates keep the existing linear interpolation behavior.
+/// - Rare high-rate ratios with very large denominators fall back to streaming linear
+///   interpolation instead of building an enormous phase table.
+enum StreamingResampler {
+    Direct,
+    Linear(LinearResampler),
+    Sinc(SincResampler),
+}
+
+impl StreamingResampler {
+    fn new(sample_rate: u32) -> Result<Self, String> {
+        if sample_rate == ENGINE_RATE {
+            return Ok(Self::Direct);
+        }
+        if sample_rate > ENGINE_RATE
+            && sample_rate <= 192_000
+            && let Some(sinc) = SincResampler::new(sample_rate)?
+        {
+            return Ok(Self::Sinc(sinc));
+        }
+        Ok(Self::Linear(LinearResampler::new(sample_rate)))
+    }
+
+    fn push_frame<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        frame: [f32; 2],
+        emit: &mut E,
+    ) -> Result<(), String> {
+        match self {
+            Self::Direct => emit(frame[0], frame[1]),
+            Self::Linear(linear) => linear.push_frame(frame, emit),
+            Self::Sinc(sinc) => sinc.push_frame(frame, emit),
+        }
+    }
+
+    fn finish<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        emit: &mut E,
+    ) -> Result<(), String> {
+        match self {
+            Self::Direct => Ok(()),
+            Self::Linear(linear) => linear.finish(emit),
+            Self::Sinc(sinc) => sinc.finish(emit),
+        }
+    }
+}
+
+/// Streaming linear interpolator with a small lookahead ring; mirrors the in-memory linear path.
+struct LinearResampler {
+    sample_rate: u32,
+    step: u64,
+    position: u64,
+    emitted: usize,
+    ring: Vec<[f32; 2]>,
+    mask: usize,
+    loaded: usize,
+}
+
+impl LinearResampler {
+    fn new(sample_rate: u32) -> Self {
+        let max_advance = (u64::from(sample_rate) / u64::from(ENGINE_RATE)).max(1) as usize;
+        let capacity = (max_advance + 8).next_power_of_two();
+        Self {
+            sample_rate,
+            step: (u64::from(sample_rate) << 32) / u64::from(ENGINE_RATE),
+            position: 0,
+            emitted: 0,
+            ring: vec![[0.0; 2]; capacity],
+            mask: capacity - 1,
+            loaded: 0,
+        }
+    }
+
+    fn push_frame<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        frame: [f32; 2],
+        emit: &mut E,
+    ) -> Result<(), String> {
+        self.ring[self.loaded & self.mask] = frame;
+        self.loaded = self
+            .loaded
+            .checked_add(1)
+            .ok_or_else(|| "the track is too long to decode".to_owned())?;
+        loop {
+            let index = (self.position >> 32) as usize;
+            if index.saturating_add(1) >= self.loaded {
+                break;
+            }
+            self.emit_next(emit)?;
+        }
+        Ok(())
+    }
+
+    fn finish<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        emit: &mut E,
+    ) -> Result<(), String> {
+        if self.loaded == 0 {
+            return Err("the track contains no audio".into());
+        }
+        let target = target_output_frames(self.loaded, self.sample_rate)?;
+        if self.emitted > target {
+            return Err("audio decode produced an unexpected frame count".into());
+        }
+        while self.emitted < target {
+            self.emit_next(emit)?;
+        }
+        Ok(())
+    }
+
+    fn emit_next<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        emit: &mut E,
+    ) -> Result<(), String> {
+        let index = (self.position >> 32) as usize;
+        let last = self.loaded.saturating_sub(1);
+        let current = self.ring[index.min(last) & self.mask];
+        let next = self.ring[index.saturating_add(1).min(last) & self.mask];
+        let frac = (self.position as u32) as f32 * FRAC_SCALE;
+        emit(
+            lerp(current[0], next[0], frac),
+            lerp(current[1], next[1], frac),
+        )?;
+        self.position = self.position.saturating_add(self.step);
+        self.emitted += 1;
+        Ok(())
+    }
+}
+
+const MAX_POLYPHASE_PHASES: usize = 1024;
+const RESAMPLER_ZERO_CROSSINGS: f64 = 32.0;
+const RESAMPLER_KAISER_BETA: f64 = 9.0;
+const RESAMPLER_CUTOFF_GUARD: f64 = 0.91;
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a.max(1)
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let y = x * x * 0.25;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..=64 {
+        let kf = k as f64;
+        term *= y / (kf * kf);
+        sum += term;
+        if term <= sum * 1.0e-16 {
+            break;
+        }
+    }
+    sum
+}
+
+/// Polyphase windowed-sinc FIR coefficients for a rational downsampling ratio.
+struct SincKernel {
+    half: usize,
+    taps: usize,
+    coeffs: Vec<f32>,
+}
+
+impl SincKernel {
+    fn new(up: u64, down: u64) -> Result<Self, String> {
+        let ratio = up as f64 / down as f64;
+        let cutoff = 0.5 / ratio * RESAMPLER_CUTOFF_GUARD;
+        let half_width = RESAMPLER_ZERO_CROSSINGS * ratio / RESAMPLER_CUTOFF_GUARD;
+        let half = (half_width.ceil() as usize).max(1);
+        let taps = half
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| "the track is too long to decode".to_owned())?;
+        let rows = usize::try_from(down)
+            .map_err(|_| "the track has an unsupported sample rate".to_owned())?;
+        let total = rows
+            .checked_mul(taps)
+            .ok_or_else(|| "the track has an unsupported sample rate".to_owned())?;
+        let mut coeffs = Vec::new();
+        coeffs
+            .try_reserve_exact(total)
+            .map_err(|_| "not enough memory to decode the track".to_owned())?;
+        let i0_beta = bessel_i0(RESAMPLER_KAISER_BETA);
+        for row in 0..rows {
+            let frac = row as f64 / down as f64;
+            let start = coeffs.len();
+            let mut sum = 0.0f64;
+            for offset in -(half as isize)..=(half as isize) {
+                let x = frac - offset as f64;
+                let ax = x.abs();
+                let coeff = if ax >= half_width {
+                    0.0
+                } else {
+                    let y = 2.0 * cutoff * x;
+                    let sinc = if ax < 1.0e-12 {
+                        1.0
+                    } else {
+                        let pi_y = std::f64::consts::PI * y;
+                        pi_y.sin() / pi_y
+                    };
+                    let norm = ax / half_width;
+                    let arg = RESAMPLER_KAISER_BETA * (1.0 - norm * norm).max(0.0).sqrt();
+                    let window = bessel_i0(arg) / i0_beta;
+                    2.0 * cutoff * sinc * window
+                };
+                coeffs.push(coeff as f32);
+                sum += coeff;
+            }
+            if sum.abs() < 1.0e-12 {
+                return Err("could not design the audio resampler".into());
+            }
+            let scale = 1.0 / sum;
+            for coeff in &mut coeffs[start..] {
+                *coeff = (f64::from(*coeff) * scale) as f32;
+            }
+        }
+        Ok(Self { half, taps, coeffs })
+    }
+}
+
+/// Streaming zero-phase polyphase FIR downsampler with a bounded ring of recent source frames.
+struct SincResampler {
+    kernel: SincKernel,
+    up: u64,
+    down: u64,
+    sample_rate: u32,
+    position: u64,
+    emitted: usize,
+    ring: Vec<[f32; 2]>,
+    mask: usize,
+    loaded: usize,
+}
+
+impl SincResampler {
+    fn new(sample_rate: u32) -> Result<Option<Self>, String> {
+        let rate = u64::from(sample_rate);
+        let divisor = gcd_u64(rate, u64::from(ENGINE_RATE));
+        let up = rate / divisor;
+        let down = u64::from(ENGINE_RATE) / divisor;
+        if down > MAX_POLYPHASE_PHASES as u64 {
+            return Ok(None);
+        }
+        let kernel = SincKernel::new(up, down)?;
+        let max_advance = up.div_ceil(down) as usize;
+        let needed = kernel
+            .half
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(max_advance))
+            .and_then(|value| value.checked_add(8))
+            .ok_or_else(|| "the track has an unsupported sample rate".to_owned())?;
+        let capacity = needed
+            .checked_next_power_of_two()
+            .ok_or_else(|| "the track has an unsupported sample rate".to_owned())?;
+        let mut ring = Vec::new();
+        ring.try_reserve_exact(capacity)
+            .map_err(|_| "not enough memory to decode the track".to_owned())?;
+        ring.resize(capacity, [0.0; 2]);
+        Ok(Some(Self {
+            kernel,
+            up,
+            down,
+            sample_rate,
+            position: 0,
+            emitted: 0,
+            ring,
+            mask: capacity - 1,
+            loaded: 0,
+        }))
+    }
+
+    fn push_frame<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        frame: [f32; 2],
+        emit: &mut E,
+    ) -> Result<(), String> {
+        self.ring[self.loaded & self.mask] = frame;
+        self.loaded = self
+            .loaded
+            .checked_add(1)
+            .ok_or_else(|| "the track is too long to decode".to_owned())?;
+        self.drain_ready(emit, None)
+    }
+
+    fn finish<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        emit: &mut E,
+    ) -> Result<(), String> {
+        if self.loaded == 0 {
+            return Err("the track contains no audio".into());
+        }
+        let target = target_output_frames(self.loaded, self.sample_rate)?;
+        if self.emitted > target {
+            return Err("audio decode produced an unexpected frame count".into());
+        }
+        if self.loaded == 1 {
+            // A single source frame is a constant signal; copy it exactly for every output frame.
+            let frame = self.ring[0];
+            while self.emitted < target {
+                emit(frame[0], frame[1])?;
+                self.emitted += 1;
+            }
+            return Ok(());
+        }
+        self.drain_ready(emit, Some(target))
+    }
+
+    fn drain_ready<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        emit: &mut E,
+        limit: Option<usize>,
+    ) -> Result<(), String> {
+        loop {
+            if limit.is_some_and(|limit| self.emitted >= limit) {
+                break;
+            }
+            let base_u64 = self.position / self.down;
+            let base = usize::try_from(base_u64)
+                .map_err(|_| "the track is too long to decode".to_owned())?;
+            let rem = (self.position % self.down) as usize;
+            if limit.is_none() {
+                let need = base.saturating_add(self.kernel.half);
+                if need >= self.loaded {
+                    break;
+                }
+            }
+            self.emit_at(base, rem, emit)?;
+        }
+        Ok(())
+    }
+
+    fn emit_at<E: FnMut(f32, f32) -> Result<(), String>>(
+        &mut self,
+        base: usize,
+        rem: usize,
+        emit: &mut E,
+    ) -> Result<(), String> {
+        let kernel = &self.kernel;
+        let row_start = rem * kernel.taps;
+        let row = &kernel.coeffs[row_start..row_start + kernel.taps];
+        let half = kernel.half;
+        let last = self.loaded.saturating_sub(1);
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for (tap, &coeff) in row.iter().enumerate() {
+            if coeff == 0.0 {
+                continue;
+            }
+            let offset = tap as isize - half as isize;
+            let signed_index = base as isize + offset;
+            let source_index = if signed_index < 0 {
+                0
+            } else {
+                (signed_index as usize).min(last)
+            };
+            let sample = self.ring[source_index & self.mask];
+            left += coeff * sample[0];
+            right += coeff * sample[1];
+        }
+        emit(left, right)?;
+        self.position = self
+            .position
+            .checked_add(self.up)
+            .ok_or_else(|| "the track is too long to decode".to_owned())?;
+        self.emitted += 1;
         Ok(())
     }
 }
@@ -217,9 +818,22 @@ fn normalize_pcm(
     let output_frames = (((source_frames as f64) * f64::from(ENGINE_RATE) / f64::from(sample_rate))
         .round() as usize)
         .max(1);
+    ensure_decoded_frame_limit(output_frames)?;
     check_cancelled(cancelled)?;
     let normalized = if sample_rate == ENGINE_RATE {
         copy_at_engine_rate(samples, channel_count, output_frames, cancelled)?
+    } else if sample_rate > ENGINE_RATE
+        && sample_rate <= 192_000
+        && let Some(mut resampler) = SincResampler::new(sample_rate)?
+    {
+        resample_sinc_slice(
+            samples,
+            channel_count,
+            source_frames,
+            output_frames,
+            &mut resampler,
+            cancelled,
+        )?
     } else {
         resample_to_engine_rate(
             samples,
@@ -231,6 +845,33 @@ fn normalize_pcm(
         )?
     };
     Ok((normalized, output_frames))
+}
+
+fn resample_sinc_slice(
+    source: &[f32],
+    channel_count: usize,
+    source_frames: usize,
+    output_frames: usize,
+    resampler: &mut SincResampler,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<NormalizedPcm, String> {
+    let mut output = DecodeOutput::new(output_frames, cancelled)?;
+    {
+        let mut emit = |left, right| output.push(left, right);
+        for (frame, samples) in source[..source_frames * channel_count]
+            .chunks_exact(channel_count)
+            .enumerate()
+        {
+            if frame.is_multiple_of(CANCEL_CHECK_STRIDE) {
+                check_cancelled(cancelled)?;
+            }
+            let left = sanitize_pcm(samples[0]);
+            let right = samples.get(1).copied().map_or(left, sanitize_pcm);
+            resampler.push_frame([left, right], &mut emit)?;
+        }
+        resampler.finish(&mut emit)?;
+    }
+    Ok(output.finish()?.0)
 }
 
 fn copy_at_engine_rate(
@@ -351,6 +992,7 @@ fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
 
 /// Allocates the single normalized output buffer once with its exact final length.
 fn output_buffer(frames: usize) -> Result<Vec<f32>, String> {
+    ensure_decoded_frame_limit(frames)?;
     let capacity = frames
         .checked_mul(2)
         .ok_or_else(|| "the track is too long to decode".to_owned())?;
@@ -533,12 +1175,21 @@ mod tests {
 
         // Resampled wide sources keep the same first-two-channel mapping.
         let wide = [
-            0.1f32, 0.2, 0.9, 0.3, 0.4, 0.8, 0.5, 0.6, 0.7, 0.7, 0.6, 0.5,
+            0.1f32, 0.2, 0.9, 0.1, 0.2, 0.9, 0.1, 0.2, 0.9, 0.1, 0.2, 0.9,
         ];
         let track = Track::from_pcm("wide resampled", 96_000, 3, &wide).unwrap();
         assert_eq!(track.frames(), 2);
-        assert_eq!(track.frame(0), [0.1, 0.2]);
-        assert_eq!(track.frame(1), [0.5, 0.6]);
+        for frame in 0..2 {
+            let sample = track.frame(frame);
+            assert!(
+                (sample[0] - 0.1).abs() < 1.0e-5,
+                "wide frame {frame}: {sample:?}"
+            );
+            assert!(
+                (sample[1] - 0.2).abs() < 1.0e-5,
+                "wide frame {frame}: {sample:?}"
+            );
+        }
     }
 
     #[test]
@@ -753,16 +1404,18 @@ mod tests {
             "96 kHz duration should stay 0.1 s, got {}",
             track.duration()
         );
-        for output_frame in [0usize, 1, 100, 4_799] {
+        for output_frame in 0..track.frames() {
+            let sample = track.frame(output_frame);
+            assert!(sample[0].is_finite() && sample[1].is_finite());
+            assert!((sample[1] + sample[0]).abs() < 1.0e-5);
+        }
+        for output_frame in [100usize, 1_000, 2_400, 4_700] {
             let source_frame = output_frame * 2;
+            let expected = source[source_frame * 2];
             let sample = track.frame(output_frame as u64);
             assert!(
-                (sample[0] - source[source_frame * 2]).abs() < 1.0e-6,
-                "frame {output_frame}: {sample:?}"
-            );
-            assert!(
-                (sample[1] - source[source_frame * 2 + 1]).abs() < 1.0e-6,
-                "frame {output_frame}: {sample:?}"
+                (sample[0] - expected).abs() < 1.0e-3,
+                "frame {output_frame}: {sample:?} != {expected}"
             );
         }
         assert_overview_invariants(track.overview());
@@ -823,6 +1476,119 @@ mod tests {
         }
         assert_overview_invariants(track.overview());
         assert!(track.overview().iter().all(|peak| *peak == 0.75));
+    }
+
+    #[test]
+    fn hi_res_downsampling_is_band_limited_for_88200_96k_and_192k() {
+        for sample_rate in [88_200u32, 96_000, 192_000] {
+            let source_frames = sample_rate as usize / 4;
+            let output_frames = 12_000usize;
+            let make_sine = |hz: f32| {
+                // Keep the test oscillator noise floor below the stopband threshold.
+                let step = std::f64::consts::TAU * f64::from(hz) / f64::from(sample_rate);
+                let mut source = Vec::with_capacity(source_frames * 2);
+                for frame in 0..source_frames {
+                    let value = (step * frame as f64).sin() as f32 * 0.8;
+                    source.push(value);
+                    source.push(value);
+                }
+                source
+            };
+            let pass = Track::from_pcm("pass", sample_rate, 2, &make_sine(1_000.0)).unwrap();
+            assert_eq!(
+                pass.frames(),
+                output_frames as u64,
+                "{sample_rate} Hz output frame count"
+            );
+            let mut pass_peak = 0.0f32;
+            for frame in 1_000..11_000 {
+                pass_peak = pass_peak.max(pass.frame(frame)[0].abs());
+            }
+            assert!(
+                (pass_peak - 0.8).abs() < 0.02,
+                "{sample_rate} Hz passband peak {pass_peak}"
+            );
+            let stop = Track::from_pcm("stop", sample_rate, 2, &make_sine(30_000.0)).unwrap();
+            let mut stop_peak = 0.0f32;
+            for frame in 1_000..11_000 {
+                stop_peak = stop_peak.max(stop.frame(frame)[0].abs());
+            }
+            assert!(
+                stop_peak < 0.001,
+                "{sample_rate} Hz aliased 30 kHz peak {stop_peak}"
+            );
+            assert_overview_invariants(stop.overview());
+        }
+    }
+
+    #[test]
+    fn streaming_decode_accepts_tracks_over_the_old_clip_limit() {
+        use std::io::{BufWriter, Write};
+
+        const OLD_CAP: usize = 64 * 1024 * 1024;
+        assert_eq!(MAX_DECODED_SAMPLES, 268_435_456);
+        assert!(ensure_decoded_frame_limit(MAX_DECODED_FRAMES).is_ok());
+        assert!(ensure_decoded_frame_limit(MAX_DECODED_FRAMES + 1).is_err());
+
+        // Eight-channel 8-bit 48 kHz WAV: one frame is 8 source samples, so just over 64 MiB
+        // of decoded source samples needs only 8.4M frames (~64 MiB file, ~64 MiB output).
+        let channels = 8u16;
+        let frames = OLD_CAP / usize::from(channels) + 1;
+        let data_len = frames * usize::from(channels);
+        let path = std::env::temp_dir().join(format!(
+            "slktr-track-over-old-cap-{}.wav",
+            std::process::id()
+        ));
+        let mut writer = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&channels.to_le_bytes());
+        header.extend_from_slice(&ENGINE_RATE.to_le_bytes());
+        let byte_rate = ENGINE_RATE * u32::from(channels);
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&channels.to_le_bytes());
+        header.extend_from_slice(&8u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&(data_len as u32).to_le_bytes());
+        writer.write_all(&header).unwrap();
+        let frame = [192u8, 64, 128, 128, 128, 128, 128, 128];
+        let mut chunk = vec![0u8; frame.len() * 8_192];
+        for block in chunk.chunks_exact_mut(frame.len()) {
+            block.copy_from_slice(&frame);
+        }
+        let full_chunks = frames / 8_192;
+        for _ in 0..full_chunks {
+            writer.write_all(&chunk).unwrap();
+        }
+        let remainder = frames % 8_192;
+        if remainder > 0 {
+            writer.write_all(&chunk[..remainder * frame.len()]).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+
+        let decoded = Track::from_file_with_info(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(decoded.source_frames, frames as u64);
+        assert_eq!(decoded.source_rate, ENGINE_RATE);
+        assert_eq!(decoded.source_channels, channels);
+        assert!(decoded.source_frames * u64::from(channels) > OLD_CAP as u64);
+        assert_eq!(decoded.track.frames(), frames as u64);
+        let first = decoded.track.frame(0);
+        assert!(
+            (first[0] - 0.5).abs() < 1.0e-4 && (first[1] + 0.5).abs() < 1.0e-4,
+            "first frame {first:?}"
+        );
+        let last = decoded.track.frame(frames as u64 - 1);
+        assert!(
+            (last[0] - 0.5).abs() < 1.0e-4 && (last[1] + 0.5).abs() < 1.0e-4,
+            "last frame {last:?}"
+        );
+        assert_overview_invariants(decoded.track.overview());
     }
 
     #[test]
