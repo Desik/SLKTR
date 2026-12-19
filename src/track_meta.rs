@@ -2,9 +2,14 @@
 //!
 //! This module is the boundary between the tag/analysis worker, the external importers and the
 //! crate/cache layer. Everything here is plain data with `serde` derives so analysis results,
-//! imported playlists and cached beat grids survive a restart. No DSP or file I/O happens here
-//! beyond reading a fingerprint from the filesystem.
+//! imported playlists and cached beat grids survive a restart. No DSP happens here; file I/O is
+//! limited to reading fingerprints, path-key helpers and the lazy embedded-art resolver.
 
+use crate::art_cache::{ArtCache, CachedArt, art_thumb_hash, normalize_art_bytes};
+use lofty::config::{ParseOptions, ParsingMode};
+use lofty::picture::{Picture, PictureType};
+use lofty::prelude::TaggedFileExt;
+use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -1344,9 +1349,189 @@ pub struct LibrarySidebarItem {
     pub expanded: bool,
 }
 
+// ── Lazy embedded album art ───────────────────────────────────────────────────────────────
+
+const ART_MEMORY_MAX_ENTRIES: usize = 32;
+const ART_MEMORY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Validated cover art plus the content hash key it is cached under.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedArt {
+    pub thumb_hash: String,
+    pub art: CachedArt,
+}
+
+struct MemoryArtEntry {
+    thumb_hash: String,
+    art: CachedArt,
+}
+
+/// Small pure-std LRU keyed by `thumb_hash`; oldest entries sit at the front.
+struct MemoryArtLru {
+    entries: Vec<MemoryArtEntry>,
+    total_bytes: u64,
+    max_entries: usize,
+    max_bytes: u64,
+}
+
+impl MemoryArtLru {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+            max_entries: ART_MEMORY_MAX_ENTRIES,
+            max_bytes: ART_MEMORY_MAX_BYTES,
+        }
+    }
+
+    fn get(&mut self, thumb_hash: &str) -> Option<ResolvedArt> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.thumb_hash == thumb_hash)?;
+        let entry = self.entries.remove(index);
+        let resolved = ResolvedArt {
+            thumb_hash: entry.thumb_hash.clone(),
+            art: entry.art.clone(),
+        };
+        self.entries.push(entry);
+        Some(resolved)
+    }
+
+    fn insert(&mut self, thumb_hash: String, art: CachedArt) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.thumb_hash == thumb_hash)
+        {
+            let previous = self.entries.remove(index);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(previous.art.bytes.len() as u64);
+        }
+        let bytes = art.bytes.len() as u64;
+        self.entries.push(MemoryArtEntry { thumb_hash, art });
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.entries.len() > self.max_entries
+            || (self.total_bytes > self.max_bytes && !self.entries.is_empty())
+        {
+            let oldest = self.entries.remove(0);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(oldest.art.bytes.len() as u64);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+/// Lazy embedded album-art resolver: memory LRU -> disk cache by `thumb_hash` -> extract
+/// embedded art -> hash -> disk write. Negative paths are remembered for the session.
+#[allow(dead_code)]
+pub struct ArtResolver {
+    cache: ArtCache,
+    memory: MemoryArtLru,
+    negative: HashSet<String>,
+}
+
+#[allow(dead_code)]
+impl ArtResolver {
+    pub fn new(cache: ArtCache) -> Self {
+        Self {
+            cache,
+            memory: MemoryArtLru::new(),
+            negative: HashSet::new(),
+        }
+    }
+
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self::new(ArtCache::with_root(root))
+    }
+
+    pub fn cache(&self) -> &ArtCache {
+        &self.cache
+    }
+
+    /// Memory LRU then disk cache by known `thumb_hash`; never touches the audio file.
+    pub fn lookup(&mut self, thumb_hash: &str) -> Option<ResolvedArt> {
+        if thumb_hash.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.memory.get(thumb_hash) {
+            return Some(found);
+        }
+        let art = self.cache.get(thumb_hash)?;
+        self.memory.insert(thumb_hash.to_owned(), art.clone());
+        Some(ResolvedArt {
+            thumb_hash: thumb_hash.to_owned(),
+            art,
+        })
+    }
+
+    /// Resolves cover art lazily. Known-negative paths short-circuit before any cache or file
+    /// read; otherwise a known `thumb_hash` is looked up in memory/disk before the audio file is
+    /// opened, and only a cache miss falls back to embedded tag extraction.
+    pub fn resolve(&mut self, path: &Path, known_thumb_hash: Option<&str>) -> Option<ResolvedArt> {
+        let path_key = path_cache_key(path);
+        if self.negative.contains(&path_key) {
+            return None;
+        }
+        if let Some(thumb_hash) = known_thumb_hash.filter(|hash| !hash.is_empty())
+            && let Some(found) = self.lookup(thumb_hash)
+        {
+            return Some(found);
+        }
+        let Some(art) = extract_embedded_art(path) else {
+            self.negative.insert(path_key);
+            return None;
+        };
+        let thumb_hash = art_thumb_hash(&art.bytes);
+        let _ = self.cache.put(&thumb_hash, &art.bytes);
+        self.memory.insert(thumb_hash.clone(), art.clone());
+        Some(ResolvedArt { thumb_hash, art })
+    }
+
+    pub fn is_negative(&self, path: &Path) -> bool {
+        self.negative.contains(&path_cache_key(path))
+    }
+
+    pub fn clear(&mut self) {
+        self.memory.clear();
+        self.negative.clear();
+    }
+}
+
+/// Extracts, validates and normalizes the preferred embedded picture from `path` using lofty.
+///
+/// Front-cover pictures win; any other valid picture is used as a fallback. Empty, unrecognized
+/// or oversized payloads are skipped. Open/parse errors return `None` and never panic.
+#[allow(dead_code)]
+pub fn extract_embedded_art(path: &Path) -> Option<CachedArt> {
+    let probe = Probe::open(path)
+        .ok()?
+        .options(ParseOptions::new().parsing_mode(ParsingMode::BestAttempt))
+        .guess_file_type()
+        .ok()?;
+    let tagged = probe.read().ok()?;
+    let mut pictures: Vec<&Picture> = tagged
+        .tags()
+        .iter()
+        .flat_map(|tag| tag.pictures().iter())
+        .collect();
+    pictures.sort_by_key(|picture| picture.pic_type() != PictureType::CoverFront);
+    pictures
+        .into_iter()
+        .find_map(|picture| normalize_art_bytes(picture.data()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::art_cache::{ArtFormat, MAX_ART_BYTES};
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -2087,5 +2272,234 @@ mod tests {
         assert!(cache.get(&kept_b).is_some());
         assert!(cache.get(&orphan).is_none());
         assert_eq!(cache.prune_unreferenced(referenced), 0);
+    }
+
+    struct TempArtRoot(PathBuf);
+
+    impl TempArtRoot {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            Self(
+                std::env::temp_dir()
+                    .join(format!("slktr-art-{name}-{}-{stamp}", std::process::id())),
+            )
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempArtRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_art(format: ArtFormat, fill: u8) -> Vec<u8> {
+        let mut bytes = match format {
+            ArtFormat::Jpeg => vec![0xFF, 0xD8, 0xFF, 0xE0],
+            ArtFormat::Png => vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            ArtFormat::Gif => b"GIF89a".to_vec(),
+            ArtFormat::WebP => {
+                let mut header = b"RIFF".to_vec();
+                header.extend_from_slice(&[0, 0, 0, 0]);
+                header.extend_from_slice(b"WEBP");
+                header
+            }
+            ArtFormat::Bmp => b"BM".to_vec(),
+        };
+        bytes.extend_from_slice(&[fill; 24]);
+        bytes
+    }
+
+    #[test]
+    fn art_cache_disk_round_trip_survives_reload() {
+        let temp = TempArtRoot::new("round-trip");
+        let jpeg = sample_art(ArtFormat::Jpeg, 0x11);
+        let png = sample_art(ArtFormat::Png, 0x22);
+        let jpeg_hash = art_thumb_hash(&jpeg);
+        let png_hash = art_thumb_hash(&png);
+
+        {
+            let cache = ArtCache::with_root(temp.path());
+            assert_eq!(cache.root(), temp.path());
+            assert!(cache.root().starts_with(std::env::temp_dir()));
+            assert_eq!(cache.len(), 0, "len must not create cache directories");
+            assert!(
+                !temp.path().exists(),
+                "len must not create cache directories"
+            );
+
+            let normalized = normalize_art_bytes(&jpeg).unwrap();
+            assert_eq!(normalized.format, ArtFormat::Jpeg);
+            cache.put(&jpeg_hash, &normalized.bytes).unwrap();
+            cache.put(&png_hash, &png).unwrap();
+            assert_eq!(cache.len(), 2);
+            assert_eq!(cache.get(&jpeg_hash), Some(normalized));
+            assert!(cache.put("../escape", &png).is_err());
+            assert!(cache.get("../escape").is_none());
+            assert!(!cache.remove("../escape"));
+        }
+
+        let reloaded = ArtCache::with_root(temp.path());
+        assert_eq!(
+            reloaded.get(&jpeg_hash),
+            Some(CachedArt {
+                bytes: jpeg,
+                format: ArtFormat::Jpeg,
+            })
+        );
+        assert_eq!(
+            reloaded.get(&png_hash),
+            Some(CachedArt {
+                bytes: png,
+                format: ArtFormat::Png,
+            })
+        );
+        assert!(reloaded.root().starts_with(std::env::temp_dir()));
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.remove(&jpeg_hash));
+        assert!(!reloaded.remove(&jpeg_hash));
+        assert!(reloaded.get(&jpeg_hash).is_none());
+        assert_eq!(reloaded.len(), 1);
+    }
+
+    #[test]
+    fn art_resolver_hits_disk_cache_without_audio_file() {
+        let temp = TempArtRoot::new("resolver-disk");
+        let art = CachedArt {
+            bytes: sample_art(ArtFormat::Png, 0x33),
+            format: ArtFormat::Png,
+        };
+        let hash = art_thumb_hash(&art.bytes);
+        ArtCache::with_root(temp.path())
+            .put(&hash, &art.bytes)
+            .unwrap();
+
+        let mut resolver = ArtResolver::with_root(temp.path());
+        let missing = temp.path().join("does-not-exist.mp3");
+        let resolved = resolver
+            .resolve(&missing, Some(&hash))
+            .expect("disk cache should resolve before touching the audio file");
+        assert_eq!(resolved.thumb_hash, hash);
+        assert_eq!(resolved.art, art);
+        // Memory LRU serves the same entry without touching disk or the audio path again.
+        assert_eq!(resolver.lookup(&hash), Some(resolved));
+        assert!(!resolver.is_negative(&missing));
+        assert_eq!(resolver.cache().len(), 1);
+    }
+
+    #[test]
+    fn art_resolver_remembers_missing_art_without_touching_cache() {
+        let temp = TempArtRoot::new("junk");
+        let cache_root = TempArtRoot::new("negative-cache");
+        std::fs::create_dir_all(temp.path()).unwrap();
+        let junk = temp.path().join("tagless.mp3");
+        std::fs::write(&junk, b"not actually an mp3 with any embedded cover art").unwrap();
+
+        let mut resolver = ArtResolver::with_root(cache_root.path());
+        assert!(resolver.resolve(&junk, None).is_none());
+        assert!(resolver.is_negative(&junk));
+        assert_eq!(resolver.cache().len(), 0);
+        assert!(
+            !cache_root.path().exists(),
+            "missing art must not create the disk cache"
+        );
+
+        // The negative set short-circuits before any cache or file access.
+        assert!(resolver.resolve(&junk, Some("deadbeef")).is_none());
+        assert!(resolver.cache().is_empty());
+        assert!(!cache_root.path().exists());
+    }
+
+    #[test]
+    fn art_cache_new_isolates_tests_from_user_config() {
+        let default_root = ArtCache::new().root().to_path_buf();
+        assert!(
+            default_root.starts_with(std::env::temp_dir()),
+            "test/headless cache must live under the temp dir: {}",
+            default_root.display()
+        );
+        assert!(
+            !default_root.starts_with(crate::preset::config_dir()),
+            "test/headless cache must not write into the user config dir"
+        );
+
+        let explicit = TempArtRoot::new("confined");
+        assert!(explicit.path().starts_with(std::env::temp_dir()));
+        assert!(!explicit.path().starts_with(crate::preset::config_dir()));
+        let cache = ArtCache::with_root(explicit.path());
+        let bytes = sample_art(ArtFormat::Png, 0x44);
+        let hash = art_thumb_hash(&bytes);
+        cache.put(&hash, &bytes).unwrap();
+        assert_eq!(cache.root(), explicit.path());
+        assert_eq!(cache.len(), 1);
+        let stored = explicit.path().join(&hash[..2]).join(format!("{hash}.png"));
+        assert!(
+            stored.is_file(),
+            "stored art should live under the explicit root"
+        );
+        assert_eq!(cache.get(&hash).map(|art| art.bytes), Some(bytes));
+    }
+
+    #[test]
+    fn art_cache_enforces_lru_caps_and_validates_payloads() {
+        let temp = TempArtRoot::new("lru");
+        let cache = ArtCache::with_root(temp.path()).with_limits(2, u64::MAX);
+        let payloads: Vec<Vec<u8>> = [0x11, 0x22, 0x33]
+            .into_iter()
+            .map(|fill| sample_art(ArtFormat::Png, fill))
+            .collect();
+        let hashes: Vec<String> = payloads.iter().map(|bytes| art_thumb_hash(bytes)).collect();
+
+        for (index, (hash, bytes)) in hashes.iter().zip(&payloads).enumerate() {
+            cache.put(hash, bytes).unwrap();
+            if index + 1 < payloads.len() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert_eq!(cache.len(), 2, "oldest entry should be evicted");
+        assert!(cache.get(&hashes[0]).is_none());
+        assert!(cache.get(&hashes[1]).is_some());
+        assert!(cache.get(&hashes[2]).is_some());
+        assert_eq!(cache.enforce_limits(), 0);
+
+        // Byte cap: three 32-byte payloads fit two at a time into 70 bytes.
+        let byte_temp = TempArtRoot::new("lru-bytes");
+        let byte_cache = ArtCache::with_root(byte_temp.path()).with_limits(10, 70);
+        for (index, (hash, bytes)) in hashes.iter().zip(&payloads).enumerate() {
+            byte_cache.put(hash, bytes).unwrap();
+            if index + 1 < payloads.len() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert_eq!(byte_cache.len(), 2);
+        assert!(byte_cache.get(&hashes[0]).is_none());
+        assert!(byte_cache.get(&hashes[2]).is_some());
+
+        // Validation, normalization and deterministic content hashing.
+        assert!(normalize_art_bytes(b"").is_none());
+        assert!(normalize_art_bytes(b"not an image").is_none());
+        let mut oversized = sample_art(ArtFormat::Png, 0x55);
+        oversized.resize(MAX_ART_BYTES + 1, 0);
+        assert!(normalize_art_bytes(&oversized).is_none());
+        assert!(cache.put(&"f".repeat(8), &oversized).is_err());
+        assert!(cache.put(&"f".repeat(8), b"not an image").is_err());
+        assert!(cache.put(&"a".repeat(65), &payloads[0]).is_err());
+        assert_eq!(cache.len(), 2, "rejected writes must not touch the cache");
+
+        assert_eq!(art_thumb_hash(&payloads[0]), hashes[0]);
+        assert_ne!(hashes[0], hashes[1]);
+        assert_ne!(hashes[1], hashes[2]);
+        assert_ne!(hashes[0], hashes[2]);
+        assert!(hashes.iter().all(|hash| {
+            hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }));
     }
 }

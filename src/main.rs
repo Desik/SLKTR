@@ -7,6 +7,7 @@ compile_error!(
 );
 
 mod analysis;
+mod art_cache;
 mod audio;
 mod crate_list;
 mod drop_files;
@@ -24,9 +25,10 @@ mod view;
 mod verification_tests;
 
 use crate::analysis::{AnalysisRequest, AnalysisWorker};
+use crate::art_cache::ArtCache;
 use crate::crate_list::{
     CrateActivation, CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
-    DEFAULT_BPM_WINDOW_PCT, VirtualTrackId, scan_folder,
+    DEFAULT_BPM_WINDOW_PCT, MediaKind, VirtualTrackId, scan_folder,
 };
 #[cfg(any(debug_assertions, test))]
 use crate::crate_list::{CrateEntry, VirtualCrate};
@@ -34,12 +36,12 @@ use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
     summarize_paths, target_label,
 };
+use crate::track_meta::{
+    ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
+    ImportedCrate, ResolvedArt, TrackAnalysis, TrackAnalysisCache, path_cache_key,
+};
 #[cfg(any(debug_assertions, test))]
 use crate::track_meta::{BeatGrid, ImportSource, ImportedPlaylist, ImportedTrack, MusicalKey};
-use crate::track_meta::{
-    BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue, ImportedCrate,
-    TrackAnalysis, TrackAnalysisCache, path_cache_key,
-};
 use audio::clock::{ClockFrame, MASTER_NONE};
 use audio::input::{
     DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_WIDTH_PCT, INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS,
@@ -418,6 +420,92 @@ struct BulkAnalysisJob {
     collector_done: bool,
 }
 
+/// Bounded queue for lazy embedded-art extraction. The worker owns the memory LRU and disk
+/// cache (isolation handled by [`ArtCache::new`]) so neither extraction nor cache I/O ever runs
+/// on the UI or real-time audio threads.
+const ART_WORKER_QUEUE_CAPACITY: usize = 16;
+
+struct ArtRequest {
+    path: PathBuf,
+    thumb_hash: Option<String>,
+}
+
+struct ArtOutcome {
+    path: PathBuf,
+    resolved: Option<ResolvedArt>,
+}
+
+struct ArtWorker {
+    requests: Option<mpsc::SyncSender<ArtRequest>>,
+    outcomes: Receiver<ArtOutcome>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ArtWorker {
+    fn new() -> Self {
+        let (request_sender, request_receiver) =
+            mpsc::sync_channel::<ArtRequest>(ART_WORKER_QUEUE_CAPACITY);
+        let (outcome_sender, outcome_receiver) = mpsc::channel::<ArtOutcome>();
+        let handle = std::thread::Builder::new()
+            .name("slktr-art".to_owned())
+            .spawn(move || {
+                let mut resolver = ArtResolver::new(ArtCache::new());
+                while let Ok(request) = request_receiver.recv() {
+                    // A malformed file/tag panic must not poison the worker for later tracks.
+                    let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        resolver.resolve(&request.path, request.thumb_hash.as_deref())
+                    }))
+                    .unwrap_or(None);
+                    if outcome_sender
+                        .send(ArtOutcome {
+                            path: request.path,
+                            resolved,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        match handle {
+            Ok(handle) => Self {
+                requests: Some(request_sender),
+                outcomes: outcome_receiver,
+                handle: Some(handle),
+            },
+            Err(_) => Self {
+                requests: None,
+                outcomes: outcome_receiver,
+                handle: None,
+            },
+        }
+    }
+
+    fn submit(&mut self, request: ArtRequest) -> Result<(), ArtRequest> {
+        let Some(sender) = self.requests.as_ref() else {
+            return Err(request);
+        };
+        match sender.try_send(request) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request)) => {
+                Err(request)
+            }
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<ArtOutcome> {
+        self.outcomes.try_recv().ok()
+    }
+}
+
+impl Drop for ArtWorker {
+    fn drop(&mut self) {
+        // Closing the request channel lets the current extraction finish and the thread exit.
+        self.requests.take();
+        self.handle.take();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordingUi {
     Idle,
@@ -569,6 +657,12 @@ pub struct State {
     /// Tag/audio analysis shared by both decks. Persisted once at the root of `crate.json`.
     pub analysis_cache: TrackAnalysisCache,
     analysis_worker: AnalysisWorker,
+    /// Lazy background album-art extractor and disk-cache owner.
+    art_worker: ArtWorker,
+    /// Normalized path keys currently queued or resolving in the art worker.
+    art_pending: HashSet<String>,
+    /// Normalized path keys already known to have no usable embedded art this session.
+    art_negative: HashSet<String>,
     /// Every accepted/backlogged analysis path and the fingerprint it was queued with.
     analysis_seen: HashMap<String, FileFingerprint>,
     analysis_backlog: VecDeque<AnalysisRequest>,
@@ -918,6 +1012,9 @@ impl State {
             crate_scan_queue: std::array::from_fn(|_| VecDeque::new()),
             analysis_cache,
             analysis_worker: AnalysisWorker::new(),
+            art_worker: ArtWorker::new(),
+            art_pending: HashSet::new(),
+            art_negative: HashSet::new(),
             analysis_seen: HashMap::new(),
             analysis_backlog: VecDeque::new(),
             manual_analysis_edits: HashMap::new(),
@@ -4528,6 +4625,67 @@ impl State {
         changed
     }
 
+    /// Queues lazy embedded-art extraction for one track path. Runs on the UI thread only as a
+    /// non-blocking queue send after cheap in-memory checks; never called from `view()`, folder
+    /// scans, or the real-time audio thread.
+    fn request_art_for_path(&mut self, path: &Path) {
+        let key = path_cache_key(path);
+        if self.art_pending.contains(&key) || self.art_negative.contains(&key) {
+            return;
+        }
+        if self.library.thumb_hash_for_path(path).is_some() {
+            return;
+        }
+        if self
+            .art_worker
+            .submit(ArtRequest {
+                path: path.to_path_buf(),
+                thumb_hash: None,
+            })
+            .is_ok()
+        {
+            self.art_pending.insert(key);
+        }
+    }
+
+    /// Drains completed background art extractions on the UI thread, storing the resolved
+    /// content hash on the in-memory library and deck entries. Persists once per poll when a
+    /// hash changed.
+    fn poll_art(&mut self) -> bool {
+        let mut changed = false;
+        let mut hashes_updated = false;
+        for _ in 0..ART_WORKER_QUEUE_CAPACITY {
+            let Some(outcome) = self.art_worker.try_recv() else {
+                break;
+            };
+            let key = path_cache_key(&outcome.path);
+            self.art_pending.remove(&key);
+            match outcome.resolved {
+                Some(resolved) => {
+                    let hash = resolved.thumb_hash;
+                    let library_updated = self
+                        .library
+                        .set_thumb_hash(&outcome.path, Some(hash.clone()));
+                    let deck_a_updated = self
+                        .crate_a
+                        .set_thumb_hash(&outcome.path, Some(hash.clone()));
+                    let deck_b_updated = self.crate_b.set_thumb_hash(&outcome.path, Some(hash));
+                    if library_updated || deck_a_updated || deck_b_updated {
+                        hashes_updated = true;
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.art_negative.insert(key);
+                }
+            }
+        }
+        if hashes_updated {
+            self.save_crate();
+        }
+        changed
+    }
+
     fn poll_import(&mut self) -> bool {
         let event = self
             .import_rx
@@ -4660,9 +4818,11 @@ impl State {
         self.engine.set_deck_analysis(deck, None);
         self.crate_for_mut(deck).loaded = None;
         self.crate_for_mut(deck).loaded_virtual = None;
+        let art_path = path.clone();
         match self.engine.load_deck_async(deck, path) {
             Ok(()) => {
                 self.deck_loading[deck] = true;
+                self.request_art_for_path(&art_path);
                 self.status = format!("Loading imported track on {}: {title}", deck_label(deck));
             }
             Err(error) => {
@@ -4970,9 +5130,11 @@ impl State {
         self.deck_artists[deck] = self.resolve_artist_for_path(deck, &entry.path);
         self.engine.set_deck_analysis(deck, None);
         self.crate_for_mut(deck).loaded_virtual = None;
+        let art_path = entry.path.clone();
         match self.engine.load_deck_async(deck, entry.path) {
             Ok(()) => {
                 self.deck_loading[deck] = true;
+                self.request_art_for_path(&art_path);
                 self.status = format!(
                     "Loading crate {} track on {}: {}",
                     if deck == 0 { "A" } else { "B" },
@@ -5299,9 +5461,11 @@ impl State {
         self.crate_for_mut(deck).loaded = None;
         self.crate_for_mut(deck).loaded_virtual = None;
         let label = path.display().to_string();
+        let art_path = path.clone();
         match self.engine.load_deck_async(deck, path) {
             Ok(()) => {
                 self.deck_loading[deck] = true;
+                self.request_art_for_path(&art_path);
                 self.status = format!("Loading {label} on {}…", deck_label(deck));
             }
             Err(error) => {
@@ -5528,6 +5692,7 @@ impl State {
             }
         }
         changed |= self.poll_relink();
+        changed |= self.poll_art();
 
         for deck in 0..2 {
             let scan_event =
@@ -7020,6 +7185,8 @@ fn apply_dj_stage_env(state: &mut State) {
         artist: Some("Desik".to_owned()),
         format: "WAV".to_owned(),
         duration: Some(272.0),
+        media_kind: MediaKind::Audio,
+        thumb_hash: None,
     });
     state.library.entries.push(CrateEntry {
         path: path_b.clone(),
@@ -7027,6 +7194,8 @@ fn apply_dj_stage_env(state: &mut State) {
         artist: Some("King Tubby".to_owned()),
         format: "WAV".to_owned(),
         duration: Some(198.0),
+        media_kind: MediaKind::Audio,
+        thumb_hash: None,
     });
     state
         .library

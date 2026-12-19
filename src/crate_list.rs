@@ -30,6 +30,18 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 const MAX_SCAN_DEPTH: usize = 64;
 const MAX_SCAN_ENTRIES: usize = 50_000;
 
+/// Whether a crate entry refers to an audio track or a video file.
+///
+/// Serialized lowercase (`"audio"` / `"video"`). Legacy v1–v4 entries that predate the field
+/// deserialize as [`MediaKind::Audio`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    #[default]
+    Audio,
+    Video,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CrateEntry {
     pub path: PathBuf,
@@ -41,6 +53,10 @@ pub struct CrateEntry {
     pub format: String,
     #[serde(default)]
     pub duration: Option<f64>,
+    #[serde(default)]
+    pub media_kind: MediaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_hash: Option<String>,
 }
 
 impl CrateEntry {
@@ -60,6 +76,8 @@ impl CrateEntry {
             artist: None,
             format,
             duration: None,
+            media_kind: MediaKind::Audio,
+            thumb_hash: None,
         })
     }
 
@@ -782,6 +800,25 @@ impl CrateList {
             self.loaded = Some(index);
             self.loaded_virtual = None;
         }
+    }
+
+    /// Sets the cached thumbnail hash for the local entry matching `path` (normalized with
+    /// [`path_cache_key`]). Returns true only when an entry matched and its hash changed.
+    /// Pure in-memory: no filesystem access.
+    pub fn set_thumb_hash(&mut self, path: &Path, thumb_hash: Option<String>) -> bool {
+        let key = path_cache_key(path);
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| path_cache_key(&entry.path) == key)
+        else {
+            return false;
+        };
+        if entry.thumb_hash == thumb_hash {
+            return false;
+        }
+        entry.thumb_hash = thumb_hash;
+        true
     }
 
     /// Records that a virtual track was handed to a deck. Local entries are untouched; only
@@ -4588,6 +4625,28 @@ mod tests {
                 .iter()
                 .any(|path| path_cache_key(path) == path_cache_key(Path::new("C:/Music/Track.wav")))
         );
+
+        let alternate = Path::new(r"C:\Music\Track.wav");
+        assert!(list.set_thumb_hash(alternate, Some("0123abcd".to_owned())));
+        assert_eq!(list.entries[0].thumb_hash.as_deref(), Some("0123abcd"));
+        assert!(
+            !list.set_thumb_hash(Path::new("C:/Music/Track.wav"), Some("0123abcd".to_owned())),
+            "unchanged hash reports false"
+        );
+        assert!(list.set_thumb_hash(alternate, Some("ffff0000".to_owned())));
+        assert_eq!(list.entries[0].thumb_hash.as_deref(), Some("ffff0000"));
+        assert!(list.set_thumb_hash(alternate, None));
+        assert_eq!(list.entries[0].thumb_hash, None);
+        assert!(
+            !list.set_thumb_hash(alternate, None),
+            "cleared hash reports false"
+        );
+        assert!(!list.set_thumb_hash(Path::new("C:/Music/Missing.wav"), Some("x".to_owned())));
+        assert_eq!(list.entries.len(), 1);
+
+        assert!(list.set_thumb_hash(alternate, Some("roundtrip".to_owned())));
+        let restored = CrateList::from_json(&list.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(restored.entries, list.entries);
     }
 
     #[test]
