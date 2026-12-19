@@ -52,7 +52,8 @@ use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiActio
 use midi::{MidiEvent, MidiHub};
 use params::{NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{
-    AppSettings, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme, factory_presets,
+    AppSettings, ConsoleMode, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme,
+    factory_presets,
 };
 use rune::{
     AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveText, QuitResponse,
@@ -490,6 +491,24 @@ pub const LIVE_INPUT_PRESETS: [[LiveInputPreset; 4]; 2] = [
     ],
 ];
 
+/// Active knob bank in each left/right side column of the unified Center Master module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MasterSideMode {
+    /// Per-deck FX sends (ECHO, VERB) plus shared Dub Filter (FILTER).
+    Fx,
+    /// Per-deck 4-band isolator knobs (HIGH, MID, LOW, SUB).
+    Iso,
+}
+
+impl MasterSideMode {
+    pub const fn for_console_mode(mode: ConsoleMode) -> Self {
+        match mode {
+            ConsoleMode::Selector => Self::Fx,
+            ConsoleMode::Dj => Self::Iso,
+        }
+    }
+}
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
@@ -517,6 +536,8 @@ pub struct State {
     /// Last master-relative reference derived per crate, used to resync filtered rows.
     last_crate_references: [CrateReference; 2],
     pub crate_open: bool,
+    pub dj_library_open: bool,
+    pub master_side_mode: [MasterSideMode; 2],
     sampler_drawer: bool,
     /// The deck whose crate is active in the drawer and targeted by crate shortcuts.
     pub crate_deck: usize,
@@ -594,6 +615,9 @@ pub struct State {
     pub status: String,
     /// Custom in-app exit confirmation modal visibility.
     pub show_exit_confirm: bool,
+    /// Top-left hamburger audio/routing menu visibility and trigger anchor.
+    pub hamburger_open: bool,
+    hamburger_anchor: [f32; 4],
     /// Set after the user confirms EXIT so the close request may proceed.
     exit_confirmed: bool,
     recording: RecordingUi,
@@ -787,6 +811,7 @@ impl State {
             },
             |error| format!("Demo riddim loaded on Deck A. Crate unavailable: {error}"),
         );
+        let initial_side_mode = MasterSideMode::for_console_mode(settings.console_mode);
         let mut state = Self {
             params,
             engine,
@@ -810,6 +835,10 @@ impl State {
             crate_search_edits: std::array::from_fn(|_| TextEdit::default()),
             last_crate_references: [CrateReference::default(); 2],
             crate_open: false,
+            dj_library_open: true,
+            master_side_mode: [initial_side_mode; 2],
+            hamburger_open: false,
+            hamburger_anchor: [0.0; 4],
             sampler_drawer: false,
             crate_deck: 0,
             crate_scanning: [false; 2],
@@ -1226,6 +1255,49 @@ impl State {
         self.set_layout(self.settings.layout.toggled());
     }
 
+    pub fn console_mode(&self) -> ConsoleMode {
+        self.settings.console_mode
+    }
+
+    pub fn set_console_mode(&mut self, mode: ConsoleMode) {
+        self.close_dropdown();
+        self.settings.console_mode = mode;
+        self.master_side_mode = [MasterSideMode::for_console_mode(mode); 2];
+        self.status = match preset::save_settings(&self.settings) {
+            Ok(()) => format!("Console mode: {}.", mode.label()),
+            Err(error) => format!("Could not save settings: {error}"),
+        };
+    }
+
+    pub fn master_side_mode(&self, deck: usize) -> MasterSideMode {
+        self.master_side_mode[deck.min(1)]
+    }
+
+    pub fn set_master_side_mode(&mut self, deck: usize, mode: MasterSideMode) {
+        let deck = deck.min(1);
+        self.master_side_mode[deck] = mode;
+        self.status = format!(
+            "{} master bank: {}.",
+            deck_label(deck),
+            match mode {
+                MasterSideMode::Fx => "FX",
+                MasterSideMode::Iso => "ISO",
+            }
+        );
+    }
+
+    pub fn toggle_console_mode(&mut self) {
+        self.set_console_mode(self.settings.console_mode.toggled());
+    }
+
+    pub fn toggle_dj_library(&mut self) {
+        self.dj_library_open = !self.dj_library_open;
+        self.status = if self.dj_library_open {
+            "DJ library view active.".to_owned()
+        } else {
+            "Isolators and FX rack revealed.".to_owned()
+        };
+    }
     pub fn set_theme(&mut self, theme: Theme) {
         self.close_dropdown();
         self.settings.theme = theme;
@@ -1584,6 +1656,31 @@ impl State {
 
     pub fn dropdown_anchor(&self, id: DropdownId) -> [f32; 4] {
         self.dropdowns.anchor(id)
+    }
+
+    pub fn toggle_hamburger(&mut self) {
+        if self.hamburger_open {
+            self.hamburger_open = false;
+            return;
+        }
+        self.dropdowns.dismiss();
+        self.output_devices = self.engine.output_devices();
+        self.phones_output_devices = self.engine.phones_output_devices();
+        self.main_ch34_available = self.engine.main_supports_ch34();
+        self.input_devices = self.engine.live_input_devices();
+        self.hamburger_open = true;
+    }
+
+    pub fn close_hamburger(&mut self) {
+        self.hamburger_open = false;
+    }
+
+    pub fn set_hamburger_anchor(&mut self, rect: [f32; 4]) {
+        self.hamburger_anchor = rect;
+    }
+
+    pub fn hamburger_anchor(&self) -> [f32; 4] {
+        self.hamburger_anchor
     }
 
     pub fn set_window_rect(&mut self, rect: [f32; 4]) {
@@ -6106,6 +6203,13 @@ fn settings_from_env(mut settings: AppSettings) -> AppSettings {
             _ => settings.layout,
         };
     }
+    if let Ok(console) = std::env::var("SLKTR_CONSOLE_MODE") {
+        settings.console_mode = match console.to_ascii_lowercase().as_str() {
+            "dj" => ConsoleMode::Dj,
+            "selector" | "classic" => ConsoleMode::Selector,
+            _ => settings.console_mode,
+        };
+    }
     if let Ok(theme) = std::env::var("SLKTR_THEME") {
         settings.theme = match theme.to_ascii_lowercase().as_str() {
             "matte" => Theme::Matte,
@@ -6748,6 +6852,16 @@ fn text_focused_key_action(crate_open: bool, key: &Key) -> TextFocusedKeyAction 
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(event.key, Key::Function(11))
+        && !event.mods.ctrl
+        && !event.mods.cmd
+        && !event.mods.alt
+        && !tx.key_repeat()
+    {
+        tx.toggle_full_screen();
+        state.hamburger_open = false;
+        return true;
+    }
     if state.show_exit_confirm {
         // The custom exit modal owns the keyboard: Enter exits, Esc cancels, Tab still cycles
         // the modal's two buttons; all other keys stay swallowed so background shortcuts never
@@ -6797,6 +6911,10 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 let selected = state.crate_for(deck).selected_row;
                 tx.scroll_into_view(format!("crate-row-{deck}-{selected}"));
             }
+            true
+        }
+        Key::Escape if state.hamburger_open => {
+            state.close_hamburger();
             true
         }
         Key::Escape if state.sampler_drawer => {

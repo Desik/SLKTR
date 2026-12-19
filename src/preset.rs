@@ -261,6 +261,42 @@ impl LayoutMode {
     }
 }
 
+/// Top-level console UI presentation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleMode {
+    /// Classic SLKTR dub-plate / selector layout (default on launch).
+    #[default]
+    Selector,
+    /// Compact v0.1.6 DJ top row with zoomed waveforms and compact 3x4 Master.
+    Dj,
+}
+
+impl ConsoleMode {
+    pub const ALL: [Self; 2] = [Self::Selector, Self::Dj];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Selector => "SELECTOR",
+            Self::Dj => "DJ MODE",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Selector => "selector",
+            Self::Dj => "dj",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Selector => Self::Dj,
+            Self::Dj => Self::Selector,
+        }
+    }
+}
+
 /// Where the headphone cue mix is sent. Persisted in `settings.json`.
 ///
 /// `Off` keeps the historical single-stream routing: the main output carries the stereo
@@ -306,6 +342,9 @@ pub struct AppSettings {
     pub schema_version: u32,
     pub theme: Theme,
     pub layout: LayoutMode,
+    /// Console presentation mode. Older settings without this field load as Selector.
+    #[serde(default)]
+    pub console_mode: ConsoleMode,
     #[serde(default)]
     pub sampler_hidden: bool,
     /// `None` selects the system default output.
@@ -329,6 +368,7 @@ impl Default for AppSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme: Theme::default(),
             layout: LayoutMode::default(),
+            console_mode: ConsoleMode::default(),
             sampler_hidden: false,
             output_device: None,
             deck_a_input_device: None,
@@ -2445,8 +2485,19 @@ mod tests {
                 "deck_b_input_device": null
             });
             let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+            assert_eq!(parsed.console_mode, ConsoleMode::Selector);
             assert_eq!(parsed.key_notation, KeyNotation::Standard);
             assert_eq!(parsed.schema_version, version);
+        }
+
+        for mode in ConsoleMode::ALL {
+            let settings = AppSettings {
+                console_mode: mode,
+                ..AppSettings::default()
+            };
+            let raw = serde_json::to_string(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.console_mode, mode);
         }
 
         // Phase 1 files without device fields load as None for every theme/layout pair.
