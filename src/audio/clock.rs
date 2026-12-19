@@ -55,6 +55,12 @@ pub struct ClockFrame {
     pub key_lock: [bool; 2],
     /// Per-deck phase lock state reported by the clock.
     pub phase_locked: [bool; 2],
+    /// Per-deck beat fraction `[0.0, 1.0)` regardless of sync/master election.
+    pub deck_beat_phase: [f32; 2],
+    /// Per-deck bar fraction `[0.0, 1.0)` regardless of sync/master election.
+    pub deck_bar_phase: [f32; 2],
+    /// True when the corresponding deck has an active finite beat phase.
+    pub deck_phase_available: [bool; 2],
     /// Global TapeEcho clock lock, mirroring `ECHO_CLOCK_SYNC`.
     pub echo_clock_sync: bool,
 }
@@ -74,6 +80,9 @@ pub struct ClockBus {
     sync: [AtomicBool; 2],
     key_lock: [AtomicBool; 2],
     phase_locked: [AtomicBool; 2],
+    deck_beat_phase: [AtomicU32; 2],
+    deck_bar_phase: [AtomicU32; 2],
+    deck_phase_available: [AtomicBool; 2],
     echo_clock_sync: AtomicBool,
 }
 
@@ -89,6 +98,9 @@ impl ClockBus {
             sync: std::array::from_fn(|_| AtomicBool::new(false)),
             key_lock: std::array::from_fn(|_| AtomicBool::new(false)),
             phase_locked: std::array::from_fn(|_| AtomicBool::new(false)),
+            deck_beat_phase: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            deck_bar_phase: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            deck_phase_available: std::array::from_fn(|_| AtomicBool::new(false)),
             echo_clock_sync: AtomicBool::new(false),
         }
     }
@@ -112,6 +124,19 @@ impl ClockBus {
         for (slot, value) in self.phase_locked.iter().zip(frame.phase_locked) {
             slot.store(value, ORDER);
         }
+        for (slot, value) in self.deck_beat_phase.iter().zip(frame.deck_beat_phase) {
+            slot.store(value.to_bits(), ORDER);
+        }
+        for (slot, value) in self.deck_bar_phase.iter().zip(frame.deck_bar_phase) {
+            slot.store(value.to_bits(), ORDER);
+        }
+        for (slot, value) in self
+            .deck_phase_available
+            .iter()
+            .zip(frame.deck_phase_available)
+        {
+            slot.store(value, ORDER);
+        }
         self.echo_clock_sync.store(frame.echo_clock_sync, ORDER);
         // The master selector and the availability flag go last so a display poll sees them
         // paired with the newest BPM and phases as often as relaxed ordering allows.
@@ -131,6 +156,15 @@ impl ClockBus {
             sync: std::array::from_fn(|index| self.sync[index].load(ORDER)),
             key_lock: std::array::from_fn(|index| self.key_lock[index].load(ORDER)),
             phase_locked: std::array::from_fn(|index| self.phase_locked[index].load(ORDER)),
+            deck_beat_phase: std::array::from_fn(|index| {
+                f32::from_bits(self.deck_beat_phase[index].load(ORDER))
+            }),
+            deck_bar_phase: std::array::from_fn(|index| {
+                f32::from_bits(self.deck_bar_phase[index].load(ORDER))
+            }),
+            deck_phase_available: std::array::from_fn(|index| {
+                self.deck_phase_available[index].load(ORDER)
+            }),
             echo_clock_sync: self.echo_clock_sync.load(ORDER),
         }
     }
@@ -314,6 +348,12 @@ impl MasterClock {
             deck[index] = correction;
         }
 
+        let deck_phases: [Option<BeatPhase>; 2] = std::array::from_fn(|index| {
+            inputs[index]
+                .analysis
+                .and_then(|analysis| beat_phase(analysis, inputs[index].position_seconds))
+        });
+
         let frame = ClockFrame {
             available: active_master != MASTER_NONE && master_bpm > 0.0,
             active_master,
@@ -324,6 +364,15 @@ impl MasterClock {
             sync: [inputs[0].sync, inputs[1].sync],
             key_lock: [inputs[0].key_lock, inputs[1].key_lock],
             phase_locked: [deck[0].phase_locked, deck[1].phase_locked],
+            deck_beat_phase: [
+                deck_phases[0].map_or(0.0, |phase| phase.beat_fraction),
+                deck_phases[1].map_or(0.0, |phase| phase.beat_fraction),
+            ],
+            deck_bar_phase: [
+                deck_phases[0].map_or(0.0, |phase| phase.bar_fraction),
+                deck_phases[1].map_or(0.0, |phase| phase.bar_fraction),
+            ],
+            deck_phase_available: [deck_phases[0].is_some(), deck_phases[1].is_some()],
             echo_clock_sync,
         };
 
@@ -1335,5 +1384,41 @@ mod tests {
         assert_eq!(output.deck[0].phase_error_beats, 0.0);
         assert_eq!(output.deck[0].seek_seconds, None);
         assert_eq!(output.frame.master_beat_phase, 0.0);
+    }
+
+    #[test]
+    fn clock_publishes_independent_per_deck_beat_phases_through_bus() {
+        let deck_a = analyzed(120.0, 0.0);
+        let deck_b = analyzed(60.0, 0.0);
+        let mut clock = MasterClock::new();
+        let bus = ClockBus::new();
+
+        // 120 BPM @ 0.25s = 0.50 beats (beat 0.50, bar 0.125); 60 BPM @ 1.75s = 1.75 beats (beat 0.75, bar 0.4375).
+        let output = clock.update(
+            [
+                input(Some(&deck_a), 0.25, true, false),
+                input(Some(&deck_b), 1.75, false, false),
+            ],
+            120.0,
+            false,
+        );
+        bus.publish(output.frame);
+        let snapshot = bus.snapshot();
+        assert_eq!(snapshot.deck_phase_available, [true, true]);
+        assert!((snapshot.deck_beat_phase[0] - 0.5).abs() < 1.0e-5);
+        assert!((snapshot.deck_beat_phase[1] - 0.75).abs() < 1.0e-5);
+        assert!((snapshot.deck_bar_phase[0] - 0.125).abs() < 1.0e-5);
+        assert!((snapshot.deck_bar_phase[1] - 0.4375).abs() < 1.0e-5);
+
+        let missing = clock.update(
+            [
+                input(Some(&deck_a), 0.25, false, false),
+                input(None, 0.0, false, false),
+            ],
+            120.0,
+            false,
+        );
+        assert_eq!(missing.frame.deck_phase_available, [true, false]);
+        assert_eq!(missing.frame.deck_beat_phase[1], 0.0);
     }
 }

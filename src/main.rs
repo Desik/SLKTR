@@ -6464,6 +6464,9 @@ fn apply_phase4_stage_env(state: &mut State) {
         sync: [true, true],
         key_lock: [false, true],
         phase_locked: [true, true],
+        deck_beat_phase: [0.38, 0.38],
+        deck_bar_phase: [0.06, 0.06],
+        deck_phase_available: [true, true],
         echo_clock_sync: true,
     };
     state.staged_clock = Some(frame);
@@ -6701,6 +6704,9 @@ fn apply_phase5_stage_env(state: &mut State) {
         sync: [false, false],
         key_lock: [false, false],
         phase_locked: [false, false],
+        deck_beat_phase: [0.38, 0.38],
+        deck_bar_phase: [0.06, 0.06],
+        deck_phase_available: [true, true],
         echo_clock_sync: false,
     });
     state.last_active_master = 0;
