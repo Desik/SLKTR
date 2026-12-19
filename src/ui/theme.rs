@@ -40,7 +40,7 @@ pub(crate) const TYPE_FOOTER: f32 = 10.0;
 // ── Typographic layout ──────────────────────────────────────────────────────
 
 /// Global header band height.
-pub(crate) const HEADER_H: f32 = 48.0;
+pub(crate) const HEADER_H: f32 = 34.0;
 /// Global footer band height.
 pub(crate) const FOOTER_H: f32 = 28.0;
 /// Standard control height.

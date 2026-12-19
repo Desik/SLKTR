@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Master monitoring: segmented stereo meters, per-deck FX sends, master inserts, cue bus,
 //! limiter status and the crossfader.
 

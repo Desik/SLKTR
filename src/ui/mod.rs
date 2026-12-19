@@ -21,7 +21,7 @@ mod sampler;
 mod theme;
 mod toolbar_strip;
 
-use crate::preset::LayoutMode;
+use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{MIN_WINDOW_SIZE, State};
 use rune::{Color, Cx, El, col, el, row};
 
@@ -126,6 +126,7 @@ pub(crate) fn probe(el: El, _name: &'static str) -> El {
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let (width, height) = cx.window_size();
+    let is_full_screen = cx.is_full_screen();
     let layout = state.settings.layout;
     let edit_width = edit_bay_width(layout, width);
     let short = height < INLINE_SAMPLER_HEIGHT;
@@ -133,11 +134,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let drawer = short && state.sampler_drawer;
     let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
     let extra_height = (height - INLINE_SAMPLER_HEIGHT).max(0.0);
-    let gap = if short { 4.0 } else { 8.0 };
-    // Toolbars keep their intrinsic heights. The two sampler rows take 20% of the extra height
-    // (capped on very tall displays), and the remaining height — including the freed sampler slot
-    // when hidden — flows into the console body.
-    let sampler_extra = if show_sampler {
+    let show_isolators = state.console_mode() == ConsoleMode::Selector || !state.dj_library_open;
+    let compact_bay = show_isolators && show_sampler && extra_height < 32.0;
+    let gap = if short || compact_bay {
+        4.0
+    } else if show_isolators {
+        5.0
+    } else {
+        8.0
+    };
+    // Toolbars keep their intrinsic heights. When isolators are open, keep sampler compact so
+    // the vertical 4-band faders and KILL/HOLD buttons stay tall and unclipped at 960 px.
+    let sampler_extra = if show_sampler && !show_isolators {
         (extra_height * 0.20).min(180.0)
     } else {
         0.0
@@ -148,60 +156,140 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         INLINE_SAMPLER_HEIGHT - sampler::SAMPLER_HEIGHT - 8.0
     };
     let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra).max(0.0);
-    let body = match layout {
-        LayoutMode::SingleDeck => {
-            let wave_extra = (body_extra_height * 0.12).min(64.0);
-            let main_extra_height = (body_extra_height - wave_extra).max(0.0);
-            // One balanced console row: tall isolator, a 3-row effects rack, and the master
-            // strip. Grow weights keep the 32 / 46 / 22 split across supported window sizes.
-            let main = row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(10.0)
-                .child(
-                    panels::deck_isolator(state, 0)
-                        .grow(32.0)
-                        .min_w(340.0)
-                        .min_h(0.0),
-                )
-                .child(
-                    panels::effects_rack_vertical(state, extra_width, main_extra_height)
-                        .grow(46.0)
-                        .min_w(520.0)
-                        .min_h(0.0),
-                )
-                .child(
-                    master::master_strip(state, extra_width, main_extra_height)
-                        .grow(22.0)
-                        .min_w(280.0)
-                        .min_h(0.0),
-                );
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(gap)
-                .child(deck::single_deck_strip(state, wave_extra))
-                .child(with_crate(state, main))
-        }
-        LayoutMode::DualDeck => {
-            let rack_extra = (body_extra_height * 0.26).min(190.0);
-            let bay_extra = (body_extra_height - rack_extra).max(0.0);
-            let main = col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(gap)
-                .child(deck::dual_console_bay(state, extra_width, bay_extra))
-                .child(panels::effects_rack_horizontal(
-                    state,
-                    extra_width,
-                    rack_extra,
-                ));
-            with_crate(state, main)
+    let top_h = if short || compact_bay { 304.0 } else { 314.0 };
+    let rack_extra = if show_isolators {
+        0.0
+    } else {
+        (body_extra_height * 0.12).min(96.0)
+    };
+    let top_row = match layout {
+        LayoutMode::DualDeck => row()
+            .key("dj-top-row")
+            .w_full()
+            .h(top_h)
+            .shrink_by(0.0)
+            .gap(6.0)
+            .items_stretch()
+            .child(
+                col()
+                    .key("dj-left-wing-stack")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .gap(4.0)
+                    .child(probe(header::left_header_wing(state), "header-left-wing"))
+                    .child(dj_deck::dj_deck_panel(state, 0).grow(1.0).min_h(0.0)),
+            )
+            .child(dj_master::dj_master_panel(state))
+            .child(
+                col()
+                    .key("dj-right-wing-stack")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .gap(4.0)
+                    .child(probe(
+                        header::right_header_wing(state, width < 1_440.0),
+                        "header-right-wing",
+                    ))
+                    .child(dj_deck::dj_deck_panel(state, 1).grow(1.0).min_h(0.0)),
+            ),
+        LayoutMode::SingleDeck => row()
+            .key("dj-top-row")
+            .w_full()
+            .h(top_h)
+            .shrink_by(0.0)
+            .gap(6.0)
+            .items_stretch()
+            .child(
+                col()
+                    .key("dj-single-wing-stack")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .gap(4.0)
+                    .child(probe(
+                        header::single_deck_header_wing(state),
+                        "header-single-wing",
+                    ))
+                    .child(dj_deck::dj_deck_panel(state, 0).grow(1.0).min_h(0.0)),
+            )
+            .child(dj_master::dj_master_panel(state)),
+    };
+
+    let main = col().w_full().grow(1.0).min_h(0.0).gap(gap).child(top_row);
+    let library_active = state.console_mode() == ConsoleMode::Dj && state.dj_library_open;
+
+    let main = if library_active {
+        // When LIBRARY is open in DJ Mode, the Middle 3-Column Toolbar Strip (with the
+        // persistent crossfader centered under Master) sits above the two-pane virtualized
+        // Unified Library (left sidebar + right track table).
+        let unified_library = row()
+            .key("dj-unified-library")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(6.0)
+            .items_stretch()
+            .child(library_sidebar::library_sidebar(state))
+            .child(library_table::library_table(state));
+        main.child(toolbar_strip::toolbar_strip(state))
+            .child(unified_library)
+    } else {
+        // Whenever Isolators are visible (Selector Mode or DJ Mode with LIBRARY OFF), Decks
+        // sit directly above Isolators with the 292 px COLOR/GLUE + bottom Crossfader column
+        // centered between Deck A and Deck B Isolators.
+        match layout {
+            LayoutMode::DualDeck => {
+                let isolator_bay = row()
+                    .key("isolator-bay")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(6.0)
+                    .items_stretch()
+                    .child(panels::deck_isolator(state, 0))
+                    .child(panels::center_insert_crossfader_bay(
+                        state,
+                        body_extra_height,
+                    ))
+                    .child(panels::deck_isolator(state, 1));
+                main.child(isolator_bay)
+                    .child(panels::effects_rack_horizontal(
+                        state,
+                        extra_width,
+                        rack_extra,
+                    ))
+            }
+            LayoutMode::SingleDeck => {
+                let lower = row()
+                    .key("single-isolator-bay")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(6.0)
+                    .items_stretch()
+                    .child(
+                        panels::deck_isolator(state, 0)
+                            .grow(36.0)
+                            .min_w(300.0)
+                            .min_h(0.0),
+                    )
+                    .child(
+                        panels::effects_rack_vertical(state, extra_width, body_extra_height)
+                            .grow(64.0)
+                            .min_w(480.0)
+                            .min_h(0.0),
+                    )
+                    .child(panels::center_insert_crossfader_bay(
+                        state,
+                        body_extra_height,
+                    ));
+                main.child(lower)
+            }
         }
     };
+    let body = with_crate(state, main);
 
     // Overlay the lower rack without taking space from the faders or changing
     // the saved inline preference. Block presses through gaps between pads.
@@ -226,9 +314,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .px(10.0)
-        .py(if short { 4.0 } else { 10.0 })
+        .pt(0.0)
+        .pb(if short { 4.0 } else { 8.0 })
         .gap(gap)
-        .child(probe(header::header(state), "header"))
         .child(body);
     if show_sampler {
         content = content.child(
@@ -255,6 +343,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             state.learn.clear_armed();
             state.status = "MIDI learn: click a control.".into();
         });
+    }
+    if let Some(menu) = header::hamburger_menu_overlay(state, is_full_screen) {
+        root = root.child(menu);
     }
     if let Some(overlay) = dropdown_overlay(state) {
         root = root.child(overlay);

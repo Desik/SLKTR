@@ -1,10 +1,11 @@
 //! Thin status footer.
 
-use super::controls::{labeled_icon_button, tiny_button_tx};
+use super::controls::{labeled_icon_button, tiny_button, tiny_button_tx};
 use super::icons::RESCAN;
 use super::learn;
 use super::theme::{FOOTER_H, TYPE_FOOTER, TYPE_META, label, palette};
 use crate::audio::engine::RECORD_MAX_SECONDS;
+use crate::preset::ConsoleMode;
 use crate::{RecordingUi, State, preset};
 use rune::{El, Icon, TextStyle, el, icon, row, text};
 
@@ -58,6 +59,19 @@ pub(crate) fn footer(state: &State, show_sampler: bool, short: bool) -> El {
         .justify_between()
         .gap(10.0)
         .child(toggle);
+    if state.console_mode() == ConsoleMode::Dj {
+        let library_toggle = tiny_button(
+            p,
+            "dj-library-toggle",
+            "LIBRARY",
+            state.dj_library_open,
+            p.amber,
+            State::toggle_dj_library,
+        )
+        .size(72.0, 24.0)
+        .center();
+        bar = bar.child(library_toggle);
+    }
     if let RecordingUi::Capturing(seconds) = state.recording {
         let remaining = RECORD_MAX_SECONDS.saturating_sub(seconds);
         let colour = if remaining <= 15 { p.amber } else { p.red };

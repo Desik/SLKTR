@@ -1,8 +1,9 @@
 //! Rack sections: deck isolators and the FX modules.
 
 use super::controls::{
-    ChevronDirection, band_fader, compact_knob, dropdown_trigger_ghost, momentary_button,
-    power_button, preset_step_button, segmented_horizontal, stacked_knob, tiny_button,
+    ChevronDirection, band_fader, compact_knob, crossfader_widget, dropdown_trigger_ghost,
+    momentary_button, power_button, preset_step_button, segmented_horizontal, stacked_compact_knob,
+    stacked_knob, tiny_button,
 };
 use super::learn::LearnControl;
 use super::theme::{
@@ -13,10 +14,12 @@ use super::theme::{
 use crate::audio::Band;
 use crate::audio::tape_echo::division_seconds;
 use crate::midi::mapping::MidiAction;
-use crate::params::{ParamId, format_gain_db};
+use crate::params::{
+    GAIN_UNITY_FADER, ParamId, format_gain_db, gain_db_from_fader, gain_db_to_fader,
+};
 use crate::preset::{LayoutMode, ModuleKind};
 use crate::{DropdownId, State};
-use rune::{Color, El, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, col, el, row};
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
@@ -101,78 +104,6 @@ fn card_root(children: impl IntoIterator<Item = El>) -> El {
         .gap(CARD_GAP)
         .pb(CARD_BOTTOM_PAD)
         .children(children)
-}
-
-/// Compact beat-phase sweep, downbeat pulse and phase-lock lamp. The animated parts are live
-/// bindings updated from the audio clock snapshot, so playback pulses never rebuild the view.
-fn beat_lock_indicator(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    let clock = state.clock_frame();
-    let index = deck.min(1);
-    let locked = clock.phase_locked[index];
-    let is_master = clock.active_master == index as u8;
-    let bar_color = if locked {
-        p.green
-    } else if is_master {
-        accent
-    } else {
-        p.muted
-    };
-    let label = if locked {
-        "Beat phase locked"
-    } else if is_master {
-        "Master beat phase"
-    } else {
-        "Beat phase"
-    };
-    row()
-        .key(format!("deck-{deck}-beat-lock"))
-        .role("img")
-        .label(label)
-        .h(16.0)
-        .min_h(16.0)
-        .shrink_by(0.0)
-        .px(2.0)
-        .gap(1.0)
-        .items_center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, if locked { p.green.alpha(0.7) } else { p.line })
-        .child(
-            el().w(10.0)
-                .h(3.0)
-                .shrink_by(0.0)
-                .radius(1.5)
-                .fill(p.line.alpha(0.65))
-                .child(
-                    el().w_full()
-                        .h_full()
-                        .radius(1.5)
-                        .fill(bar_color)
-                        .origin(0.0, 0.5)
-                        .live_w_frac(&state.live_beat_phase),
-                ),
-        )
-        .child(
-            el().w(3.0)
-                .h(3.0)
-                .shrink_by(0.0)
-                .radius(1.5)
-                .fill(if is_master { accent } else { p.amber })
-                .live_opacity(&state.live_downbeat_pulse),
-        )
-        .child(
-            el().w(3.0)
-                .h(9.0)
-                .shrink_by(0.0)
-                .radius(1.5)
-                .fill(if locked {
-                    p.green
-                } else if clock.available {
-                    p.dim
-                } else {
-                    p.line
-                }),
-        )
 }
 
 fn band_strip(state: &State, deck: usize, index: usize) -> El {
@@ -296,85 +227,22 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     } else {
         title_group
     };
-    let clock = state.clock_frame();
-    let bpm_color = if clock.phase_locked[deck.min(1)] {
-        p.green
-    } else {
-        p.muted
-    };
-    let bpm_readout = text(state.live_clock_bpm[deck.min(1)].get().to_string())
-        .font(TextStyle::new(TYPE_META, 700.0).mono().features("'tnum' 1"))
-        .color(bpm_color)
-        .live_text(&state.live_clock_bpm[deck.min(1)]);
-    let sync = state.params.get_bool(ParamId::DECK_SYNCS[deck]);
-    let master = state.params.get_bool(ParamId::DECK_MASTERS[deck]);
-    let key_lock = state.params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
-    let sync_controls = row()
-        .gap(2.0)
-        .items_center()
-        .shrink_by(0.0)
-        .child(bpm_readout.shrink_by(0.0))
-        .child(beat_lock_indicator(state, p, deck, accent))
-        .child(
-            tiny_button(
-                p,
-                format!("deck-{deck}-sync"),
-                "SYNC",
-                sync,
-                if clock.phase_locked[deck.min(1)] {
-                    p.green
-                } else {
-                    accent
-                },
-                move |state| state.toggle_param(ParamId::DECK_SYNCS[deck]),
-            )
-            .px(4.0)
-            .label("Tempo and phase sync")
-            .learn_press(state, ParamId::DECK_SYNCS[deck]),
-        )
-        .child(
-            tiny_button(
-                p,
-                format!("deck-{deck}-master"),
-                "MASTER",
-                master,
-                p.green,
-                move |state| state.toggle_deck_master(deck),
-            )
-            .px(4.0)
-            .label("Master clock")
-            .learn_press(state, ParamId::DECK_MASTERS[deck]),
-        )
-        .child(
-            tiny_button(
-                p,
-                format!("deck-{deck}-key-lock"),
-                "KEY",
-                key_lock,
-                p.amber,
-                move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
-            )
-            .px(4.0)
-            .label("Key lock")
-            .learn_press(state, ParamId::DECK_KEY_LOCKS[deck]),
-        );
-
     let panel = panel_col(p)
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .padding(8.0)
-        .gap(4.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(2.0)
         .child(
             row()
                 .w_full()
-                .h(24.0)
-                .min_h(24.0)
+                .h(16.0)
+                .min_h(16.0)
                 .justify_between()
                 .items_center()
-                .gap(10.0)
-                .child(title_group)
-                .child(sync_controls),
+                .gap(8.0)
+                .child(title_group),
         )
         .child(divider(p))
         .child(strips);
@@ -386,6 +254,271 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
             "isolator-b"
         },
     )
+}
+
+/// Vertical deck volume fader matching the classic console gain law and MIDI learn behavior.
+fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
+    const W: f32 = 40.0;
+    const CAP_H: f32 = 14.0;
+    let id = ParamId::DECK_GAINS[deck];
+    let value = state.param(id);
+    let fraction = gain_db_to_fader(value);
+    let accent = if state.learn.is_selected(id) {
+        p.learn
+    } else if deck == 0 {
+        p.deck_a
+    } else {
+        p.deck_b
+    };
+    let (title, accessible_name, tick_x) = if deck == 0 {
+        ("A VOL", "Deck A volume", 29.0)
+    } else {
+        ("B VOL", "Deck B volume", 7.0)
+    };
+    let slider = el()
+        .key(format!("center-bay-deck-{deck}-volume"))
+        .role("slider")
+        .label(accessible_name)
+        .focusable(true)
+        .w_full()
+        .grow(1.0)
+        .min_h(CAP_H + 8.0)
+        .cursor(Cursor::Pointer)
+        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
+            if drag.phase == Phase::Down {
+                drag.data = gain_db_to_fader(state.param(id));
+            }
+            let travel = (drag.h - CAP_H).max(1.0);
+            let position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
+            state.set_param(id, gain_db_from_fader(position));
+        })
+        .on_double_press(move |state: &mut State| {
+            state.set_param(id, id.spec().default);
+        })
+        .child(
+            el().pin(Some(15.0), None, None, Some(0.0))
+                .w(10.0)
+                .h_full()
+                .radius(1.0)
+                .fill(p.well)
+                .border(1.0, p.line),
+        )
+        .children([0.2, 0.4, 0.6, GAIN_UNITY_FADER, 0.9].map(|tick| {
+            col()
+                .pin(Some(tick_x), Some(CAP_H / 2.0), None, Some(CAP_H / 2.0))
+                .w(4.0)
+                .justify_end()
+                .child(el().h_frac(tick).child(el().w_full().h(1.0).fill(
+                    if tick == GAIN_UNITY_FADER {
+                        p.muted
+                    } else {
+                        p.dim
+                    },
+                )))
+        }))
+        .child(
+            col()
+                .pin(Some(19.0), Some(CAP_H / 2.0), None, Some(CAP_H / 2.0))
+                .w(2.0)
+                .justify_end()
+                .child(
+                    el().w_full()
+                        .h_frac(fraction.max(0.001))
+                        .fill(accent)
+                        .child(
+                            el().absolute(-11.0, -CAP_H / 2.0)
+                                .size(24.0, CAP_H)
+                                .center()
+                                .radius(HARDWARE_RADIUS)
+                                .fill(p.panel_hi)
+                                .border(1.0, p.muted)
+                                .child(el().size(14.0, 2.0).fill(accent)),
+                        ),
+                ),
+        );
+    col()
+        .learn_area(super::learn::selection(state, id))
+        .w(W)
+        .min_w(W)
+        .shrink_by(0.0)
+        .h_full()
+        .py(2.0)
+        .gap(3.0)
+        .items_center()
+        .child(label(title, TYPE_META, 800.0, accent))
+        .child(slider)
+        .child(mono(id.spec().format(value), 8.5, 600.0, p.muted))
+}
+
+/// Center 292 px `A VOL` | `COLOR` / `GLUE` | `B VOL` + persistent Crossfader bay placed directly
+/// between Deck A and Deck B Isolators whenever the Isolator row is visible (Selector Mode or DJ
+/// Mode with `LIBRARY` toggled OFF). Matches `dj_master_panel`'s exact width.
+pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> El {
+    // Share the extra vertical space between both dials and their surrounding gaps.
+    let dial = (22.0 + extra_height * 0.35).min(50.0);
+    let p = palette(state.settings.theme);
+    let color_on = state.params.get_bool(ParamId::COLOR_FILTER_ENABLED);
+    let glue_on = state.params.get_bool(ParamId::BUS_GLUE_ENABLED);
+    let dual = state.settings.layout == LayoutMode::DualDeck;
+
+    let color_block = col()
+        .h_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .gap(2.0)
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(label("COLOR", TYPE_SECTION_TITLE, 800.0, p.amber))
+                .child(
+                    power_button(
+                        p,
+                        "center-bay-color-enable",
+                        "COLOR",
+                        ParamId::COLOR_FILTER_ENABLED,
+                        color_on,
+                        p.amber,
+                    )
+                    .learn_press(state, ParamId::COLOR_FILTER_ENABLED),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .items_center()
+                .justify_evenly()
+                .child(stacked_compact_knob(
+                    state,
+                    "center-bay-color-sweep",
+                    "SWEEP",
+                    ParamId::COLOR_FILTER_SWEEP,
+                    p.amber,
+                    dial,
+                    72.0,
+                ))
+                .child(stacked_compact_knob(
+                    state,
+                    "center-bay-color-res",
+                    "RES",
+                    ParamId::COLOR_FILTER_RESONANCE,
+                    p.amber,
+                    dial,
+                    72.0,
+                )),
+        );
+
+    let glue_block = col()
+        .h_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .gap(2.0)
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    power_button(
+                        p,
+                        "center-bay-glue-enable",
+                        "GLUE",
+                        ParamId::BUS_GLUE_ENABLED,
+                        glue_on,
+                        p.green,
+                    )
+                    .learn_press(state, ParamId::BUS_GLUE_ENABLED),
+                )
+                .child(label("GLUE", TYPE_SECTION_TITLE, 800.0, p.green)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .items_center()
+                .justify_evenly()
+                .child(stacked_compact_knob(
+                    state,
+                    "center-bay-glue-thresh",
+                    "THRESH",
+                    ParamId::BUS_GLUE_THRESHOLD_DB,
+                    p.green,
+                    dial,
+                    72.0,
+                ))
+                .child(stacked_compact_knob(
+                    state,
+                    "center-bay-glue-mix",
+                    "MIX",
+                    ParamId::BUS_GLUE_MIX,
+                    p.green,
+                    dial,
+                    72.0,
+                )),
+        );
+
+    let inserts = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .px(4.0)
+        .items_center()
+        .justify_between()
+        .child(color_block)
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(glue_block);
+
+    let vol_b = if dual {
+        bay_volume_fader(state, p, 1)
+    } else {
+        bay_volume_fader(state, p, 1).opacity(0.45)
+    };
+
+    let upper_row = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_stretch()
+        .child(bay_volume_fader(state, p, 0))
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(inserts)
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(vol_b);
+
+    let mut bay = panel_col(p)
+        .key("center-insert-crossfader-bay")
+        .w(super::dj_master::PANEL_WIDTH)
+        .min_w(super::dj_master::PANEL_WIDTH)
+        .shrink_by(0.0)
+        .h_full()
+        .min_h(0.0)
+        .px(4.0)
+        .py(4.0)
+        .justify_between()
+        .gap(4.0)
+        .child(upper_row);
+
+    if dual {
+        bay = bay.child(
+            col()
+                .w_full()
+                .items_center()
+                .pt(4.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+                .child(crossfader_widget(state)),
+        );
+    }
+
+    bay
 }
 
 fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, accent: Color) -> El {

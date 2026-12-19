@@ -6,17 +6,20 @@ use super::theme::palette;
 use crate::{DropdownId, State};
 use rune::{El, row};
 
+/// Preset strip at the right side of the unified header. Compact widths keep the right header
+/// wing under 530 px at 1360x720 in both Selector and DJ Mode with zero mode-switch jump.
 pub(crate) fn preset_strip(state: &State) -> El {
     let p = palette(state.settings.theme);
+    let widths = [32.0, 36.0, 36.0, 40.0];
     row()
-        .gap(4.0)
+        .gap(2.0)
         .items_center()
         .child(header_selector(
             state,
             p,
             DropdownId::SoundPreset,
             p.green,
-            96.0,
+            72.0,
         ))
         .children(
             [
@@ -33,6 +36,8 @@ pub(crate) fn preset_strip(state: &State) -> El {
                     state.reset_preset_to_default()
                 }),
             ]
-            .map(|button| header_button(button, 49.0)),
+            .into_iter()
+            .zip(widths)
+            .map(|(button, width)| header_button(button, width)),
         )
 }
