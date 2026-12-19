@@ -57,12 +57,13 @@ use preset::{
     factory_presets,
 };
 use rune::{
-    AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveText, QuitResponse,
-    TextEdit, Tx,
+    AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveRev, LiveText,
+    QuitResponse, TextEdit, Tx,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -510,6 +511,10 @@ impl MasterSideMode {
     }
 }
 
+pub const MIN_WAVE_ZOOM_SECS: f32 = 2.0;
+pub const MAX_WAVE_ZOOM_SECS: f32 = 32.0;
+pub const DEFAULT_WAVE_ZOOM_SECS: f32 = 8.0;
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
@@ -521,6 +526,7 @@ pub struct State {
     pub deck_loading: [bool; 2],
     nudge_tip: Option<(usize, &'static str)>,
     pub deck_names: [String; 2],
+    pub deck_artists: [String; 2],
     pub deck_durations: [f64; 2],
     pub deck_generations: [u64; 2],
     pub deck_positions: [f64; 2],
@@ -604,6 +610,18 @@ pub struct State {
     /// Master beat phase and downbeat pulse for the phase-lock indicator.
     pub live_beat_phase: Live<f32>,
     pub live_downbeat_pulse: Live<f32>,
+    /// Independent per-deck beat phase `[0.0, 1.0)` and pulse brightness for DJ Mode.
+    pub live_deck_beat_phase: [Live<f32>; 2],
+    pub live_deck_downbeat_pulse: [Live<f32>; 2],
+    /// Visible span in seconds for the DJ Mode zoomed beatgrid waveforms.
+    pub deck_wave_zoom: [f32; 2],
+    pub deck_quantize: [bool; 2],
+    pub loop_beats: [u8; 2],
+    pub wide_pitch: [bool; 2],
+    /// Canvas repaint trigger and lock-free playhead snapshot for zero-rebuild zoomed scrolling.
+    pub live_zoom_wave_rev: [LiveRev; 2],
+    pub live_playhead_seconds: [Arc<AtomicU64>; 2],
+    last_zoom_position: [f64; 2],
     last_phase_locked: [bool; 2],
     last_active_master: u8,
     /// Headless snapshot-only clock preview; `None` in normal runs.
@@ -671,6 +689,9 @@ pub struct State {
     pub live_progress: [Live<f32>; 2],
     pub live_elapsed: [LiveText; 2],
     pub live_remaining: [LiveText; 2],
+    pub live_elapsed_tenths: [LiveText; 2],
+    pub live_remaining_tenths: [LiveText; 2],
+    pub live_time_pair: [LiveText; 2],
     tap_tempo: TapTempo,
     meter_hold: [f32; 4],
     meter_hold_b: [f32; 4],
@@ -693,6 +714,8 @@ pub struct State {
     last_gr_tenths: i32,
     last_elapsed_secs: [i64; 2],
     last_remaining_secs: [i64; 2],
+    last_elapsed_tenths: [i64; 2],
+    last_remaining_tenths: [i64; 2],
     auto_crossfade: AutoCrossfade,
 }
 
@@ -745,9 +768,19 @@ impl State {
         #[cfg(not(debug_assertions))]
         let source_override = false;
         let deck_names = std::array::from_fn(|deck| engine.track_deck_name(deck));
+        let deck_artists = std::array::from_fn(|deck| {
+            if deck_names[deck].eq_ignore_ascii_case("SLKTR demo riddim") {
+                "SLKTR".to_owned()
+            } else {
+                String::new()
+            }
+        });
         let deck_durations = std::array::from_fn(|deck| engine.duration_deck_seconds(deck));
         let deck_generations = std::array::from_fn(|deck| engine.deck_load_generation(deck));
         let deck_positions = std::array::from_fn(|deck| engine.position_deck_seconds(deck));
+        let live_playhead_seconds =
+            std::array::from_fn(|deck| Arc::new(AtomicU64::new(deck_positions[deck].to_bits())));
+        let last_zoom_position = deck_positions;
         let deck_loading = std::array::from_fn(|deck| engine.deck_loading(deck));
         let deck_playing = std::array::from_fn(|deck| engine.is_playing_deck(deck));
         let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
@@ -829,6 +862,7 @@ impl State {
             deck_loading,
             nudge_tip: None,
             deck_names,
+            deck_artists,
             deck_durations,
             deck_generations,
             deck_positions,
@@ -889,6 +923,15 @@ impl State {
             live_clock_bpm: std::array::from_fn(|_| LiveText::new("— BPM")),
             live_beat_phase: Live::new(0.0),
             live_downbeat_pulse: Live::new(0.35),
+            live_deck_beat_phase: std::array::from_fn(|_| Live::new(0.0)),
+            live_deck_downbeat_pulse: std::array::from_fn(|_| Live::new(0.25)),
+            deck_wave_zoom: [DEFAULT_WAVE_ZOOM_SECS; 2],
+            deck_quantize: [false; 2],
+            loop_beats: [4; 2],
+            wide_pitch: [false; 2],
+            live_zoom_wave_rev: std::array::from_fn(|_| LiveRev::new()),
+            live_playhead_seconds,
+            last_zoom_position,
             last_phase_locked: [false; 2],
             last_active_master: MASTER_NONE,
             staged_clock: None,
@@ -948,6 +991,9 @@ impl State {
             live_progress: std::array::from_fn(|_| Live::new(0.0)),
             live_elapsed: std::array::from_fn(|_| LiveText::new("0:00")),
             live_remaining: std::array::from_fn(|_| LiveText::new("-0:00")),
+            live_elapsed_tenths: std::array::from_fn(|_| LiveText::new("00:00.0")),
+            live_remaining_tenths: std::array::from_fn(|_| LiveText::new("-00:00.0")),
+            live_time_pair: std::array::from_fn(|_| LiveText::new("00:00.0 / -00:00.0")),
             tap_tempo: TapTempo::new(),
             meter_hold: [0.0; 4],
             meter_hold_b: [0.0; 4],
@@ -968,6 +1014,8 @@ impl State {
             last_gr_tenths: i32::MIN,
             last_elapsed_secs: [i64::MIN; 2],
             last_remaining_secs: [i64::MIN; 2],
+            last_elapsed_tenths: [i64::MIN; 2],
+            last_remaining_tenths: [i64::MIN; 2],
             auto_crossfade: AutoCrossfade::default(),
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -1308,6 +1356,49 @@ impl State {
             "Isolators and FX rack revealed.".to_owned()
         };
     }
+
+    pub fn deck_artist(&self, deck: usize) -> &str {
+        &self.deck_artists[deck.min(1)]
+    }
+
+    /// High-resolution 128-frame peak envelope for zoomed waveforms, zero-copy shared slice.
+    pub fn deck_zoom_peaks(&self, deck: usize) -> Option<Arc<[f32]>> {
+        self.engine.track_deck_zoom_peaks(deck)
+    }
+
+    pub fn deck_wave_zoom(&self, deck: usize) -> f32 {
+        self.deck_wave_zoom[deck.min(1)]
+    }
+
+    pub fn deck_wave_zoom_fraction(&self, deck: usize) -> f32 {
+        let zoom = self.deck_wave_zoom[deck.min(1)].clamp(MIN_WAVE_ZOOM_SECS, MAX_WAVE_ZOOM_SECS);
+        ((zoom / MIN_WAVE_ZOOM_SECS).ln() / (MAX_WAVE_ZOOM_SECS / MIN_WAVE_ZOOM_SECS).ln())
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn set_deck_wave_zoom(&mut self, deck: usize, seconds: f32) {
+        let deck = deck.min(1);
+        let clamped = if seconds.is_finite() {
+            seconds.clamp(MIN_WAVE_ZOOM_SECS, MAX_WAVE_ZOOM_SECS)
+        } else {
+            DEFAULT_WAVE_ZOOM_SECS
+        };
+        if (self.deck_wave_zoom[deck] - clamped).abs() > 1.0e-4 {
+            self.deck_wave_zoom[deck] = clamped;
+            self.live_zoom_wave_rev[deck].bump();
+        }
+    }
+
+    pub fn set_deck_wave_zoom_fraction(&mut self, deck: usize, fraction: f32) {
+        let f = fraction.clamp(0.0, 1.0);
+        let seconds = MIN_WAVE_ZOOM_SECS * (MAX_WAVE_ZOOM_SECS / MIN_WAVE_ZOOM_SECS).powf(f);
+        self.set_deck_wave_zoom(deck, seconds);
+    }
+
+    pub fn reset_deck_wave_zoom(&mut self, deck: usize) {
+        self.set_deck_wave_zoom(deck, DEFAULT_WAVE_ZOOM_SECS);
+    }
+
     pub fn set_theme(&mut self, theme: Theme) {
         self.close_dropdown();
         self.settings.theme = theme;
@@ -1534,8 +1625,86 @@ impl State {
         self.engine.clear_clip_channel(ch);
     }
 
+    fn cue_position(&self, deck: usize, position: f64) -> f64 {
+        if self.deck_quantize[deck] {
+            self.deck_analysis(deck)
+                .and_then(|a| a.beat_grid.as_ref())
+                .and_then(|g| g.nearest_beat_seconds(position))
+                .filter(|t| (0.0..self.deck_durations[deck]).contains(t))
+                .unwrap_or(position)
+        } else {
+            position
+        }
+    }
+
+    pub fn beat_jump(&mut self, deck: usize, beats: i32) {
+        if self.shift_held {
+            self.nudge_deck_grid(deck, beats.signum() as i8);
+            return;
+        }
+        let pos = self.deck_playhead_seconds(deck);
+        if let Some(target) = self
+            .deck_analysis(deck)
+            .and_then(|a| a.beat_offset(pos, beats))
+        {
+            self.seek_fraction(deck, (target / self.deck_durations[deck].max(0.001)) as f32);
+        } else {
+            self.status = "Analyze the track before beat jumping".into();
+        }
+    }
+
+    pub fn beat_loop(&mut self, deck: usize, resize: i8) {
+        let id = ParamId::DECK_LOOP_ABS[deck];
+        let active = self.params.get_bool(id);
+        if self.arm_learn(id) {
+            return;
+        }
+        let whole = ParamId::DECK_LOOPS[deck];
+        if resize == 0 && (active || self.params.get_bool(whole)) {
+            self.sound_preset_active = None;
+            self.params.set_bool(id, false);
+            self.params.set_bool(whole, false);
+            return;
+        }
+        let old = self.loop_beats[deck];
+        let count = match resize {
+            -1 => (old / 2).max(1),
+            1 => (old * 2).min(32),
+            _ => old,
+        };
+        if resize != 0 && !active {
+            self.loop_beats[deck] = count;
+            return;
+        }
+        let start_id = ParamId::DECK_LOOP_STARTS[deck];
+        let start = if active {
+            f64::from(self.param(start_id))
+        } else {
+            self.cue_position(deck, self.deck_playhead_seconds(deck))
+        };
+        let Some(end) = self
+            .deck_analysis(deck)
+            .and_then(|a| a.beat_offset(start, i32::from(count)))
+        else {
+            self.status = "Analyze the track before beat looping".into();
+            return;
+        };
+        if end <= start
+            || end > self.deck_durations[deck]
+            || end > f64::from(ParamId::DECK_LOOP_ENDS[deck].spec().max)
+        {
+            self.status = "Loop exceeds the remaining track".into();
+            return;
+        }
+        self.loop_beats[deck] = count;
+        self.sound_preset_active = None;
+        self.params.set(start_id, start as f32);
+        self.params.set(ParamId::DECK_LOOP_ENDS[deck], end as f32);
+        self.params.set_bool(id, true);
+    }
+
     pub fn set_cue(&mut self, deck: usize) {
-        let position = self.deck_positions[deck];
+        let position = self.cue_position(deck, self.deck_positions[deck]);
         self.set_param(ParamId::DECK_CUE_POINTS[deck], position as f32);
         self.status = format!("{} cue set at {}", deck_label(deck), format_time(position));
     }
@@ -1544,6 +1713,10 @@ impl State {
         let cue = f64::from(self.param(ParamId::DECK_CUE_POINTS[deck]));
         self.engine.seek_deck_seconds(deck, cue);
         self.deck_positions[deck] = cue;
+        let d = deck.min(1);
+        self.live_playhead_seconds[d].store(cue.to_bits(), Ordering::Relaxed);
+        self.last_zoom_position[d] = cue;
+        self.live_zoom_wave_rev[d].bump();
         self.status = format!("{} jumped to cue {}", deck_label(deck), format_time(cue));
     }
 
@@ -2231,6 +2404,10 @@ impl State {
         let duration = self.deck_durations[deck];
         self.deck_positions[deck] = f64::from(fraction) * duration;
         self.deck_time_warning[deck] = false;
+        let d = deck.min(1);
+        self.live_playhead_seconds[d].store(self.deck_positions[d].to_bits(), Ordering::Relaxed);
+        self.last_zoom_position[d] = self.deck_positions[d];
+        self.live_zoom_wave_rev[d].bump();
     }
 
     /// Waveform click/drag scrub. Both decks share the same clamped seek action as the
@@ -3104,6 +3281,7 @@ impl State {
     fn publish_deck_analysis(&self, deck: usize, path: &Path) {
         let analysis = self.analysis_cache.get(path).cloned().map(Arc::new);
         self.engine.set_deck_analysis(deck, analysis);
+        self.live_zoom_wave_rev[deck.min(1)].bump();
     }
 
     fn republish_analysis_for_path(&self, path: &Path) {
@@ -3389,7 +3567,7 @@ impl State {
                 return;
             }
         };
-        let playhead = self.deck_playhead_seconds(deck);
+        let playhead = self.cue_position(deck, self.deck_playhead_seconds(deck));
         let placed = self
             .analysis_cache
             .get_mut(&path)
@@ -5127,8 +5305,15 @@ impl State {
             if generation != self.deck_generations[deck] {
                 self.deck_generations[deck] = generation;
                 self.deck_names[deck] = self.engine.track_deck_name(deck);
+                self.params.set_bool(ParamId::DECK_LOOP_ABS[deck], false);
+                self.params.set(ParamId::DECK_LOOP_STARTS[deck], 0.0);
+                self.params.set(ParamId::DECK_LOOP_ENDS[deck], 0.0);
                 self.deck_durations[deck] = self.engine.duration_deck_seconds(deck);
                 self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+                self.live_playhead_seconds[deck]
+                    .store(self.deck_positions[deck].to_bits(), Ordering::Relaxed);
+                self.last_zoom_position[deck] = self.deck_positions[deck];
+                self.live_zoom_wave_rev[deck].bump();
                 if let Some((index, path)) = self.pending_crate_load[deck].take() {
                     let resolved = if self
                         .crate_for(deck)
@@ -5409,6 +5594,18 @@ impl State {
             clock.available,
             clock.master_bar_phase,
         ));
+        for deck in 0..2 {
+            self.live_deck_beat_phase[deck].set(if clock.deck_phase_available[deck] {
+                clock.deck_beat_phase[deck].clamp(0.0, 1.0)
+            } else {
+                0.0
+            });
+            self.live_deck_downbeat_pulse[deck].set(deck_pulse_opacity(
+                clock.deck_phase_available[deck],
+                clock.deck_beat_phase[deck],
+                clock.deck_bar_phase[deck],
+            ));
+        }
         if clock.phase_locked != self.last_phase_locked {
             self.last_phase_locked = clock.phase_locked;
             changed = true;
@@ -5546,6 +5743,11 @@ impl State {
             let duration = self.engine.duration_deck_seconds(deck);
             self.deck_positions[deck] = position;
             self.deck_durations[deck] = duration;
+            self.live_playhead_seconds[deck].store(position.to_bits(), Ordering::Relaxed);
+            if (position - self.last_zoom_position[deck]).abs() > 1.0e-5 {
+                self.last_zoom_position[deck] = position;
+                self.live_zoom_wave_rev[deck].bump();
+            }
             let progress = if duration > 0.0 {
                 (position / duration).clamp(0.0, 1.0) as f32
             } else {
@@ -5570,11 +5772,39 @@ impl State {
                 write_time(text, remaining);
                 self.live_remaining[deck].set(text.as_str());
             }
+            let elapsed_tenths = (position.max(0.0) * 10.0).floor() as i64;
+            let remaining_tenths = (remaining * 10.0).floor() as i64;
+            let elapsed_dirty = elapsed_tenths != self.last_elapsed_tenths[deck];
+            let remaining_dirty = remaining_tenths != self.last_remaining_tenths[deck];
+            if elapsed_dirty {
+                self.last_elapsed_tenths[deck] = elapsed_tenths;
+                let text = &mut self.live_text_buffer;
+                text.clear();
+                write_time_tenths(text, position);
+                self.live_elapsed_tenths[deck].set(text.as_str());
+            }
+            if remaining_dirty {
+                self.last_remaining_tenths[deck] = remaining_tenths;
+                let text = &mut self.live_text_buffer;
+                text.clear();
+                text.push('-');
+                write_time_tenths(text, remaining);
+                self.live_remaining_tenths[deck].set(text.as_str());
+            }
+            if elapsed_dirty || remaining_dirty {
+                let text = &mut self.live_text_buffer;
+                text.clear();
+                write_time_tenths(text, position);
+                text.push_str(" / -");
+                write_time_tenths(text, remaining);
+                self.live_time_pair[deck].set(text.as_str());
+            }
 
             let playing = self.engine.is_playing_deck(deck);
             changed |= playing != self.deck_playing[deck];
             self.deck_playing[deck] = playing;
-            let looping = self.params.get_bool(ParamId::DECK_LOOPS[deck]);
+            let looping = self.params.get_bool(ParamId::DECK_LOOPS[deck])
+                || self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]);
             let threshold = (duration * 0.2).min(30.0);
             let warning =
                 playing && !looping && duration > 0.0 && (duration - position) < threshold;
@@ -5638,6 +5868,19 @@ fn write_time(out: &mut String, seconds: f64) {
     let minutes = (seconds / 60.0).floor();
     let remainder = seconds - minutes * 60.0;
     write!(out, "{minutes:.0}:{remainder:02.0}").ok();
+}
+
+fn write_time_tenths(out: &mut String, seconds: f64) {
+    use std::fmt::Write as _;
+    let total_tenths = if seconds.is_finite() {
+        (seconds.max(0.0) * 10.0).floor() as u64
+    } else {
+        0
+    };
+    let mins = total_tenths / 600;
+    let secs = (total_tenths % 600) / 10;
+    let tenths = total_tenths % 10;
+    write!(out, "{mins:02}:{secs:02}.{tenths}").ok();
 }
 
 pub fn deck_label(deck: usize) -> &'static str {
@@ -5712,6 +5955,18 @@ fn downbeat_pulse_opacity(available: bool, master_bar_phase: f32) -> f32 {
         0.0
     };
     0.35 + 0.65 * flash
+}
+
+/// Brightness for a DJ-mode deck BPM pulse indicator, flashing every beat with extra downbeat lift.
+fn deck_pulse_opacity(available: bool, beat_phase: f32, bar_phase: f32) -> f32 {
+    if !available {
+        return 0.25;
+    }
+    let beat = beat_phase.clamp(0.0, 1.0);
+    let beat_flash = if beat < 0.22 { 1.0 - beat / 0.22 } else { 0.0 };
+    let bar = bar_phase.clamp(0.0, 1.0);
+    let downbeat_lift = if bar < 0.18 { 0.30 } else { 0.0 };
+    (0.28 + 0.44 * beat_flash + downbeat_lift).clamp(0.25, 1.0)
 }
 
 fn format_analysis_status(

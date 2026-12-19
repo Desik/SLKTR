@@ -901,6 +901,32 @@ impl TrackAnalysis {
             .map(|bpm| bpm * self.bpm_multiplier.factor())
     }
 
+    /// Move by whole beats while preserving fractional position within a variable beat.
+    pub fn beat_offset(&self, position: f64, beats: i32) -> Option<f64> {
+        let grid = self.beat_grid.as_ref();
+        if let Some(g) = grid
+            && !g.is_constant()
+            && g.beats.len() >= 2
+        {
+            let times = &g.beats;
+            let index = times
+                .partition_point(|t| *t <= position)
+                .saturating_sub(1)
+                .min(times.len() - 2);
+            let span = times[index + 1] - times[index];
+            if span > 0.0 {
+                let target = index as f64 + (position - times[index]) / span + f64::from(beats);
+                let j = (target.floor() as usize).min(times.len() - 2);
+                return Some(times[j] + (target - j as f64) * (times[j + 1] - times[j]));
+            }
+        }
+        let step = self
+            .effective_bpm()
+            .map(|bpm| 60.0 / bpm)
+            .or_else(|| grid?.beat_interval_seconds())?;
+        Some(position + step * f64::from(beats))
+    }
+
     pub fn bpm_text(&self) -> String {
         let Some(bpm) = self.effective_bpm() else {
             return "—".to_owned();
@@ -1549,6 +1575,18 @@ mod tests {
         assert_eq!(explicit.nearest_beat_seconds(0.50), Some(0.51));
         assert_eq!(explicit.nearest_beat_seconds(1.54), Some(1.55));
         assert_eq!(explicit.nearest_beat_seconds(-0.1), Some(0.0));
+        let track = TrackAnalysis {
+            beat_grid: Some(explicit),
+            ..Default::default()
+        };
+        let moved = track.beat_offset(0.255, 2).unwrap();
+        assert!((moved - 1.285).abs() < 1e-9);
+        assert!((track.beat_offset(moved, -2).unwrap() - 0.255).abs() < 1e-9);
+        let track = TrackAnalysis {
+            beat_grid: Some(grid),
+            ..Default::default()
+        };
+        assert_eq!(track.beat_offset(0.25, 4), Some(2.25));
     }
 
     #[test]
