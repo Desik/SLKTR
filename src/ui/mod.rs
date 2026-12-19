@@ -331,6 +331,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = dropdown_overlay(state) {
         root = root.child(overlay);
     }
+    if state.library_menu.is_some() {
+        root = root.child(library_table::library_menu(state));
+    }
     if let Some(modal) = exit_modal::exit_confirm_modal(state) {
         root = root.child(modal);
     }

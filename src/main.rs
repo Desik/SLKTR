@@ -418,10 +418,27 @@ struct RelinkJob {
 #[derive(Clone)]
 enum AnalysisScope {
     View,
+    Source(track_meta::LibrarySidebarSelection),
+    Paths(Vec<PathBuf>),
 }
 enum LibraryAction {
+    CreateCrate(String),
+    RenameCrate(String, String),
+    DeleteCrate(String),
+    RescanFolder(PathBuf),
+    RemoveFolder(PathBuf),
+    AddTracksToCrate(String, Vec<PathBuf>),
+    RemoveTracksFromCrate(String, Vec<PathBuf>),
     AnalyzeSelection(AnalysisScope),
     CancelAnalysis,
+    AddToPrepare(Vec<PathBuf>),
+}
+#[derive(Clone)]
+enum LibraryMenu {
+    Crate(String),
+    Folder(PathBuf),
+    Track(PathBuf),
+    AddToCrate(PathBuf),
 }
 struct AnalysisProgress {
     done: usize,
@@ -790,6 +807,9 @@ pub struct State {
     pub library_sort_direction: crate::track_meta::SortDirection,
     library_anchor: Option<PathBuf>,
     library_selected_paths: HashSet<PathBuf>,
+    library_menu: Option<(LibraryMenu, f32, f32)>,
+    library_renaming: Option<String>,
+    library_new_tracks: Vec<PathBuf>,
     pub library_selected_row: Option<usize>,
     pub library_key_match_only: bool,
     pub library_bpm_window_active: bool,
@@ -801,6 +821,7 @@ pub struct State {
     /// Destination for library keyboard and MIDI loads.
     pub crate_deck: usize,
     pub crate_scanning: [bool; 2],
+    scanning_root: [Option<PathBuf>; 2],
     crate_scan: [Option<Receiver<Result<CrateScanResult, String>>>; 2],
     crate_scan_queue: [VecDeque<PathBuf>; 2],
     /// Tag/audio analysis shared by both decks. Persisted once at the root of `crate.json`.
@@ -1182,6 +1203,9 @@ impl State {
             library_sort_direction: crate::track_meta::SortDirection::Asc,
             library_anchor: None,
             library_selected_paths: HashSet::new(),
+            library_menu: None,
+            library_renaming: None,
+            library_new_tracks: Vec::new(),
             library_selected_row: None,
             library_key_match_only: false,
             library_bpm_window_active: false,
@@ -1194,6 +1218,7 @@ impl State {
             sampler_drawer: false,
             crate_deck: 0,
             crate_scanning: [false; 2],
+            scanning_root: [None, None],
             crate_scan: [None, None],
             crate_scan_queue: std::array::from_fn(|_| VecDeque::new()),
             analysis_cache,
@@ -1678,6 +1703,7 @@ impl State {
     pub fn toggle_dj_library(&mut self) {
         self.autodj_popover_open = false;
         self.library_visible = !self.library_visible;
+        self.library_menu = None;
         self.library_cancel_create_crate();
         self.status = if self.library_visible {
             "Library view active.".to_owned()
@@ -1925,33 +1951,36 @@ impl State {
         self.library.sidebar_folder_items()
     }
 
-    pub fn library_begin_create_crate(&mut self) {
+    fn begin_crate_edit(&mut self, rename: Option<String>, paths: Vec<PathBuf>) {
+        self.library_menu = None;
         self.library_creating_crate = true;
+        self.library_new_crate_edit = TextEdit::new(rename.as_deref().unwrap_or_default());
+        self.library_renaming = rename;
+        self.library_new_tracks = paths;
+    }
+
+    fn library_cancel_create_crate(&mut self) {
+        self.library_creating_crate = false;
+        self.library_renaming = None;
+        self.library_new_tracks.clear();
         self.library_new_crate_edit = TextEdit::default();
     }
 
-    pub fn library_commit_create_crate(&mut self, name: String) {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() && self.library.create_custom_crate(trimmed) {
-            self.library_selection =
-                crate::track_meta::LibrarySidebarSelection::CustomCrate(trimmed.to_owned());
-            self.status = format!("Created crate: {trimmed}");
-            self.save_crate();
-        }
-        self.library_creating_crate = false;
-        self.library_new_crate_edit = TextEdit::default();
-        self.rebuild_library_cache();
-    }
-
-    pub fn library_cancel_create_crate(&mut self) {
-        self.library_creating_crate = false;
-        self.library_new_crate_edit = TextEdit::default();
+    fn commit_library_edit(&mut self) {
+        let name = self.library_new_crate_edit.text.trim().to_owned();
+        let action = match self.library_renaming.take() {
+            Some(id) => LibraryAction::RenameCrate(id, name),
+            None => LibraryAction::CreateCrate(name),
+        };
+        self.library_action(action);
+        self.library_cancel_create_crate();
     }
 
     fn clear_library_selection(&mut self) {
         self.library_anchor = None;
         self.library_selected_paths.clear();
         self.library_selected_row = None;
+        self.library_menu = None;
     }
 
     fn library_path(&self, index: usize) -> Option<PathBuf> {
@@ -2004,6 +2033,13 @@ impl State {
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
     }
 
+    fn menu_paths(&self, path: &Path) -> Vec<PathBuf> {
+        if !self.library_selected_paths.contains(path) {
+            return vec![path.to_owned()];
+        }
+        self.visible_analysis_paths()
+    }
+
     fn visible_analysis_paths(&self) -> Vec<PathBuf> {
         (0..self.library_view_cache.rows.len())
             .filter_map(|i| self.library_path(i))
@@ -2014,11 +2050,115 @@ impl State {
     }
 
     fn library_action(&mut self, action: LibraryAction) {
-        match action {
-            LibraryAction::AnalyzeSelection(AnalysisScope::View) => {
-                self.start_library_analysis(self.visible_analysis_paths());
+        use LibraryAction::*;
+        use track_meta::LibrarySidebarSelection as Source;
+        self.library_menu = None;
+        let changed = match action {
+            CreateCrate(name) => {
+                if !self.library.create_custom_crate(&name) {
+                    self.status = "Enter a unique crate name.".into();
+                    return;
+                }
+                let tracks = std::mem::take(&mut self.library_new_tracks);
+                if !tracks.is_empty() {
+                    self.library.add_tracks_to_crate(&name, tracks);
+                }
+                self.library_selection = Source::CustomCrate(name);
+                true
             }
-            LibraryAction::CancelAnalysis => self.cancel_bulk_analysis(),
+            RenameCrate(id, name) => {
+                if !self.library.rename_custom_crate(&id, &name) {
+                    self.status = "Enter a unique crate name.".into();
+                    return;
+                }
+                if self.library_selection == Source::CustomCrate(id) {
+                    self.library_selection = Source::CustomCrate(name);
+                }
+                true
+            }
+            DeleteCrate(id) => {
+                let removed = self.library.delete_custom_crate(&id);
+                if self.library_selection == Source::CustomCrate(id) {
+                    self.library_selection = Source::AllTracks;
+                }
+                removed
+            }
+            RescanFolder(folder) => {
+                self.queue_crate_folder(self.active_crate_deck(), folder);
+                return;
+            }
+            RemoveFolder(folder) => {
+                if !self.library.remove_folder(&folder) {
+                    return;
+                }
+                // Keep the deck mirrors from restoring a removed source during the next scan.
+                for list in [&mut self.crate_a, &mut self.crate_b] {
+                    list.folders.retain(|p| self.library.folders.contains(p));
+                    list.directories.retain(|p| !p.starts_with(&folder));
+                    list.expanded.retain(|p| !p.starts_with(&folder));
+                }
+                for deck in 0..2 {
+                    self.crate_scan_queue[deck].retain(|p| !p.starts_with(&folder));
+                    if self.scanning_root[deck]
+                        .as_ref()
+                        .is_some_and(|p| p.starts_with(&folder))
+                    {
+                        self.crate_scan[deck] = None;
+                        self.scanning_root[deck] = None;
+                        self.crate_scanning[deck] = false;
+                        self.begin_next_crate_scan(deck);
+                    }
+                }
+                self.library_selection = Source::AllTracks;
+                true
+            }
+            AddTracksToCrate(id, paths) => self.library.add_tracks_to_crate(&id, paths),
+            RemoveTracksFromCrate(id, paths) => self.library.remove_tracks_from_crate(&id, paths),
+            AddToPrepare(paths) => {
+                let mut keys: HashSet<_> = self
+                    .library
+                    .prepare
+                    .iter()
+                    .map(|p| path_cache_key(p))
+                    .collect();
+                let before = self.library.prepare.len();
+                self.library
+                    .prepare
+                    .extend(paths.into_iter().filter(|p| keys.insert(path_cache_key(p))));
+                self.library.prepare.len() != before
+            }
+            AnalyzeSelection(scope) => {
+                let paths = match scope {
+                    AnalysisScope::Source(Source::CustomCrate(id)) => self
+                        .library
+                        .custom_crates
+                        .iter()
+                        .find(|c| c.name == id)
+                        .map(|c| c.tracks.clone())
+                        .unwrap_or_default(),
+                    AnalysisScope::Source(Source::Folder(folder)) => self
+                        .library
+                        .entries
+                        .iter()
+                        .filter(|e| self.library.folder_includes(&folder, &e.path))
+                        .map(|e| e.path.clone())
+                        .collect(),
+                    AnalysisScope::Paths(paths) => paths,
+                    _ => self.visible_analysis_paths(),
+                };
+                self.start_library_analysis(paths);
+                return;
+            }
+            CancelAnalysis => {
+                self.cancel_bulk_analysis();
+                return;
+            }
+        };
+        if changed {
+            self.clear_library_selection();
+            self.library.invalidate_indexes();
+            self.rebuild_library_cache();
+            self.schedule_library_save();
         }
     }
 
@@ -2085,6 +2225,7 @@ impl State {
     }
 
     fn load_library_path(&mut self, deck: usize, path: PathBuf) {
+        self.library_menu = None;
         self.load_external_track_to(deck.min(1), path.clone());
         self.library.mark_played(&path);
         self.schedule_library_save();
@@ -5290,6 +5431,7 @@ impl State {
         self.library_visible = true;
         self.library_focus_pending = true;
         self.crate_deck = self.crate_deck_target(deck);
+        self.library_menu = None;
     }
 
     /// Set the destination deck for keyboard and MIDI loads.
@@ -5753,6 +5895,7 @@ impl State {
         }
         let path = self.crate_scan_queue[deck].pop_front()?;
         let (sender, receiver) = mpsc::channel();
+        self.scanning_root[deck] = Some(path.clone());
         self.crate_scan[deck] = Some(receiver);
         self.crate_scanning[deck] = true;
         let scan_path = path.clone();
@@ -6114,6 +6257,7 @@ impl State {
                         }
                     });
             if let Some(result) = scan_event {
+                self.scanning_root[deck] = None;
                 self.crate_scan[deck] = None;
                 match result {
                     Ok(scan) => {
@@ -6130,6 +6274,9 @@ impl State {
                             );
                         } else {
                             self.validate_analysis_cache_under(&folder);
+                            if had_tracks {
+                                self.library.restore_folder(&folder);
+                            }
                             let added = self.crate_for_mut(deck).add_scan(scan);
                             self.save_crate();
                             let mut status = if had_tracks {
@@ -8353,6 +8500,18 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if state.dropdowns.dismiss_on_escape(&event.key) {
+        return true;
+    }
+    if matches!(event.key, Key::Escape) && state.library_menu.take().is_some() {
+        return true;
+    }
+    if state.library_creating_crate {
+        match event.key {
+            Key::Enter if !tx.key_repeat() => state.commit_library_edit(),
+            Key::Escape => state.library_cancel_create_crate(),
+            _ => return false,
+        }
+        tx.blur();
         return true;
     }
     if tx.text_focused() {

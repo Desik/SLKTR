@@ -5,13 +5,13 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono, palette,
     panel_col,
 };
-use crate::State;
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
-use rune::{
-    Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row,
-    text_input,
-};
+use crate::{LibraryMenu, State};
+use rune::{Color, Cursor, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text_input};
+
+/// Shared focus target for the inline new-crate / rename-crate text field.
+pub(crate) const CRATE_EDIT_INPUT_KEY: &str = "library-new-crate-input";
 
 static LIBRARY_CHEVRON_DOWN: Icon = Icon {
     name: "slktr-library-chevron-down",
@@ -112,6 +112,14 @@ fn count_text(p: &Palette, count: usize, selected: bool) -> El {
     .shrink_by(0.0)
 }
 
+fn selection_menu(selection: &LibrarySidebarSelection) -> Option<LibraryMenu> {
+    match selection {
+        LibrarySidebarSelection::CustomCrate(name) => Some(LibraryMenu::Crate(name.clone())),
+        LibrarySidebarSelection::Folder(path) => Some(LibraryMenu::Folder(path.clone())),
+        _ => None,
+    }
+}
+
 fn nav_row(
     state: &State,
     p: &Palette,
@@ -122,11 +130,19 @@ fn nav_row(
     let selected = state.library_selection == selection;
     let key = sidebar_key(&selection);
     let accessible = format!("{caption}, {count} tracks");
-    let selection_for_press = selection;
-    sidebar_row_shell(p, key, accessible, selected)
-        .on_press(move |state: &mut State| {
+    let selection_for_press = selection.clone();
+    let mut shell =
+        sidebar_row_shell(p, key, accessible, selected).on_press(move |state: &mut State| {
             state.library_select_sidebar(selection_for_press.clone());
-        })
+        });
+    if let Some(menu) = selection_menu(&selection) {
+        shell = shell.on_secondary_press(
+            move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
+                state.library_menu = Some((menu.clone(), press.x, press.y));
+            },
+        );
+    }
+    shell
         .child(
             label(
                 caption,
@@ -185,6 +201,13 @@ fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRow
             state.library_select_sidebar(selection_for_press.clone());
         })
         .child(el().w(tree_indent(item.depth)).shrink_by(0.0));
+    if let Some(menu) = selection_menu(&item.selection) {
+        row_el = row_el.on_secondary_press(
+            move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
+                state.library_menu = Some((menu.clone(), press.x, press.y));
+            },
+        );
+    }
 
     match kind {
         TreeRowKind::Imported => {
@@ -217,40 +240,19 @@ fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRow
         .child(count_text(p, item.count, selected))
 }
 
-fn small_icon_button(
-    p: &Palette,
-    key: &'static str,
-    accessible: &'static str,
-    glyph: &'static str,
-    glyph_color: Color,
-    width: f32,
-    on_press: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .focusable(true)
-        .size(width, 22.0)
-        .min_w(width)
-        .min_h(22.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
-        .child(label(glyph, TYPE_META, 800.0, glyph_color))
-}
-
-fn create_crate_row(state: &State, p: &Palette) -> El {
+/// Inline crate name editor shared by "+ CRATE" creation and context-menu rename. Main owns
+/// Enter/Esc (commit/cancel) while this field only binds the text model and focus key.
+fn crate_edit_row(state: &State, p: &Palette, renaming: bool) -> El {
     let style = TextStyle::new(TYPE_BUTTON_SMALL, 600.0);
     let input = text_input(&state.library_new_crate_edit, style)
-        .key("library-new-crate-input")
-        .label("New crate name")
+        .key(CRATE_EDIT_INPUT_KEY)
+        .label(if renaming {
+            "Rename crate"
+        } else {
+            "New crate name"
+        })
         .single_line()
+        .select_all_on_focus(true)
         .placeholder("Crate name...", p.dim)
         .color(p.ink)
         .caret_color(p.deck_a)
@@ -261,67 +263,23 @@ fn create_crate_row(state: &State, p: &Palette) -> El {
         .px(2.0)
         .py(0.0)
         .fill(p.well)
-        .on_edit(|state: &mut State| &mut state.library_new_crate_edit)
-        .on_submit(|state: &mut State, tx: &mut Tx| {
-            let name = state.library_new_crate_edit.text.clone();
-            state.library_commit_create_crate(name);
-            tx.blur();
-        })
-        .on_input_key(|state: &mut State, event: &KeyEvent, tx: &mut Tx| {
-            if event.key == Key::Escape {
-                state.library_cancel_create_crate();
-                tx.blur();
-                true
-            } else {
-                false
-            }
-        });
+        .on_edit(|state: &mut State| &mut state.library_new_crate_edit);
 
     row()
-        .key("library-new-crate-row")
+        .key(if renaming {
+            "library-rename-crate-row"
+        } else {
+            "library-new-crate-row"
+        })
         .w_full()
         .h(24.0)
         .min_h(24.0)
-        .gap(3.0)
         .items_center()
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .h(24.0)
-                .min_h(24.0)
-                .items_center()
-                .px(3.0)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.well)
-                .border(1.0, p.line)
-                .child(input),
-        )
-        .child(small_icon_button(
-            p,
-            "library-new-crate-confirm",
-            "Create crate",
-            "OK",
-            p.deck_a,
-            24.0,
-            |state, tx| {
-                let name = state.library_new_crate_edit.text.clone();
-                state.library_commit_create_crate(name);
-                tx.blur();
-            },
-        ))
-        .child(small_icon_button(
-            p,
-            "library-new-crate-cancel",
-            "Cancel new crate",
-            "×",
-            p.muted,
-            22.0,
-            |state, tx| {
-                state.library_cancel_create_crate();
-                tx.blur();
-            },
-        ))
+        .px(3.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.deck_a)
+        .child(input)
 }
 
 fn collection_section(state: &State, p: &Palette) -> El {
@@ -347,20 +305,35 @@ fn collection_section(state: &State, p: &Palette) -> El {
 
 fn crates_section(state: &State, p: &Palette) -> El {
     let crates = state.library_custom_crates();
+    let creating = state.library_creating_crate;
+    let renaming = state.library_renaming.as_deref();
     let mut section = col().w_full().gap(2.0).child(section_header(p, "CRATES"));
-    if state.library_creating_crate {
-        section = section.child(create_crate_row(state, p));
+    if creating && renaming.is_none() {
+        section = section.child(crate_edit_row(state, p, false));
     }
+    let mut renamed_inline = false;
     if crates.is_empty() {
-        if !state.library_creating_crate {
+        if !creating {
             section = section.child(empty_hint(p, "No crates yet"));
         }
     } else {
-        section = section.children(
-            crates
-                .iter()
-                .map(|item| nav_row(state, p, item.selection.clone(), &item.label, item.count)),
-        );
+        for item in &crates {
+            if creating && renaming == Some(item.label.as_str()) {
+                section = section.child(crate_edit_row(state, p, true));
+                renamed_inline = true;
+            } else {
+                section = section.child(nav_row(
+                    state,
+                    p,
+                    item.selection.clone(),
+                    &item.label,
+                    item.count,
+                ));
+            }
+        }
+    }
+    if creating && renaming.is_some() && !renamed_inline {
+        section = section.child(crate_edit_row(state, p, true));
     }
     section
 }
@@ -480,8 +453,8 @@ pub(crate) fn library_sidebar(state: &State) -> El {
                     "+ CRATE",
                     "Create new crate",
                     |state, tx| {
-                        state.library_begin_create_crate();
-                        tx.focus("library-new-crate-input", true);
+                        state.begin_crate_edit(None, Vec::new());
+                        tx.focus(CRATE_EDIT_INPUT_KEY, true);
                     },
                 ))
                 .child(action_button(

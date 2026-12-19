@@ -1,8 +1,10 @@
 //! Unified Library track table: fixed sortable column headers over a natively virtualized
-//! Rune row list (`El::virtual_rows`), with status badges, harmonic key dots and flat row
-//! actions for loading decks, toggling Prepare and relinking missing tracks.
+//! Rune row list (`El::virtual_rows`), with status badges, harmonic key dots, flat row
+//! actions for loading decks, toggling Prepare and relinking missing tracks. Also renders the
+//! right-click context menu overlay shared by the sidebar and track table.
 
 use super::actions::{choose_crate_folder, import_crate};
+use super::library_sidebar::CRATE_EDIT_INPUT_KEY;
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
     panel_col,
@@ -10,7 +12,7 @@ use super::theme::{
 use crate::track_meta::{
     HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus, SortDirection,
 };
-use crate::State;
+use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use std::borrow::Cow;
 
@@ -30,6 +32,14 @@ const TIME_W: f32 = 56.0;
 const LOAD_W: f32 = 94.0;
 /// Compact row action button height.
 const ACTION_H: f32 = 18.0;
+
+/// Context menu geometry (shared with the hit-testing anchor clamp in `library_menu`).
+const MENU_W: f32 = 196.0;
+const MENU_ROW_H: f32 = 26.0;
+const MENU_HEADER_H: f32 = 20.0;
+const MENU_PAD: f32 = 4.0;
+const MENU_GAP: f32 = 1.0;
+const MENU_MARGIN: f32 = 6.0;
 
 fn fixed_cell(width: f32) -> El {
     row().w(width).min_w(width).shrink_by(0.0).items_center()
@@ -356,6 +366,7 @@ fn render_row(state: &State, index: usize) -> El {
     } else {
         format!("{} — {}", title_text, artist_text)
     };
+    let press_path = path.clone();
     let double_path = path.clone();
 
     row()
@@ -378,6 +389,15 @@ fn render_row(state: &State, index: usize) -> El {
             let mods = tx.mods();
             state.select_library_row(index, mods.shift, mods.ctrl);
         })
+        .on_secondary_press(
+            move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
+                if !state.library_selected_paths.contains(&press_path) {
+                    state.select_library_row(index, false, false);
+                }
+                state.library_menu =
+                    Some((LibraryMenu::Track(press_path.clone()), press.x, press.y));
+            },
+        )
         .on_double_press(move |state: &mut State| {
             if !missing {
                 state.load_library_path(0, double_path.clone());
@@ -390,6 +410,319 @@ fn render_row(state: &State, index: usize) -> El {
         .child(key_cell)
         .child(time)
         .child(load)
+}
+
+fn menu_header(p: &Palette, caption: &str) -> El {
+    row()
+        .w_full()
+        .h(MENU_HEADER_H)
+        .min_h(MENU_HEADER_H)
+        .px(6.0)
+        .items_center()
+        .child(label(caption, 8.5, 800.0, p.dim))
+}
+
+fn menu_item<F>(p: &Palette, key: String, caption: &str, danger: bool, on_press: F) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    let color = if danger { p.red } else { p.ink };
+    row()
+        .key(key)
+        .role("button")
+        .label(caption.to_owned())
+        .focusable(true)
+        .w_full()
+        .h(MENU_ROW_H)
+        .min_h(MENU_ROW_H)
+        .px(8.0)
+        .items_center()
+        .radius(HARDWARE_RADIUS)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(if danger {
+            p.red.alpha(0.12)
+        } else {
+            p.control_hover
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
+        .child(
+            label(caption, TYPE_BUTTON_SMALL, 650.0, color)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn menu_hint(p: &Palette, caption: &str) -> El {
+    row()
+        .w_full()
+        .h(MENU_ROW_H)
+        .min_h(MENU_ROW_H)
+        .px(8.0)
+        .items_center()
+        .child(label(caption, TYPE_META, 550.0, p.dim))
+}
+
+fn crate_menu(p: &Palette, name: &str, rows: &mut Vec<El>) {
+    let rename = name.to_owned();
+    rows.push(menu_item(
+        p,
+        "library-menu-rename-crate".to_owned(),
+        "Rename",
+        false,
+        move |state, tx| {
+            state.begin_crate_edit(Some(rename.clone()), Vec::new());
+            tx.focus(CRATE_EDIT_INPUT_KEY, true);
+        },
+    ));
+    let analyze = name.to_owned();
+    rows.push(menu_item(
+        p,
+        "library-menu-analyze-crate".to_owned(),
+        "Analyze Crate",
+        false,
+        move |state, _| {
+            state.library_action(LibraryAction::AnalyzeSelection(AnalysisScope::Source(
+                LibrarySidebarSelection::CustomCrate(analyze.clone()),
+            )));
+        },
+    ));
+    let delete = name.to_owned();
+    rows.push(menu_item(
+        p,
+        "library-menu-delete-crate".to_owned(),
+        "Delete Crate",
+        true,
+        move |state, _| {
+            state.library_action(LibraryAction::DeleteCrate(delete.clone()));
+        },
+    ));
+}
+
+fn folder_menu(p: &Palette, path: &std::path::Path, rows: &mut Vec<El>) {
+    let rescan = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-rescan-folder".to_owned(),
+        "Rescan Folder",
+        false,
+        move |state, _| {
+            state.library_action(LibraryAction::RescanFolder(rescan.clone()));
+        },
+    ));
+    let analyze = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-analyze-folder".to_owned(),
+        "Analyze Folder",
+        false,
+        move |state, _| {
+            state.library_action(LibraryAction::AnalyzeSelection(AnalysisScope::Source(
+                LibrarySidebarSelection::Folder(analyze.clone()),
+            )));
+        },
+    ));
+    let remove = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-remove-folder".to_owned(),
+        "Remove Folder",
+        true,
+        move |state, _| {
+            state.library_action(LibraryAction::RemoveFolder(remove.clone()));
+        },
+    ));
+}
+
+fn track_menu(
+    state: &State,
+    p: &Palette,
+    path: &std::path::Path,
+    anchor: [f32; 2],
+    rows: &mut Vec<El>,
+) {
+    let load_a = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-load-deck-a".to_owned(),
+        "Load to Deck A",
+        false,
+        move |state, _| state.load_library_path(0, load_a.clone()),
+    ));
+    let load_b = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-load-deck-b".to_owned(),
+        "Load to Deck B",
+        false,
+        move |state, _| state.load_library_path(1, load_b.clone()),
+    ));
+    let prepare = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-add-prepare".to_owned(),
+        "Add to Prepare",
+        false,
+        move |state, _| {
+            let paths = state.menu_paths(&prepare);
+            state.library_action(LibraryAction::AddToPrepare(paths));
+        },
+    ));
+    let submenu = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-add-to-crate".to_owned(),
+        "Add to Crate  >",
+        false,
+        move |state, _| {
+            state.library_menu = Some((
+                LibraryMenu::AddToCrate(submenu.clone()),
+                anchor[0],
+                anchor[1],
+            ));
+        },
+    ));
+    let analyze = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-analyze-track".to_owned(),
+        "Analyze Track",
+        false,
+        move |state, _| {
+            let paths = state.menu_paths(&analyze);
+            state.library_action(LibraryAction::AnalyzeSelection(AnalysisScope::Paths(paths)));
+        },
+    ));
+    if let LibrarySidebarSelection::CustomCrate(crate_name) = &state.library_selection {
+        let crate_name = crate_name.clone();
+        let remove_path = path.to_path_buf();
+        rows.push(menu_item(
+            p,
+            "library-menu-remove-from-crate".to_owned(),
+            "Remove from Crate",
+            true,
+            move |state, _| {
+                let paths = state.menu_paths(&remove_path);
+                state.library_action(LibraryAction::RemoveTracksFromCrate(
+                    crate_name.clone(),
+                    paths,
+                ));
+            },
+        ));
+    }
+}
+
+fn add_to_crate_menu(state: &State, p: &Palette, path: &std::path::Path, rows: &mut Vec<El>) -> El {
+    let crates = state.library_custom_crates();
+    for (index, item) in crates.iter().enumerate() {
+        let crate_name = item.label.clone();
+        let target = path.to_path_buf();
+        rows.push(menu_item(
+            p,
+            format!("library-menu-add-to-crate-{index}"),
+            &item.label,
+            false,
+            move |state, _| {
+                let paths = state.menu_paths(&target);
+                state.library_action(LibraryAction::AddTracksToCrate(crate_name.clone(), paths));
+            },
+        ));
+    }
+    if crates.is_empty() {
+        rows.push(menu_hint(p, "No crates yet"));
+    }
+    let target = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-new-crate".to_owned(),
+        "New Crate",
+        false,
+        move |state, tx| {
+            let paths = state.menu_paths(&target);
+            state.begin_crate_edit(None, paths);
+            tx.focus(CRATE_EDIT_INPUT_KEY, true);
+        },
+    ));
+    menu_header(p, "ADD TO CRATE")
+}
+
+/// Full-window context menu overlay for the Unified Library. The root UI mounts this whenever
+/// `state.library_menu` is set; the transparent scrim closes the menu on an outside click.
+pub(crate) fn library_menu(state: &State) -> El {
+    let Some((menu, anchor_x, anchor_y)) = state.library_menu.as_ref() else {
+        return el();
+    };
+    let p = palette(state.settings.theme);
+    let anchor_x = if anchor_x.is_finite() {
+        *anchor_x
+    } else {
+        MENU_MARGIN
+    };
+    let anchor_y = if anchor_y.is_finite() {
+        *anchor_y
+    } else {
+        MENU_MARGIN
+    };
+    let mut rows = Vec::new();
+    let mut header = None;
+    match menu {
+        LibraryMenu::Crate(name) => crate_menu(p, name, &mut rows),
+        LibraryMenu::Folder(path) => folder_menu(p, path, &mut rows),
+        LibraryMenu::Track(path) => track_menu(state, p, path, [anchor_x, anchor_y], &mut rows),
+        LibraryMenu::AddToCrate(path) => {
+            header = Some(add_to_crate_menu(state, p, path, &mut rows));
+        }
+    }
+
+    let header_h = if header.is_some() { MENU_HEADER_H } else { 0.0 };
+    let rows_h = rows.len() as f32 * MENU_ROW_H;
+    let gaps_h = rows.len().saturating_sub(1) as f32 * MENU_GAP;
+    let height = MENU_PAD * 2.0 + header_h + rows_h + gaps_h;
+    let [window_w, window_h] = state.window_size();
+    let x = anchor_x.clamp(
+        MENU_MARGIN,
+        (window_w - MENU_W - MENU_MARGIN).max(MENU_MARGIN),
+    );
+    let y = anchor_y.clamp(
+        MENU_MARGIN,
+        (window_h - height - MENU_MARGIN).max(MENU_MARGIN),
+    );
+
+    let mut card = col()
+        .key("library-context-menu")
+        .w(MENU_W)
+        .min_w(MENU_W)
+        .padding(MENU_PAD)
+        .gap(MENU_GAP)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .radius(HARDWARE_RADIUS);
+    if let Some(header) = header {
+        card = card.child(header);
+    }
+    if height > window_h - 2.0 * MENU_MARGIN {
+        card = card
+            .h((window_h - 2.0 * MENU_MARGIN).max(MENU_ROW_H))
+            .scroll(ScrollSpec::default());
+    }
+    let card = card.children(rows);
+
+    let scrim = el()
+        .key("library-menu-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::TRANSPARENT)
+        .on_background_press(|state: &mut State| state.library_menu = None)
+        .on_secondary_press(
+            |state: &mut State, _press: rune::PointerPress, _tx: &mut Tx| {
+                state.library_menu = None;
+            },
+        );
+
+    el().key("library-menu-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(scrim)
+        .child(card.absolute(x, y))
 }
 
 fn empty_action_button(
