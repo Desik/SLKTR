@@ -88,14 +88,6 @@ fn sidebar_row_shell(p: &Palette, key: String, accessible: String, selected: boo
         } else {
             Color::TRANSPARENT
         })
-        .border_sides(
-            [0.0, 0.0, 0.0, 2.0],
-            if selected {
-                p.deck_a
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .hover_fill(if selected {
             p.deck_a.alpha(0.20)
         } else {
