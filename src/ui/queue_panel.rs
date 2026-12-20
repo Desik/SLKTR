@@ -10,9 +10,36 @@ use super::theme::{
 use crate::State;
 use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
 
-/// Fixed width of the collapsible right-side QUEUE panel.
-pub(crate) const QUEUE_PANEL_W: f32 = 250.0;
-
+pub(super) fn splitter(state: &State) -> El {
+    use rune::{Drag, Phase};
+    let p = palette(state.settings.theme);
+    el().key("queue-splitter")
+        .role("separator")
+        .label("Resize queue, double-click to reset")
+        .w(6.)
+        .h_full()
+        .shrink_by(0.)
+        .center()
+        .cursor(Cursor::ResizeColumn)
+        .hover_fill(p.deck_a.alpha(0.22))
+        .on_drag(|s: &mut State, d: &mut Drag, _| match d.phase {
+            Phase::Down => d.data = s.effective_queue_width(),
+            Phase::Move | Phase::Up => {
+                s.queue_width = preset_width(s, d.data - d.dx);
+                if matches!(d.phase, Phase::Up) {
+                    s.commit_queue_width();
+                }
+            }
+        })
+        .on_double_press(|s: &mut State| {
+            s.queue_width = crate::preset::default_queue_width() as f32;
+            s.commit_queue_width();
+        })
+        .child(el().w(2.).h(36.).fill(p.line).inert())
+}
+fn preset_width(s: &State, w: f32) -> f32 {
+    crate::preset::clamp_queue_width(w, s.window_size()[0], s.effective_sidebar_width())
+}
 fn header_button(
     p: &Palette,
     key: &'static str,
@@ -290,8 +317,8 @@ pub(crate) fn queue_panel(state: &State) -> El {
 
     panel_col(p)
         .key("queue-panel")
-        .w(QUEUE_PANEL_W)
-        .min_w(QUEUE_PANEL_W)
+        .w(state.effective_queue_width())
+        .min_w(state.effective_queue_width())
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)

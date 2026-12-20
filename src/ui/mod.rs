@@ -221,7 +221,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .child(library_table::library_table(state));
         if state.queue_panel_open {
             unified_library = unified_library
-                .child(el().w(6.0).shrink_by(0.0))
+                .child(queue_panel::splitter(state))
                 .child(queue_panel::queue_panel(state));
         }
         main.child(toolbar_strip::toolbar_strip(state))

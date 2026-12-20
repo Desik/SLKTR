@@ -998,6 +998,7 @@ pub struct State {
     auto_crossfade: AutoCrossfade,
     pub queue_panel_open: bool,
     sidebar_width: f32,
+    queue_width: f32,
     pub reset_library_confirm: bool,
 }
 
@@ -1172,6 +1173,7 @@ impl State {
             },
         );
         let initial_side_mode = MasterSideMode::for_console_mode(settings.console_mode);
+        let queue_width = f32::from(settings.queue_panel_width);
         let initial_sidebar_width = f32::from(settings.library_sidebar_width);
         let mut state = Self {
             params,
@@ -1371,6 +1373,7 @@ impl State {
             auto_crossfade: AutoCrossfade::default(),
             queue_panel_open: false,
             sidebar_width: initial_sidebar_width,
+            queue_width,
             reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -2404,6 +2407,23 @@ impl State {
         }
     }
 
+    fn effective_queue_width(&self) -> f32 {
+        preset::clamp_queue_width(
+            self.queue_width,
+            self.window_size()[0],
+            self.effective_sidebar_width(),
+        )
+    }
+    fn commit_queue_width(&mut self) {
+        let width = self.effective_queue_width().round() as u16;
+        self.queue_width = width as f32;
+        if self.settings.queue_panel_width != width {
+            self.settings.queue_panel_width = width;
+            if let Err(error) = preset::save_settings(&self.settings) {
+                self.status = format!("Could not save queue width: {error}");
+            }
+        }
+    }
     pub fn effective_sidebar_width(&self) -> f32 {
         let [window_w, _] = self.window_size();
         preset::clamp_sidebar_width(self.sidebar_width, window_w, self.queue_panel_open)
@@ -2411,7 +2431,13 @@ impl State {
 
     pub fn set_sidebar_width_live(&mut self, width: f32) {
         let [window_w, _] = self.window_size();
-        self.sidebar_width = preset::clamp_sidebar_width(width, window_w, self.queue_panel_open);
+        let reserved = if self.queue_panel_open {
+            self.effective_queue_width() - 250.0
+        } else {
+            0.0
+        };
+        self.sidebar_width =
+            preset::clamp_sidebar_width(width, window_w - reserved, self.queue_panel_open);
     }
 
     pub fn commit_sidebar_width(&mut self) {
@@ -7817,6 +7843,11 @@ fn apply_dj_stage_env(state: &mut State) {
             "" | "0" | "false" | "off" | "no"
         );
     }
+    if let Ok(w) = std::env::var("SLKTR_STAGE_QUEUE_W")
+        && let Ok(width) = w.parse::<u16>()
+    {
+        state.queue_width = width as f32;
+    }
     if let Ok(width) = std::env::var("SLKTR_STAGE_SIDEBAR_W")
         && let Ok(parsed) = width.trim().parse::<f32>()
     {
@@ -10400,6 +10431,12 @@ mod tests {
         state.queue_remove(1);
         assert_eq!(state.library.prepare, vec![file_a.clone(), file_b.clone()]);
 
+        state.queue_width = 345.;
+        state.commit_queue_width();
+        assert_eq!(
+            preset::load_settings().unwrap().unwrap().queue_panel_width,
+            345
+        );
         state.set_sidebar_width_live(340.0);
         assert_eq!(state.effective_sidebar_width(), 340.0);
         state.commit_sidebar_width();

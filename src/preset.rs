@@ -341,6 +341,17 @@ pub const SIDEBAR_WIDTH_DEFAULT: u16 = 212;
 pub const SIDEBAR_WIDTH_MIN: u16 = 180;
 pub const SIDEBAR_WIDTH_MAX: u16 = 420;
 
+pub const fn default_queue_width() -> u16 {
+    250
+}
+pub fn clamp_queue_width(width: f32, window: f32, sidebar: f32) -> f32 {
+    let max = if window > 0.0 {
+        (window - sidebar - 572.0).clamp(200.0, 420.0)
+    } else {
+        420.0
+    };
+    width.clamp(200.0, max)
+}
 fn default_sidebar_width() -> u16 {
     SIDEBAR_WIDTH_DEFAULT
 }
@@ -392,6 +403,8 @@ pub struct AppSettings {
     /// Resizable left library sidebar width in logical pixels.
     #[serde(default = "default_sidebar_width")]
     pub library_sidebar_width: u16,
+    #[serde(default = "default_queue_width")]
+    pub queue_panel_width: u16,
 }
 
 impl Default for AppSettings {
@@ -408,6 +421,7 @@ impl Default for AppSettings {
             phones_output: PhonesOutput::Off,
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
+            queue_panel_width: default_queue_width(),
         }
     }
 }
@@ -2619,11 +2633,16 @@ mod tests {
         let path = dir.join("settings.json");
         let settings = AppSettings {
             library_sidebar_width: 320,
+            queue_panel_width: 370,
             ..AppSettings::default()
         };
         save_settings_file(&path, &settings).unwrap();
         let loaded = load_settings_file(&path).unwrap().unwrap();
         assert_eq!(loaded.library_sidebar_width, 320);
+        assert_eq!(loaded.queue_panel_width, 370);
+        assert_eq!(clamp_queue_width(500., 1360., 420.), 368.);
+        assert_eq!(clamp_queue_width(500., 1600., 420.), 420.);
+        assert_eq!(clamp_queue_width(100., 1600., 420.), 200.);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
