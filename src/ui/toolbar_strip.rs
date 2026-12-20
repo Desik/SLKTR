@@ -311,8 +311,21 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             },
         ));
     }
+    let queue_count = state.library_prepare_count();
+    let queue_caption = format!("QUEUE ({queue_count})");
+    let queue_toggle = filter_chip(
+        p,
+        "library-queue-toggle",
+        &queue_caption,
+        "Toggle right-side Queue panel",
+        state.queue_panel_open,
+        p.deck_a,
+        State::toggle_queue_panel,
+    );
+
     controls = controls
         .child(autodj_trigger(state, p))
+        .child(queue_toggle)
         .child(el().grow(1.0).min_w(0.0))
         .child(count);
 

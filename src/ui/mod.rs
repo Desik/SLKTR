@@ -17,6 +17,7 @@ mod library_table;
 mod master;
 mod panels;
 mod presets;
+mod queue_panel;
 mod sampler;
 mod theme;
 mod toolbar_strip;
@@ -202,7 +203,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         // When LIBRARY is open, the Middle 3-Column Toolbar Strip (with the
         // persistent crossfader centered under Master) sits above the two-pane virtualized
         // Unified Library (left sidebar + right track table).
-        let unified_library = row()
+        let mut unified_library = row()
             .key("dj-unified-library")
             .w_full()
             .grow(1.0)
@@ -212,6 +213,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .child(library_sidebar::library_sidebar(state))
             .child(library_sidebar::sidebar_splitter(state))
             .child(library_table::library_table(state));
+        if state.queue_panel_open {
+            unified_library = unified_library
+                .child(el().w(6.0).shrink_by(0.0))
+                .child(queue_panel::queue_panel(state));
+        }
         main.child(toolbar_strip::toolbar_strip(state))
             .child(unified_library)
     } else {

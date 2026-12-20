@@ -296,13 +296,16 @@ fn collection_section(state: &State, p: &Palette) -> El {
             "ALL TRACKS",
             state.library_all_tracks_count(),
         ))
-        .child(nav_row(
-            state,
-            p,
-            LibrarySidebarSelection::Prepare,
-            "PREPARE",
-            state.library_prepare_count(),
-        ))
+        .child(
+            nav_row(
+                state,
+                p,
+                LibrarySidebarSelection::Prepare,
+                "PREPARE",
+                state.library_prepare_count(),
+            )
+            .on_press(|state: &mut State| state.library_select_prepare()),
+        )
 }
 
 fn crates_section(state: &State, p: &Palette) -> El {
