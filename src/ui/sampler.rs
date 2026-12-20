@@ -198,6 +198,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                 .gap(4.0)
                 .child(mono(format!("{:02}", index + 1), TYPE_VALUE, 750.0, accent))
                 .children(looping_mode.then(|| {
+                    let fg = if loop_running { p.bg } else { accent };
                     el().px(4.0)
                         .py(1.0)
                         .radius(HARDWARE_RADIUS)
@@ -207,12 +208,17 @@ fn sample_pad(state: &State, index: usize) -> El {
                             accent.alpha(0.12)
                         })
                         .border(1.0, accent.alpha(if loop_running { 1.0 } else { 0.40 }))
-                        .child(label(
-                            if loop_running { "LOOP ●" } else { "LOOP" },
-                            8.5,
-                            800.0,
-                            if loop_running { p.bg } else { accent },
-                        ))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(3.0)
+                                .child(label("LOOP", 8.5, 800.0, fg))
+                                .children(loop_running.then(|| {
+                                    rune::icon(&super::icons::LOOP, super::theme::ICON_XS)
+                                        .color(fg)
+                                        .shrink_by(0.0)
+                                })),
+                        )
                 })),
         )
         .child(

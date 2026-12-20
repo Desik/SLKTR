@@ -3,9 +3,10 @@
 use super::actions::choose_deck_track;
 use super::controls::{
     MINUS_ICON, PLUS_ICON, dense_chip, dropdown_trigger, icon_momentary_button, inline_knob,
-    labeled_icon_button, segmented_horizontal_flex, tiny_button, tiny_button_tx, vertical_knob,
+    labeled_icon_button, labeled_icon_button_trailing, segmented_horizontal_flex, tiny_button,
+    tiny_button_tx, vertical_knob,
 };
-use super::icons::{CUE, DECK_RECORD_MARK, LOOP, PAUSE, PLAY, PREVIOUS_TRACK};
+use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK};
 use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_TRACK, label,
@@ -776,7 +777,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         labeled_icon_button(
             p,
             format!("deck-{deck}-previous"),
-            if single { "PREVIOUS" } else { "PRV" },
+            if single { "PREVIOUS" } else { "PREV" },
             &PREVIOUS_TRACK,
             false,
             accent,
@@ -790,19 +791,20 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     );
 
     let next = file_only(
-        dense_chip(
+        labeled_icon_button_trailing(
             p,
             format!("deck-{deck}-next"),
-            if single { "NEXT TRACK" } else { "NXT" },
+            if single { "NEXT TRACK" } else { "NEXT" },
+            &NEXT_TRACK,
             false,
             accent,
-            move |state| {
-                if !state.deck_source_live(deck) {
-                    state.step_crate_playback(deck, 1);
-                }
-            },
         )
-        .label("Play next crate track"),
+        .label("Play next crate track")
+        .on_press(move |state: &mut State| {
+            if !state.deck_source_live(deck) {
+                state.step_crate_playback(deck, 1);
+            }
+        }),
     );
 
     let playback = row()
@@ -1940,28 +1942,31 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     let save_armed = state.live_preset_save_armed[deck];
     let can_reset = state.live_reset_available(deck);
     let single = state.settings.layout == LayoutMode::SingleDeck;
-    let action =
-        |key: String, caption: &'static str, glyph: &'static Icon, active: bool, accent: Color| {
-            row()
-                .key(key)
-                .role("button")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .fill(if active { accent } else { p.panel_hi })
-                .border(1., p.line)
-                .radius(HARDWARE_RADIUS)
-                .hover_border(accent)
-                .gap(5.)
-                .child(icon(glyph, 14.).color(if active { p.bg } else { p.muted }))
-                .children(single.then(|| {
-                    label(
-                        caption,
-                        TYPE_META,
-                        700.,
-                        if active { p.bg } else { p.muted },
-                    )
-                }))
-        };
+    let action = |key: String,
+                  caption: &'static str,
+                  glyph: &'static Icon,
+                  active: bool,
+                  accent: Color| {
+        row()
+            .key(key)
+            .role("button")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .fill(if active { accent } else { p.panel_hi })
+            .border(1., p.line)
+            .radius(HARDWARE_RADIUS)
+            .hover_border(accent)
+            .gap(5.)
+            .child(icon(glyph, super::theme::ICON_LG).color(if active { p.bg } else { p.muted }))
+            .children(single.then(|| {
+                label(
+                    caption,
+                    TYPE_META,
+                    700.,
+                    if active { p.bg } else { p.muted },
+                )
+            }))
+    };
     let save=action(format!("deck-{deck}-live-preset-save"),"SAVE",&super::icons::PRESET,save_armed,p.amber)
     .on_press(move|state:&mut State|state.toggle_live_preset_save(deck))
     .grow(1.0)
