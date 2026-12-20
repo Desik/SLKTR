@@ -9032,6 +9032,7 @@ fn main() {
         ..AppSpec::new("SLKTR", (1_600.0, 960.0), State::new, view::view)
     };
     let app = rune::App::new(spec)
+        .window_options(rune::WindowOptions::default().borderless(true))
         .on_key_capture(on_key_capture)
         .on_key_up_capture(on_key_up)
         .on_modifiers(|state: &mut State, mods: rune::Mods, _| {

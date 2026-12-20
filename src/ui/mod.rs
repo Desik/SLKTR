@@ -106,6 +106,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let (width, height) = cx.window_size();
     let is_full_screen = cx.is_full_screen();
+    let maximized = cx.is_maximized();
+    let controls = header::window_controls(p, maximized, is_full_screen);
+    let compact_header = width < 1600.0;
     let layout = state.settings.layout;
     let edit_width = edit_bay_width(layout, width);
     let short = height < INLINE_SAMPLER_HEIGHT;
@@ -156,7 +159,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .min_w(0.0)
                     .h_full()
                     .gap(4.0)
-                    .child(probe(header::left_header_wing(state), "header-left-wing"))
+                    .child(probe(
+                        header::left_header_wing(state, compact_header),
+                        "header-left-wing",
+                    ))
                     .child(dj_deck::dj_deck_panel(state, 0).grow(1.0).min_h(0.0)),
             )
             .child(dj_master::dj_master_panel(state))
@@ -168,7 +174,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .h_full()
                     .gap(4.0)
                     .child(probe(
-                        header::right_header_wing(state, width < 1_440.0),
+                        header::right_header_wing(state, compact_header, controls),
                         "header-right-wing",
                     ))
                     .child(dj_deck::dj_deck_panel(state, 1).grow(1.0).min_h(0.0)),
@@ -188,7 +194,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .h_full()
                     .gap(4.0)
                     .child(probe(
-                        header::single_deck_header_wing(state),
+                        header::single_deck_header_wing(state, compact_header, controls),
                         "header-single-wing",
                     ))
                     .child(dj_deck::dj_deck_panel(state, 0).grow(1.0).min_h(0.0)),
@@ -340,6 +346,26 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.library_menu.is_some() {
         root = root.child(library_table::library_menu(state));
+    }
+    if !maximized && !is_full_screen {
+        use rune::ResizeEdge::*;
+        const EDGE: f32 = 5.0;
+        let right = width - EDGE;
+        let bottom = height - EDGE;
+        // Rune forwards primary presses to native drag_resize_window and sets the cursor.
+        root = root.children(
+            [
+                (NorthWest, 0.0, 0.0, EDGE, EDGE),
+                (North, EDGE, 0.0, right - EDGE, EDGE),
+                (NorthEast, right, 0.0, EDGE, EDGE),
+                (West, 0.0, EDGE, EDGE, bottom - EDGE),
+                (East, right, EDGE, EDGE, bottom - EDGE),
+                (SouthWest, 0.0, bottom, EDGE, EDGE),
+                (South, EDGE, bottom, right - EDGE, EDGE),
+                (SouthEast, right, bottom, EDGE, EDGE),
+            ]
+            .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
+        );
     }
     if let Some(modal) = exit_modal::exit_confirm_modal(state) {
         root = root.child(modal);

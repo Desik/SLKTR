@@ -43,7 +43,7 @@ pub(super) fn header_selector(
     dropdown_trigger(state, p, id, accent, width)
         .h(HEADER_CONTROL_H)
         .min_h(HEADER_CONTROL_H)
-        .px(if id == DropdownId::Skin { 3.0 } else { 5.0 })
+        .px(if width < 72.0 { 3.0 } else { 5.0 })
         .gap(3.0)
 }
 
@@ -232,7 +232,76 @@ fn rule(p: &Palette) -> El {
     el().w(1.0).h(20.0).fill(p.line)
 }
 
-/// Global Stop / Panic sits at the far right of the right header wing.
+pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) -> El {
+    static MIN: Icon = Icon {
+        name: "window-min",
+        view: 12.0,
+        body: r#"<path fill="currentColor" d="M1 8h10v1.4H1Z"/>"#,
+    };
+    static MAX: Icon = Icon {
+        name: "window-max",
+        view: 12.0,
+        body: r#"<path fill="none" stroke="currentColor" stroke-width="1.3" d="M2 2h8v8H2Z"/>"#,
+    };
+    static RESTORE: Icon = Icon {
+        name: "window-restore",
+        view: 12.0,
+        body: r#"<path fill="none" stroke="currentColor" stroke-width="1.2" d="M1.5 4h6.5v6.5H1.5ZM4 3V1.5h6.5V8H9"/>"#,
+    };
+    static CLOSE: Icon = Icon {
+        name: "window-close",
+        view: 12.0,
+        body: r#"<path stroke="currentColor" stroke-width="1.5" d="M2 2l8 8M2 10l8-8"/>"#,
+    };
+    let button = |glyph: &'static Icon, caption: &'static str| {
+        header_button(
+            el().key(glyph.name)
+                .role("button")
+                .label(caption)
+                .help(caption)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.panel_hi)
+                .border(1.0, p.line)
+                .hover_fill(p.control_hover)
+                .hover_border(p.control_hover_line)
+                .child(icon(glyph, 12.0).color(p.ink)),
+            22.0,
+        )
+    };
+    let zoom = if maximized || fullscreen {
+        button(&RESTORE, "Restore")
+    } else {
+        button(&MAX, "Maximize")
+    };
+    row()
+        .gap(2.0)
+        .shrink_by(0.0)
+        .child(button(&MIN, "Minimize").on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()))
+        .child(zoom.on_press(move |_: &mut State, tx: &mut rune::Tx| {
+            if fullscreen {
+                tx.set_full_screen(false);
+            } else {
+                tx.toggle_maximized();
+            }
+        }))
+        .child(
+            button(&CLOSE, "Close")
+                .hover_fill(p.red.alpha(0.4))
+                .hover_border(p.red)
+                .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                    // Rune's programmatic close bypasses the user close hook.
+                    if matches!(
+                        crate::on_close_request(state, tx),
+                        rune::CloseResponse::Close
+                    ) {
+                        tx.close_window();
+                    }
+                }),
+        )
+}
+
 fn global_stop_control(state: &State, p: &Palette) -> El {
     let stop = labeled_icon_button(p, "global-stop", "PANIC", &STOP, false, p.red)
         .fill(p.red.alpha(0.14))
@@ -249,7 +318,7 @@ fn global_stop_control(state: &State, p: &Palette) -> El {
 }
 
 fn recording_controls(state: &State, p: &Palette) -> El {
-    let (rec_w, save_w, discard_w, gap) = (44.0, 40.0, 20.0, 2.0);
+    let (rec_w, save_w, discard_w, gap) = (44.0, 34.0, 18.0, 2.0);
     let active = match state.recording {
         RecordingUi::Pending(id) => {
             let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
@@ -290,11 +359,12 @@ fn recording_controls(state: &State, p: &Palette) -> El {
 
 /// Slim 34 px left header wing strictly above Deck A:
 /// `SLKTR <version>` · `[ ☰ ]` · `[ 1 DECK | 2 DECK ]` · `[ SELECTOR | DJ MODE ]` ... `[ FX | ISO ]`
-pub(crate) fn left_header_wing(state: &State) -> El {
+pub(crate) fn left_header_wing(state: &State, compact: bool) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
         .key("header-left-wing")
         .w_full()
+        .window_drag()
         .h(HEADER_WING_H)
         .min_h(HEADER_WING_H)
         .shrink_by(0.0)
@@ -306,41 +376,47 @@ pub(crate) fn left_header_wing(state: &State) -> El {
                 .w_full()
                 .h_full()
                 .items_center()
-                .gap(6.0)
+                .gap(if compact { 2.0 } else { 6.0 })
                 .child(brand(p))
                 .child(hamburger_button(p, state))
                 .child(layout_toggle(p, state))
                 .child(mode_toggle(p, state))
                 .child(el().grow(1.0).min_w(0.0))
+                .children(
+                    compact.then(|| header_selector(state, p, DropdownId::Skin, p.violet, 55.0)),
+                )
                 .child(recessed_side_toggle(p, state, 0)),
         )
 }
 
 /// Slim 34 px right header wing strictly above Deck B:
-/// `[ FX | ISO ]` ... `[ PRESET ▼ ] [ NEW ] [ LOAD ] [ SAVE ] [ RESET ] SKIN [ ■■■▼ ] [ MIDI LEARN ] ● REC [ PANIC ]`
-pub(crate) fn right_header_wing(state: &State, compact: bool) -> El {
+/// `[ FX | ISO ]` ... `[ PRESET ▼ ] [ NEW ] [ LOAD ] [ SAVE ] [ RESET ] SKIN [ ■■■▼ ] [ MIDI LEARN ] ● REC [ PANIC ] [ Window controls ]`
+pub(crate) fn right_header_wing(state: &State, compact: bool, controls: El) -> El {
     let p = palette(state.settings.theme);
     let mut r = row()
         .w_full()
         .h_full()
         .items_center()
-        .gap(if compact { 1.0 } else { 3.0 })
+        .gap(if compact { 1.0 } else { 2.0 })
         .child(recessed_side_toggle(p, state, 1))
         .child(el().grow(1.0).min_w(0.0))
-        .child(super::presets::preset_strip(state))
+        .child(super::presets::preset_strip(state, compact))
         .child(rule(p));
     if !compact {
-        r = r.child(label("SKIN", TYPE_META, 800.0, p.dim));
+        r = r
+            .child(label("SKIN", TYPE_META, 800.0, p.dim).key("header-skin-label"))
+            .child(header_selector(state, p, DropdownId::Skin, p.violet, 55.0));
     }
     let r = r
-        .child(header_selector(state, p, DropdownId::Skin, p.violet, 55.0))
         .child(header_button(super::learn::learn_toggle(state), 64.0))
         .child(recording_controls(state, p))
         .child(rule(p))
-        .child(global_stop_control(state, p));
+        .child(global_stop_control(state, p))
+        .child(controls);
     panel_col(p)
         .key("header-right-wing")
         .w_full()
+        .window_drag()
         .h(HEADER_WING_H)
         .min_h(HEADER_WING_H)
         .shrink_by(0.0)
@@ -351,11 +427,12 @@ pub(crate) fn right_header_wing(state: &State, compact: bool) -> El {
 }
 
 /// Combined slim header wing used only in `SingleDeck` mode where there is no Deck B right wing.
-pub(crate) fn single_deck_header_wing(state: &State) -> El {
+pub(crate) fn single_deck_header_wing(state: &State, compact: bool, controls: El) -> El {
     let p = palette(state.settings.theme);
     panel_col(p)
         .key("header-single-wing")
         .w_full()
+        .window_drag()
         .h(HEADER_WING_H)
         .min_h(HEADER_WING_H)
         .shrink_by(0.0)
@@ -367,21 +444,22 @@ pub(crate) fn single_deck_header_wing(state: &State) -> El {
                 .w_full()
                 .h_full()
                 .items_center()
-                .gap(5.0)
+                .gap(if compact { 3.0 } else { 5.0 })
                 .child(brand(p))
                 .child(hamburger_button(p, state))
                 .child(layout_toggle(p, state))
                 .child(mode_toggle(p, state))
                 .child(el().grow(1.0).min_w(0.0))
-                .child(super::presets::preset_strip(state))
+                .child(super::presets::preset_strip(state, compact))
                 .child(rule(p))
                 .child(label("SKIN", TYPE_META, 800.0, p.dim))
                 .child(header_selector(state, p, DropdownId::Skin, p.violet, 55.0))
                 .child(header_button(super::learn::learn_toggle(state), 64.0))
                 .child(recording_controls(state, p))
                 .child(rule(p))
+                .child(recessed_side_toggle(p, state, 0))
                 .child(global_stop_control(state, p))
-                .child(recessed_side_toggle(p, state, 0)),
+                .child(controls),
         )
 }
 
