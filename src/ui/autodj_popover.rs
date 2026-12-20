@@ -210,14 +210,6 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
         .border(1.0, p.line)
         .radius(HARDWARE_RADIUS)
         .on_press(|_: &mut State| {})
-        .child(option_chip(
-            p,
-            "mix-armed",
-            "ARM MIX",
-            state.autodj.config.mix_armed,
-            p.amber,
-            State::toggle_mix_armed,
-        ))
         .child(section(p, "STYLE", style_chips))
         .child(section(p, "LENGTH", length_chips))
         .child(section(p, "BPM MATCH", bpm_chips))

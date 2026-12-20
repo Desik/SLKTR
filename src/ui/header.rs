@@ -48,7 +48,7 @@ pub(super) fn header_selector(
 }
 
 fn version_badge(p: &Palette) -> El {
-    el().px(5.0)
+    el().px(4.0)
         .py(2.0)
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
@@ -110,7 +110,17 @@ pub(super) fn keycap(
         .border(1., if active { accent } else { p.line })
         .hover_border(accent);
     if let Some(g) = glyph {
-        button = button.child(icon(g, 14.).color(color));
+        button = button.child(
+            icon(
+                g,
+                if matches!(caption, "REC" | "END" | "STOP") {
+                    10.
+                } else {
+                    14.
+                },
+            )
+            .color(color),
+        );
     }
     if glyph.is_none() || width > 30. {
         button = button.child(label(caption, 9., 750., color));
@@ -125,33 +135,13 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         "Mix ({}) · Left-click: toggle · Right-click: cycle style",
         config.style.label()
     );
-    let mix = el()
-        .key("mix-toggle")
-        .role("button")
+    let mix = keycap(p, "mix-toggle", "M I X", None, armed, p.amber, 40.)
         .label("MIX")
         .help(tooltip)
-        .checked(armed)
-        .focusable(true)
-        .size(30.0, HEADER_CONTROL_H)
-        .min_h(HEADER_CONTROL_H)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if armed { p.amber } else { p.panel_hi })
-        .border(1.0, if armed { p.amber } else { p.line })
-        .hover_fill(if armed { p.amber } else { p.control_hover })
-        .hover_border(if armed { p.amber } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
         .on_press(State::toggle_mix_armed)
         .on_secondary_press(
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
-        )
-        .child(mono(
-            "MIX".to_owned(),
-            9.0,
-            700.0,
-            if armed { p.bg } else { p.ink },
-        ));
+        );
     let trigger = el()
         .key("autodj-trigger")
         .role("button")
@@ -186,27 +176,61 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .child(trigger)
 }
 
+/// Compact final-bar countdown `4 · 3 · 2 · 1` beside `AUTO` while a transition is armed or
+/// scheduled, highlighting the active beat.
+fn autodj_countdown_pill(p: &Palette, active_beat: u8, c: bool) -> El {
+    let font = if c { 8.0 } else { 8.5 };
+    let mut pill = row()
+        .key("header-autodj-countdown")
+        .h(HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .items_center()
+        .justify_center()
+        .gap(if c { 1.5 } else { 2.0 })
+        .px(if c { 3.0 } else { 4.0 })
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.green.alpha(0.65));
+    for (index, beat) in [4u8, 3, 2, 1].into_iter().enumerate() {
+        if index > 0 {
+            pill = pill.child(mono("·".to_owned(), font, 800.0, p.dim).shrink_by(0.0));
+        }
+        let active = beat == active_beat;
+        pill = pill.child(
+            mono(
+                beat.to_string(),
+                font,
+                if active { 800.0 } else { 600.0 },
+                if active { p.green } else { p.dim },
+            )
+            .shrink_by(0.0),
+        );
+    }
+    pill
+}
+
 fn left_group(p: &Palette, state: &State, c: bool) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let sel = state.console_mode() == ConsoleMode::Selector;
-    let curve_active = state.params.get_choice(ParamId::CROSSFADER_CURVE) != 0;
-    let mut auto_mix = row()
-        .items_center()
-        .gap(2.0)
-        .shrink_by(0.0)
-        .child(
-            keycap(
-                p,
-                "header-auto",
-                "AUTO",
-                None,
-                state.autodj.config.auto_enabled,
-                p.green,
-                40.,
-            )
-            .on_press(State::toggle_auto_dj),
+    let curve = state.params.get_choice(ParamId::CROSSFADER_CURVE);
+    let visual = state.autodj_visual_state();
+    let mut auto_mix = row().items_center().gap(1.5).shrink_by(0.0).child(
+        keycap(
+            p,
+            "header-auto",
+            "AUTO",
+            None,
+            state.autodj.config.auto_enabled,
+            p.green,
+            40.,
         )
-        .child(mix_split_control(state, p));
+        .on_press(State::toggle_auto_dj),
+    );
+    if let Some(active_beat) = visual.countdown_beat {
+        auto_mix = auto_mix.child(autodj_countdown_pill(p, active_beat, c));
+    }
+    auto_mix = auto_mix.child(mix_split_control(state, p));
     if !c {
         auto_mix = auto_mix.child(
             mono(
@@ -225,12 +249,12 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
     }
     row()
         .items_center()
-        .gap(6.0)
+        .gap(2.0)
         .shrink_by(0.0)
         .child(
             row()
                 .items_center()
-                .gap(4.0)
+                .gap(2.0)
                 .shrink_by(0.0)
                 .child(brand(p))
                 .child(hamburger_button(p, state)),
@@ -295,25 +319,25 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                     .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Dj)),
                 ),
         )
-        .child(
+        .children((!single).then(|| {
             keycap(
                 p,
                 "header-crossfader-curve",
                 state.crossfader_curve_label(c),
                 None,
-                curve_active,
-                p.amber,
+                curve != 0,
+                if curve == 2 { p.blue } else { p.amber },
                 if c { 42. } else { 46. },
             )
             .help("Crossfader curve: Blend / Cut / Linear")
             .on_press(State::toggle_crossfader_curve)
-            .learn_press(state, ParamId::CROSSFADER_CURVE),
-        )
-        .child(auto_mix)
+            .learn_press(state, ParamId::CROSSFADER_CURVE)
+        }))
+        .children((!single).then_some(auto_mix))
 }
 fn brand(p: &Palette) -> El {
     row()
-        .gap(3.0)
+        .gap(2.0)
         .items_center()
         .shrink_by(0.0)
         .child(icon(&SLKTR_MARK, 20.0))
@@ -587,12 +611,8 @@ fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
             .help("Sampler (F2)")
             .on_press(State::toggle_sampler_panel),
         );
-    let preset_skin = row()
-        .items_center()
-        .gap(2.0)
-        .shrink_by(0.0)
-        .child(super::presets::preset_strip(state, c))
-        .child(header_selector(state, p, DropdownId::Skin, p.violet, 56.));
+    let preset = super::presets::preset_strip(state, c);
+    let skin = header_selector(state, p, DropdownId::Skin, p.violet, 56.);
     let midi = key(
         "midi-learn",
         "MIDI",
@@ -622,15 +642,30 @@ fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
             .on_press(State::request_stop)
             .learn_press(state, MidiAction::GlobalStop),
         );
+    let single = state.settings.layout == LayoutMode::SingleDeck;
+    let mut end = row().items_center().shrink_by(0.).gap(8.).child(skin);
+    if single {
+        end = end
+            .w(super::single_master_width(state.window_size()[0]) - 3.)
+            .justify_between()
+            .gap(2.);
+    }
     row()
         .items_center()
-        .gap(8.0)
-        .shrink_by(0.0)
+        .gap(8.)
+        .shrink_by(0.)
         .child(workspace)
-        .child(preset_skin)
-        .child(midi)
-        .child(record_stop)
-        .child(controls.ml(4.0))
+        .child(
+            row()
+                .items_center()
+                .gap(if single { 6. } else { 2. })
+                .child(preset)
+                .child(
+                    end.child(midi)
+                        .child(record_stop)
+                        .child(controls.ml(if single { 0. } else { 4. })),
+                ),
+        )
 }
 fn wing(p: &Palette, key: &'static str, content: El) -> El {
     panel_col(p)
@@ -640,7 +675,7 @@ fn wing(p: &Palette, key: &'static str, content: El) -> El {
         .h(HEADER_WING_H)
         .min_h(HEADER_WING_H)
         .shrink_by(0.)
-        .px(5.)
+        .px(3.)
         .py(0.)
         .justify_center()
         .child(content)
@@ -653,7 +688,7 @@ pub(crate) fn left_header_wing(state: &State, c: bool) -> El {
     wing(
         p,
         "header-left-wing",
-        line(6.0)
+        line(2.0)
             .child(left_group(p, state, c))
             .child(el().grow(1.))
             .child(recessed_side_toggle(p, state, 0)),
