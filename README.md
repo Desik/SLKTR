@@ -27,10 +27,11 @@
 
 ## What’s new in 0.1.6
 
-- **DJ Mode and Selector Mode.** Switch layouts from the header. DJ Mode puts both decks above a shared library with waveform zoom, beat jumps and beat loops.
-- **Unified Library.** Search tracks, artists and crates, filter by key or tempo, and queue tracks in PREPARE. Older crate files migrate when loaded.
-- **AutoDJ and one-button transitions.** AUTO plays PREPARE first, then follows the active library view. Arm MIX and press A or B for Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles. Move a fader or use transport controls to take over.
-- **Performance.** Large libraries use indexed search and cached sidebar counts. Transitions update live controls without rebuilding the whole view on every tick. Background workers handle library saves and artwork caching.
+- **Two decks, one library.** Switch to DJ Mode to zoom into waveforms, jump by beats and loop a phrase. Switch back to Selector and keep your place in the crate.
+- **Line up the next tune.** Hit **+** to build a queue. Let **AUTO** work through it, or use the handoff button to bring in the next track on the bar.
+- **Make the transition yours.** Right-click **MIX** to cycle through five styles, from Bass Swap to Echo Out. Move the crossfader to take over.
+
+Deck looping now defaults to off. [Read the full changelog](CHANGELOG.md).
 
 ## Get started on Windows
 
@@ -58,9 +59,9 @@ Runtime testing on macOS is still pending.
 
 **One deck or two.** Drag a track onto Deck A or choose **LIVE** for an audio input. Use **1 DECK** for a larger preamp, or switch to **2 DECK** to mix with the crossfader. Each deck has independent sub, bass, mids and tops controls. Both feed the same tape echo and spring or room reverb.
 
-**Build a crate.** Press **Tab**, choose **ADD FOLDER**, then use the arrow keys and **Enter** to load a track. Each deck remembers its own crate. You can play WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF. Pitch changes speed and key together unless **KEY** (key-lock) is enabled. For longer sets, load individual tracks.
+**Build a crate.** Open the library, add a folder and choose a track to load onto either deck. You can play WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF. Pitch changes speed and key together unless **KEY** (key-lock) is enabled. For longer sets, load individual tracks.
 
-**Import, analyze and harmonize.** Use **IMPORT** in the crate drawer to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. Choose Standard, Camelot or Open Key notation and apply `x0.5`, `x1` or `x2` per track. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+**Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. Choose Standard, Camelot or Open Key notation and apply `x0.5`, `x1` or `x2` per track. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads plus **SET 1**, **-10** and **+10** to set the downbeat and nudge the beat grid by 10 ms, with beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator drawn over the waveform.
 
@@ -262,7 +263,7 @@ The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A F
 FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
 profile. Hot-cue pads and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
-no `ParamId` entries — `ParamId::COUNT` is 212 (including the sync, master, key-lock and
+no `ParamId` entries — `ParamId::COUNT` is 216 (including the sync, master, key-lock and
 echo-clock controls above) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
 the second row at its defaults.

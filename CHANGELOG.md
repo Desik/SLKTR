@@ -1,11 +1,29 @@
 # Changelog
 
-## 0.1.6 - 2026-12-19
+## 0.1.6 - 2026-12-20
 
-- **DJ Mode and Selector Mode.** Switch layouts from the header. DJ Mode puts both decks above a shared library with waveform zoom, beat jumps and beat loops.
-- **Unified Library.** Search tracks, artists and crates, filter by key or tempo, and queue tracks in PREPARE. Older crate files migrate when loaded.
-- **AutoDJ and one-button transitions.** AUTO plays PREPARE first, then follows the active library view. Arm MIX and press A or B for Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles. Move a fader or use transport controls to take over.
-- **Performance.** Large libraries use indexed search and cached sidebar counts. Transitions update live controls without rebuilding the whole view on every tick. Background workers handle library saves and artwork caching.
+### Decks and mixing
+
+- Switch between Selector and DJ Mode without losing your place in the library. DJ Mode puts both decks above the track list. Show or hide the console, library and sampler independently.
+- Zoom into a waveform, jump by beats or loop a phrase. Quantize snaps cues and loop starts to the beat. **Deck looping now defaults to off.**
+- Shape each deck with its own filter. Choose Blend, Cut or Linear for the crossfader. Separate left and right clip indicators show which channel peaked.
+
+### AutoDJ and the queue
+
+- Add tracks to PREPARE with **+**. The resizable QUEUE panel shows what’s loading and which deck is ready. AUTO plays the queue first, then follows the current library view.
+- Choose Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles, then use the deck handoff button to time the transition to the next bar. Click again to cancel before it starts.
+- Move the crossfader to take over mid-transition. Right-click the idle deck’s handoff button to swap out the upcoming track.
+
+### Library and analysis
+
+- Browse folders and crates in one library. Search by track or artist, filter by key or tempo, select ranges and edit crates in place. Older crates migrate when opened.
+- Resize the collections sidebar and queue to fit your screen. Scroll through large libraries with a draggable scrollbar. Search indexes and a disk cache for artwork cut down on repeated work.
+- Analyze selected tracks in parallel, follow progress in the library and cancel a batch while it runs. Playback takes priority over background analysis.
+
+### Fixes and safeguards
+
+- Removing a folder clears stale entries from the catalog. A failed deck load clears its pending state without overwriting a newer selection.
+- The Stop button and Shift+Backspace now ask for confirmation. A MIDI Global Stop still stops audio immediately.
 
 ## 0.1.5 - 2026-12-16
 
