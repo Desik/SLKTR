@@ -219,7 +219,7 @@ fn side_column(state: &State, p: &Palette, deck: usize) -> El {
                 state,
                 format!("dj-master-deck-{deck_key}-filter"),
                 "FILTER",
-                ParamId::FILTER_CUTOFF_HZ,
+                ParamId::DECK_FILTERS[deck],
                 p.amber,
                 SIDE_DIAL_SIZE,
                 SIDE_COLUMN_WIDTH,
@@ -228,7 +228,7 @@ fn side_column(state: &State, p: &Palette, deck: usize) -> El {
                 state,
                 format!("dj-master-deck-{deck_key}-res"),
                 "RES",
-                ParamId::FILTER_RESONANCE,
+                ParamId::DECK_RESONANCES[deck],
                 p.amber,
                 SIDE_DIAL_SIZE,
                 SIDE_COLUMN_WIDTH,
@@ -433,15 +433,22 @@ fn center_column(state: &State, p: &Palette) -> El {
 pub(crate) fn dj_master_panel(state: &State) -> El {
     let p = palette(state.settings.theme);
     let single_deck = state.settings.layout == LayoutMode::SingleDeck;
+    let width = if single_deck {
+        super::single_master_width(state.window_size()[0])
+    } else {
+        PANEL_WIDTH
+    };
     let right_col = if single_deck {
-        side_column(state, p, 1).opacity(INACTIVE_DECK_OPACITY)
+        side_column(state, p, 1)
+            .disabled(true)
+            .opacity(INACTIVE_DECK_OPACITY)
     } else {
         side_column(state, p, 1)
     };
     panel_col(p)
         .key("dj-master")
-        .w(PANEL_WIDTH)
-        .min_w(PANEL_WIDTH)
+        .w(width)
+        .min_w(width)
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
@@ -453,7 +460,7 @@ pub(crate) fn dj_master_panel(state: &State) -> El {
                 .px(6.0)
                 .pt(8.0)
                 .pb(6.0)
-                .gap(4.0)
+                .gap(if width < PANEL_WIDTH { 0. } else { 4. })
                 .items_stretch()
                 .justify_between()
                 .child(side_column(state, p, 0))

@@ -92,6 +92,11 @@ pub(super) static MIDI: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M1 3h12v8H1zM4 3v5M7 3v5M10 3v5"/>"#,
 };
 
+pub(super) static RESET: Icon = Icon {
+    name: "slktr-reset",
+    view: 16.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.5" d="M2 8a6 6 0 1 1 1 4M2 3v5h5"/>"#,
+};
 pub(super) static PRESET: Icon = Icon {
     name: "slktr-preset",
     view: 14.,

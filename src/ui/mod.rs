@@ -103,13 +103,24 @@ pub(crate) fn probe(el: El, _name: &'static str) -> El {
     el
 }
 
+// The last of five equal FX columns starts at the Dub Siren divider.
+// Account for the outer margins, rack padding and four 1 px separators with 4 px gaps.
+pub(crate) fn single_master_width(width: f32) -> f32 {
+    ((width - 20. - 12. - 36.) / 5. + 11.).round()
+}
+
+const FULL_HEADER_WIDTH: f32 = 1580.;
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let (width, height) = cx.window_size();
+    // Use this frame's dimensions for compact controls and the shared master column.
+    // The on_layout callback runs after the view has already been composed.
+    state.dropdowns.set_window([0., 0., width, height]);
     let is_full_screen = cx.is_full_screen();
     let maximized = cx.is_maximized();
     let controls = header::window_controls(p, maximized, is_full_screen);
-    let compact_header = width < 1440.0;
+    let compact_header = width < FULL_HEADER_WIDTH;
     let layout = state.settings.layout;
     let edit_width = edit_bay_width(layout, width);
     let short = height < INLINE_SAMPLER_HEIGHT;
@@ -126,6 +137,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra).max(0.0);
     let top_h = if short { 304.0 } else { 314.0 };
     let rack_extra = 0.;
+    let library_active = state.library_visible;
     let top_row = match layout {
         LayoutMode::DualDeck => row()
             .key("dj-top-row")
@@ -161,32 +173,44 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     ))
                     .child(dj_deck::dj_deck_panel(state, 1).grow(1.0).min_h(0.0)),
             ),
-        LayoutMode::SingleDeck => row()
-            .key("dj-top-row")
-            .w_full()
-            .h(top_h)
-            .shrink_by(0.0)
-            .gap(6.0)
-            .items_stretch()
-            .child(
-                col()
-                    .key("dj-single-wing-stack")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h_full()
-                    .gap(4.0)
-                    .child(probe(
-                        header::single_deck_header_wing(state, compact_header, controls),
-                        "header-single-wing",
-                    ))
-                    .child(dj_deck::dj_deck_panel(state, 0).grow(1.0).min_h(0.0)),
-            )
-            .child(dj_master::dj_master_panel(state)),
+        LayoutMode::SingleDeck => {
+            let deck_height = top_h - header::HEADER_WING_H - 4.;
+            let deck = dj_deck::dj_deck_panel(state, 0)
+                .h(deck_height)
+                .shrink_by(0.);
+            let mut left = col()
+                .key("dj-single-wing-stack")
+                .grow(1.)
+                .min_w(0.)
+                .gap(gap)
+                .child(deck);
+            let mut height = deck_height;
+            if library_active {
+                left = left.child(toolbar_strip::toolbar_strip(state));
+                height += gap + toolbar_strip::TOOLBAR_H;
+            }
+            col()
+                .w_full()
+                .h(height + header::HEADER_WING_H + 4.)
+                .gap(4.)
+                .shrink_by(0.)
+                .child(probe(
+                    header::single_deck_header_wing(state, compact_header, controls),
+                    "header-single-wing",
+                ))
+                .child(
+                    row()
+                        .key("dj-top-row")
+                        .w_full()
+                        .h(height)
+                        .gap(6.)
+                        .items_stretch()
+                        .child(left)
+                        .child(dj_master::dj_master_panel(state)),
+                )
+        }
     };
-
     let main = col().w_full().grow(1.0).min_h(0.0).gap(gap).child(top_row);
-    let library_active = state.library_visible;
-
     let main = if library_active {
         // When LIBRARY is open, the Middle 3-Column Toolbar Strip (with the
         // persistent crossfader centered under Master) sits above the two-pane virtualized
@@ -206,8 +230,24 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(queue_panel::splitter(state))
                 .child(queue_panel::queue_panel(state));
         }
-        main.child(toolbar_strip::toolbar_strip(state))
-            .child(unified_library)
+        if layout == LayoutMode::SingleDeck {
+            main.child(
+                row()
+                    .w_full()
+                    .grow(1.)
+                    .min_h(0.)
+                    .gap(6.)
+                    .items_stretch()
+                    .child(unified_library.min_w(0.))
+                    .child(panels::center_insert_crossfader_bay(
+                        state,
+                        body_extra_height,
+                    )),
+            )
+        } else {
+            main.child(toolbar_strip::toolbar_strip(state))
+                .child(unified_library)
+        }
     } else {
         // Whenever Isolators are visible (LIBRARY toggled OFF), Decks
         // sit directly above Isolators with the 292 px COLOR/GLUE + bottom Crossfader column

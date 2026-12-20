@@ -16,7 +16,7 @@ use crate::preset::LayoutMode;
 use rune::{Color, Cursor, El, TextStyle, el, row, text_input};
 
 /// Fixed strip height, matching the toolbar slot beneath the Deck A / Master / Deck B row.
-const TOOLBAR_H: f32 = 44.0;
+pub(super) const TOOLBAR_H: f32 = 44.0;
 /// Horizontal gap between the three toolbar panels.
 const PANEL_GAP: f32 = 6.0;
 

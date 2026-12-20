@@ -360,7 +360,11 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
 /// Mode with `LIBRARY` toggled OFF). Matches `dj_master_panel`'s exact width.
 pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> El {
     // Share the extra vertical space between both dials and their surrounding gaps.
-    let dial = (22.0 + extra_height * 0.35).min(50.0);
+    let dial = if state.settings.layout == LayoutMode::SingleDeck && state.library_visible {
+        (22. + extra_height * 0.25).min(36.)
+    } else {
+        (22.0 + extra_height * 0.35).min(50.0)
+    };
     let p = palette(state.settings.theme);
     let color_on = state.params.get_bool(ParamId::COLOR_FILTER_ENABLED);
     let glue_on = state.params.get_bool(ParamId::BUS_GLUE_ENABLED);
@@ -482,6 +486,18 @@ pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> 
         .child(el().w(1.0).h_full().fill(p.line))
         .child(glue_block);
 
+    if !dual && state.library_visible {
+        let width = super::single_master_width(state.window_size()[0]);
+        return panel_col(p)
+            .key("single-master-inserts")
+            .w(width)
+            .min_w(width)
+            .shrink_by(0.)
+            .h_full()
+            .min_h(0.)
+            .padding(4.)
+            .child(inserts);
+    }
     let vol_b = if dual {
         bay_volume_fader(state, p, 1)
     } else {
@@ -499,10 +515,15 @@ pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> 
         .child(el().w(1.0).h_full().fill(p.line))
         .child(vol_b);
 
+    let width = if dual {
+        super::dj_master::PANEL_WIDTH
+    } else {
+        super::single_master_width(state.window_size()[0])
+    };
     let mut bay = panel_col(p)
         .key("center-insert-crossfader-bay")
-        .w(super::dj_master::PANEL_WIDTH)
-        .min_w(super::dj_master::PANEL_WIDTH)
+        .w(width)
+        .min_w(width)
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)

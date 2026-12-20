@@ -25,8 +25,6 @@ const TABLE_PX: f32 = 8.0;
 const TABLE_GAP: f32 = 8.0;
 /// Shared column widths. Title and Artist split the remaining width 3:2.
 const STATUS_W: f32 = 68.0;
-const TITLE_MIN_W: f32 = 140.0;
-const ARTIST_MIN_W: f32 = 110.0;
 const BPM_W: f32 = 68.0;
 const KEY_W: f32 = 64.0;
 const TIME_W: f32 = 56.0;
@@ -121,14 +119,14 @@ fn table_header(state: &State, p: &Palette) -> El {
         .child(sort_header(
             state,
             p,
-            row().grow(3.0).min_w(TITLE_MIN_W),
+            row().grow(3.0).min_w(0.),
             "TITLE",
             LibrarySortColumn::Title,
         ))
         .child(sort_header(
             state,
             p,
-            row().grow(2.0).min_w(ARTIST_MIN_W),
+            row().grow(2.0).min_w(0.),
             "ARTIST",
             LibrarySortColumn::Artist,
         ))
@@ -289,6 +287,7 @@ fn render_row(state: &State, index: usize) -> El {
     let missing = view.missing;
     let path = view.path;
 
+    let single = state.settings.layout == crate::LayoutMode::SingleDeck;
     let status_cell = fixed_cell(STATUS_W).child(status_badge(p, view.status));
     let title = label(&title_text, TYPE_BUTTON_SMALL, 600.0, p.ink)
         .truncate()
@@ -327,16 +326,16 @@ fn render_row(state: &State, index: usize) -> El {
                 row_action_button(
                     p,
                     format!("library-row-{index}-load-a"),
-                    "A",
+                    if single { "LOAD A" } else { "A" },
                     "Load track to Deck A",
                     p.deck_a,
                     false,
                     move |state| state.load_library_path(0, load_a_path.clone()),
                 )
-                .w(24.0)
-                .min_w(24.0),
+                .w(if single { 51. } else { 24. })
+                .min_w(24.),
             )
-            .child(
+            .children((!single).then(|| {
                 row_action_button(
                     p,
                     format!("library-row-{index}-load-b"),
@@ -347,8 +346,8 @@ fn render_row(state: &State, index: usize) -> El {
                     move |state| state.load_library_path(1, load_b_path.clone()),
                 )
                 .w(24.0)
-                .min_w(24.0),
-            )
+                .min_w(24.0)
+            }))
             .child(
                 row_action_button(
                     p,
@@ -552,14 +551,16 @@ fn track_menu(
         false,
         move |state, _| state.load_library_path(0, load_a.clone()),
     ));
-    let load_b = path.to_path_buf();
-    rows.push(menu_item(
-        p,
-        "library-menu-load-deck-b".to_owned(),
-        "Load to Deck B",
-        false,
-        move |state, _| state.load_library_path(1, load_b.clone()),
-    ));
+    if state.settings.layout == crate::LayoutMode::DualDeck {
+        let load_b = path.to_path_buf();
+        rows.push(menu_item(
+            p,
+            "library-menu-load-deck-b".to_owned(),
+            "Load to Deck B",
+            false,
+            move |state, _| state.load_library_path(1, load_b.clone()),
+        ));
+    }
     let prepare = path.to_path_buf();
     rows.push(menu_item(
         p,
