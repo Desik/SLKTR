@@ -320,11 +320,6 @@ fn gr_strip(state: &State, p: &Palette) -> El {
 }
 
 fn phones(state: &State, p: &Palette, d: usize) -> El {
-    static HP: rune::Icon = rune::Icon {
-        name: "master-hp",
-        view: 24.,
-        body: r#"<path fill="currentColor" d="M2 12a10 10 0 0 1 20 0v6a3 3 0 0 1-3 3h-3v-9h3.5a7.5 7.5 0 0 0-15 0H8v9H5a3 3 0 0 1-3-3z"/>"#,
-    };
     let id = ParamId::DECK_MONITOR_CUES[d];
     let on = state.params.get_bool(id);
     let accent = if d == 0 { p.deck_a } else { p.deck_b };
@@ -344,7 +339,13 @@ fn phones(state: &State, p: &Palette, d: usize) -> El {
     .radius(HARDWARE_RADIUS)
     .fill(p.panel_hi)
     .border(1., p.line)
-    .child(rune::icon(&HP, 15.).color(if on { accent } else { p.dim }))
+    .child(
+        rune::icon(&super::icons::HEADPHONES, super::theme::ICON_LG).color(if on {
+            accent
+        } else {
+            p.dim
+        }),
+    )
     .on_press(move |s: &mut State| s.toggle_headphone_cue(d))
     .learn_press(state, id)
 }

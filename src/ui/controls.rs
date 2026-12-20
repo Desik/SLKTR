@@ -4,11 +4,15 @@
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
 
-use super::icons::{POWER_OFF, POWER_ON};
+use super::icons::{
+    CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, MODIFIED_MARKER, POWER_OFF, POWER_ON,
+};
+pub(super) use super::icons::{MINUS as MINUS_ICON, PLUS as PLUS_ICON};
 use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H, CONTROL_H_SMALL, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS,
-    Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_VALUE,
+    ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB,
+    TYPE_VALUE,
 };
 use crate::SegmentMeter;
 use crate::State;
@@ -24,38 +28,6 @@ use rune::{
     row, text,
 };
 
-// One 12 pt grid and a 1.6 pt stroke for every selector chevron, so the preset steppers and
-// dropdown wells share the same optical weight instead of falling back to ASCII glyphs.
-static CHEVRON_LEFT: Icon = Icon {
-    name: "slktr-chevron-left",
-    view: 12.0,
-    body: r#"<path d="M7.5 3L4.5 6L7.5 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static CHEVRON_RIGHT: Icon = Icon {
-    name: "slktr-chevron-right",
-    view: 12.0,
-    body: r#"<path d="M4.5 3L7.5 6L4.5 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static CHEVRON_DOWN: Icon = Icon {
-    name: "slktr-chevron-down",
-    view: 12.0,
-    body: r#"<path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-pub(crate) static MINUS_ICON: Icon = Icon {
-    name: "slktr-minus",
-    view: 12.0,
-    body: r#"<path d="M3 6H9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-};
-pub(crate) static PLUS_ICON: Icon = Icon {
-    name: "slktr-plus",
-    view: 12.0,
-    body: r#"<path d="M3 6H9M6 3V9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-};
-static MODIFIED_MARKER: Icon = Icon {
-    name: "slktr-modified",
-    view: 12.0,
-    body: r#"<path d="M6 2.5L9.5 6L6 9.5L2.5 6Z" fill="currentColor"/>"#,
-};
 static KNOB_SCALE: Icon = Icon {
     name: "slktr-knob-scale",
     view: 32.0,
@@ -136,7 +108,7 @@ where
         .hover_border(accent)
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| on_press(state))
-        .child(chevron(direction, 9.0, p.muted))
+        .child(chevron(direction, ICON_SM, p.muted))
 }
 
 fn button_label(p: &Palette, caption: &'static str, active: bool, size: f32) -> El {
@@ -162,6 +134,31 @@ fn button_face(
         .cursor(Cursor::Pointer)
 }
 
+fn labeled_icon_button_impl(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: &'static Icon,
+    active: bool,
+    accent: Color,
+    trailing: bool,
+) -> El {
+    let symbol = icon(glyph, ICON_SM)
+        .color(if active { p.bg } else { p.muted })
+        .shrink_by(0.0);
+    let label = button_label(p, caption, active, TYPE_BUTTON);
+    let content = if trailing {
+        [label, symbol]
+    } else {
+        [symbol, label]
+    };
+    button_face(p, key, caption, active, accent)
+        .px(7.0)
+        .min_h(CONTROL_H_SMALL)
+        .center()
+        .child(row().items_center().gap(4.0).children(content))
+}
+
 /// A dense transport or utility control with a symbol alongside its visible label.
 pub(super) fn labeled_icon_button(
     p: &Palette,
@@ -171,16 +168,19 @@ pub(super) fn labeled_icon_button(
     active: bool,
     accent: Color,
 ) -> El {
-    let symbol = icon(glyph, 10.0)
-        .color(if active { p.bg } else { p.muted })
-        .shrink_by(0.0);
-    let label = button_label(p, caption, active, TYPE_BUTTON);
-    let content = [symbol, label];
-    button_face(p, key, caption, active, accent)
-        .px(7.0)
-        .min_h(CONTROL_H_SMALL)
-        .center()
-        .child(row().items_center().gap(4.0).children(content))
+    labeled_icon_button_impl(p, key, caption, glyph, active, accent, false)
+}
+
+/// Same as [`labeled_icon_button`], but places the icon after the caption (e.g. `NEXT ▶|`).
+pub(super) fn labeled_icon_button_trailing(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: &'static Icon,
+    active: bool,
+    accent: Color,
+) -> El {
+    labeled_icon_button_impl(p, key, caption, glyph, active, accent, true)
 }
 
 /// Square enable switch used beside rack and master insert titles.
@@ -200,7 +200,7 @@ pub(super) fn power_button(
         .center()
         .on_press(move |state: &mut State| state.toggle_param(id))
         .child(
-            icon(if enabled { &POWER_ON } else { &POWER_OFF }, 11.0).color(if enabled {
+            icon(if enabled { &POWER_ON } else { &POWER_OFF }, ICON_MD).color(if enabled {
                 p.bg
             } else {
                 p.muted
@@ -355,7 +355,7 @@ where
                 Phase::Move => {}
             },
         )
-        .child(icon(glyph, 14.0).color(if active { p.bg } else { p.muted }))
+        .child(icon(glyph, ICON_MD).color(if active { p.bg } else { p.muted }))
 }
 
 /// The one vertical gap every knob uses between its ring, silkscreen caption and value
@@ -1381,14 +1381,19 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .justify_center()
         .items_center();
     if let Some(direction) = auto_dir {
-        let caption = match direction {
-            CrossfadeDirection::AToB => "A > B",
-            CrossfadeDirection::BToA => "A < B",
+        let arrow = match direction {
+            CrossfadeDirection::AToB => ChevronDirection::Right,
+            CrossfadeDirection::BToA => ChevronDirection::Left,
         };
         center = center.child(
-            super::theme::mono(caption.to_owned(), 8.0, 750.0, p.green)
+            row()
                 .key("crossfader-auto-dir")
-                .shrink_by(0.0),
+                .items_center()
+                .gap(2.0)
+                .shrink_by(0.0)
+                .child(super::theme::mono("A".to_owned(), 8.0, 750.0, p.green))
+                .child(chevron(arrow, ICON_SM, p.green))
+                .child(super::theme::mono("B".to_owned(), 8.0, 750.0, p.green)),
         );
     }
     center = center.child(slider);
@@ -1620,11 +1625,11 @@ fn dropdown_trigger_impl(
             .help(format!("Preset menu (F7) · {value}"))
             .justify_center();
         return if state.window_size()[0] < super::FULL_HEADER_WIDTH {
-            trigger.child(icon(&super::icons::PRESET, 14.).color(p.muted))
+            trigger.child(icon(&super::icons::PRESET, ICON_LG).color(p.muted))
         } else {
             trigger
                 .child(super::theme::label("PRESET", 9., 750., p.ink))
-                .child(down_chevron(8., p.muted))
+                .child(down_chevron(ICON_XS, p.muted))
         };
     }
     if field {
@@ -1646,9 +1651,9 @@ fn dropdown_trigger_impl(
             .min_w(0.0),
         );
         if tweaked {
-            trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
+            trigger = trigger.child(icon(&MODIFIED_MARKER, ICON_XS).color(accent));
         }
-        trigger.child(chevron(ChevronDirection::Down, 10.0, p.muted).shrink_by(0.0))
+        trigger.child(chevron(ChevronDirection::Down, ICON_SM, p.muted).shrink_by(0.0))
     } else {
         trigger = trigger.justify_center().child(
             super::theme::label(
@@ -1661,7 +1666,7 @@ fn dropdown_trigger_impl(
             .min_w(0.0),
         );
         if tweaked {
-            trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
+            trigger = trigger.child(icon(&MODIFIED_MARKER, ICON_XS).color(accent));
         }
         trigger
     }

@@ -4,11 +4,13 @@
 
 use super::controls::{dropdown_trigger, tiny_button, tiny_button_tx};
 use super::icons;
-use super::icons::{MENU, RECORD, RESCAN, STOP};
+use super::icons::{
+    CLOSE, MENU, RECORD, RESCAN, STOP, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE,
+};
 use super::learn::LearnControl;
 use super::theme::{
-    HARDWARE_RADIUS, HEADER_H, Palette, TYPE_BRAND, TYPE_BUTTON, TYPE_META, divider, label, mono,
-    palette, panel_col,
+    HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
+    TYPE_BUTTON, TYPE_META, divider, label, mono, palette, panel_col,
 };
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
@@ -79,7 +81,7 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
             state.autodj_popover_open = false;
             state.toggle_hamburger();
         })
-        .child(icon(&MENU, 11.0).color(if open { p.amber } else { p.ink }))
+        .child(icon(&MENU, ICON_MD).color(if open { p.amber } else { p.ink }))
 }
 
 pub(super) fn keycap(
@@ -110,17 +112,12 @@ pub(super) fn keycap(
         .border(1., if active { accent } else { p.line })
         .hover_border(accent);
     if let Some(g) = glyph {
-        button = button.child(
-            icon(
-                g,
-                if matches!(caption, "REC" | "END" | "STOP") {
-                    10.
-                } else {
-                    14.
-                },
-            )
-            .color(color),
-        );
+        let size = if std::ptr::eq(g, &RECORD) || std::ptr::eq(g, &STOP) {
+            ICON_SM
+        } else {
+            ICON_LG
+        };
+        button = button.child(icon(g, size).color(color));
     }
     if glyph.is_none() || width > 30. {
         button = button.child(label(caption, 9., 750., color));
@@ -161,7 +158,7 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .on_press(State::toggle_autodj_popover)
         .child(super::controls::down_chevron(
-            8.0,
+            ICON_XS,
             if open { p.amber } else { p.dim },
         ));
     row()
@@ -442,26 +439,6 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
 }
 
 pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) -> El {
-    static MIN: Icon = Icon {
-        name: "window-min",
-        view: 12.0,
-        body: r#"<path fill="currentColor" d="M1 8h10v1.4H1Z"/>"#,
-    };
-    static MAX: Icon = Icon {
-        name: "window-max",
-        view: 12.0,
-        body: r#"<path fill="none" stroke="currentColor" stroke-width="1.3" d="M2 2h8v8H2Z"/>"#,
-    };
-    static RESTORE: Icon = Icon {
-        name: "window-restore",
-        view: 12.0,
-        body: r#"<path fill="none" stroke="currentColor" stroke-width="1.2" d="M1.5 4h6.5v6.5H1.5ZM4 3V1.5h6.5V8H9"/>"#,
-    };
-    static CLOSE: Icon = Icon {
-        name: "window-close",
-        view: 12.0,
-        body: r#"<path stroke="currentColor" stroke-width="1.5" d="M2 2l8 8M2 10l8-8"/>"#,
-    };
     let button = |glyph: &'static Icon, caption: &'static str| {
         header_button(
             el().key(glyph.name)
@@ -475,19 +452,22 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
                 .border(1.0, p.line)
                 .hover_fill(p.control_hover)
                 .hover_border(p.control_hover_line)
-                .child(icon(glyph, 12.0).color(p.ink)),
+                .child(icon(glyph, ICON_MD).color(p.ink)),
             22.0,
         )
     };
     let zoom = if maximized || fullscreen {
-        button(&RESTORE, "Restore")
+        button(&WINDOW_RESTORE, "Restore")
     } else {
-        button(&MAX, "Maximize")
+        button(&WINDOW_MAXIMIZE, "Maximize")
     };
     row()
         .gap(2.0)
         .shrink_by(0.0)
-        .child(button(&MIN, "Minimize").on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()))
+        .child(
+            button(&WINDOW_MINIMIZE, "Minimize")
+                .on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()),
+        )
         .child(zoom.on_press(move |_: &mut State, tx: &mut rune::Tx| {
             if fullscreen {
                 tx.set_full_screen(false);
@@ -517,10 +497,19 @@ fn recording_controls(state: &State, p: &Palette, c: bool) -> El {
         RecordingUi::Pending(id) => {
             let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
                 .label("Save recording");
-            let discard = tiny_button(p, "record-discard", "×", false, p.red, move |state| {
-                state.discard_take(id)
-            })
-            .label("Discard recording");
+            let discard = el()
+                .key("record-discard")
+                .role("button")
+                .label("Discard recording")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.panel_hi)
+                .border(1.0, p.line)
+                .hover_fill(p.control_hover)
+                .hover_border(p.red)
+                .child(icon(&CLOSE, ICON_SM).color(p.muted))
+                .on_press(move |state: &mut State| state.discard_take(id));
             return row()
                 .key("pending-recording")
                 .gap(gap)
@@ -771,7 +760,7 @@ where
         .cursor(Cursor::Pointer)
         .on_press(on_press);
     if let Some(glyph) = icon_glyph {
-        r = r.child(icon(glyph, 10.0).color(p.green));
+        r = r.child(icon(glyph, ICON_SM).color(p.green));
     }
     r = r.child(
         label(caption, TYPE_BUTTON, 700.0, p.ink)
