@@ -17,6 +17,7 @@ use rune::{Color, Cursor, Drag, El, Live, col, el, row};
 use std::path::PathBuf;
 
 /// One panel height with no extra window height: a 24 pt header and a 116 pt body row.
+pub(crate) const FIXED_HEIGHT: f32 = 200.;
 pub(crate) const SAMPLER_HEIGHT: f32 = 156.0;
 const HEADER_H: f32 = 24.0;
 const BODY_GAP: f32 = 8.0;
@@ -714,9 +715,9 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
         .justify_between()
         .child(mode_switch)
         .child(gain.w(68.0 + knob_growth).min_w(68.0 + knob_growth))
-        .child(start.w(58.0 + knob_growth).min_w(58.0 + knob_growth))
-        .child(echo.w(56.0 + knob_growth).min_w(56.0 + knob_growth))
-        .child(verb.w(54.0 + knob_growth).min_w(54.0 + knob_growth));
+        .child(start.w(62.0 + knob_growth).min_w(62.0 + knob_growth))
+        .child(echo.w(59.0 + knob_growth).min_w(59.0 + knob_growth))
+        .child(verb.w(57.0 + knob_growth).min_w(57.0 + knob_growth));
 
     col()
         .key("pad-edit-bay")
@@ -876,7 +877,8 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
     panel_col(p)
         .w_full()
         .h(SAMPLER_HEIGHT + extra_height)
-        .min_h(SAMPLER_HEIGHT)
+        .min_h(FIXED_HEIGHT)
+        .shrink_by(0.)
         .padding(6.0)
         .gap(4.0)
         .child(header)

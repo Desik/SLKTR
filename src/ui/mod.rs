@@ -115,35 +115,16 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let show_sampler = !short && state.sampler_visible();
     let drawer = short && state.sampler_drawer;
     let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
-    let extra_height = (height - INLINE_SAMPLER_HEIGHT).max(0.0);
-    let show_isolators = !state.library_visible;
-    let compact_bay = show_isolators && show_sampler && extra_height < 32.0;
-    let gap = if short || compact_bay {
-        4.0
-    } else if show_isolators {
-        5.0
-    } else {
-        8.0
-    };
-    // Toolbars keep their intrinsic heights. When isolators are open, keep sampler compact so
-    // the vertical 4-band faders and KILL/HOLD buttons stay tall and unclipped at 960 px.
-    let sampler_extra = if show_sampler && !show_isolators {
-        (extra_height * 0.20).min(180.0)
-    } else {
-        0.0
-    };
+    let gap = if short { 4. } else { 6. };
+    let sampler_extra = sampler::FIXED_HEIGHT - sampler::SAMPLER_HEIGHT;
     let body_baseline = if show_sampler {
         INLINE_SAMPLER_HEIGHT
     } else {
         INLINE_SAMPLER_HEIGHT - sampler::SAMPLER_HEIGHT - 8.0
     };
     let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra).max(0.0);
-    let top_h = if short || compact_bay { 304.0 } else { 314.0 };
-    let rack_extra = if show_isolators {
-        0.0
-    } else {
-        (body_extra_height * 0.12).min(96.0)
-    };
+    let top_h = if short { 304.0 } else { 314.0 };
+    let rack_extra = 0.;
     let top_row = match layout {
         LayoutMode::DualDeck => row()
             .key("dj-top-row")
@@ -246,11 +227,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     ))
                     .child(panels::deck_isolator(state, 1));
                 main.child(isolator_bay)
-                    .child(panels::effects_rack_horizontal(
-                        state,
-                        extra_width,
-                        rack_extra,
-                    ))
             }
             LayoutMode::SingleDeck => {
                 let lower = row()
@@ -266,12 +242,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                             .min_w(300.0)
                             .min_h(0.0),
                     )
-                    .child(
+                    .children(state.fx_visible.then(|| {
                         panels::effects_rack_vertical(state, extra_width, body_extra_height)
                             .grow(64.0)
                             .min_w(480.0)
-                            .min_h(0.0),
-                    )
+                            .min_h(0.0)
+                    }))
                     .child(panels::center_insert_crossfader_bay(
                         state,
                         body_extra_height,
@@ -280,24 +256,26 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         }
     };
-    let body = main;
+    let body = if state.fx_visible && (library_active || layout == LayoutMode::DualDeck) {
+        main.child(panels::effects_rack_horizontal(
+            state,
+            extra_width,
+            rack_extra,
+        ))
+    } else {
+        main
+    };
 
-    // Overlay the lower rack without taking space from the faders or changing
-    // the saved inline preference. Block presses through gaps between pads.
+    // Short windows scroll the console above the fixed sampler so FX stays reachable.
     let body = probe(body, "body");
-    let body = if drawer {
-        body.child(
-            el().key("sampler-scrim")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(sampler::SAMPLER_HEIGHT + 8.0)
-                .fill(Color::p3a(0.0, 0.0, 0.0, 0.55))
-                .on_press(|_: &mut State| {}),
-        )
-        .child(
-            sampler::sampler_panel(state, 0.0, edit_width)
-                .key("sampler-drawer")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0)),
-        )
+    let body = if (drawer || show_sampler) && height < 940. {
+        col()
+            .key("console-scroll")
+            .grow(1.)
+            .min_h(0.)
+            .w_full()
+            .scroll(rune::ScrollSpec::default())
+            .child(body.min_h(660.).shrink_by(0.))
     } else {
         body
     };
@@ -309,7 +287,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pb(if short { 4.0 } else { 8.0 })
         .gap(gap)
         .child(body);
-    if show_sampler {
+    if show_sampler || drawer {
         content = content.child(
             probe(
                 sampler::sampler_panel(state, sampler_extra, edit_width),

@@ -136,9 +136,9 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
         .child(label(
             band.label(),
             if single {
-                TYPE_SECTION_TITLE
+                TYPE_SECTION_TITLE - 1.0
             } else {
-                TYPE_KNOB
+                TYPE_KNOB - 1.0
             },
             800.0,
             accent,

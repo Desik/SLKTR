@@ -999,6 +999,7 @@ pub struct State {
     pub queue_panel_open: bool,
     sidebar_width: f32,
     queue_width: f32,
+    fx_visible: bool,
     pub reset_library_confirm: bool,
 }
 
@@ -1374,6 +1375,7 @@ impl State {
             queue_panel_open: false,
             sidebar_width: initial_sidebar_width,
             queue_width,
+            fx_visible: true,
             reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -1721,7 +1723,7 @@ impl State {
         self.status = if self.library_visible {
             "Library view active.".to_owned()
         } else {
-            "Isolators and FX rack revealed.".to_owned()
+            "Isolators visible.".to_owned()
         };
     }
 
