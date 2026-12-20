@@ -241,6 +241,7 @@ where
         .focusable(true)
         .px(7.0)
         .py(4.0)
+        .center()
         .min_h(CONTROL_H_SMALL)
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
@@ -269,6 +270,7 @@ where
         .focusable(true)
         .px(6.0)
         .py(3.0)
+        .center()
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
@@ -296,6 +298,7 @@ where
         .focusable(true)
         .px(6.0)
         .py(3.0)
+        .center()
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
         .border(1.0, if active { accent } else { p.line })
@@ -429,7 +432,7 @@ fn stacked_compact_stack(
         .gap(1.0)
         .child(dial)
         .child(
-            super::theme::label(caption, TYPE_KNOB - 1.0, 700.0, p.muted)
+            super::theme::label(caption, TYPE_KNOB - 2.0, 700.0, p.muted)
                 .truncate()
                 .max_w(slot_width),
         )

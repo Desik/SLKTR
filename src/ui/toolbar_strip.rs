@@ -102,8 +102,8 @@ fn search_well(state: &State, p: &Palette) -> El {
         .key("library-search-well")
         .grow(1.0)
         .min_w(120.0)
-        .h(26.0)
-        .min_h(26.0)
+        .h(22.0)
+        .min_h(22.0)
         .items_center()
         .gap(2.0)
         .px(4.0)
@@ -123,8 +123,8 @@ fn search_well(state: &State, p: &Palette) -> El {
                 .min_w(0.0)
                 .h(22.0)
                 .px(2.0)
-                .py(0.0)
-                .fill(p.well)
+                .py(4.0)
+                .fill(Color::TRANSPARENT)
                 .on_edit(|state: &mut State| &mut state.library_search_edit)
                 .on_input_change(|state: &mut State, _| state.library_search_changed()),
         );

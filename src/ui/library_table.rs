@@ -71,6 +71,7 @@ fn sort_header(
         SortDirection::Desc => "▼",
     });
     let mut header = cell
+        .items_center()
         .key(format!("library-sort-{}", sort_slug(column)))
         .role("button")
         .label(format!("Sort by {caption}"))

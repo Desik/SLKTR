@@ -263,7 +263,7 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool) -> El {
         .min_w(0.0)
         .h(20.0)
         .px(2.0)
-        .py(0.0)
+        .py(3.0)
         .fill(p.well)
         .on_edit(|state: &mut State| &mut state.library_new_crate_edit);
 

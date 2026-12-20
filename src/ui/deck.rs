@@ -1996,7 +1996,7 @@ fn deck_identity(state: &State, deck: usize, accent: Color) -> El {
             row()
                 .grow(1.0)
                 .min_w(0.0)
-                .items_baseline()
+                .items_center()
                 .gap(5.0)
                 .child(label(
                     if deck == 0 { "DECK A" } else { "DECK B" },
