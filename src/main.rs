@@ -10182,4 +10182,263 @@ mod tests {
         assert_eq!(target.get_choice(ParamId::DECK_SOURCES[1]), 1);
         assert_eq!(target.get_choice(ParamId::DECK_SOURCES[0]), 0);
     }
+
+    #[test]
+    fn phase3b_autodj_preloads_paused_deck_and_next_triggers_immediately() {
+        if std::env::var_os("SLKTR_PHASE3B_AUTODJ_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase3b-autodj-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase3b_autodj_preloads_paused_deck_and_next_triggers_immediately",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE3B_AUTODJ_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase3b-autodj-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1200i16).unwrap();
+                writer.write_sample(1200i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        // Short 2.0 s WAVs sit inside the outro window immediately without waiting for seek.
+        let track_a = make_wav("track-a.wav", 2.0);
+        let track_b_paused = make_wav("track-b-paused.wav", 2.0);
+        let track_next = make_wav("track-next.wav", 2.0);
+
+        let mut state = State::new();
+        state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        state.params.set_bool(ParamId::DECK_LOOPS[0], true);
+        state.params.set_bool(ParamId::DECK_LOOPS[1], false);
+        state.library = library::LibraryState::new();
+        state.library.entries = vec![
+            CrateEntry::from_path(track_a.clone()).unwrap(),
+            CrateEntry::from_path(track_b_paused.clone()).unwrap(),
+            CrateEntry::from_path(track_next.clone()).unwrap(),
+        ];
+        state.library.toggle_prepare(&track_next);
+        state.rebuild_library_cache();
+
+        // Load track A (playing) and track B (paused) so opposite deck is occupied but paused.
+        state.load_library_path(0, track_a.clone());
+        state.load_track_internal(1, track_b_paused.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        state.deck_loading = [false, false];
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+
+        // With LOOP active, AUTO reports the concise block reason instead of failing silently.
+        state.toggle_auto_dj();
+        assert_eq!(state.autodj.block_reason(&state), Some("AUTO: LOOP ACTIVE"));
+        assert_eq!(state.autodj.next_label(&state), "AUTO: LOOP ACTIVE");
+
+        // Disable LOOP: AUTO overwrites paused Deck B and fires automatically before track end.
+        state.params.set_bool(ParamId::DECK_LOOPS[0], false);
+        state.autodj.config.length = autodj::TransitionLength::Seconds(2.0);
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick(&mut state, 0.05);
+        state.autodj = dj;
+        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Preloading);
+
+        while state.engine.deck_loading(1) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick(&mut state, 0.05);
+        state.autodj = dj;
+        assert!(
+            matches!(
+                state.autodj.phase,
+                autodj::AutoDjPhase::Transitioning {
+                    source_deck: 0,
+                    target_deck: 1,
+                    ..
+                }
+            ),
+            "AUTO should fire transition automatically onto overwritten paused Deck B"
+        );
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_next.as_path())
+        );
+
+        // Now test immediate NEXT trigger with AUTO off and an EMPTY PREPARE queue (even while
+        // the PREPARE sidebar view is selected): AutoDJ must continue seamlessly from the library.
+        state.disengage_manual_override();
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        state.library.played_tracks.clear();
+        state.library.clear_prepare();
+        state.library_select_sidebar(track_meta::LibrarySidebarSelection::Prepare);
+        state.rebuild_library_cache();
+
+        state.trigger_autodj_next();
+        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Preloading);
+        while state.engine.deck_loading(1) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick(&mut state, 0.05);
+        state.autodj = dj;
+        assert!(
+            matches!(
+                state.autodj.phase,
+                autodj::AutoDjPhase::Transitioning {
+                    source_deck: 0,
+                    target_deck: 1,
+                    ..
+                }
+            ),
+            "NEXT should immediately transition once async preload finishes"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase3b_queue_sidebar_folder_prune_and_reset_library_persist() {
+        if std::env::var_os("SLKTR_PHASE3B_LIB_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase3b-lib-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase3b_queue_sidebar_folder_prune_and_reset_library_persist",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE3B_LIB_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase3b-lib-files-{}", std::process::id()));
+        let folder_a = dir.join("FolderA");
+        let folder_b = dir.join("FolderB");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let file_a = folder_a.join("alpha.wav");
+        let file_b = folder_b.join("beta.wav");
+        let file_c = folder_b.join("gamma.wav");
+        for path in [&file_a, &file_b, &file_c] {
+            std::fs::write(path, b"RIFF").unwrap();
+        }
+
+        let mut state = State::new();
+        state.library = library::LibraryState::new();
+        state.library.folders = vec![folder_a.clone(), folder_b.clone()];
+        state.library.entries = vec![
+            CrateEntry::from_path(file_a.clone()).unwrap(),
+            CrateEntry::from_path(file_b.clone()).unwrap(),
+            CrateEntry::from_path(file_c.clone()).unwrap(),
+        ];
+        state.library.create_custom_crate("Club");
+        state
+            .library
+            .add_tracks_to_crate("Club", vec![file_a.clone(), file_b.clone()]);
+        state.library.toggle_prepare(&file_a);
+        state.library.toggle_prepare(&file_b);
+        state.library.toggle_prepare(&file_c);
+        state.rebuild_library_cache();
+
+        // Queue reorder / remove / clear and sidebar resize / reset.
+        state.queue_move(2, -1);
+        assert_eq!(
+            state.library.prepare,
+            vec![file_a.clone(), file_c.clone(), file_b.clone()]
+        );
+        state.queue_remove(1);
+        assert_eq!(state.library.prepare, vec![file_a.clone(), file_b.clone()]);
+
+        state.set_sidebar_width_live(340.0);
+        assert_eq!(state.effective_sidebar_width(), 340.0);
+        state.commit_sidebar_width();
+        assert_eq!(state.settings.library_sidebar_width, 340);
+        assert_eq!(
+            preset::load_settings()
+                .unwrap()
+                .unwrap()
+                .library_sidebar_width,
+            340
+        );
+        state.reset_sidebar_width();
+        assert_eq!(
+            state.settings.library_sidebar_width,
+            preset::SIDEBAR_WIDTH_DEFAULT
+        );
+
+        // Removing FolderA prunes file_a from ALL TRACKS, crates, and PREPARE without deleting on disk.
+        state.library_action(LibraryAction::RemoveFolder(folder_a.clone()));
+        assert!(file_a.exists(), "source file on disk must never be deleted");
+        assert!(state.library.entries.iter().all(|e| e.path != file_a));
+        assert_eq!(state.library.custom_crates[0].tracks, vec![file_b.clone()]);
+        assert_eq!(state.library.prepare, vec![file_b.clone()]);
+
+        // RESET LIBRARY wipes everything cleanly and persists across restart.
+        state.reset_library();
+        assert!(state.library.entries.is_empty());
+        assert!(state.library.folders.is_empty());
+        assert!(state.library.custom_crates.is_empty());
+        assert!(state.library.prepare.is_empty());
+        assert!(state.analysis_cache.is_empty());
+        drop(state);
+
+        let (saved, _, _, saved_analysis) = crate_list::load_default_library_v4().unwrap().unwrap();
+        assert!(saved.entries.is_empty());
+        assert!(saved.folders.is_empty());
+        assert!(saved.custom_crates.is_empty());
+        assert!(saved.prepare.is_empty());
+        assert!(saved_analysis.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
