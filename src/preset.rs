@@ -337,6 +337,34 @@ impl PhonesOutput {
     }
 }
 
+pub const SIDEBAR_WIDTH_DEFAULT: u16 = 212;
+pub const SIDEBAR_WIDTH_MIN: u16 = 180;
+pub const SIDEBAR_WIDTH_MAX: u16 = 420;
+
+fn default_sidebar_width() -> u16 {
+    SIDEBAR_WIDTH_DEFAULT
+}
+
+pub fn clamp_sidebar_width(width: f32, window_w: f32, queue_open: bool) -> f32 {
+    const MIN_TABLE_W: f32 = 540.0;
+    const QUEUE_W: f32 = 256.0;
+    const CHROME_W: f32 = 26.0;
+    let min_w = f32::from(SIDEBAR_WIDTH_MIN);
+    let max_setting = f32::from(SIDEBAR_WIDTH_MAX);
+    let max_for_window = if window_w > 0.0 {
+        let reserved = CHROME_W + MIN_TABLE_W + if queue_open { QUEUE_W } else { 0.0 };
+        (window_w - reserved).clamp(min_w, max_setting)
+    } else {
+        max_setting
+    };
+    let value = if width.is_finite() {
+        width
+    } else {
+        f32::from(SIDEBAR_WIDTH_DEFAULT)
+    };
+    value.clamp(min_w, max_for_window)
+}
+
 /// Persisted UI preferences, stored beside the preset and mapping profiles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -361,6 +389,9 @@ pub struct AppSettings {
     /// Phase 2 key readout preference. Older settings without this field load as Standard.
     #[serde(default)]
     pub key_notation: KeyNotation,
+    /// Resizable left library sidebar width in logical pixels.
+    #[serde(default = "default_sidebar_width")]
+    pub library_sidebar_width: u16,
 }
 
 impl Default for AppSettings {
@@ -376,6 +407,7 @@ impl Default for AppSettings {
             deck_b_input_device: None,
             phones_output: PhonesOutput::Off,
             key_notation: KeyNotation::Standard,
+            library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
         }
     }
 }
@@ -2571,6 +2603,27 @@ mod tests {
         assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(load_settings_file(&path).unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sidebar_width_clamping_and_settings_round_trip() {
+        assert_eq!(clamp_sidebar_width(120.0, 1600.0, false), 180.0);
+        assert_eq!(clamp_sidebar_width(500.0, 1600.0, false), 420.0);
+        assert_eq!(clamp_sidebar_width(310.0, 1360.0, true), 310.0);
+        // Narrow window with QUEUE open protects the center track table minimum width.
+        assert_eq!(clamp_sidebar_width(420.0, 1020.0, true), 198.0);
+
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let settings = AppSettings {
+            library_sidebar_width: 320,
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        let loaded = load_settings_file(&path).unwrap().unwrap();
+        assert_eq!(loaded.library_sidebar_width, 320);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

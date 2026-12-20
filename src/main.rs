@@ -997,6 +997,7 @@ pub struct State {
     autodj_anchor: [f32; 4],
     auto_crossfade: AutoCrossfade,
     pub queue_panel_open: bool,
+    sidebar_width: f32,
     pub reset_library_confirm: bool,
 }
 
@@ -1171,6 +1172,7 @@ impl State {
             },
         );
         let initial_side_mode = MasterSideMode::for_console_mode(settings.console_mode);
+        let initial_sidebar_width = f32::from(settings.library_sidebar_width);
         let mut state = Self {
             params,
             engine,
@@ -1368,6 +1370,7 @@ impl State {
             autodj_anchor: [0.; 4],
             auto_crossfade: AutoCrossfade::default(),
             queue_panel_open: false,
+            sidebar_width: initial_sidebar_width,
             reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -2399,6 +2402,39 @@ impl State {
                 &self.analysis_cache,
             );
         }
+    }
+
+    pub fn effective_sidebar_width(&self) -> f32 {
+        let [window_w, _] = self.window_size();
+        preset::clamp_sidebar_width(self.sidebar_width, window_w, self.queue_panel_open)
+    }
+
+    pub fn set_sidebar_width_live(&mut self, width: f32) {
+        let [window_w, _] = self.window_size();
+        self.sidebar_width = preset::clamp_sidebar_width(width, window_w, self.queue_panel_open);
+    }
+
+    pub fn commit_sidebar_width(&mut self) {
+        let clamped = self.effective_sidebar_width().round() as u16;
+        self.sidebar_width = f32::from(clamped);
+        if self.settings.library_sidebar_width != clamped {
+            self.settings.library_sidebar_width = clamped;
+            if let Err(error) = preset::save_settings(&self.settings) {
+                self.status = format!("Could not save sidebar width: {error}");
+            }
+        }
+    }
+
+    pub fn reset_sidebar_width(&mut self) {
+        let default = preset::SIDEBAR_WIDTH_DEFAULT;
+        self.sidebar_width = f32::from(default);
+        if self.settings.library_sidebar_width != default {
+            self.settings.library_sidebar_width = default;
+            if let Err(error) = preset::save_settings(&self.settings) {
+                self.status = format!("Could not save sidebar width: {error}");
+            }
+        }
+        self.status = "Library sidebar width reset.".into();
     }
 
     pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
@@ -7773,6 +7809,20 @@ fn apply_dj_stage_env(state: &mut State) {
         state.hamburger_open = !matches!(
             menu.trim().to_ascii_lowercase().as_str(),
             "" | "0" | "false" | "off" | "no"
+        );
+    }
+    if let Ok(queue) = std::env::var("SLKTR_STAGE_QUEUE") {
+        state.queue_panel_open = !matches!(
+            queue.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off" | "no"
+        );
+    }
+    if let Ok(width) = std::env::var("SLKTR_STAGE_SIDEBAR_W")
+        && let Ok(parsed) = width.trim().parse::<f32>()
+    {
+        state.sidebar_width = parsed.clamp(
+            f32::from(preset::SIDEBAR_WIDTH_MIN),
+            f32::from(preset::SIDEBAR_WIDTH_MAX),
         );
     }
     state.settings.sampler_hidden = false;

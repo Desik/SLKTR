@@ -8,7 +8,9 @@ use super::theme::{
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
 use crate::{LibraryMenu, State};
-use rune::{Color, Cursor, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text_input};
+use rune::{
+    Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text_input,
+};
 
 /// Shared focus target for the inline new-crate / rename-crate text field.
 pub(crate) const CRATE_EDIT_INPUT_KEY: &str = "library-new-crate-input";
@@ -397,11 +399,12 @@ fn action_button(
 pub(crate) fn library_sidebar(state: &State) -> El {
     let p = palette(state.settings.theme);
     let drop_hover = state.drag_hover_target(DropTarget::Crate(0));
+    let width = state.effective_sidebar_width();
 
     panel_col(p)
         .key("library-sidebar")
-        .w(212.0)
-        .min_w(196.0)
+        .w(width)
+        .min_w(f32::from(crate::preset::SIDEBAR_WIDTH_MIN))
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
@@ -465,4 +468,33 @@ pub(crate) fn library_sidebar(state: &State) -> El {
                     |_, tx| choose_crate_folder(tx),
                 )),
         )
+}
+
+pub(crate) fn sidebar_splitter(state: &State) -> El {
+    let p = palette(state.settings.theme);
+    el().key("library-sidebar-splitter")
+        .role("separator")
+        .label("Resize library sidebar, double-click to reset")
+        .w(6.0)
+        .min_w(6.0)
+        .shrink_by(0.0)
+        .h_full()
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.deck_a.alpha(0.22))
+        .cursor(Cursor::ResizeColumn)
+        .on_drag(|state: &mut State, drag: &mut Drag, _| match drag.phase {
+            Phase::Down => {
+                drag.data = state.effective_sidebar_width();
+            }
+            Phase::Move => {
+                state.set_sidebar_width_live(drag.data + drag.dx);
+            }
+            Phase::Up => {
+                state.set_sidebar_width_live(drag.data + drag.dx);
+                state.commit_sidebar_width();
+            }
+        })
+        .on_double_press(State::reset_sidebar_width)
+        .child(el().w(2.0).h(36.0).radius(1.0).fill(p.line).inert())
 }

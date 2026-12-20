@@ -207,9 +207,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(6.0)
+            .gap(0.0)
             .items_stretch()
             .child(library_sidebar::library_sidebar(state))
+            .child(library_sidebar::sidebar_splitter(state))
             .child(library_table::library_table(state));
         main.child(toolbar_strip::toolbar_strip(state))
             .child(unified_library)
