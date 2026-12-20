@@ -239,11 +239,16 @@ impl Band {
 pub enum CrossfaderCurve {
     Blend,
     Cut,
+    Linear,
 }
 
 impl CrossfaderCurve {
     pub fn from_choice(choice: usize) -> Self {
-        if choice == 0 { Self::Blend } else { Self::Cut }
+        match choice {
+            1 => Self::Cut,
+            2 => Self::Linear,
+            _ => Self::Blend,
+        }
     }
 }
 
@@ -256,6 +261,7 @@ impl CrossfaderCurve {
 pub(crate) fn crossfader_gains(position: f32, curve: CrossfaderCurve) -> [f32; 2] {
     let position = position.clamp(-1.0, 1.0);
     let mut gains = match curve {
+        CrossfaderCurve::Linear => [(1.0 - position) * 0.5, (1.0 + position) * 0.5],
         CrossfaderCurve::Blend => {
             let angle = (position + 1.0) * std::f32::consts::FRAC_PI_4;
             [angle.cos(), angle.sin()]
@@ -3556,7 +3562,15 @@ mod tests {
 
     #[test]
     fn crossfader_extremes_are_hard_zero_for_both_curves() {
-        for curve in [CrossfaderCurve::Blend, CrossfaderCurve::Cut] {
+        assert_eq!(
+            crossfader_gains(0.0, CrossfaderCurve::from_choice(2)),
+            [0.5, 0.5]
+        );
+        for curve in [
+            CrossfaderCurve::Blend,
+            CrossfaderCurve::Cut,
+            CrossfaderCurve::Linear,
+        ] {
             let [a, b] = crossfader_gains(1.0, curve);
             assert_eq!(a, 0.0, "{curve:?} at full B must mute Deck A exactly");
             assert!(b > 0.99, "{curve:?} at full B must keep Deck B open");
