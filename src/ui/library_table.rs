@@ -65,8 +65,8 @@ fn sort_header(
 ) -> El {
     let active = state.library_sort_column == column;
     let indicator = active.then_some(match state.library_sort_direction {
-        SortDirection::Asc => "▲",
-        SortDirection::Desc => "▼",
+        SortDirection::Asc => &super::icons::MENU_UP,
+        SortDirection::Desc => &super::icons::MENU_DOWN,
     });
     let mut header = cell
         .items_center()
@@ -92,7 +92,11 @@ fn sort_header(
             .shrink_by(0.0),
         );
     if let Some(indicator) = indicator {
-        header = header.child(label(indicator, 8.5, 700.0, p.amber).shrink_by(0.0));
+        header = header.child(
+            rune::icon(indicator, super::theme::ICON_SM)
+                .color(p.amber)
+                .shrink_by(0.0),
+        );
     }
     header
 }
@@ -573,19 +577,26 @@ fn track_menu(
         },
     ));
     let submenu = path.to_path_buf();
-    rows.push(menu_item(
-        p,
-        "library-menu-add-to-crate".to_owned(),
-        "Add to Crate  >",
-        false,
-        move |state, _| {
-            state.library_menu = Some((
-                LibraryMenu::AddToCrate(submenu.clone()),
-                anchor[0],
-                anchor[1],
-            ));
-        },
-    ));
+    rows.push(
+        menu_item(
+            p,
+            "library-menu-add-to-crate".to_owned(),
+            "Add to Crate",
+            false,
+            move |state, _| {
+                state.library_menu = Some((
+                    LibraryMenu::AddToCrate(submenu.clone()),
+                    anchor[0],
+                    anchor[1],
+                ));
+            },
+        )
+        .child(
+            rune::icon(&super::icons::CHEVRON_RIGHT, super::theme::ICON_SM)
+                .color(p.muted)
+                .shrink_by(0.0),
+        ),
+    );
     let analyze = path.to_path_buf();
     rows.push(menu_item(
         p,
@@ -731,18 +742,21 @@ pub(crate) fn library_menu(state: &State) -> El {
 fn empty_action_button(
     p: &Palette,
     key: &'static str,
+    glyph: &'static rune::Icon,
     caption: &'static str,
     accessible: &'static str,
     accent: Color,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    el().key(key)
+    row()
+        .key(key)
         .role("button")
         .label(accessible)
         .focusable(true)
         .h(28.0)
         .min_h(28.0)
         .px(12.0)
+        .gap(5.0)
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
@@ -751,6 +765,11 @@ fn empty_action_button(
         .hover_border(accent)
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
+        .child(
+            rune::icon(glyph, super::theme::ICON_MD)
+                .color(accent)
+                .shrink_by(0.0),
+        )
         .child(label(caption, TYPE_BUTTON_SMALL, 750.0, accent))
 }
 
@@ -778,7 +797,8 @@ fn first_run_empty_state(p: &Palette) -> El {
                 .child(empty_action_button(
                     p,
                     "library-empty-add-folder",
-                    "+ ADD FOLDER",
+                    &super::icons::FOLDER_PLUS,
+                    "ADD FOLDER",
                     "Add folder to library",
                     p.deck_a,
                     |_, tx| choose_crate_folder(tx),
@@ -786,6 +806,7 @@ fn first_run_empty_state(p: &Palette) -> El {
                 .child(empty_action_button(
                     p,
                     "library-empty-import-crates",
+                    &super::icons::IMPORT,
                     "IMPORT CRATES",
                     "Import crates into library",
                     p.deck_b,

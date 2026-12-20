@@ -36,7 +36,7 @@ pub(super) fn splitter(state: &State) -> El {
             s.queue_width = crate::preset::default_queue_width() as f32;
             s.commit_queue_width();
         })
-        .child(el().w(2.).h(36.).fill(p.line).inert())
+        .child(el().w(2.).h(36.).radius(1.).fill(p.line).inert())
 }
 fn preset_width(s: &State, w: f32) -> f32 {
     crate::preset::clamp_queue_width(w, s.window_size()[0], s.effective_sidebar_width())
@@ -235,14 +235,23 @@ fn queue_row(
             move |state| state.queue_load_to_deck(index, 1),
         )
     }))
-    .child(row_action_button(
-        p,
-        format!("queue-row-{index}-remove"),
-        "×",
-        format!("Remove {} from queue", item.title),
-        p.red,
-        move |state| state.queue_remove(index),
-    ))
+    .child(
+        el().key(format!("queue-row-{index}-remove"))
+            .role("button")
+            .label(format!("Remove {} from queue", item.title))
+            .focusable(true)
+            .size(16., 18.)
+            .shrink_by(0.)
+            .center()
+            .radius(HARDWARE_RADIUS)
+            .fill(p.panel_hi)
+            .border(1., p.line)
+            .hover_fill(p.red.alpha(0.18))
+            .hover_border(p.red)
+            .cursor(Cursor::Pointer)
+            .on_press(move |state: &mut State| state.queue_remove(index))
+            .child(rune::icon(&super::icons::CLOSE, super::theme::ICON_SM).color(p.red)),
+    )
 }
 
 pub(crate) fn queue_panel(state: &State) -> El {

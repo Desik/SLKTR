@@ -92,7 +92,7 @@ fn search_clear_button(p: &Palette) -> El {
         .hover_fill(p.control_hover)
         .cursor(Cursor::Pointer)
         .on_press(|state: &mut State| state.set_library_search_text(String::new()))
-        .child(label("×", TYPE_BUTTON_SMALL, 800.0, p.muted))
+        .child(rune::icon(&super::icons::CLOSE, super::theme::ICON_SM).color(p.muted))
 }
 
 fn search_well(state: &State, p: &Palette) -> El {
@@ -234,9 +234,14 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         .gap(5.)
         .px(6.)
         .child(
-            action("library-add-folder", "+ FOLDER", &super::icons::FOLDER, 62.)
-                .help("Add folder (F8)")
-                .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx)),
+            action(
+                "library-add-folder",
+                "+ FOLDER",
+                &super::icons::FOLDER_PLUS,
+                62.,
+            )
+            .help("Add folder (F8)")
+            .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx)),
         )
         .child(
             action("library-import", "IMPORT", &super::icons::IMPORT, 54.)

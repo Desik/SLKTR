@@ -1,9 +1,10 @@
 //! Unified Library left sidebar: collection, crates, imported trees, folders and drop targets.
 
 use super::actions::choose_crate_folder;
+use super::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_PLUS, NEW_CRATE};
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono, palette,
-    panel_col,
+    HARDWARE_RADIUS, ICON_MD, ICON_SM, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono,
+    palette, panel_col,
 };
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
@@ -14,32 +15,6 @@ use rune::{
 
 /// Shared focus target for the inline new-crate / rename-crate text field.
 pub(crate) const CRATE_EDIT_INPUT_KEY: &str = "library-new-crate-input";
-
-static LIBRARY_CHEVRON_DOWN: Icon = Icon {
-    name: "slktr-library-chevron-down",
-    view: 12.0,
-    body: r#"<path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static LIBRARY_CHEVRON_RIGHT: Icon = Icon {
-    name: "slktr-library-chevron-right",
-    view: 12.0,
-    body: r#"<path d="M4.5 3L7.5 6L4.5 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static LIBRARY_FOLDER: Icon = Icon {
-    name: "slktr-library-folder",
-    view: 12.0,
-    body: r#"<path d="M2.5 3.5H5L6.2 5H9.5V9H2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
-};
-static LIBRARY_NEW_CRATE: Icon = Icon {
-    name: "slktr-library-new-crate",
-    view: 12.0,
-    body: r#"<rect x="2" y="2" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 4V8M4 6H8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
-};
-static LIBRARY_ADD_FOLDER: Icon = Icon {
-    name: "slktr-library-add-folder",
-    view: 12.0,
-    body: r#"<path d="M2 3.5H4.8L5.8 4.7H8.5V7.2M2 3.5V9H6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 6.5V10M7.25 8.25H10.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
-};
 
 /// Compact sidebar row height; keeps dense trees readable at 720 pt.
 const SIDEBAR_ROW_H: f32 = 26.0;
@@ -163,9 +138,9 @@ fn nav_row(
 
 fn expand_button(p: &Palette, row_key: &str, item: &LibrarySidebarItem, selected: bool) -> El {
     let chevron = if item.expanded {
-        &LIBRARY_CHEVRON_DOWN
+        &CHEVRON_DOWN
     } else {
-        &LIBRARY_CHEVRON_RIGHT
+        &CHEVRON_RIGHT
     };
     let selection_for_toggle = item.selection.clone();
     el().key(format!("{row_key}-expand"))
@@ -187,7 +162,7 @@ fn expand_button(p: &Palette, row_key: &str, item: &LibrarySidebarItem, selected
         .on_press(move |state: &mut State| {
             state.library_toggle_sidebar_expand(&selection_for_toggle);
         })
-        .child(icon(chevron, 9.0).color(if selected { p.deck_a } else { p.muted }))
+        .child(icon(chevron, ICON_SM).color(if selected { p.deck_a } else { p.muted }))
 }
 
 enum TreeRowKind {
@@ -225,7 +200,7 @@ fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRow
             if item.expandable {
                 row_el = row_el.child(expand_button(p, &key, item, selected));
             }
-            row_el = row_el.child(icon(&LIBRARY_FOLDER, 11.0).color(p.amber).shrink_by(0.0));
+            row_el = row_el.child(icon(&FOLDER, ICON_MD).color(p.amber).shrink_by(0.0));
         }
     }
 
@@ -398,7 +373,7 @@ fn header_icon_button(
         .hover_border(p.control_hover_line)
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
-        .child(icon(glyph, 12.0).color(p.muted))
+        .child(icon(glyph, ICON_MD).color(p.muted))
         .help(help)
 }
 
@@ -421,7 +396,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
         .child(header_icon_button(
             p,
             "library-sidebar-new-crate",
-            &LIBRARY_NEW_CRATE,
+            &NEW_CRATE,
             "Create new crate",
             "New crate (+ CRATE)",
             |state, tx| {
@@ -432,7 +407,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
         .child(header_icon_button(
             p,
             "library-sidebar-add-folder",
-            &LIBRARY_ADD_FOLDER,
+            &FOLDER_PLUS,
             "Add folder to library",
             "Add folder (+ FOLDER)",
             |_, tx| choose_crate_folder(tx),
