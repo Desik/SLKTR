@@ -104,6 +104,68 @@ pub enum AutoDjPhase {
     },
 }
 
+/// 0 = Deck A, 1 = Deck B.
+pub type DeckId = usize;
+
+/// Per-deck visual state of the hardware `NEXT` transport button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NextArmState {
+    #[default]
+    Idle,
+    /// Armed and waiting for the next 1-bar downbeat on the live deck.
+    ArmedWaitingDownbeat,
+    /// Preloading/decoding the next track before firing.
+    Decoding,
+    /// Active crossfade sweep in progress.
+    Mixing,
+}
+
+/// Direction of an active or planned AutoDJ crossfader sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossfadeDirection {
+    /// Deck A -> Deck B (`A > B`)
+    AToB,
+    /// Deck B -> Deck A (`A < B`)
+    BToA,
+}
+
+/// Top-row queue item preload progression (`NEXT` -> `LOADING` -> `READY [A/B]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueuePreloadBadge {
+    #[default]
+    Next,
+    Loading,
+    Ready(DeckId),
+}
+
+/// Planned mix-out marker on the playing deck's overview waveform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MixOutMarker {
+    pub deck: DeckId,
+    /// Normalized track position in `0.0..=1.0`.
+    pub position: f32,
+}
+
+/// Read-only visual telemetry snapshot computed by [`AutoDjEngine`] for UI rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AutoDjVisualState {
+    /// Per-deck `NEXT` button state (`[Deck A, Deck B]`).
+    pub deck_next: [NextArmState; 2],
+    /// Pre-transition beat countdown (`Some(4)` down to `Some(1)`) during the final bar
+    /// before a transition fires (when `NEXT` is armed or `AUTO` enters the final bar).
+    pub countdown_beat: Option<u8>,
+    /// Planned mix-out marker on the playing deck's overview waveform when `AUTO` is active.
+    pub mix_out: Option<MixOutMarker>,
+    /// True whenever `AUTO` actively owns the crossfader.
+    pub auto_owns_crossfader: bool,
+    /// Active or planned crossfader sweep direction (`AToB` or `BToA`).
+    pub sweep_direction: Option<CrossfadeDirection>,
+    /// Standby deck that has a preloaded track ready (`UP NEXT` pill in deck header).
+    pub up_next_deck: Option<DeckId>,
+    /// Top queue item's preload progression (`Next` -> `Loading` -> `Ready(deck)`).
+    pub queue_badge: QueuePreloadBadge,
+}
+
 /// Neutral fallback tempo used only when a `Beats` length has neither a valid BPM nor a grid.
 /// Four beats therefore fall back to two seconds, and Quick Cut falls back to half a second.
 const FALLBACK_BEAT_SECONDS: f32 = 0.5;
@@ -126,6 +188,12 @@ const FILTER_HP_END_HZ: f32 = 12_000.0;
 /// transition duration itself, so the blend finishes with a short safety tail before the outro.
 const AUTO_OUTRO_BUFFER_SECONDS: f32 = 0.5;
 const PRELOAD_LEAD_SECONDS: f64 = 8.0;
+/// Neutral 120 BPM four-beat bar used only to cap a quantized `NEXT` wait when no BPM/grid exists.
+const FALLBACK_BAR_SECONDS: f32 = 2.0;
+/// Tight window around the bar downbeat where an armed `NEXT` may fire immediately.
+const DOWNBEAT_WINDOW_PHASE: f32 = 0.02;
+/// Footer takeover notice lifetime after a manual crossfader touch releases AUTO.
+const MANUAL_TAKEOVER_NOTICE_SECONDS: f32 = 3.0;
 
 // ── Shared geometry / timing helpers ───────────────────────────────────────────────────────
 
@@ -209,6 +277,21 @@ fn deck_beat_seconds(analysis: Option<&TrackAnalysis>, source_pitch_pct: f32) ->
     }
     let rendered = track_seconds / rate;
     (rendered.is_finite() && rendered > 0.0).then_some(rendered as f32)
+}
+
+/// Beat and bar duration in rendered seconds from a deck's BPM/beat grid after varispeed pitch.
+fn rendered_beat_bar_seconds(state: &State, deck: usize) -> Option<(f32, f32)> {
+    let analysis = state.deck_analysis(deck)?;
+    let pitch = state.params.get(ParamId::DECK_PITCHES[deck]);
+    let beat = deck_beat_seconds(Some(analysis), pitch)?;
+    let beats_per_bar = analysis
+        .beat_grid
+        .as_ref()
+        .map(|grid| grid.beats_per_bar())
+        .filter(|bars| bars.is_finite() && *bars > 0.0)
+        .unwrap_or(4.0) as f32;
+    let bar = beat * beats_per_bar;
+    (bar.is_finite() && bar > 0.0).then_some((beat, bar))
 }
 
 /// Resolves a configured style/length into rendered seconds.
@@ -818,6 +901,19 @@ fn preload_status(
     }
 }
 
+/// Read-only generation-guarded progress for a pending paused preload.
+fn preload_progress_status(state: &State, preload: &PreloadState) -> PreloadStatus {
+    let path_matches = state.deck_load_request_id[preload.target_deck] == preload.request_id
+        && state.deck_track_paths[preload.target_deck].as_deref()
+            == Some(preload.candidate.path.as_path());
+    preload_status(
+        preload.start_generation,
+        state.engine.deck_load_generation(preload.target_deck),
+        state.engine.deck_loading(preload.target_deck),
+        path_matches,
+    )
+}
+
 /// Temporary parameter restoration is withheld until the mixer confirms exact deck silence.
 /// An engine that has never rendered a frame (headless/test) has no audible tail to protect.
 fn cleanup_allowed(fader_muted: bool, rendered_seconds: f64) -> bool {
@@ -849,6 +945,31 @@ struct PreloadState {
     request_id: u64,
     ready_notified: bool,
     trigger_immediately: bool,
+}
+
+/// Pending quantized `NEXT` transport trigger waiting on preload readiness and/or bar downbeat.
+#[derive(Clone, Debug)]
+struct ArmedDeckNext {
+    source_deck: usize,
+    target_deck: usize,
+    /// Deck button that originated the arm; cancellation targets either deck while armed.
+    button_deck: DeckId,
+    /// Last observed source bar phase, used to detect the 1.0 -> 0.0 downbeat wrap.
+    last_bar_phase: Option<f32>,
+    /// Set once a downbeat arrived while the target was still decoding/loading.
+    downbeat_passed: bool,
+    /// Rendered audio time spent armed, capped at one source bar.
+    waited_sec: f32,
+    /// One-bar wait cap so a stalled/absent phase never hangs the trigger.
+    max_wait_sec: f32,
+}
+
+/// Deferred standby preload swap while the deck is still decoding a previous request.
+#[derive(Clone, Debug)]
+struct PendingSwap {
+    deck: DeckId,
+    source_deck: usize,
+    candidate: CandidateInfo,
 }
 
 #[derive(Clone, Debug)]
@@ -914,10 +1035,16 @@ pub struct AutoDjEngine {
     pub phase: AutoDjPhase,
     active_transition: Option<ActiveTransition>,
     preload: Option<PreloadState>,
+    armed_next: Option<ArmedDeckNext>,
+    pending_swap: Option<PendingSwap>,
     cleanup: Option<CleanupPending>,
     failed_preloads: HashSet<String>,
     label_generation: u64,
     next_label_cache: RefCell<Option<NextLabelCache>>,
+    manual_takeover_released: bool,
+    takeover_notice_secs: f32,
+    auto_enabled_last: bool,
+    last_visual: Option<AutoDjVisualState>,
 }
 
 impl AutoDjEngine {
@@ -949,8 +1076,12 @@ impl AutoDjEngine {
         self.phase = AutoDjPhase::Idle;
         self.active_transition = None;
         self.preload = None;
+        self.armed_next = None;
+        self.pending_swap = None;
         self.failed_preloads.clear();
         self.cleanup = None;
+        self.manual_takeover_released = true;
+        self.auto_enabled_last = false;
         self.invalidate_label_cache();
     }
 
@@ -959,6 +1090,13 @@ impl AutoDjEngine {
     }
 
     pub fn clear_preload_for_deck(&mut self, deck: usize) {
+        if self
+            .pending_swap
+            .as_ref()
+            .is_some_and(|pending| pending.deck == deck)
+        {
+            self.pending_swap = None;
+        }
         if self.preload.as_ref().is_some_and(|p| p.target_deck == deck) {
             self.preload = None;
             if self.phase == AutoDjPhase::Preloading {
@@ -972,6 +1110,11 @@ impl AutoDjEngine {
         self.preload
             .as_ref()
             .map(|preload| preload.candidate.path.as_path())
+            .or_else(|| {
+                self.pending_swap
+                    .as_ref()
+                    .map(|pending| pending.candidate.path.as_path())
+            })
     }
 
     /// Concise status reason when AUTO is enabled but genuinely blocked from scheduling or
@@ -980,6 +1123,8 @@ impl AutoDjEngine {
     pub fn block_reason(&self, state: &State) -> Option<&'static str> {
         if !self.config.auto_enabled
             || self.active_transition.is_some()
+            || self.armed_next.is_some()
+            || self.pending_swap.is_some()
             || self.preload.is_some()
             || self.cleanup.is_some()
         {
@@ -1012,6 +1157,10 @@ impl AutoDjEngine {
 
     /// Concise footer badge text when AUTO is blocked or preloading.
     pub fn footer_status(&self, state: &State) -> Option<(String, bool)> {
+        if self.takeover_notice_secs > 0.0 && !(self.config.auto_enabled && !self.auto_enabled_last)
+        {
+            return Some(("AUTO: MANUAL TAKEOVER".to_owned(), true));
+        }
         if let Some(reason) = self.block_reason(state) {
             return Some((reason.to_owned(), true));
         }
@@ -1157,6 +1306,10 @@ impl AutoDjEngine {
 
         // Match the paused target's pitch before it is started/audible.
         apply_pitch_match(state, source_deck, target_deck, self.config.bpm_window);
+
+        self.armed_next = None;
+        self.manual_takeover_released = false;
+        self.takeover_notice_secs = 0.0;
 
         // Clear any stale frozen deck wash from an earlier manual takeover before this new
         // automation takes ownership of the temporary FX.
@@ -1326,6 +1479,9 @@ impl AutoDjEngine {
         {
             return false;
         }
+        self.armed_next = None;
+        self.manual_takeover_released = false;
+        self.takeover_notice_secs = 0.0;
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
@@ -1521,11 +1677,24 @@ impl AutoDjEngine {
             && !state.deck_loading[target_deck]
             && state.engine.duration_deck_seconds(target_deck) > 0.0
             && state.deck_track_paths[target_deck].as_deref() == Some(candidate.path.as_path());
-        if already_loaded
-            && (source_ended
-                || remaining <= f64::from(total) + f64::from(AUTO_OUTRO_BUFFER_SECONDS))
-        {
-            self.begin_transition(state, source_deck, target_deck, Some(candidate));
+        if already_loaded {
+            if source_ended || remaining <= f64::from(total) + f64::from(AUTO_OUTRO_BUFFER_SECONDS)
+            {
+                self.begin_transition(state, source_deck, target_deck, Some(candidate));
+                return true;
+            }
+            let current_generation = state.engine.deck_load_generation(target_deck);
+            self.preload = Some(PreloadState {
+                candidate,
+                source_deck,
+                target_deck,
+                start_generation: current_generation.wrapping_sub(1),
+                request_id: state.deck_load_request_id[target_deck],
+                ready_notified: true,
+                trigger_immediately: false,
+            });
+            self.phase = AutoDjPhase::Preloading;
+            self.invalidate_label_cache();
             return true;
         }
         let start_generation = state.engine.deck_load_generation(target_deck);
@@ -1561,11 +1730,48 @@ impl AutoDjEngine {
         let phase_before = self.phase;
         let auto_before = self.config.auto_enabled;
         let prepare_before = state.library.prepare.len();
-        let mut changed = self.process_cleanup(state);
+        let mut changed = false;
+
+        if self.takeover_notice_secs > 0.0 {
+            let dt = if elapsed.is_finite() && elapsed > 0.0 {
+                elapsed
+            } else {
+                0.0
+            };
+            if dt > 0.0 {
+                let before = self.takeover_notice_secs;
+                self.takeover_notice_secs = (self.takeover_notice_secs - dt).max(0.0);
+                if before > 0.0 && self.takeover_notice_secs <= 0.0 {
+                    changed = true;
+                }
+            }
+        }
+        if self.config.auto_enabled && !self.auto_enabled_last {
+            if self.manual_takeover_released || self.takeover_notice_secs > 0.0 {
+                changed = true;
+            }
+            self.manual_takeover_released = false;
+            self.takeover_notice_secs = 0.0;
+        }
+        self.auto_enabled_last = self.config.auto_enabled;
+
+        changed |= self.process_cleanup(state);
+        if self.pending_swap.is_some() {
+            changed |= self.process_pending_swap(state);
+        }
+        if (!self.config.auto_enabled || state.params.get_bool(ParamId::SINGLE_DECK_MODE))
+            && self.armed_next.is_some()
+        {
+            changed |= self.cancel_armed_next();
+        }
         if self.active_transition.is_some() {
             changed |= self.advance_transition(state, elapsed);
         } else if self.config.auto_enabled && !state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
-            changed |= self.run_auto(state, ended);
+            if self.armed_next.is_some() {
+                changed |= self.advance_armed_next(state, elapsed);
+            } else {
+                changed |= self.run_auto(state, ended);
+            }
         } else if self
             .preload
             .as_ref()
@@ -1591,6 +1797,11 @@ impl AutoDjEngine {
         changed |= prepare_before != state.library.prepare.len();
         let current_label = self.next_label(state);
         changed |= current_label != previous_label;
+        let visual_after = self.visual_state(state);
+        if let Some(previous_visual) = self.last_visual {
+            changed |= previous_visual != visual_after;
+        }
+        self.last_visual = Some(visual_after);
         changed
     }
 
@@ -1676,6 +1887,619 @@ impl AutoDjEngine {
         };
         format!("{label} ({scope})")
     }
+
+    /// Clears an armed quantized `NEXT` without firing; an already-started preload stays alive
+    /// as an ordinary paused preload for AUTO to use later.
+    fn cancel_armed_next(&mut self) -> bool {
+        let Some(armed) = self.armed_next.take() else {
+            return false;
+        };
+        if let Some(preload) = self.preload.as_mut()
+            && preload.target_deck == armed.target_deck
+        {
+            preload.trigger_immediately = false;
+            preload.ready_notified = false;
+        }
+        self.phase = self.resting_phase();
+        self.invalidate_label_cache();
+        true
+    }
+
+    fn process_pending_swap(&mut self, state: &mut State) -> bool {
+        let Some(pending) = self.pending_swap.as_ref() else {
+            return false;
+        };
+        let deck = pending.deck;
+        if state.engine.deck_loading(deck) {
+            return false;
+        }
+        state.deck_loading[deck] = false;
+        let pending = self.pending_swap.take().expect("pending swap");
+        let candidate = pending.candidate;
+        self.start_preload(state, pending.source_deck, deck, candidate, false);
+        self.phase = if state.engine.deck_loading(deck)
+            || state.deck_loading[deck]
+            || self.config.auto_enabled
+        {
+            AutoDjPhase::Preloading
+        } else {
+            self.resting_phase()
+        };
+        self.invalidate_label_cache();
+        true
+    }
+
+    fn start_preload(
+        &mut self,
+        state: &mut State,
+        source_deck: usize,
+        target_deck: usize,
+        candidate: CandidateInfo,
+        trigger_immediately: bool,
+    ) {
+        let start_generation = state.engine.deck_load_generation(target_deck);
+        let path = candidate.path.clone();
+        state.load_track_internal(target_deck, path);
+        self.preload = Some(PreloadState {
+            candidate,
+            source_deck,
+            target_deck,
+            start_generation,
+            request_id: state.deck_load_request_id[target_deck],
+            ready_notified: false,
+            trigger_immediately,
+        });
+    }
+
+    /// Arms a quantized `NEXT` from `source_deck` into `target_deck`, loading the next eligible
+    /// queued/library track when the target is empty or its preload failed.
+    fn arm_deck_next(
+        &mut self,
+        state: &mut State,
+        source_deck: usize,
+        target_deck: usize,
+        button_deck: DeckId,
+    ) -> bool {
+        let mut failed_preload = false;
+        if let Some(preload) = self.preload.as_mut()
+            && preload.target_deck == target_deck
+        {
+            match preload_progress_status(state, preload) {
+                PreloadStatus::Loading => {
+                    preload.source_deck = source_deck;
+                    preload.trigger_immediately = true;
+                }
+                PreloadStatus::Ready => {
+                    state.deck_loading[target_deck] = false;
+                    preload.ready_notified = true;
+                    preload.source_deck = source_deck;
+                    preload.trigger_immediately = true;
+                }
+                PreloadStatus::Failed => {
+                    let path = preload.candidate.path.clone();
+                    self.failed_preloads.insert(path_cache_key(&path));
+                    self.preload = None;
+                    failed_preload = true;
+                }
+            }
+        }
+        let has_target_preload = self
+            .preload
+            .as_ref()
+            .is_some_and(|preload| preload.target_deck == target_deck);
+        let loading_target =
+            state.engine.deck_loading(target_deck) || state.deck_loading[target_deck];
+        let ready_loaded = !failed_preload
+            && !loading_target
+            && state.engine.duration_deck_seconds(target_deck) > 0.0;
+        if !has_target_preload && !loading_target && !ready_loaded {
+            let Some(candidate) = self.take_next_candidate(state) else {
+                state.status = "NEXT: NO NEXT TRACK".into();
+                self.phase = self.resting_phase();
+                self.invalidate_label_cache();
+                return false;
+            };
+            self.start_preload(state, source_deck, target_deck, candidate, true);
+        }
+
+        let clock = state.clock_frame();
+        let last_bar_phase = clock.deck_phase_available[source_deck]
+            .then(|| clock.deck_bar_phase[source_deck].clamp(0.0, 0.9999));
+        let max_wait_sec = rendered_beat_bar_seconds(state, source_deck)
+            .map(|(_, bar)| bar)
+            .filter(|bar| bar.is_finite() && *bar > 0.0)
+            .unwrap_or(FALLBACK_BAR_SECONDS);
+        let decoding = self.preload.as_ref().is_some_and(|preload| {
+            preload.target_deck == target_deck
+                && preload_progress_status(state, preload) == PreloadStatus::Loading
+        }) || state.engine.deck_loading(target_deck)
+            || state.deck_loading[target_deck];
+        self.armed_next = Some(ArmedDeckNext {
+            source_deck,
+            target_deck,
+            button_deck,
+            last_bar_phase,
+            downbeat_passed: false,
+            waited_sec: 0.0,
+            max_wait_sec,
+        });
+        self.phase = if decoding {
+            AutoDjPhase::Preloading
+        } else {
+            AutoDjPhase::Armed
+        };
+        self.manual_takeover_released = false;
+        self.takeover_notice_secs = 0.0;
+        self.invalidate_label_cache();
+        let has_bpm = state
+            .deck_analysis(source_deck)
+            .and_then(analysis_bpm)
+            .is_some();
+        if !decoding && !clock.deck_phase_available[source_deck] && !has_bpm {
+            self.advance_armed_next(state, 0.0);
+        }
+        true
+    }
+
+    /// Advances an armed quantized `NEXT`: retries failed preloads, waits for decode completion
+    /// and the next source 1-bar downbeat (or fires immediately when no BPM/phase exists).
+    fn advance_armed_next(&mut self, state: &mut State, elapsed: f32) -> bool {
+        let Some(mut armed) = self.armed_next.take() else {
+            return false;
+        };
+        let source_deck = armed.source_deck;
+        let target_deck = armed.target_deck;
+        if state.params.get_bool(ParamId::SINGLE_DECK_MODE)
+            || state.deck_source_live(source_deck)
+            || state.deck_source_live(target_deck)
+            || self.active_transition.is_some()
+            || matches!(self.phase, AutoDjPhase::Transitioning { .. })
+            || self.cleanup.is_some()
+        {
+            if let Some(preload) = self.preload.as_mut()
+                && preload.target_deck == target_deck
+            {
+                preload.trigger_immediately = false;
+            }
+            self.phase = self.resting_phase();
+            self.invalidate_label_cache();
+            return true;
+        }
+
+        let mut changed = false;
+        if elapsed.is_finite() && elapsed > 0.0 {
+            armed.waited_sec = (armed.waited_sec + elapsed).min(1.0e9);
+        }
+
+        let mut target_ready = false;
+        let mut target_decoding = false;
+        let mut failed_preload = false;
+        if let Some(preload) = self.preload.as_ref()
+            && preload.target_deck == target_deck
+        {
+            match preload_progress_status(state, preload) {
+                PreloadStatus::Loading => {
+                    target_decoding = true;
+                }
+                PreloadStatus::Ready => {
+                    target_ready = true;
+                }
+                PreloadStatus::Failed => {
+                    failed_preload = true;
+                }
+            }
+        }
+        if failed_preload {
+            if let Some(preload) = self.preload.take() {
+                self.failed_preloads
+                    .insert(path_cache_key(&preload.candidate.path));
+            }
+            changed = true;
+        }
+        if target_ready
+            && let Some(preload) = self.preload.as_mut()
+            && preload.target_deck == target_deck
+        {
+            state.deck_loading[target_deck] = false;
+            if !preload.ready_notified {
+                preload.ready_notified = true;
+                changed = true;
+            }
+        }
+        let has_target_preload = self
+            .preload
+            .as_ref()
+            .is_some_and(|preload| preload.target_deck == target_deck);
+        if !target_ready && !has_target_preload {
+            let loading_target =
+                state.engine.deck_loading(target_deck) || state.deck_loading[target_deck];
+            if loading_target {
+                target_decoding = true;
+            } else if !failed_preload && state.engine.duration_deck_seconds(target_deck) > 0.0 {
+                target_ready = true;
+            } else {
+                let Some(candidate) = self.take_next_candidate(state) else {
+                    state.status = "NEXT: NO NEXT TRACK".into();
+                    self.phase = self.resting_phase();
+                    self.invalidate_label_cache();
+                    return true;
+                };
+                self.start_preload(state, source_deck, target_deck, candidate, true);
+                target_decoding = true;
+                changed = true;
+            }
+        }
+
+        let clock = state.clock_frame();
+        let phase_available = clock.deck_phase_available[source_deck];
+        let has_bpm = state
+            .deck_analysis(source_deck)
+            .and_then(analysis_bpm)
+            .is_some();
+        let zero_quantize = !phase_available && !has_bpm;
+        let mut downbeat_now = false;
+        if phase_available {
+            let current = clock.deck_bar_phase[source_deck].clamp(0.0, 0.9999);
+            let wrapped = armed
+                .last_bar_phase
+                .is_some_and(|previous| current < previous);
+            let in_window = current <= DOWNBEAT_WINDOW_PHASE;
+            armed.last_bar_phase = Some(current);
+            downbeat_now = wrapped || in_window;
+        }
+        if zero_quantize || armed.waited_sec >= armed.max_wait_sec {
+            downbeat_now = true;
+        }
+        if downbeat_now {
+            armed.downbeat_passed = true;
+        }
+
+        if target_ready && (downbeat_now || armed.downbeat_passed || zero_quantize) {
+            let candidate = match self.preload.take() {
+                Some(preload) if preload.target_deck == target_deck => Some(preload.candidate),
+                Some(preload) => {
+                    self.preload = Some(preload);
+                    loaded_candidate(state, target_deck)
+                }
+                None => loaded_candidate(state, target_deck),
+            };
+            self.armed_next = None;
+            self.begin_transition(state, source_deck, target_deck, candidate);
+            return true;
+        }
+
+        let new_phase = if target_decoding {
+            AutoDjPhase::Preloading
+        } else {
+            AutoDjPhase::Armed
+        };
+        if self.phase != new_phase {
+            self.phase = new_phase;
+            changed = true;
+        }
+        self.armed_next = Some(armed);
+        if changed {
+            self.invalidate_label_cache();
+        }
+        changed
+    }
+
+    /// Read-only visual telemetry for the deck `NEXT` buttons, header countdown,
+    /// overview waveform mix-out marker, crossfader auto-control, and queue badge.
+    pub fn visual_state(&self, state: &crate::State) -> AutoDjVisualState {
+        let mut visual = AutoDjVisualState::default();
+        let transition = self.transition_decks();
+        let live_source =
+            transition.map_or_else(|| self.active_auto_deck(state), |(source, _)| source);
+        let armed_decoding = self.armed_next.as_ref().is_some_and(|armed| {
+            self.preload.as_ref().is_some_and(|preload| {
+                preload.target_deck == armed.target_deck
+                    && preload_progress_status(state, preload) == PreloadStatus::Loading
+            }) || state.engine.deck_loading(armed.target_deck)
+                || state.deck_loading[armed.target_deck]
+        });
+
+        if let Some((source_deck, target_deck)) = transition {
+            visual.deck_next[source_deck] = NextArmState::Mixing;
+            visual.deck_next[target_deck] = NextArmState::Mixing;
+        } else if let Some(armed) = self.armed_next.as_ref() {
+            let arm_state = if armed_decoding {
+                NextArmState::Decoding
+            } else {
+                NextArmState::ArmedWaitingDownbeat
+            };
+            visual.deck_next[armed.button_deck] = arm_state;
+            visual.deck_next[armed.source_deck] = arm_state;
+            visual.deck_next[armed.target_deck] = arm_state;
+        }
+
+        let clock = state.clock_frame();
+        if let Some(armed) = self.armed_next.as_ref()
+            && !armed_decoding
+            && clock.deck_phase_available[armed.source_deck]
+        {
+            let bar_phase = clock.deck_bar_phase[armed.source_deck].clamp(0.0, 0.9999);
+            let beat = 4u8
+                .saturating_sub((bar_phase * 4.0).floor() as u8)
+                .clamp(1, 4);
+            visual.countdown_beat = Some(beat);
+        }
+
+        let single_deck = state.params.get_bool(ParamId::SINGLE_DECK_MODE);
+        let duration = state.engine.duration_deck_seconds(live_source);
+        let marker_allowed = self.config.auto_enabled
+            && !single_deck
+            && transition.is_none()
+            && duration > 0.0
+            && !state.deck_source_live(live_source);
+        if marker_allowed {
+            let pitch = state.params.get(ParamId::DECK_PITCHES[live_source]);
+            let total_sec = transition_total_seconds(
+                self.config.style,
+                self.config.length,
+                state.deck_analysis(live_source),
+                pitch,
+            );
+            let rate = (1.0 + f64::from(pitch) / 100.0).max(0.25);
+            let mix_out_track_sec = (duration
+                - f64::from(total_sec + AUTO_OUTRO_BUFFER_SECONDS) * rate)
+                .clamp(0.0, duration);
+            let position = (mix_out_track_sec / duration).clamp(0.0, 1.0) as f32;
+            visual.mix_out = Some(MixOutMarker {
+                deck: live_source,
+                position,
+            });
+            if visual.countdown_beat.is_none()
+                && let Some((beat_sec, bar_sec)) = rendered_beat_bar_seconds(state, live_source)
+            {
+                let track_position = state.engine.position_deck_seconds(live_source);
+                let remaining_track = (mix_out_track_sec - track_position).max(0.0);
+                let remaining_rendered = remaining_track / rate;
+                if remaining_rendered > 0.0 && remaining_rendered <= f64::from(bar_sec) {
+                    let beats_left = (remaining_rendered / f64::from(beat_sec))
+                        .ceil()
+                        .clamp(1.0, 4.0) as u8;
+                    visual.countdown_beat = Some(beats_left);
+                }
+            }
+        }
+
+        let reenabled_auto = self.config.auto_enabled && !self.auto_enabled_last;
+        let manual_released = self.manual_takeover_released && !reenabled_auto;
+        let auto_owns = self.active_transition.is_some()
+            || (self.config.auto_enabled && !manual_released && !single_deck);
+        visual.auto_owns_crossfader = auto_owns;
+        visual.sweep_direction = if let Some((_, target_deck)) = transition {
+            Some(if target_deck == 1 {
+                CrossfadeDirection::AToB
+            } else {
+                CrossfadeDirection::BToA
+            })
+        } else if auto_owns {
+            let active_deck = self.active_auto_deck(state);
+            Some(if active_deck == 0 {
+                CrossfadeDirection::AToB
+            } else {
+                CrossfadeDirection::BToA
+            })
+        } else {
+            None
+        };
+
+        if let Some(preload) = self.preload.as_ref()
+            && preload_progress_status(state, preload) == PreloadStatus::Ready
+        {
+            visual.up_next_deck = Some(preload.target_deck);
+        }
+
+        let standby_deck = transition
+            .map(|(_, target)| target)
+            .unwrap_or_else(|| 1 - self.active_auto_deck(state));
+        let mut badge = QueuePreloadBadge::Next;
+        if let Some(preload) = self.preload.as_ref() {
+            let matches_top = state.library.prepare.first().is_some_and(|path| {
+                path_cache_key(path) == path_cache_key(&preload.candidate.path)
+            });
+            let auto_next_active = self.config.auto_enabled
+                || self.armed_next.is_some()
+                || preload.trigger_immediately;
+            if matches_top || auto_next_active {
+                match preload_progress_status(state, preload) {
+                    PreloadStatus::Loading => badge = QueuePreloadBadge::Loading,
+                    PreloadStatus::Ready => {
+                        badge = QueuePreloadBadge::Ready(preload.target_deck);
+                    }
+                    PreloadStatus::Failed => {}
+                }
+            }
+        }
+        if badge == QueuePreloadBadge::Next && self.pending_swap.is_some() {
+            badge = QueuePreloadBadge::Loading;
+        }
+        if badge == QueuePreloadBadge::Next
+            && self.config.auto_enabled
+            && let Some(top) = state.library.prepare.first()
+        {
+            let top_key = path_cache_key(top);
+            let loaded_on_standby = state.deck_track_paths[standby_deck]
+                .as_deref()
+                .is_some_and(|path| path_cache_key(path) == top_key);
+            if loaded_on_standby
+                && !state.engine.deck_loading(standby_deck)
+                && !state.deck_loading[standby_deck]
+                && state.engine.duration_deck_seconds(standby_deck) > 0.0
+                && !state.engine.is_playing_deck(standby_deck)
+            {
+                badge = QueuePreloadBadge::Ready(standby_deck);
+                if visual.up_next_deck.is_none() && transition.is_none() {
+                    visual.up_next_deck = Some(standby_deck);
+                }
+            }
+        }
+        visual.queue_badge = badge;
+        visual
+    }
+
+    fn transition_decks(&self) -> Option<(usize, usize)> {
+        if let Some(active) = self.active_transition.as_ref() {
+            return Some((active.runtime.source_deck, active.runtime.target_deck));
+        }
+        match self.phase {
+            AutoDjPhase::Transitioning {
+                source_deck,
+                target_deck,
+                ..
+            } => Some((source_deck, target_deck)),
+            _ => None,
+        }
+    }
+
+    /// Quantized per-deck `NEXT` transport action when `AUTO` is ON (left-click).
+    /// Arms a 1-bar quantized transition, or cancels if already armed on that deck.
+    pub fn trigger_deck_next(&mut self, state: &mut crate::State, deck: DeckId) -> bool {
+        if deck > 1 || !self.config.auto_enabled {
+            return false;
+        }
+        if state.params.get_bool(ParamId::SINGLE_DECK_MODE)
+            || self.active_transition.is_some()
+            || matches!(self.phase, AutoDjPhase::Transitioning { .. })
+            || self.cleanup.is_some()
+        {
+            return false;
+        }
+        let source_deck = self.active_auto_deck(state);
+        let target_deck = 1 - source_deck;
+        if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
+            return false;
+        }
+        if self.armed_next.is_some() {
+            return self.cancel_armed_next();
+        }
+        self.manual_takeover_released = false;
+        self.takeover_notice_secs = 0.0;
+        self.arm_deck_next(state, source_deck, target_deck, deck)
+    }
+
+    /// Right-click on standby deck `NEXT`: swaps/skips the preloaded track on that deck
+    /// for the next eligible track in the queue without firing a transition.
+    pub fn swap_standby_preload(&mut self, state: &mut crate::State, deck: DeckId) -> bool {
+        if deck > 1 {
+            return false;
+        }
+        if self.is_transitioning() || self.cleanup.is_some() {
+            return false;
+        }
+        let source_deck = self.active_auto_deck(state);
+        let standby_deck = 1 - source_deck;
+        if deck != standby_deck {
+            return false;
+        }
+        if state.params.get_bool(ParamId::SINGLE_DECK_MODE)
+            || state.engine.is_playing_deck(deck)
+            || state.deck_source_live(source_deck)
+            || state.deck_source_live(standby_deck)
+        {
+            return false;
+        }
+        if self.armed_next.is_some() {
+            self.cancel_armed_next();
+        }
+        if let Some(pending) = self.pending_swap.take() {
+            self.failed_preloads
+                .insert(path_cache_key(&pending.candidate.path));
+        }
+        let mut skipped_keys = Vec::new();
+        if let Some(preload) = self.preload.as_ref().filter(|p| p.target_deck == deck) {
+            skipped_keys.push(path_cache_key(&preload.candidate.path));
+        }
+        if let Some(path) = state.deck_track_paths[deck].as_deref() {
+            let key = path_cache_key(path);
+            if !skipped_keys.contains(&key) {
+                skipped_keys.push(key);
+            }
+        }
+        let mut newly_inserted = Vec::new();
+        for key in skipped_keys {
+            if self.failed_preloads.insert(key.clone()) {
+                newly_inserted.push(key);
+            }
+        }
+        let Some(candidate) = self.take_next_candidate(state) else {
+            for key in newly_inserted {
+                self.failed_preloads.remove(&key);
+            }
+            state.status = "NEXT: NO NEXT TRACK".into();
+            self.invalidate_label_cache();
+            return false;
+        };
+        if self
+            .preload
+            .as_ref()
+            .is_some_and(|preload| preload.target_deck == deck)
+        {
+            self.preload = None;
+        }
+        let loading = state.engine.deck_loading(deck) || state.deck_loading[deck];
+        if loading {
+            self.pending_swap = Some(PendingSwap {
+                deck,
+                source_deck,
+                candidate,
+            });
+            self.phase = if self.config.auto_enabled {
+                AutoDjPhase::Preloading
+            } else {
+                self.resting_phase()
+            };
+            self.invalidate_label_cache();
+            return true;
+        }
+        self.start_preload(state, source_deck, deck, candidate, false);
+        let loading_now = state.engine.deck_loading(deck) || state.deck_loading[deck];
+        self.phase = if loading_now || self.config.auto_enabled {
+            AutoDjPhase::Preloading
+        } else {
+            self.resting_phase()
+        };
+        self.invalidate_label_cache();
+        true
+    }
+
+    /// Instant touch-to-override when the user drags the crossfader or moves MIDI CC.
+    /// Returns `true` if `AUTO` owned the crossfader and was cleanly released.
+    pub fn handle_manual_crossfader_touch(&mut self) -> bool {
+        if !(self.config.auto_enabled
+            || self.active_transition.is_some()
+            || self.armed_next.is_some())
+        {
+            return false;
+        }
+        self.disengage_manual_override();
+        self.manual_takeover_released = true;
+        self.takeover_notice_secs = MANUAL_TAKEOVER_NOTICE_SECONDS;
+        true
+    }
+}
+
+fn loaded_candidate(state: &State, deck: usize) -> Option<CandidateInfo> {
+    let path = state.deck_track_paths[deck].as_ref()?.clone();
+    let key = path_cache_key(&path);
+    let meta = prepare_meta(state, &path);
+    let origin = if state
+        .library
+        .prepare
+        .first()
+        .is_some_and(|top| path_cache_key(top) == key)
+    {
+        CandidateOrigin::Prepare
+    } else {
+        CandidateOrigin::Library
+    };
+    Some(CandidateInfo {
+        title: normalize_title(&meta.title, &path),
+        path,
+        origin,
+    })
 }
 
 #[cfg(test)]
@@ -2393,6 +3217,12 @@ mod tests {
             failed_preloads: HashSet::from([path_cache_key(Path::new("queue/failed.wav"))]),
             label_generation: 0,
             next_label_cache: RefCell::new(None),
+            armed_next: None,
+            pending_swap: None,
+            manual_takeover_released: false,
+            takeover_notice_secs: 0.0,
+            auto_enabled_last: false,
+            last_visual: None,
         };
         engine.disengage_manual_override();
 

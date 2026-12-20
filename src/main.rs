@@ -305,7 +305,7 @@ pub enum DropdownAction {
 pub struct DropdownState {
     open: Option<DropdownId>,
     anchors: [[f32; 4]; DropdownId::COUNT],
-    window: [f32; 2],
+    window: std::cell::Cell<[f32; 2]>,
 }
 
 impl Default for DropdownState {
@@ -313,7 +313,7 @@ impl Default for DropdownState {
         Self {
             open: None,
             anchors: [[0.0; 4]; DropdownId::COUNT],
-            window: [1_600.0, 960.0],
+            window: std::cell::Cell::new([1_600.0, 960.0]),
         }
     }
 }
@@ -362,12 +362,12 @@ impl DropdownState {
         self.anchors[id.index()]
     }
 
-    pub fn set_window(&mut self, rect: [f32; 4]) {
-        self.window = [rect[2].max(1.0), rect[3].max(1.0)];
+    pub fn set_window(&self, rect: [f32; 4]) {
+        self.window.set([rect[2].max(1.0), rect[3].max(1.0)]);
     }
 
     pub fn window(&self) -> [f32; 2] {
-        self.window
+        self.window.get()
     }
 }
 
@@ -779,6 +779,9 @@ pub struct State {
     pub sound_preset_active: Option<SoundPresetChoice>,
     pub deck_playing: [bool; 2],
     pub deck_loading: [bool; 2],
+    // Pointer step repeats are timed by the existing UI poll, never the audio callback.
+    pitch_repeat: [Option<(i8, Instant)>; 2],
+    pitch_bend: [bool; 2],
     nudge_tip: Option<(usize, &'static str)>,
     pub deck_names: [String; 2],
     pub deck_artists: [String; 2],
@@ -969,6 +972,7 @@ pub struct State {
     pub live_reverb_return_segment: SegmentMeter,
     pub deck_time_warning: [bool; 2],
     pub live_time_warning: [Live<f32>; 2],
+    pub live_autodj_pulse: Live<f32>,
     pub clip_hold: bool,
     pub clip_hold_lr: [bool; 2],
     pub live_progress: [Live<f32>; 2],
@@ -1020,6 +1024,7 @@ pub struct QueuePanelItem {
     pub bpm: String,
     pub key: String,
     pub preloading: bool,
+    pub badge: Option<autodj::QueuePreloadBadge>,
 }
 
 impl State {
@@ -1196,6 +1201,8 @@ impl State {
             sound_preset_active: None,
             deck_playing,
             deck_loading,
+            pitch_repeat: [None; 2],
+            pitch_bend: [false; 2],
             nudge_tip: None,
             deck_names,
             deck_artists,
@@ -1348,6 +1355,7 @@ impl State {
             live_reverb_return_segment: SegmentMeter::new(),
             deck_time_warning: [false; 2],
             live_time_warning: std::array::from_fn(|_| Live::new(1.0)),
+            live_autodj_pulse: Live::new(1.0),
             clip_hold: false,
             clip_hold_lr: [false; 2],
             live_progress: std::array::from_fn(|_| Live::new(0.0)),
@@ -1436,7 +1444,9 @@ impl State {
         if self.arm_learn(id) {
             return;
         }
-        if Self::manual_control(id) {
+        if id == ParamId::CROSSFADER {
+            self.handle_manual_crossfader_touch();
+        } else if Self::manual_control(id) {
             self.disengage_manual_override();
         }
         self.sound_preset_active = None;
@@ -1683,7 +1693,11 @@ impl State {
     pub fn set_layout(&mut self, layout: LayoutMode) {
         self.disengage_manual_override();
         self.close_dropdown();
+        for deck in 0..2 {
+            self.pitch_press(deck, 0, false);
+        }
         self.settings.layout = layout;
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
         if layout == LayoutMode::SingleDeck {
             self.crate_deck = 0;
         }
@@ -2266,7 +2280,15 @@ impl State {
     pub fn library_row_view(&self, index: usize) -> Option<crate::track_meta::LibraryRowView> {
         let row_id = self.library_view_cache.rows.get(index)?;
         let reference = self.crate_reference_for(0);
-        let deck_paths = [&self.deck_track_paths[0], &self.deck_track_paths[1]];
+        let deck_paths = std::array::from_fn(|deck| {
+            if (deck == 1 && self.settings.layout == LayoutMode::SingleDeck)
+                || self.deck_source_live(deck)
+            {
+                &None
+            } else {
+                &self.deck_track_paths[deck]
+            }
+        });
         self.library.row_view(
             row_id,
             &self.analysis_cache,
@@ -2360,6 +2382,7 @@ impl State {
     }
 
     fn queue_item(&self, index: usize) -> Option<QueuePanelItem> {
+        let visual = self.autodj.visual_state(self);
         let preloading_key = self
             .autodj
             .preloading_path()
@@ -2382,8 +2405,26 @@ impl State {
                 bpm,
                 key: key_text,
                 preloading: preloading_key.as_deref() == Some(key.as_str()),
+                badge: (index == 0).then_some(visual.queue_badge),
             }
         })
+    }
+
+    pub fn queue_rows_version(&self) -> u64 {
+        let badge_tag: u64 = match self.autodj.visual_state(self).queue_badge {
+            autodj::QueuePreloadBadge::Next => 0,
+            autodj::QueuePreloadBadge::Loading => 1,
+            autodj::QueuePreloadBadge::Ready(0) => 2,
+            autodj::QueuePreloadBadge::Ready(_) => 3,
+        };
+        self.library_view_cache
+            .version
+            .wrapping_mul(4)
+            .wrapping_add(badge_tag)
+    }
+
+    pub fn autodj_visual_state(&self) -> autodj::AutoDjVisualState {
+        self.autodj.visual_state(self)
     }
 
     pub fn reset_library(&mut self) {
@@ -2446,10 +2487,18 @@ impl State {
         }
     }
 
+    fn library_window_width(&self) -> f32 {
+        let width = self.window_size()[0];
+        if self.settings.layout == LayoutMode::SingleDeck {
+            width - ui::single_master_width(width) - 6.
+        } else {
+            width
+        }
+    }
     fn effective_queue_width(&self) -> f32 {
         preset::clamp_queue_width(
             self.queue_width,
-            self.window_size()[0],
+            self.library_window_width(),
             self.effective_sidebar_width(),
         )
     }
@@ -2464,12 +2513,12 @@ impl State {
         }
     }
     pub fn effective_sidebar_width(&self) -> f32 {
-        let [window_w, _] = self.window_size();
+        let window_w = self.library_window_width();
         preset::clamp_sidebar_width(self.sidebar_width, window_w, self.queue_panel_open)
     }
 
     pub fn set_sidebar_width_live(&mut self, width: f32) {
-        let [window_w, _] = self.window_size();
+        let window_w = self.library_window_width();
         let reserved = if self.queue_panel_open {
             self.effective_queue_width() - 250.0
         } else {
@@ -2897,6 +2946,34 @@ impl State {
         self.toggle_param(ParamId::DECK_LOOPS[deck]);
     }
 
+    fn step_pitch(&mut self, deck: usize, direction: i8) {
+        let id = ParamId::DECK_PITCHES[deck];
+        let current = self.param(id);
+        let limit = if self.wide_pitch[deck] || current.abs() > 8.0 {
+            12.0
+        } else {
+            8.0
+        };
+        let next = ((current * 10.0).round() + f32::from(direction)) / 10.0;
+        self.set_param(id, next.clamp(-limit, limit));
+    }
+
+    fn pitch_press(&mut self, deck: usize, direction: i8, down: bool) {
+        self.pitch_repeat[deck] = None;
+        if !down {
+            if std::mem::take(&mut self.pitch_bend[deck]) {
+                self.params.set(ParamId::DECK_NUDGES[deck], 0.);
+            }
+        } else if self.shift_held {
+            self.pitch_bend[deck] = true;
+            self.set_nudge(deck, direction, true);
+        } else if !self.arm_learn(ParamId::DECK_PITCHES[deck]) {
+            self.step_pitch(deck, direction);
+            self.pitch_repeat[deck] =
+                Some((direction, Instant::now() + Duration::from_millis(400)));
+        }
+    }
+
     pub fn set_nudge(&mut self, deck: usize, direction: i8, active: bool) {
         let id = ParamId::DECK_NUDGES[deck];
         if self.arm_learn(id) {
@@ -2956,6 +3033,34 @@ impl State {
         }
     }
 
+    pub fn handle_manual_crossfader_touch(&mut self) {
+        self.auto_crossfade.cancel();
+        if self.autodj.handle_manual_crossfader_touch() {
+            self.status = "AUTO: MANUAL TAKEOVER".into();
+        }
+    }
+
+    pub fn deck_next_press(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        if self.autodj.config.auto_enabled {
+            self.auto_crossfade.cancel();
+            let mut dj = std::mem::take(&mut self.autodj);
+            self.autodj_clock = self.engine.rendered_seconds();
+            dj.trigger_deck_next(self, deck);
+            self.autodj = dj;
+        } else {
+            self.deck_next(deck);
+        }
+    }
+
+    pub fn deck_next_swap(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let mut dj = std::mem::take(&mut self.autodj);
+        self.autodj_clock = self.engine.rendered_seconds();
+        dj.swap_standby_preload(self, deck);
+        self.autodj = dj;
+    }
+
     fn deck_next(&mut self, deck: usize) {
         let mut dj = std::mem::take(&mut self.autodj);
         let path = dj.take_deck_path(self);
@@ -2978,9 +3083,14 @@ impl State {
         if self.arm_learn(ParamId::CROSSFADER) {
             return;
         }
-        self.disengage_manual_override();
+        let had_takeover = self.autodj.handle_manual_crossfader_touch();
+        self.auto_crossfade.cancel();
         self.params.set(ParamId::CROSSFADER, 0.0);
-        self.status = "Crossfader centred.".into();
+        self.status = if had_takeover {
+            "AUTO: MANUAL TAKEOVER".into()
+        } else {
+            "Crossfader centred.".into()
+        };
     }
 
     /// Starts the smooth UI-thread auto-crossfade. `target` is -1.0 for Deck A or +1.0 for
@@ -3373,8 +3483,12 @@ impl State {
     }
 
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
+        if deck < 2 {
+            self.pitch_press(deck, 0, false);
+        }
         self.disengage_manual_override();
         self.close_dropdown();
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
         let result = self.engine.set_deck_source(deck, live);
         // Switching source always starts from an unmuted runtime state: LIVE begins audible,
         // and leaving LIVE clears any silence that belonged to the closed capture stream.
@@ -6348,6 +6462,20 @@ impl State {
     }
 
     /// One dispatch path for the built-in profile, learned bindings and imported profiles.
+    fn apply_midi_override_for_event(&mut self, event: MidiEvent) {
+        if let Some(mapped) = self.mapping.mapped_param(event) {
+            if mapped == ParamId::CROSSFADER {
+                self.handle_manual_crossfader_touch();
+            } else if (self.autodj.config.auto_enabled
+                || matches!(self.autodj.phase, autodj::AutoDjPhase::Transitioning { .. })
+                || self.auto_crossfade.target().is_some())
+                && Self::manual_control(mapped)
+            {
+                self.disengage_manual_override();
+            }
+        }
+    }
+
     fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
         let mut learned = false;
         if self.learn.active()
@@ -6375,16 +6503,7 @@ impl State {
             learned = true;
         }
 
-        if (self.autodj.config.auto_enabled
-            || matches!(self.autodj.phase, autodj::AutoDjPhase::Transitioning { .. })
-            || self.auto_crossfade.target().is_some())
-            && self
-                .mapping
-                .mapped_param(event)
-                .is_some_and(Self::manual_control)
-        {
-            self.disengage_manual_override();
-        }
+        self.apply_midi_override_for_event(event);
         match self.mapping.dispatch(event, &self.params) {
             Dispatch::Handled => true,
             Dispatch::Action(action) => {
@@ -6499,6 +6618,17 @@ impl State {
         }
         // A handled CC requests a redraw, but must not consume the housekeeping tick.
         let mut changed = midi_health_changed || midi_changed;
+        let now = Instant::now();
+        for deck in 0..2 {
+            if let Some((direction, deadline)) = self.pitch_repeat[deck]
+                && now >= deadline
+            {
+                let before = self.param(ParamId::DECK_PITCHES[deck]);
+                self.step_pitch(deck, direction);
+                changed |= before != self.param(ParamId::DECK_PITCHES[deck]);
+                self.pitch_repeat[deck] = Some((direction, now + Duration::from_millis(90)));
+            }
+        }
         if std::mem::take(&mut self.library_focus_pending)
             && self.library_visible
             && !self.library_creating_crate
@@ -7010,6 +7140,22 @@ impl State {
                 clock.deck_bar_phase[deck],
             ));
         }
+        let autodj_pulse = {
+            let source = if self.engine.is_playing_deck(0) && !self.engine.is_playing_deck(1) {
+                0
+            } else if self.engine.is_playing_deck(1) && !self.engine.is_playing_deck(0) {
+                1
+            } else {
+                usize::from(self.params.get(ParamId::CROSSFADER) >= 0.0)
+            };
+            if clock.deck_phase_available[source] {
+                let phase = clock.deck_beat_phase[source].clamp(0.0, 1.0);
+                0.38 + 0.62 * (1.0 - phase).powf(1.6)
+            } else {
+                (0.42 + 0.58 * (time * std::f64::consts::TAU * 1.5).sin().abs()) as f32
+            }
+        };
+        self.live_autodj_pulse.set(autodj_pulse);
         if clock.phase_locked != self.last_phase_locked {
             self.last_phase_locked = clock.phase_locked;
             changed = true;
@@ -7880,6 +8026,7 @@ fn apply_live_preview_env(state: &mut State) {
     }
     state.source_override = true;
     state.params.set(ParamId::DECK_A_SOURCE, 1.0);
+    state.settings.deck_a_input_device = Some("CABLE-B Output (VB-Audio Cable B)".into());
     state.deck_input_status[0] = "Input: CABLE-B Output (VB-Audio Cable B)".into();
     state.live_input_info[0].set("48 kHz · STEREO · 25 ms");
     state.live_input_meter_hold[0] = [0.72, 0.58];
@@ -8148,6 +8295,35 @@ fn apply_dj_stage_env(state: &mut State) {
         });
         state.status = "Analyzing library tracks.".into();
         return;
+    }
+    if let Ok(autodj_stage) = std::env::var("SLKTR_STAGE_AUTODJ") {
+        let mode = autodj_stage.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "" | "0" | "false" | "off" | "no") {
+            state.queue_panel_open = true;
+            state.params.set(ParamId::CROSSFADER, -0.75);
+            state.params.set_bool(ParamId::DECK_LOOPS[0], false);
+            state.params.set_bool(ParamId::DECK_LOOP_ABS[0], false);
+            state.params.set_bool(ParamId::DECK_LOOP_ABS[1], false);
+            state.engine.play_deck(0);
+            state.engine.pause_deck(1);
+            state.deck_playing = [true, false];
+            state.library.prepare.clear();
+            state.library.prepare.push(path_b.clone());
+            for entry in state.library.entries.iter().skip(2).take(2) {
+                state.library.prepare.push(entry.path.clone());
+            }
+            state.library.invalidate_indexes();
+            state.autodj.config.auto_enabled = true;
+            if mode == "armed" {
+                if let Some(clock) = state.staged_clock.as_mut() {
+                    clock.deck_bar_phase[0] = 0.30;
+                }
+                state.deck_next_press(0);
+            }
+            state.rebuild_library_cache();
+            state.status = "AutoDJ: ON.".into();
+            return;
+        }
     }
     state.status = if let Some(n) = stress_count {
         format!("Phase 3 stress fixture active ({n} virtualized tracks, 140.0 BPM / 8A).")
@@ -8900,8 +9076,8 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         match key {
             1 => state.fx_visible = !state.fx_visible,
             2 => state.toggle_sampler_panel(),
-            3 => state.deck_next(0),
-            4 if state.settings.layout == LayoutMode::DualDeck => state.deck_next(1),
+            3 => state.deck_next_press(0),
+            4 if state.settings.layout == LayoutMode::DualDeck => state.deck_next_press(1),
             5 => state.trigger_autodj_next(),
             6 => state.toggle_midi_learn(),
             7 => state.toggle_dropdown(DropdownId::SoundPreset),
@@ -10662,5 +10838,226 @@ mod tests {
 
         state.toggle_mix_armed();
         assert!(!state.autodj.config.mix_armed);
+    }
+
+    #[test]
+    fn phase3e_autodj_quantized_next_swap_takeover_and_badges() {
+        if std::env::var_os("SLKTR_PHASE3E_AUTODJ_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase3e-autodj-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase3e_autodj_quantized_next_swap_takeover_and_badges",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE3E_AUTODJ_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase3e-autodj-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1000i16).unwrap();
+                writer.write_sample(1000i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+
+        let track_a = make_wav("track-a.wav", 16.0);
+        let track_b = make_wav("track-b.wav", 16.0);
+        let track_c = make_wav("track-c.wav", 16.0);
+        let track_d = make_wav("track-d.wav", 16.0);
+
+        let wait_loads = |state: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state.deck_loading = [false, false];
+        };
+
+        let mut state = State::new();
+        state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        state.params.set(ParamId::CROSSFADER, -1.0);
+        state.library = library::LibraryState::new();
+        state.library.entries = vec![
+            CrateEntry::from_path(track_a.clone()).unwrap(),
+            CrateEntry::from_path(track_b.clone()).unwrap(),
+            CrateEntry::from_path(track_c.clone()).unwrap(),
+            CrateEntry::from_path(track_d.clone()).unwrap(),
+        ];
+        state.library.toggle_prepare(&track_b);
+        state.library.toggle_prepare(&track_c);
+        state.library.toggle_prepare(&track_d);
+        state.rebuild_library_cache();
+
+        // Load Deck A (playing) and Deck B (paused with track_b).
+        state.load_library_path(0, track_a.clone());
+        state.load_track_internal(1, track_b.clone());
+        wait_loads(&mut state);
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+
+        // Attach a valid 120 BPM beatgrid to Deck A and stage ClockFrame with bar phase = 0.25.
+        let fp = FileFingerprint::default();
+        let mut analysis_a = TrackAnalysis::new(fp);
+        analysis_a.set_bpm(120.0, 0.95);
+        analysis_a.beat_grid = track_meta::BeatGrid::constant(120.0, 0.0);
+        state.analysis_cache.insert(track_a.clone(), fp, analysis_a);
+        state.staged_clock = Some(ClockFrame {
+            available: true,
+            active_master: 0,
+            master_bpm: 120.0,
+            master_beat_phase: 0.0,
+            master_bar_phase: 0.25,
+            deck_bpm: [120.0, 0.0],
+            deck_beat_phase: [0.0, 0.0],
+            deck_bar_phase: [0.25, 0.0],
+            deck_phase_available: [true, false],
+            ..ClockFrame::default()
+        });
+
+        // Before AUTO ON: queue badge is Next, auto_owns_crossfader is false.
+        let visual_off = state.autodj_visual_state();
+        assert_eq!(visual_off.queue_badge, autodj::QueuePreloadBadge::Next);
+        assert!(!visual_off.auto_owns_crossfader);
+
+        // Enable AUTO: mix_out bounds valid, crossfader owned, READY [B] & UP NEXT on Deck B.
+        state.toggle_auto_dj();
+        let visual_on = state.autodj_visual_state();
+        assert!(visual_on.auto_owns_crossfader);
+        assert_eq!(
+            visual_on.sweep_direction,
+            Some(autodj::CrossfadeDirection::AToB)
+        );
+        let marker = visual_on.mix_out.expect("mix_out marker while AUTO is ON");
+        assert_eq!(marker.deck, 0);
+        assert!((0.0..=1.0).contains(&marker.position));
+        assert_eq!(visual_on.queue_badge, autodj::QueuePreloadBadge::Ready(1));
+        assert_eq!(visual_on.up_next_deck, Some(1));
+
+        // 1) Left-click NEXT on live deck (Deck A) arms 1-bar quantized transition; clicking again cancels.
+        state.deck_next_press(0);
+        let armed = state.autodj_visual_state();
+        assert_eq!(
+            armed.deck_next[0],
+            autodj::NextArmState::ArmedWaitingDownbeat
+        );
+        assert_eq!(armed.countdown_beat, Some(3));
+        assert!(!state.autodj.is_transitioning());
+
+        state.deck_next_press(0);
+        assert_eq!(
+            state.autodj_visual_state().deck_next[0],
+            autodj::NextArmState::Idle
+        );
+
+        // 2) Left-click NEXT on standby deck (Deck B) arms quantized transition; wrapping bar phase fires mix.
+        state.deck_next_press(1);
+        assert_eq!(
+            state.autodj_visual_state().deck_next[1],
+            autodj::NextArmState::ArmedWaitingDownbeat
+        );
+        if let Some(clock) = state.staged_clock.as_mut() {
+            clock.deck_bar_phase[0] = 0.02; // wrapped across downbeat
+        }
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick_with_ended(&mut state, 0.05, [false, false]);
+        state.autodj = dj;
+        assert!(state.autodj.is_transitioning());
+        assert_eq!(
+            state.autodj_visual_state().deck_next[1],
+            autodj::NextArmState::Mixing
+        );
+
+        // 3) Manual crossfader touch via mouse immediately releases AUTO & emits AUTO: MANUAL TAKEOVER.
+        state.handle_manual_crossfader_touch();
+        assert!(!state.autodj.is_transitioning());
+        assert!(!state.autodj_visual_state().auto_owns_crossfader);
+        assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+        assert_eq!(
+            state.autodj.footer_status(&state),
+            Some(("AUTO: MANUAL TAKEOVER".to_owned(), true))
+        );
+
+        // 4) Right-click standby NEXT swaps preloaded track without firing a mix.
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        state.params.set(ParamId::CROSSFADER, -1.0);
+        state.toggle_auto_dj();
+        let before_swap = state.deck_track_paths[1].clone();
+        state.deck_next_swap(1);
+        assert!(!state.autodj.is_transitioning());
+        wait_loads(&mut state);
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick_with_ended(&mut state, 0.05, [false, false]);
+        state.autodj = dj;
+        assert_ne!(state.deck_track_paths[1], before_swap);
+        assert!(!state.autodj.is_transitioning());
+        assert_eq!(
+            state.autodj_visual_state().queue_badge,
+            autodj::QueuePreloadBadge::Ready(1)
+        );
+
+        // 5) Manual crossfader touch via MIDI CC also disengages AUTO & emits AUTO: MANUAL TAKEOVER.
+        let cc = MidiEvent::Control {
+            channel: 0,
+            controller: 7,
+            value: 64,
+        };
+        state.mapping.learn_binding(ParamId::CROSSFADER, cc);
+        state.apply_midi_override_for_event(cc);
+        assert!(matches!(
+            state.mapping.dispatch(cc, &state.params),
+            Dispatch::Handled
+        ));
+        assert!(!state.autodj_visual_state().auto_owns_crossfader);
+        assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+
+        // 6) Track without BPM/beatgrid fires immediately with zero downbeat wait.
+        state.analysis_cache.clear();
+        state.staged_clock = Some(ClockFrame::default());
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        state.params.set(ParamId::CROSSFADER, -1.0);
+        state.toggle_auto_dj();
+        state.deck_next_press(0);
+        assert!(
+            state.autodj.is_transitioning(),
+            "no-BPM track must fire immediately when target is ready"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

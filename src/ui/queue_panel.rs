@@ -8,7 +8,8 @@ use super::theme::{
     panel_col,
 };
 use crate::State;
-use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
+use crate::autodj::QueuePreloadBadge;
+use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
 
 pub(super) fn splitter(state: &State) -> El {
     use rune::{Drag, Phase};
@@ -111,7 +112,61 @@ fn row_action_button(
         .on_press(move |state: &mut State| on_press(state))
 }
 
-fn queue_row(p: &Palette, index: usize, item: &crate::QueuePanelItem) -> El {
+/// Inline top-row AutoDJ preload status pill (`NEXT` → `LOADING` → `READY [A/B]`). Full-perimeter
+/// 1 px border and subtle fill; `Loading` pulses via the live opacity binding without a rebuild.
+fn queue_badge_pill(p: &Palette, badge: QueuePreloadBadge, pulse: &Live<f32>) -> El {
+    let (text, fg, fill, border, weight, pulsing) = match badge {
+        QueuePreloadBadge::Next => ("NEXT", p.muted, p.panel_hi, p.line, 800.0, false),
+        QueuePreloadBadge::Loading => (
+            "LOADING",
+            p.amber,
+            p.amber.alpha(0.16),
+            p.amber,
+            800.0,
+            true,
+        ),
+        QueuePreloadBadge::Ready(0) => (
+            "READY [A]",
+            p.deck_a,
+            p.deck_a.alpha(0.18),
+            p.deck_a.alpha(0.75),
+            750.0,
+            false,
+        ),
+        QueuePreloadBadge::Ready(_) => (
+            "READY [B]",
+            p.deck_b,
+            p.deck_b.alpha(0.18),
+            p.deck_b.alpha(0.75),
+            750.0,
+            false,
+        ),
+    };
+    let pill = el()
+        .key("queue-row-0-badge")
+        .h(16.0)
+        .min_h(16.0)
+        .px(4.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(fill)
+        .border(1.0, border)
+        .child(label(text, 8.0, weight, fg));
+    if pulsing {
+        pill.live_opacity(pulse)
+    } else {
+        pill
+    }
+}
+
+fn queue_row(
+    single: bool,
+    p: &Palette,
+    pulse: &Live<f32>,
+    index: usize,
+    item: &crate::QueuePanelItem,
+) -> El {
     let is_top = index == 0;
     let highlight = if item.preloading {
         p.amber
@@ -138,7 +193,7 @@ fn queue_row(p: &Palette, index: usize, item: &crate::QueuePanelItem) -> El {
         (false, false) => format!("{} · {}", item.bpm, item.key),
     };
 
-    row()
+    let mut row = row()
         .key(format!("queue-item-{index}"))
         .w_full()
         .items_center()
@@ -152,37 +207,42 @@ fn queue_row(p: &Palette, index: usize, item: &crate::QueuePanelItem) -> El {
         } else {
             p.well
         })
-        .child(title)
-        .child(
-            mono(meta_text, 8., 600., p.muted)
-                .max_w(54.)
-                .truncate()
-                .shrink_by(0.),
-        )
-        .child(row_action_button(
-            p,
-            format!("queue-row-{index}-load-a"),
-            "A",
-            format!("Load {} to Deck A", item.title),
-            p.deck_a,
-            move |state| state.queue_load_to_deck(index, 0),
-        ))
-        .child(row_action_button(
+        .child(title);
+    if let Some(badge) = item.badge {
+        row = row.child(queue_badge_pill(p, badge, pulse));
+    }
+    row.child(
+        mono(meta_text, 8., 600., p.muted)
+            .max_w(54.)
+            .truncate()
+            .shrink_by(0.),
+    )
+    .child(row_action_button(
+        p,
+        format!("queue-row-{index}-load-a"),
+        "A",
+        format!("Load {} to Deck A", item.title),
+        p.deck_a,
+        move |state| state.queue_load_to_deck(index, 0),
+    ))
+    .children((!single).then(|| {
+        row_action_button(
             p,
             format!("queue-row-{index}-load-b"),
             "B",
             format!("Load {} to Deck B", item.title),
             p.deck_b,
             move |state| state.queue_load_to_deck(index, 1),
-        ))
-        .child(row_action_button(
-            p,
-            format!("queue-row-{index}-remove"),
-            "×",
-            format!("Remove {} from queue", item.title),
-            p.red,
-            move |state| state.queue_remove(index),
-        ))
+        )
+    }))
+    .child(row_action_button(
+        p,
+        format!("queue-row-{index}-remove"),
+        "×",
+        format!("Remove {} from queue", item.title),
+        p.red,
+        move |state| state.queue_remove(index),
+    ))
 }
 
 pub(crate) fn queue_panel(state: &State) -> El {
@@ -260,13 +320,19 @@ pub(crate) fn queue_panel(state: &State) -> El {
                         let Some(item) = s.queue_item(i) else {
                             return el().h(28.);
                         };
-                        col()
-                            .w_full()
-                            .h(28.)
-                            .child(queue_row(palette(s.settings.theme), i, &item))
+                        col().w_full().h(28.).child(queue_row(
+                            s.settings.layout == crate::LayoutMode::SingleDeck,
+                            palette(s.settings.theme),
+                            &s.live_autodj_pulse,
+                            i,
+                            &item,
+                        ))
                     },
                 )
-                .virtual_rows_version(state.library_view_cache.version),
+                .virtual_rows_version(
+                    state.queue_rows_version()
+                        ^ (u64::from(state.settings.layout == crate::LayoutMode::SingleDeck) << 63),
+                ),
         );
     }
 

@@ -13,6 +13,7 @@ use super::theme::{
 use crate::SegmentMeter;
 use crate::State;
 use crate::audio::Band;
+use crate::autodj::CrossfadeDirection;
 use crate::params::{
     GAIN_UNITY_FADER, ParamId, ParamStore, format_gain_db, gain_db_from_fader, gain_db_to_fader,
 };
@@ -1287,6 +1288,13 @@ pub(super) fn crossfader_widget(state: &State) -> El {
     let p = super::theme::palette(state.settings.theme);
     state.publish_live_controls();
     let live = state.live_controls();
+    let visual = state.autodj_visual_state();
+    let auto_owns = visual.auto_owns_crossfader;
+    let auto_dir = if auto_owns {
+        visual.sweep_direction
+    } else {
+        None
+    };
     let value = state.param(ParamId::CROSSFADER).clamp(-1.0, 1.0);
     let fraction = (value + 1.0) * 0.5;
 
@@ -1312,6 +1320,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .shrink_by(0.0)
         .cursor(Cursor::Pointer)
         .on_drag(|state: &mut State, drag: &mut Drag, _| {
+            state.handle_manual_crossfader_touch();
             if drag.w > 0.0 {
                 let position = (drag.x / drag.w).clamp(0.0, 1.0) * 2.0 - 1.0;
                 state.set_param(ParamId::CROSSFADER, position);
@@ -1325,6 +1334,14 @@ pub(super) fn crossfader_widget(state: &State) -> El {
                 .fill(p.well)
                 .border(1.0, p.line),
         );
+    if auto_dir.is_some() {
+        slider = slider.child(
+            el().absolute(1.0, track_y + 1.0)
+                .size((travel - 2.0).max(0.0), (track_h - 2.0).max(0.0))
+                .radius(1.0)
+                .fill(p.green.alpha(0.28)),
+        );
+    }
     // Sparse calibration ticks sit just above the slot; the centre detent is twice as wide and
     // runs the full slot height so it stays readable as the cap travels away from centre.
     for step in 0..=6 {
@@ -1340,16 +1357,41 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         );
     }
     // Thumb is the last child so ticks and the slot never paint over or obstruct it.
+    let (thumb_fill, thumb_border, thumb_center) = if auto_owns {
+        (p.green.alpha(0.26), p.green, p.ink)
+    } else {
+        (p.panel_hi, p.muted, p.ink)
+    };
     slider = slider.child(
         el().absolute(handle_left, handle_y)
             .size(handle_w, handle_h)
             .center()
             .radius(HARDWARE_RADIUS)
-            .fill(p.panel_hi)
-            .border(1.0, p.muted)
+            .fill(thumb_fill)
+            .border(1.0, thumb_border)
             .live_rect(&live.crossfader_thumb)
-            .child(el().size(2.0, 12.0).fill(p.ink)),
+            .child(el().size(2.0, 12.0).fill(thumb_center)),
     );
+
+    let mut center = col()
+        .w(travel)
+        .min_w(travel)
+        .shrink_by(0.0)
+        .h(CROSSFADER_WIDGET_H)
+        .justify_center()
+        .items_center();
+    if let Some(direction) = auto_dir {
+        let caption = match direction {
+            CrossfadeDirection::AToB => "A > B",
+            CrossfadeDirection::BToA => "A < B",
+        };
+        center = center.child(
+            super::theme::mono(caption.to_owned(), 8.0, 750.0, p.green)
+                .key("crossfader-auto-dir")
+                .shrink_by(0.0),
+        );
+    }
+    center = center.child(slider);
 
     row()
         .key("crossfader-widget")
@@ -1369,16 +1411,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
             p.deck_a,
             |state| state.start_auto_crossfade(-1.0),
         ))
-        .child(
-            col()
-                .w(travel)
-                .min_w(travel)
-                .shrink_by(0.0)
-                .h(CROSSFADER_WIDGET_H)
-                .justify_center()
-                .items_center()
-                .child(slider),
-        )
+        .child(center)
         .child(crossfader_side_button(
             p,
             "crossfader-b",
@@ -1548,6 +1581,7 @@ fn dropdown_trigger_impl(
         Some(value) => (value.to_owned(), true),
         None => (full_value, false),
     };
+    let input = matches!(id, DropdownId::DeckInput(_));
     let skin_swatches =
         (id == DropdownId::Skin).then(|| skin_palette_preview(state.settings.theme));
     let height = if skin_swatches.is_some() {
@@ -1569,7 +1603,7 @@ fn dropdown_trigger_impl(
         .items_center()
         .gap(6.0)
         .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
+        .fill(if input { p.well } else { p.panel_hi })
         .border(1.0, if open { accent } else { p.line })
         .hover_fill(p.control_hover)
         .hover_border(if open { accent } else { p.control_hover_line })
@@ -1585,7 +1619,7 @@ fn dropdown_trigger_impl(
         trigger = trigger
             .help(format!("Preset menu (F7) · {value}"))
             .justify_center();
-        return if state.compact() {
+        return if state.window_size()[0] < super::FULL_HEADER_WIDTH {
             trigger.child(icon(&super::icons::PRESET, 14.).color(p.muted))
         } else {
             trigger
@@ -1601,10 +1635,15 @@ fn dropdown_trigger_impl(
                 .child(palette_swatches(p, colors, 8.0, 2.0));
         }
         trigger = trigger.justify_between().child(
-            super::theme::label(&value, TYPE_BUTTON, 650.0, p.ink)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
+            super::theme::label(
+                &value,
+                if input { 11. } else { TYPE_BUTTON },
+                if input { 500. } else { 650. },
+                if input { p.muted } else { p.ink },
+            )
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
         );
         if tweaked {
             trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
@@ -1612,9 +1651,14 @@ fn dropdown_trigger_impl(
         trigger.child(chevron(ChevronDirection::Down, 10.0, p.muted).shrink_by(0.0))
     } else {
         trigger = trigger.justify_center().child(
-            super::theme::label(&value, TYPE_BUTTON, 650.0, p.ink)
-                .truncate()
-                .min_w(0.0),
+            super::theme::label(
+                &value,
+                if input { 11. } else { TYPE_BUTTON },
+                if input { 500. } else { 650. },
+                if input { p.muted } else { p.ink },
+            )
+            .truncate()
+            .min_w(0.0),
         );
         if tweaked {
             trigger = trigger.child(icon(&MODIFIED_MARKER, 7.0).color(accent));
