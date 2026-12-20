@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "arm64"
           grep -q '#!\[forbid(unsafe_code)\]' src/main.rs
-          grep -q 'pub const COUNT: usize = 212' src/params.rs
+          grep -q 'pub const COUNT: usize = 216' src/params.rs
 
       - name: Formatting
         run: cargo fmt --all -- --check

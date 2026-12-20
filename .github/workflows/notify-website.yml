@@ -1,8 +1,7 @@
 name: Notify website
 
 on:
-  release:
-    types: [published, edited]
+  # Tagged builds trigger Cloudflare from release.yml after both uploads finish.
   workflow_dispatch:
 
 permissions: {}
