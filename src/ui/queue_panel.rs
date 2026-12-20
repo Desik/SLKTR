@@ -91,46 +91,28 @@ fn row_action_button(
     caption: &'static str,
     accessible: String,
     accent: Color,
-    enabled: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let mut btn = el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(accessible)
-        .focusable(enabled)
-        .size(18.0, 18.0)
-        .min_w(18.0)
+        .focusable(true)
+        .size(16.0, 18.0)
+        .min_w(16.0)
         .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
         .border(1.0, p.line)
-        .child(label(
-            caption,
-            TYPE_META,
-            800.0,
-            if enabled { accent } else { p.dim },
-        ));
-    if enabled {
-        btn = btn
-            .hover_fill(p.control_hover)
-            .hover_border(accent)
-            .cursor(Cursor::Pointer)
-            .on_press(move |state: &mut State| on_press(state));
-    }
-    btn
+        .child(label(caption, TYPE_META, 800.0, accent))
+        .hover_fill(p.control_hover)
+        .hover_border(accent)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
 }
 
-fn queue_row(p: &Palette, index: usize, total: usize, item: &crate::QueuePanelItem) -> El {
+fn queue_row(p: &Palette, index: usize, item: &crate::QueuePanelItem) -> El {
     let is_top = index == 0;
-    let badge = if item.preloading {
-        Some(("PRELOADING", p.amber))
-    } else if is_top {
-        Some(("NEXT", p.green))
-    } else {
-        None
-    };
     let highlight = if item.preloading {
         p.amber
     } else if is_top {
@@ -139,30 +121,16 @@ fn queue_row(p: &Palette, index: usize, total: usize, item: &crate::QueuePanelIt
         Color::TRANSPARENT
     };
 
-    let mut top_line = row().w_full().items_center().gap(4.0).child(
-        label(
-            &item.title,
-            TYPE_BUTTON_SMALL,
-            if is_top { 750.0 } else { 600.0 },
-            if is_top { p.ink } else { p.muted },
-        )
-        .truncate()
-        .grow(1.0)
-        .min_w(0.0),
-    );
-    if let Some((text, colour)) = badge {
-        top_line = top_line.child(
-            el().px(4.0)
-                .h(15.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(HARDWARE_RADIUS)
-                .fill(colour.alpha(0.16))
-                .border(1.0, colour.alpha(0.55))
-                .child(mono(text.to_owned(), 8.0, 800.0, colour)),
-        );
-    }
-
+    let title = label(
+        &item.title,
+        TYPE_BUTTON_SMALL,
+        if is_top { 750.0 } else { 600.0 },
+        if is_top { p.ink } else { p.muted },
+    )
+    .truncate()
+    .grow(1.0)
+    .min_w(0.0)
+    .help(item.title.clone());
     let meta_text = match (item.bpm.is_empty(), item.key.is_empty()) {
         (true, true) => "—".to_owned(),
         (false, true) => item.bpm.clone(),
@@ -170,15 +138,26 @@ fn queue_row(p: &Palette, index: usize, total: usize, item: &crate::QueuePanelIt
         (false, false) => format!("{} · {}", item.bpm, item.key),
     };
 
-    let controls = row()
+    row()
+        .key(format!("queue-item-{index}"))
         .w_full()
         .items_center()
-        .gap(3.0)
+        .gap(2.)
+        .px(3.)
+        .h(26.)
+        .shrink_by(0.)
+        .radius(HARDWARE_RADIUS)
+        .fill(if is_top || item.preloading {
+            highlight.alpha(0.12)
+        } else {
+            p.well
+        })
+        .child(title)
         .child(
-            mono(meta_text, TYPE_META, 600.0, p.dim)
+            mono(meta_text, 8., 600., p.muted)
+                .max_w(54.)
                 .truncate()
-                .grow(1.0)
-                .min_w(0.0),
+                .shrink_by(0.),
         )
         .child(row_action_button(
             p,
@@ -186,7 +165,6 @@ fn queue_row(p: &Palette, index: usize, total: usize, item: &crate::QueuePanelIt
             "A",
             format!("Load {} to Deck A", item.title),
             p.deck_a,
-            true,
             move |state| state.queue_load_to_deck(index, 0),
         ))
         .child(row_action_button(
@@ -195,26 +173,7 @@ fn queue_row(p: &Palette, index: usize, total: usize, item: &crate::QueuePanelIt
             "B",
             format!("Load {} to Deck B", item.title),
             p.deck_b,
-            true,
             move |state| state.queue_load_to_deck(index, 1),
-        ))
-        .child(row_action_button(
-            p,
-            format!("queue-row-{index}-up"),
-            "↑",
-            format!("Move {} up in queue", item.title),
-            p.muted,
-            index > 0,
-            move |state| state.queue_move(index, -1),
-        ))
-        .child(row_action_button(
-            p,
-            format!("queue-row-{index}-down"),
-            "↓",
-            format!("Move {} down in queue", item.title),
-            p.muted,
-            index + 1 < total,
-            move |state| state.queue_move(index, 1),
         ))
         .child(row_action_button(
             p,
@@ -222,39 +181,13 @@ fn queue_row(p: &Palette, index: usize, total: usize, item: &crate::QueuePanelIt
             "×",
             format!("Remove {} from queue", item.title),
             p.red,
-            true,
             move |state| state.queue_remove(index),
-        ));
-
-    col()
-        .key(format!("queue-row-{index}"))
-        .w_full()
-        .gap(3.0)
-        .px(6.0)
-        .py(5.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if is_top {
-            highlight.alpha(0.08)
-        } else {
-            p.well
-        })
-        .border(
-            1.0,
-            if is_top {
-                highlight.alpha(0.35)
-            } else {
-                p.line
-            },
-        )
-        .border_sides([0.0, 0.0, 0.0, if is_top { 2.0 } else { 0.0 }], highlight)
-        .child(top_line)
-        .child(controls)
+        ))
 }
 
 pub(crate) fn queue_panel(state: &State) -> El {
     let p = palette(state.settings.theme);
-    let items = state.queue_items();
-    let count = items.len();
+    let count = state.library_prepare_count();
 
     let header = row()
         .key("queue-panel-header")
@@ -267,15 +200,18 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(header_button(
-            p,
-            "queue-next",
-            "NEXT",
-            "Transition immediately to the next track",
-            p.deck_a,
-            true,
-            State::trigger_autodj_next,
-        ))
+        .child(
+            header_button(
+                p,
+                "queue-next",
+                "NEXT",
+                "Transition to the next track",
+                p.deck_a,
+                true,
+                State::trigger_autodj_next,
+            )
+            .help("AutoDJ NEXT · transition immediately (F5)"),
+        )
         .child(header_button(
             p,
             "queue-clear",
@@ -294,7 +230,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
         .gap(4.0)
         .scroll(ScrollSpec::default());
 
-    if items.is_empty() {
+    if count == 0 {
         list = list.child(
             col()
                 .w_full()
@@ -310,9 +246,28 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 )),
         );
     } else {
-        for (index, item) in items.iter().enumerate() {
-            list = list.child(queue_row(p, index, count, item));
-        }
+        list = list.child(
+            col()
+                .key("queue-rows")
+                .growth(rune::GrowthSpec::default())
+                .w_full()
+                .min_w(0.)
+                .virtual_rows::<State>(
+                    count,
+                    28.,
+                    |_, i| std::borrow::Cow::Owned(format!("queue-row-{i}")),
+                    |s, i| {
+                        let Some(item) = s.queue_item(i) else {
+                            return el().h(28.);
+                        };
+                        col()
+                            .w_full()
+                            .h(28.)
+                            .child(queue_row(palette(s.settings.theme), i, &item))
+                    },
+                )
+                .virtual_rows_version(state.library_view_cache.version),
+        );
     }
 
     panel_col(p)

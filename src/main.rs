@@ -2287,6 +2287,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub fn queue_move(&mut self, index: usize, delta: isize) {
         if self.library.move_prepare(index, delta) {
             self.rebuild_library_cache();
@@ -2316,35 +2317,31 @@ impl State {
         self.load_library_path(deck, path);
     }
 
-    pub fn queue_items(&self) -> Vec<QueuePanelItem> {
+    fn queue_item(&self, index: usize) -> Option<QueuePanelItem> {
         let preloading_key = self
             .autodj
             .preloading_path()
             .map(track_meta::path_cache_key);
-        self.library
-            .prepare
-            .iter()
-            .map(|path| {
-                let key = track_meta::path_cache_key(path);
-                let title = self.library.title_for_path(path);
-                let analysis = self.analysis_cache.get(path);
-                let bpm = analysis
-                    .and_then(|a| a.effective_bpm())
-                    .filter(|bpm| track_meta::is_valid_bpm(*bpm))
-                    .map(|bpm| format!("{bpm:.1}"))
-                    .unwrap_or_default();
-                let key_text = analysis
-                    .and_then(|a| a.key)
-                    .map(|k| k.notation(self.settings.key_notation))
-                    .unwrap_or_default();
-                QueuePanelItem {
-                    title,
-                    bpm,
-                    key: key_text,
-                    preloading: preloading_key.as_deref() == Some(key.as_str()),
-                }
-            })
-            .collect()
+        self.library.prepare.get(index).map(|path| {
+            let key = track_meta::path_cache_key(path);
+            let title = self.library.title_for_path(path);
+            let analysis = self.analysis_cache.get(path);
+            let bpm = analysis
+                .and_then(|a| a.effective_bpm())
+                .filter(|bpm| track_meta::is_valid_bpm(*bpm))
+                .map(|bpm| format!("{bpm:.1}"))
+                .unwrap_or_default();
+            let key_text = analysis
+                .and_then(|a| a.key)
+                .map(|k| k.notation(self.settings.key_notation))
+                .unwrap_or_default();
+            QueuePanelItem {
+                title,
+                bpm,
+                key: key_text,
+                preloading: preloading_key.as_deref() == Some(key.as_str()),
+            }
+        })
     }
 
     pub fn reset_library(&mut self) {
@@ -8023,6 +8020,17 @@ fn apply_dj_stage_env(state: &mut State) {
     state
         .library
         .seed_stress_fixture(seed_count.saturating_sub(2), &mut state.analysis_cache);
+    if state.queue_panel_open {
+        state.library.prepare = state
+            .library
+            .entries
+            .iter()
+            .skip(2)
+            .take(3)
+            .map(|e| e.path.clone())
+            .collect();
+        state.library.invalidate_indexes();
+    }
     if let Some(played_entry) = state.library.entries.get(4) {
         let played_path = played_entry.path.clone();
         state.library.mark_played(&played_path);

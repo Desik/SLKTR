@@ -431,6 +431,7 @@ impl LibraryState {
     }
 
     /// Reorders one track in the PREPARE FIFO queue by `delta` (-1 up, +1 down).
+    #[cfg(test)]
     pub fn move_prepare(&mut self, index: usize, delta: isize) -> bool {
         if index >= self.prepare.len() || delta == 0 {
             return false;
