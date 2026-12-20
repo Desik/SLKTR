@@ -37,6 +37,18 @@ pub(crate) const TYPE_TIME: f32 = 11.0;
 /// Footer hints and utility text.
 pub(crate) const TYPE_FOOTER: f32 = 10.0;
 
+// ── Icon size scale ─────────────────────────────────────────────────────────
+// Shared icon sizing tokens matching the pixel-aligned grids in `icons.rs`.
+
+/// Micro indicators and compact chevrons.
+pub(crate) const ICON_XS: f32 = 10.0;
+/// Dense transport, sort, menu, and dropdown icons.
+pub(crate) const ICON_SM: f32 = 12.0;
+/// Standard control, window, and sidebar icons.
+pub(crate) const ICON_MD: f32 = 14.0;
+/// Prominent compact keycaps, headphones, and action icons.
+pub(crate) const ICON_LG: f32 = 16.0;
+
 // ── Typographic layout ──────────────────────────────────────────────────────
 
 /// Global header band height.
