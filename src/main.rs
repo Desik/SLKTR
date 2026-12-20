@@ -2926,6 +2926,16 @@ impl State {
         }
     }
 
+    fn deck_next(&mut self, deck: usize) {
+        let mut dj = std::mem::take(&mut self.autodj);
+        let path = dj.take_deck_path(self);
+        self.autodj = dj;
+        if let Some(path) = path {
+            self.load_library_path(deck, path);
+        } else {
+            self.status = "No eligible track in queue or library.".into();
+        }
+    }
     pub fn trigger_autodj_next(&mut self) {
         self.auto_crossfade.cancel();
         let mut dj = std::mem::take(&mut self.autodj);
@@ -10304,6 +10314,19 @@ mod tests {
             CrateEntry::from_path(track_b_paused.clone()).unwrap(),
             CrateEntry::from_path(track_next.clone()).unwrap(),
         ];
+        state.library.toggle_prepare(&track_a);
+        state.library.toggle_prepare(&track_b_paused);
+        state.rebuild_library_cache();
+        state.deck_next(0);
+        assert_eq!(state.deck_track_paths[0].as_ref(), Some(&track_a));
+        assert_ne!(state.deck_track_paths[1].as_ref(), Some(&track_b_paused));
+        state.deck_next(1);
+        assert_eq!(
+            state.deck_track_paths,
+            [Some(track_a.clone()), Some(track_b_paused.clone())]
+        );
+        assert!(!state.autodj.is_transitioning());
+        assert!(state.library.prepare.is_empty());
         state.request_stop();
         state.pad_loop_mask = 3;
         state.resolve_stop(false);

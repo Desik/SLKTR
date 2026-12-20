@@ -3,10 +3,9 @@
 use super::actions::choose_deck_track;
 use super::controls::{
     MINUS_ICON, PLUS_ICON, dense_chip, dropdown_trigger, icon_momentary_button, inline_knob,
-    labeled_icon_button, labeled_icon_button_with_order, segmented_horizontal_flex, tiny_button,
-    tiny_button_tx, vertical_knob,
+    labeled_icon_button, segmented_horizontal_flex, tiny_button, tiny_button_tx, vertical_knob,
 };
-use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK};
+use super::icons::{CUE, DECK_RECORD_MARK, LOOP, PAUSE, PLAY, PREVIOUS_TRACK};
 use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_DECK, TYPE_META, TYPE_TIME, TYPE_TRACK, label,
@@ -790,21 +789,19 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     );
 
     let next = file_only(
-        labeled_icon_button_with_order(
+        dense_chip(
             p,
             format!("deck-{deck}-next"),
             "NXT",
-            &NEXT_TRACK,
             false,
             accent,
-            true,
+            move |state| {
+                if !state.deck_source_live(deck) {
+                    state.step_crate_playback(deck, 1);
+                }
+            },
         )
-        .label("Play next crate track")
-        .on_press(move |state: &mut State| {
-            if !state.deck_source_live(deck) {
-                state.step_crate_playback(deck, 1);
-            }
-        }),
+        .label("Play next crate track"),
     );
 
     let playback = row()

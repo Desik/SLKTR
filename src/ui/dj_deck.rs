@@ -11,7 +11,7 @@ use super::theme::{
 use crate::State;
 use crate::audio::clock::ClockFrame;
 use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
-use crate::midi::mapping::MidiAction;
+
 use crate::params::ParamId;
 use rune::{
     Color, Cursor, Drag, El, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col, el, row,
@@ -32,7 +32,7 @@ const OVERVIEW_WAVE_H: f32 = 38.0;
 const OVERVIEW_BAND: f32 = 4.0;
 /// Overview hardware columns (three of the engine's 384 buckets each).
 const OVERVIEW_COLUMNS: usize = 128;
-/// Compact FILE / LIVE / CRATE source switches.
+/// Compact FILE / LIVE / NEXT source switches.
 const HEADER_BUTTON_W: f32 = 38.0;
 const HEADER_BUTTON_H: f32 = 20.0;
 const HEADER_BUTTON_GAP: f32 = 3.0;
@@ -129,7 +129,7 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
     )
 }
 
-/// Row 1: record marker, deck tag, track title and FILE / LIVE / CRATE source switches.
+/// Row 1: record marker, deck tag, track title and FILE / LIVE / NEXT source switches.
 fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let empty_name =
         state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
@@ -162,10 +162,10 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         .child(dj_header_controls(state, p, deck, accent))
 }
 
-/// FILE, LIVE and CRATE source switches. DJ Mode drops the LOAD button completely.
+/// FILE, LIVE and NEXT source switches. DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
-    let open = state.library_visible;
+
     row()
         .gap(HEADER_BUTTON_GAP)
         .items_center()
@@ -190,13 +190,16 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 ),
                 tiny_button(
                     p,
-                    format!("dj-deck-{deck}-crate"),
-                    "CRATE",
-                    open,
+                    format!("dj-deck-{deck}-next"),
+                    "NEXT",
+                    false,
                     accent,
-                    move |state| state.open_crate(deck),
+                    move |s| s.deck_next(deck),
                 )
-                .learn_press(state, MidiAction::CrateToggle),
+                .help(format!(
+                    "Load next track on deck {}",
+                    if deck == 0 { "A (F3)" } else { "B (F4)" }
+                )),
             ]
             .map(|button| {
                 button

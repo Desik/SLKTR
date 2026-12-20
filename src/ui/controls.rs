@@ -170,27 +170,11 @@ pub(super) fn labeled_icon_button(
     active: bool,
     accent: Color,
 ) -> El {
-    labeled_icon_button_with_order(p, key, caption, glyph, active, accent, false)
-}
-
-pub(super) fn labeled_icon_button_with_order(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: &'static Icon,
-    active: bool,
-    accent: Color,
-    icon_after_label: bool,
-) -> El {
     let symbol = icon(glyph, 10.0)
         .color(if active { p.bg } else { p.muted })
         .shrink_by(0.0);
     let label = button_label(p, caption, active, TYPE_BUTTON);
-    let content = if icon_after_label {
-        [label, symbol]
-    } else {
-        [symbol, label]
-    };
+    let content = [symbol, label];
     button_face(p, key, caption, active, accent)
         .px(7.0)
         .min_h(CONTROL_H_SMALL)

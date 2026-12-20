@@ -1069,6 +1069,10 @@ impl AutoDjEngine {
         None
     }
 
+    pub(crate) fn take_deck_path(&mut self, state: &mut State) -> Option<PathBuf> {
+        self.take_next_candidate(state)
+            .map(|candidate| candidate.path)
+    }
     fn take_next_candidate(&mut self, state: &mut State) -> Option<CandidateInfo> {
         let active_keys = self.active_deck_keys(state);
         let mut prepare = std::mem::take(&mut state.library.prepare);

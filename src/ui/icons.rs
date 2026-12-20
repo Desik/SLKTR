@@ -28,11 +28,6 @@ pub(super) static PREVIOUS_TRACK: Icon = Icon {
     view: 12.0,
     body: r#"<path fill="currentColor" d="M0 12V0H2V12ZM3.52 6 12 0V12Z"/>"#,
 };
-pub(super) static NEXT_TRACK: Icon = Icon {
-    name: "slktr-next-track",
-    view: 12.0,
-    body: r#"<path fill="currentColor" d="M9.96 12H12V0H9.96ZM0 12 8.48 6 0 0Z"/>"#,
-};
 pub(super) static LOOP: Icon = Icon {
     name: "slktr-loop",
     view: 12.0,
