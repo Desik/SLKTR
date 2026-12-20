@@ -125,10 +125,6 @@ pub(crate) const EXIT_CONFIRM_CLEAN: &str = "Close SLKTR and stop the audio engi
 /// Warning lead when closing would interrupt active audio or recording.
 pub(crate) const EXIT_CONFIRM_ACTIVE: &str =
     "Active audio will be stopped. Closing SLKTR will interrupt:";
-/// Bulk analysis admits a small batch each poll and keeps only a short backlog beyond the
-/// worker's own bounded request queue.
-const BULK_ANALYSIS_BATCH: usize = 4;
-
 /// A manual crossfader write is treated as a cancel if it differs from our last ramp write.
 const AUTO_CROSSFADE_WRITE_EPSILON: f32 = 1.0e-4;
 
@@ -448,12 +444,10 @@ struct AnalysisProgress {
 
 struct BulkAnalysisJob {
     deck: usize,
-    receiver: Option<Receiver<Vec<(PathBuf, FileFingerprint)>>>,
-    candidates: VecDeque<(PathBuf, FileFingerprint)>,
+    receiver: Option<Receiver<usize>>,
     total_hint: usize,
     total: usize,
     completed: usize,
-    pending: HashSet<String>,
     collector_done: bool,
 }
 
@@ -4792,13 +4786,10 @@ impl State {
     }
 
     fn cancel_bulk_analysis(&mut self) {
-        let Some(job) = self.bulk_analysis.take() else {
+        if self.bulk_analysis.take().is_none() {
             return;
-        };
-        self.analysis_worker.cancel_bulk();
-        for key in job.pending {
-            self.analysis_seen.remove(&key);
         }
+        self.analysis_worker.cancel_bulk();
         self.status = "Library analysis cancelled.".into();
     }
 
@@ -4809,25 +4800,37 @@ impl State {
             self.status = "No tracks to analyze.".into();
             return;
         }
-        // Backpressure applies only to the collector. Dropping its receiver cancels
-        // disk work at the next batch boundary, even if all files are missing.
-        let (sender, receiver) = mpsc::sync_channel(2);
+        let (sender, receiver) = mpsc::channel();
+        let submit = self.analysis_worker.bulk_sender();
+        let cache = self.analysis_cache.clone();
+        let regular = self.analysis_seen.clone();
         let spawned = std::thread::Builder::new()
             .name("slktr-analyze-scan".into())
             .spawn(move || {
                 let mut seen = HashSet::new();
-                let mut paths = paths.into_iter();
-                while !paths.as_slice().is_empty() {
-                    let batch = paths
-                        .by_ref()
-                        .take(32)
-                        .filter(|p| seen.insert(path_cache_key(p)))
-                        .filter_map(|path| FileFingerprint::from_path(&path).map(|fp| (path, fp)))
-                        .collect();
-                    if sender.send(batch).is_err() {
-                        break;
+                let mut total = 0;
+                for (i, path) in paths.into_iter().enumerate() {
+                    if i % 64 == 0 && sender.send(total).is_err() {
+                        return;
+                    }
+                    let key = path_cache_key(&path);
+                    if regular.contains_key(&key) || !seen.insert(key) {
+                        continue;
+                    }
+                    if let Some(fingerprint) = FileFingerprint::from_path(&path)
+                        && candidate_needs_analysis(&cache, &path, fingerprint)
+                    {
+                        if !submit(AnalysisRequest {
+                            path,
+                            fingerprint,
+                            pcm: None,
+                        }) {
+                            return;
+                        }
+                        total += 1;
                     }
                 }
+                let _ = sender.send(total);
             });
         if spawned.is_err() {
             self.status = "Could not start the bulk analysis worker.".into();
@@ -4836,11 +4839,9 @@ impl State {
         self.bulk_analysis = Some(BulkAnalysisJob {
             deck: self.active_crate_deck(),
             receiver: Some(receiver),
-            candidates: VecDeque::new(),
             total_hint,
             total: 0,
             completed: 0,
-            pending: HashSet::new(),
             collector_done: false,
         });
         self.status = format!("Checking {total_hint} tracks for analysis.");
@@ -4850,45 +4851,20 @@ impl State {
         let Some(mut job) = self.bulk_analysis.take() else {
             return false;
         };
-        if job.candidates.is_empty()
-            && let Some(receiver) = &job.receiver
-        {
-            match receiver.try_recv() {
-                Ok(batch) => {
-                    job.candidates
-                        .extend(batch.into_iter().filter(|(path, fp)| {
-                            candidate_needs_analysis(&self.analysis_cache, path, *fp)
-                        }));
-                    job.total += job.candidates.len();
-                }
-                Err(TryRecvError::Empty) => (),
-                Err(TryRecvError::Disconnected) => {
-                    job.receiver = None;
-                    job.collector_done = true;
+        if let Some(rx) = &job.receiver {
+            loop {
+                match rx.try_recv() {
+                    Ok(total) => job.total = total,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        job.collector_done = true;
+                        job.receiver = None;
+                        break;
+                    }
                 }
             }
         }
-        for _ in 0..BULK_ANALYSIS_BATCH {
-            let Some((path, fingerprint)) = job.candidates.pop_front() else {
-                break;
-            };
-            let key = path_cache_key(&path);
-            if self.analysis_seen.contains_key(&key) {
-                job.total -= 1;
-                continue;
-            }
-            if let Err(req) = self.analysis_worker.submit_bulk(AnalysisRequest {
-                path,
-                fingerprint,
-                pcm: None,
-            }) {
-                job.candidates.push_front((req.path, fingerprint));
-                break;
-            }
-            self.analysis_seen.insert(key.clone(), fingerprint);
-            job.pending.insert(key);
-        }
-        if job.collector_done && job.candidates.is_empty() && job.pending.is_empty() {
+        if job.collector_done && job.completed >= job.total {
             self.status = if job.total == 0 {
                 "No tracks need analysis.".into()
             } else {
@@ -4899,14 +4875,6 @@ impl State {
         }
         self.bulk_analysis = Some(job);
         false
-    }
-
-    fn record_bulk_analysis_outcome(&mut self, key: &str) {
-        if let Some(job) = self.bulk_analysis.as_mut()
-            && job.pending.remove(key)
-        {
-            job.completed += 1;
-        }
     }
 
     fn selected_crate_target(
@@ -5031,7 +4999,7 @@ impl State {
             }
             // A file changed while an older job was queued. Keep the newer fingerprint as the
             // only accepted result and drop any not-yet-submitted older backlog entry.
-            self.record_bulk_analysis_outcome(&key);
+
             self.analysis_backlog
                 .retain(|request| path_cache_key(&request.path) != key);
         }
@@ -5066,12 +5034,20 @@ impl State {
                 break;
             };
             let key = path_cache_key(&outcome.path);
-            if self.analysis_seen.get(&key) != Some(&outcome.fingerprint) {
-                // A stale result must not consume the newer request's pending entry.
-                continue;
+            if outcome.bulk {
+                let Some(job) = self.bulk_analysis.as_mut() else {
+                    continue;
+                };
+                job.completed += 1;
+                if self.analysis_seen.contains_key(&key) {
+                    continue;
+                }
+            } else {
+                if self.analysis_seen.get(&key) != Some(&outcome.fingerprint) {
+                    continue;
+                }
+                self.analysis_seen.remove(&key);
             }
-            self.analysis_seen.remove(&key);
-            self.record_bulk_analysis_outcome(&key);
             match outcome.result {
                 Ok(analysis) => {
                     let path = outcome.path.clone();
@@ -5102,7 +5078,8 @@ impl State {
             changed = true;
         }
         if self.analysis_cache_dirty
-            && (self.analysis_seen.is_empty() || time - self.last_analysis_save >= 2.0)
+            && ((self.analysis_seen.is_empty() && self.bulk_analysis.is_none())
+                || time - self.last_analysis_save >= 2.0)
         {
             self.schedule_library_save();
             self.analysis_cache_dirty = false;
@@ -7794,11 +7771,9 @@ fn apply_dj_stage_env(state: &mut State) {
         state.bulk_analysis = Some(BulkAnalysisJob {
             deck: 0,
             receiver: None,
-            candidates: VecDeque::new(),
             total_hint: 24,
             total: 24,
             completed: 9,
-            pending: HashSet::from(["fixture".into()]),
             collector_done: true,
         });
         state.status = "Analyzing library tracks.".into();
@@ -8197,16 +8172,12 @@ fn apply_phase4_stage_env(state: &mut State) {
                     .insert(format!("staged://bulk-queued-{index}.wav"), fingerprint);
             }
         } else {
-            let mut pending = HashSet::new();
-            pending.insert("staged://bulk-pending.wav".to_owned());
             state.bulk_analysis = Some(BulkAnalysisJob {
                 deck: 0,
                 receiver: None,
-                candidates: VecDeque::new(),
                 total_hint: 5,
                 total: 5,
                 completed: 2,
-                pending,
                 collector_done: true,
             });
         }
@@ -9370,11 +9341,9 @@ mod tests {
         let mut job = BulkAnalysisJob {
             deck: 0,
             receiver: None,
-            candidates: VecDeque::new(),
             total_hint: 7,
             total: 0,
             completed: 0,
-            pending: HashSet::new(),
             collector_done: false,
         };
         assert_eq!(

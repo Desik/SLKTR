@@ -6,7 +6,7 @@ use symphonia::core::{
     io::MediaSourceStream, probe::Hint,
 };
 
-pub(super) fn read_packets(
+pub(crate) fn read_packets(
     path: &Path,
     cancelled: &dyn Fn() -> bool,
     mut consume: impl FnMut(u32, u16, &[f32], Option<u64>) -> Result<(), String>,

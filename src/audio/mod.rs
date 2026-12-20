@@ -15,7 +15,7 @@ pub mod keylock;
 pub mod master;
 pub mod meter;
 pub mod output;
-mod packets;
+pub(crate) mod packets;
 pub mod reverb;
 pub mod sampler;
 pub mod siren;
