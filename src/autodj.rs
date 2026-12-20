@@ -771,6 +771,22 @@ fn queue_rows(state: &State, source: usize) -> impl Iterator<Item = QueueRow> + 
     })
 }
 
+fn fallback_library_rows<'a>(
+    state: &'a State,
+    active_keys: &'a HashSet<String>,
+) -> impl Iterator<Item = QueueRow> + 'a {
+    state.library.entries.iter().map(move |entry| {
+        let key = path_cache_key(&entry.path);
+        QueueRow {
+            path: entry.path.clone(),
+            title: entry.title.clone(),
+            missing: false,
+            played: state.library.is_played(&entry.path),
+            active: active_keys.contains(&key),
+        }
+    })
+}
+
 // ── Preload / cleanup bookkeeping ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -831,6 +847,7 @@ struct PreloadState {
     start_generation: u64,
     request_id: u64,
     ready_notified: bool,
+    trigger_immediately: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -840,6 +857,7 @@ struct NextLabelCache {
     auto_enabled: bool,
     prepare_len: usize,
     played_len: usize,
+    block_reason: Option<&'static str>,
     label: String,
 }
 
@@ -851,12 +869,14 @@ impl NextLabelCache {
         auto_enabled: bool,
         prepare_len: usize,
         played_len: usize,
+        block_reason: Option<&'static str>,
     ) -> bool {
         self.view_revision == view_revision
             && self.label_generation == label_generation
             && self.auto_enabled == auto_enabled
             && self.prepare_len == prepare_len
             && self.played_len == played_len
+            && self.block_reason == block_reason
     }
 }
 
@@ -933,6 +953,79 @@ impl AutoDjEngine {
         self.invalidate_label_cache();
     }
 
+    pub fn is_transitioning(&self) -> bool {
+        self.active_transition.is_some() || matches!(self.phase, AutoDjPhase::Transitioning { .. })
+    }
+
+    pub fn clear_preload_for_deck(&mut self, deck: usize) {
+        if self.preload.as_ref().is_some_and(|p| p.target_deck == deck) {
+            self.preload = None;
+            if self.phase == AutoDjPhase::Preloading {
+                self.phase = self.resting_phase();
+            }
+            self.invalidate_label_cache();
+        }
+    }
+
+    pub fn preloading_path(&self) -> Option<&Path> {
+        self.preload
+            .as_ref()
+            .map(|preload| preload.candidate.path.as_path())
+    }
+
+    /// Concise status reason when AUTO is enabled but genuinely blocked from scheduling or
+    /// firing a transition. Returns `None` when AUTO is off, actively transitioning/preloading,
+    /// or armed and ready for the outro window.
+    pub fn block_reason(&self, state: &State) -> Option<&'static str> {
+        if !self.config.auto_enabled
+            || self.active_transition.is_some()
+            || self.preload.is_some()
+            || self.cleanup.is_some()
+        {
+            return None;
+        }
+        if state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
+            return Some("AUTO: 1-DECK MODE");
+        }
+        let source_deck = self.active_auto_deck(state);
+        let target_deck = 1 - source_deck;
+        if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
+            return Some("AUTO: LIVE INPUT");
+        }
+        if state.params.get_bool(ParamId::DECK_LOOPS[source_deck])
+            || state.params.get_bool(ParamId::DECK_LOOP_ABS[source_deck])
+        {
+            return Some("AUTO: LOOP ACTIVE");
+        }
+        if state.engine.is_playing_deck(source_deck) && state.engine.is_playing_deck(target_deck) {
+            return Some("AUTO: BOTH DECKS PLAYING");
+        }
+        if !state.engine.is_playing_deck(source_deck) {
+            return Some("AUTO: DECK PAUSED");
+        }
+        if self.peek_next_candidate(state).is_none() {
+            return Some("AUTO: NO NEXT TRACK");
+        }
+        None
+    }
+
+    /// Concise footer badge text when AUTO is blocked or preloading.
+    pub fn footer_status(&self, state: &State) -> Option<(String, bool)> {
+        if let Some(reason) = self.block_reason(state) {
+            return Some((reason.to_owned(), true));
+        }
+        if let Some(preload) = self.preload.as_ref() {
+            let title = normalize_title(&preload.candidate.title, &preload.candidate.path);
+            let prefix = if preload.trigger_immediately {
+                "NEXT: PRELOADING"
+            } else {
+                "AUTO: PRELOADING"
+            };
+            return Some((format!("{prefix} {title}"), false));
+        }
+        None
+    }
+
     fn active_deck_keys(&self, state: &State) -> HashSet<String> {
         state.deck_track_paths[self.active_auto_deck(state)]
             .iter()
@@ -941,26 +1034,46 @@ impl AutoDjEngine {
     }
 
     fn peek_next_candidate(&self, state: &State) -> Option<CandidateInfo> {
-        if state.library.prepare.is_empty() && state.library_view_cache.rows.is_empty() {
+        if state.library.prepare.is_empty()
+            && state.library_view_cache.rows.is_empty()
+            && state.library.entries.is_empty()
+        {
             return None;
         }
         let active_keys = self.active_deck_keys(state);
         let mut prepare = state.library.prepare.clone();
-        select_candidate(
+        let candidate = select_candidate(
             &mut prepare,
             false,
             |path| prepare_meta(state, path),
             queue_rows(state, self.active_auto_deck(state)),
             &active_keys,
             &self.failed_preloads,
-        )
+        );
+        if candidate.is_some() {
+            return candidate;
+        }
+        if state.library_selection == crate::track_meta::LibrarySidebarSelection::Prepare
+            || state.library_view_cache.rows.is_empty()
+        {
+            let mut empty = Vec::new();
+            return select_candidate(
+                &mut empty,
+                false,
+                |path| prepare_meta(state, path),
+                fallback_library_rows(state, &active_keys),
+                &active_keys,
+                &self.failed_preloads,
+            );
+        }
+        None
     }
 
     fn take_next_candidate(&mut self, state: &mut State) -> Option<CandidateInfo> {
         let active_keys = self.active_deck_keys(state);
         let mut prepare = std::mem::take(&mut state.library.prepare);
         let before = prepare.len();
-        let candidate = select_candidate(
+        let mut candidate = select_candidate(
             &mut prepare,
             true,
             |path| prepare_meta(state, path),
@@ -973,6 +1086,20 @@ impl AutoDjEngine {
             state.library.invalidate_indexes();
             self.invalidate_label_cache();
             state.save_crate();
+        }
+        if candidate.is_none()
+            && (state.library_selection == crate::track_meta::LibrarySidebarSelection::Prepare
+                || state.library_view_cache.rows.is_empty())
+        {
+            let mut empty = Vec::new();
+            candidate = select_candidate(
+                &mut empty,
+                false,
+                |path| prepare_meta(state, path),
+                fallback_library_rows(state, &active_keys),
+                &active_keys,
+                &self.failed_preloads,
+            );
         }
         candidate
     }
@@ -1179,68 +1306,170 @@ impl AutoDjEngine {
         true
     }
 
-    fn run_auto(&mut self, state: &mut State) -> bool {
-        if self.cleanup.is_some() {
-            self.phase = self.resting_phase();
+    /// Immediate NEXT trigger: transitions right now to the next track in PREPARE (FIFO) or the
+    /// active library view using the selected MIX style, length and BPM window. If the track is
+    /// already preloaded on the opposite deck it fires immediately; otherwise it starts an async
+    /// preload onto the opposite deck and fires the instant decode completes.
+    pub fn trigger_next_now(&mut self, state: &mut State) -> bool {
+        if state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
+            state.status = "NEXT: 1-DECK MODE".into();
             return false;
         }
-        if let Some(mut preload) = self.preload.take() {
+        if self.active_transition.is_some()
+            || matches!(self.phase, AutoDjPhase::Transitioning { .. })
+            || self.cleanup.is_some()
+        {
+            return false;
+        }
+        let source_deck = self.active_auto_deck(state);
+        let target_deck = 1 - source_deck;
+        if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
+            state.status = "NEXT: LIVE INPUT".into();
+            return false;
+        }
+        if state.engine.is_playing_deck(target_deck) {
+            state.status = "NEXT: BOTH DECKS PLAYING".into();
+            return false;
+        }
+        if state.engine.duration_deck_seconds(source_deck) <= 0.0 {
+            state.status = "NEXT: NO SOURCE TRACK".into();
+            return false;
+        }
+
+        if let Some(mut preload) = self.preload.take()
+            && preload.target_deck == target_deck
+        {
             let path_matches = state.deck_load_request_id[preload.target_deck]
                 == preload.request_id
                 && state.deck_track_paths[preload.target_deck].as_deref()
                     == Some(preload.candidate.path.as_path());
-            let status = preload_status(
+            match preload_status(
                 preload.start_generation,
                 state.engine.deck_load_generation(preload.target_deck),
                 state.engine.deck_loading(preload.target_deck),
                 path_matches,
-            );
-            match status {
+            ) {
+                PreloadStatus::Ready => {
+                    state.deck_loading[preload.target_deck] = false;
+                    self.begin_transition(state, source_deck, target_deck, Some(preload.candidate));
+                    return true;
+                }
                 PreloadStatus::Loading => {
+                    preload.source_deck = source_deck;
+                    preload.trigger_immediately = true;
                     self.preload = Some(preload);
                     self.phase = AutoDjPhase::Preloading;
-                    return false;
+                    self.invalidate_label_cache();
+                    return true;
                 }
                 PreloadStatus::Failed => {
                     self.failed_preloads
                         .insert(path_cache_key(&preload.candidate.path));
-                    self.phase = self.resting_phase();
-                    self.invalidate_label_cache();
-                    return true;
-                }
-                PreloadStatus::Ready => {
-                    state.deck_loading[preload.target_deck] = false;
-                    let ready_changed = !preload.ready_notified;
-                    preload.ready_notified = true;
-                    let source_deck = preload.source_deck;
-                    let source_pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
-                    let total_sec = {
-                        let analysis = state.deck_analysis(source_deck);
-                        transition_total_seconds(
-                            self.config.style,
-                            self.config.length,
-                            analysis,
-                            source_pitch,
-                        )
-                    };
-                    let duration = state.engine.duration_deck_seconds(source_deck);
-                    let position = state.engine.position_deck_seconds(source_deck);
-                    let remaining =
-                        (duration - position).max(0.0) / (1.0 + f64::from(source_pitch) / 100.0);
-                    let trigger_now = duration > 0.0
-                        && remaining <= f64::from(total_sec) + f64::from(AUTO_OUTRO_BUFFER_SECONDS);
-                    if trigger_now {
-                        let source_deck = preload.source_deck;
-                        let target_deck = preload.target_deck;
-                        let candidate = preload.candidate;
-                        self.begin_transition(state, source_deck, target_deck, Some(candidate));
-                        return true;
-                    }
-                    self.preload = Some(preload);
-                    self.phase = AutoDjPhase::Preloading;
-                    return ready_changed;
                 }
             }
+        }
+
+        let Some(candidate) = self.take_next_candidate(state) else {
+            state.status = "NEXT: NO NEXT TRACK".into();
+            self.phase = self.resting_phase();
+            self.invalidate_label_cache();
+            return false;
+        };
+
+        let already_loaded = !state.engine.deck_loading(target_deck)
+            && !state.deck_loading[target_deck]
+            && state.engine.duration_deck_seconds(target_deck) > 0.0
+            && state.deck_track_paths[target_deck].as_deref() == Some(candidate.path.as_path());
+        if already_loaded {
+            self.begin_transition(state, source_deck, target_deck, Some(candidate));
+            return true;
+        }
+
+        let start_generation = state.engine.deck_load_generation(target_deck);
+        let path = candidate.path.clone();
+        state.load_track_internal(target_deck, path);
+        self.preload = Some(PreloadState {
+            candidate,
+            source_deck,
+            target_deck,
+            start_generation,
+            request_id: state.deck_load_request_id[target_deck],
+            ready_notified: false,
+            trigger_immediately: true,
+        });
+        self.phase = AutoDjPhase::Preloading;
+        self.invalidate_label_cache();
+        true
+    }
+
+    fn advance_preload(&mut self, state: &mut State) -> Option<bool> {
+        let mut preload = self.preload.take()?;
+        let path_matches = state.deck_load_request_id[preload.target_deck] == preload.request_id
+            && state.deck_track_paths[preload.target_deck].as_deref()
+                == Some(preload.candidate.path.as_path());
+        let status = preload_status(
+            preload.start_generation,
+            state.engine.deck_load_generation(preload.target_deck),
+            state.engine.deck_loading(preload.target_deck),
+            path_matches,
+        );
+        match status {
+            PreloadStatus::Loading => {
+                self.preload = Some(preload);
+                self.phase = AutoDjPhase::Preloading;
+                Some(false)
+            }
+            PreloadStatus::Failed => {
+                self.failed_preloads
+                    .insert(path_cache_key(&preload.candidate.path));
+                self.phase = self.resting_phase();
+                self.invalidate_label_cache();
+                Some(true)
+            }
+            PreloadStatus::Ready => {
+                state.deck_loading[preload.target_deck] = false;
+                let ready_changed = !preload.ready_notified;
+                preload.ready_notified = true;
+                let source_deck = preload.source_deck;
+                let source_pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
+                let total_sec = {
+                    let analysis = state.deck_analysis(source_deck);
+                    transition_total_seconds(
+                        self.config.style,
+                        self.config.length,
+                        analysis,
+                        source_pitch,
+                    )
+                };
+                let duration = state.engine.duration_deck_seconds(source_deck);
+                let position = state.engine.position_deck_seconds(source_deck);
+                let rate = (1.0 + f64::from(source_pitch) / 100.0).max(0.25);
+                let remaining = (duration - position).max(0.0) / rate;
+                let trigger_now = preload.trigger_immediately
+                    || (duration > 0.0
+                        && remaining
+                            <= f64::from(total_sec) + f64::from(AUTO_OUTRO_BUFFER_SECONDS));
+                if trigger_now {
+                    let source_deck = preload.source_deck;
+                    let target_deck = preload.target_deck;
+                    let candidate = preload.candidate;
+                    self.begin_transition(state, source_deck, target_deck, Some(candidate));
+                    return Some(true);
+                }
+                self.preload = Some(preload);
+                self.phase = AutoDjPhase::Preloading;
+                Some(ready_changed)
+            }
+        }
+    }
+
+    fn run_auto(&mut self, state: &mut State, ended: [bool; 2]) -> bool {
+        if self.cleanup.is_some() {
+            self.phase = self.resting_phase();
+            return false;
+        }
+        if let Some(changed) = self.advance_preload(state) {
+            return changed;
         }
 
         let source_deck = self.active_auto_deck(state);
@@ -1253,33 +1482,47 @@ impl AutoDjEngine {
             self.phase = self.resting_phase();
             return false;
         }
-        // Leave a cued deck alone until the playing source approaches its outro.
+        let duration = state.engine.duration_deck_seconds(source_deck);
+        let position = state.engine.position_deck_seconds(source_deck);
         let pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
-        let remaining = (state.deck_durations[source_deck] - state.deck_positions[source_deck])
-            / (1.0 + f64::from(pitch) / 100.0);
+        let rate = (1.0 + f64::from(pitch) / 100.0).max(0.25);
+        let remaining = (duration - position).max(0.0) / rate;
         let total = transition_total_seconds(
             self.config.style,
             self.config.length,
             state.deck_analysis(source_deck),
             pitch,
         );
-        if !state.engine.is_playing_deck(source_deck)
+        let source_ended = ended[source_deck];
+        if (!state.engine.is_playing_deck(source_deck) && !source_ended)
             || state.engine.is_playing_deck(target_deck)
             || state.deck_loading[source_deck]
+            || duration <= 0.0
             || state.params.get_bool(ParamId::DECK_LOOPS[source_deck])
             || state.params.get_bool(ParamId::DECK_LOOP_ABS[source_deck])
-            || remaining > f64::from(total + AUTO_OUTRO_BUFFER_SECONDS) + PRELOAD_LEAD_SECONDS
+            || (!source_ended
+                && remaining > f64::from(total + AUTO_OUTRO_BUFFER_SECONDS) + PRELOAD_LEAD_SECONDS)
         {
             self.phase = self.resting_phase();
             return false;
         }
         let Some(candidate) = self.take_next_candidate(state) else {
-            self.config.auto_enabled = false;
-            state.status = "AutoDJ stopped. No eligible tracks remain.".into();
+            state.status = "AUTO: NO NEXT TRACK".into();
             self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return true;
         };
+        let already_loaded = !state.engine.deck_loading(target_deck)
+            && !state.deck_loading[target_deck]
+            && state.engine.duration_deck_seconds(target_deck) > 0.0
+            && state.deck_track_paths[target_deck].as_deref() == Some(candidate.path.as_path());
+        if already_loaded
+            && (source_ended
+                || remaining <= f64::from(total) + f64::from(AUTO_OUTRO_BUFFER_SECONDS))
+        {
+            self.begin_transition(state, source_deck, target_deck, Some(candidate));
+            return true;
+        }
         let start_generation = state.engine.deck_load_generation(target_deck);
         let path = candidate.path.clone();
         state.load_track_internal(target_deck, path);
@@ -1290,6 +1533,7 @@ impl AutoDjEngine {
             start_generation,
             request_id: state.deck_load_request_id[target_deck],
             ready_notified: false,
+            trigger_immediately: source_ended,
         });
         self.phase = AutoDjPhase::Preloading;
         self.invalidate_label_cache();
@@ -1300,7 +1544,12 @@ impl AutoDjEngine {
     /// State poll; invalid or negative values are treated as no time passing. Returns true only
     /// for structural changes (phase, NEXT label, queue or auto/preload state), never for
     /// transition motion alone.
+    #[cfg(test)]
     pub fn tick(&mut self, state: &mut State, elapsed: f32) -> bool {
+        self.tick_with_ended(state, elapsed, [false, false])
+    }
+
+    pub fn tick_with_ended(&mut self, state: &mut State, elapsed: f32, ended: [bool; 2]) -> bool {
         let previous_label = self
             .cached_next_label()
             .unwrap_or_else(|| self.next_label(state));
@@ -1311,7 +1560,16 @@ impl AutoDjEngine {
         if self.active_transition.is_some() {
             changed |= self.advance_transition(state, elapsed);
         } else if self.config.auto_enabled && !state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
-            changed |= self.run_auto(state);
+            changed |= self.run_auto(state, ended);
+        } else if self
+            .preload
+            .as_ref()
+            .is_some_and(|preload| preload.trigger_immediately)
+            && !state.params.get_bool(ParamId::SINGLE_DECK_MODE)
+        {
+            if let Some(preload_changed) = self.advance_preload(state) {
+                changed |= preload_changed;
+            }
         } else {
             let phase = if self.config.mix_armed {
                 AutoDjPhase::Armed
@@ -1336,6 +1594,7 @@ impl AutoDjEngine {
         let auto_enabled = self.config.auto_enabled;
         let prepare_len = state.library.prepare.len();
         let played_len = state.library.played_tracks.len();
+        let block_reason = self.block_reason(state);
         let cached = self
             .next_label_cache
             .borrow()
@@ -1347,25 +1606,34 @@ impl AutoDjEngine {
                     auto_enabled,
                     prepare_len,
                     played_len,
+                    block_reason,
                 )
             })
             .map(|cache| cache.label.clone());
         if let Some(label) = cached {
             return label;
         }
-        let label = self.compute_next_label(state);
+        let label = self.compute_next_label(state, block_reason);
         *self.next_label_cache.borrow_mut() = Some(NextLabelCache {
             view_revision,
             label_generation: self.label_generation,
             auto_enabled,
             prepare_len,
             played_len,
+            block_reason,
             label: label.clone(),
         });
         label
     }
 
-    fn compute_next_label(&self, state: &crate::State) -> String {
+    fn compute_next_label(
+        &self,
+        state: &crate::State,
+        block_reason: Option<&'static str>,
+    ) -> String {
+        if let Some(reason) = block_reason {
+            return reason.to_owned();
+        }
         if !self.config.auto_enabled {
             return "NEXT: IDLE".into();
         }
@@ -1388,8 +1656,7 @@ impl AutoDjEngine {
         }
         use crate::track_meta::LibrarySidebarSelection::*;
         let scope = match &state.library_selection {
-            AllTracks => "ALL TRACKS".to_owned(),
-            Prepare => "PREPARE".to_owned(),
+            AllTracks | Prepare => "ALL TRACKS".to_owned(),
             CustomCrate(name) => name.clone(),
             Folder(path) => path
                 .file_name()
@@ -2099,6 +2366,7 @@ mod tests {
                 start_generation: 1,
                 request_id: 1,
                 ready_notified: false,
+                trigger_immediately: false,
             }),
             cleanup: None,
             failed_preloads: HashSet::from([path_cache_key(Path::new("queue/failed.wav"))]),
@@ -2399,20 +2667,28 @@ mod tests {
             auto_enabled: true,
             prepare_len: 3,
             played_len: 1,
+            block_reason: None,
             label: "NEXT: One".into(),
         };
-        assert!(cached.matches(7, 2, true, 3, 1));
+        assert!(cached.matches(7, 2, true, 3, 1, None));
         assert!(
-            !cached.matches(8, 2, true, 3, 1),
+            !cached.matches(8, 2, true, 3, 1, None),
             "view/queue/played revision"
         );
         assert!(
-            !cached.matches(7, 3, true, 3, 1),
+            !cached.matches(7, 3, true, 3, 1, None),
             "internal/preload generation"
         );
-        assert!(!cached.matches(7, 2, false, 3, 1), "auto state");
-        assert!(!cached.matches(7, 2, true, 4, 1), "prepare queue length");
-        assert!(!cached.matches(7, 2, true, 3, 2), "played set length");
+        assert!(!cached.matches(7, 2, false, 3, 1, None), "auto state");
+        assert!(
+            !cached.matches(7, 2, true, 4, 1, None),
+            "prepare queue length"
+        );
+        assert!(!cached.matches(7, 2, true, 3, 2, None), "played set length");
+        assert!(
+            !cached.matches(7, 2, true, 3, 1, Some("AUTO: LOOP ACTIVE")),
+            "block reason"
+        );
 
         let mut engine = AutoDjEngine::default();
         *engine.next_label_cache.borrow_mut() = Some(cached);

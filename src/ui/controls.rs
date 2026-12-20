@@ -1416,6 +1416,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         cut,
         p.amber,
     )
+    .grow(0.85)
     .on_press(|state: &mut State| state.toggle_crossfader_curve())
     .learn_press(state, ParamId::CROSSFADER_CURVE)
     .help("Crossfader curve: BLEND (equal power) / CUT (sharp drop)");
@@ -1429,8 +1430,25 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         auto_enabled,
         super::theme::GREEN,
     )
+    .grow(0.85)
     .on_press(|state: &mut State| state.toggle_auto_dj())
     .help("AutoDJ: automatic transitions between decks");
+
+    let next_active = matches!(
+        state.autodj.phase,
+        crate::autodj::AutoDjPhase::Preloading | crate::autodj::AutoDjPhase::Transitioning { .. }
+    );
+    let next = crossfader_toggle(
+        p,
+        "crossfader-next",
+        "NEXT",
+        "Immediately transition to the next track",
+        next_active,
+        p.deck_a,
+    )
+    .grow(0.85)
+    .on_press(|state: &mut State| state.trigger_autodj_next())
+    .help("AutoDJ NEXT: immediately transition to the next queued track");
 
     let mix_armed = state.autodj.config.mix_armed;
     let style = state.autodj.config.style;
@@ -1447,6 +1465,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         mix_armed,
         super::theme::AMBER,
     )
+    .grow(1.45)
     .on_press(|state: &mut State| {
         state.autodj.config.mix_armed = !state.autodj.config.mix_armed;
     })
@@ -1467,6 +1486,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .gap(CROSSFADER_TOGGLE_GAP)
         .child(curve)
         .child(auto)
+        .child(next)
         .child(mix);
 
     row()

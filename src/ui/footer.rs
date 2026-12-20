@@ -92,6 +92,24 @@ pub(crate) fn footer(state: &State, show_sampler: bool, short: bool) -> El {
                 .child(label(&progress, TYPE_META, 700.0, colour)),
         );
     }
+    if let Some((autodj_text, blocked)) = state.autodj.footer_status(state) {
+        let colour = if blocked { p.amber } else { p.green };
+        bar = bar.child(
+            el().key("autodj-footer-status")
+                .px(7.0)
+                .h(24.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(HARDWARE_RADIUS)
+                .fill(colour.alpha(0.14))
+                .border(1.0, colour.alpha(0.45))
+                .child(
+                    mono(autodj_text, TYPE_META, 750.0, colour)
+                        .max_w(220.0)
+                        .truncate(),
+                ),
+        );
+    }
     let analysis = state.analysis_progress();
     if analysis.active {
         let fraction = if analysis.total > 0 {

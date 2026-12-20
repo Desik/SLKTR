@@ -2240,8 +2240,15 @@ impl State {
     }
 
     fn load_library_path(&mut self, deck: usize, path: PathBuf) {
+        let deck = deck.min(1);
         self.library_menu = None;
-        self.load_external_track_to(deck.min(1), path.clone());
+        if self.autodj.is_transitioning() {
+            self.disengage_manual_override();
+        } else {
+            self.auto_crossfade.cancel();
+            self.autodj.clear_preload_for_deck(deck);
+        }
+        self.request_external_track(deck, path.clone(), true);
         self.library.mark_played(&path);
         self.schedule_library_save();
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
@@ -2836,10 +2843,24 @@ impl State {
     pub fn toggle_auto_dj(&mut self) {
         if self.autodj.config.auto_enabled {
             self.disengage_manual_override();
+            self.status = "AutoDJ: OFF.".into();
         } else {
             self.auto_crossfade.cancel();
             self.autodj.config.auto_enabled = true;
+            if let Some(reason) = self.autodj.block_reason(self) {
+                self.status = reason.to_owned();
+            } else {
+                self.status = "AutoDJ: ON.".into();
+            }
         }
+    }
+
+    pub fn trigger_autodj_next(&mut self) {
+        self.auto_crossfade.cancel();
+        let mut dj = std::mem::take(&mut self.autodj);
+        self.autodj_clock = self.engine.rendered_seconds();
+        dj.trigger_next_now(self);
+        self.autodj = dj;
     }
 
     pub fn reset_crossfader(&mut self) {
@@ -7052,7 +7073,7 @@ impl State {
         let clock = self.engine.rendered_seconds();
         let audio_elapsed = (clock - self.autodj_clock).max(0.0) as f32;
         self.autodj_clock = clock;
-        changed |= dj.tick(self, audio_elapsed);
+        changed |= dj.tick_with_ended(self, audio_elapsed, ended);
         self.autodj = dj;
         // Keep continuous control visuals (crossfader, isolators) live even when AutoDJ only
         // moves parameters and the structural view rebuild flag stays false.
