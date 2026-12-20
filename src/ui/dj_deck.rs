@@ -6,8 +6,7 @@ use super::controls::{custom_stacked_compact_knob, stacked_compact_knob, tiny_bu
 use super::deck::{self, ResolvedGrid};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_TRACK, label,
-    palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_META, TYPE_TRACK, label, palette, panel_col,
 };
 use crate::audio::clock::ClockFrame;
 use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
@@ -176,12 +175,13 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         .child(dj_header_controls(state, p, deck, accent))
 }
 
-/// FILE, LIVE and NEXT source switches. DJ Mode drops the LOAD button completely.
+/// FILE, LIVE and deck handoff (`⇄`) header controls. DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
+    let playing = state.deck_playing[deck] || live;
     let next_state = state.autodj_visual_state().deck_next[deck.min(1)];
 
-    let (face_fill, border_color, text_color) = match next_state {
+    let (face_fill, border_color, icon_color) = match next_state {
         NextArmState::Idle => (p.panel_hi, p.line, p.muted),
         NextArmState::ArmedWaitingDownbeat => (p.panel_hi, p.green, p.ink),
         NextArmState::Decoding => (p.panel_hi, p.amber, p.ink),
@@ -192,10 +192,23 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         NextArmState::Decoding => Some(p.amber),
         NextArmState::Idle | NextArmState::Mixing => None,
     };
+    let this_deck = if deck == 0 { "Deck A" } else { "Deck B" };
+    let other_deck = if deck == 0 { "Deck B" } else { "Deck A" };
+    let tooltip = match next_state {
+        NextArmState::ArmedWaitingDownbeat | NextArmState::Decoding => {
+            "Cancel armed handoff".to_owned()
+        }
+        NextArmState::Idle | NextArmState::Mixing if playing => {
+            format!("Handoff to {other_deck}")
+        }
+        NextArmState::Idle | NextArmState::Mixing => {
+            format!("Mix in {this_deck} (Right-click: Swap track)")
+        }
+    };
     let mut next_button = el()
         .key(format!("dj-deck-{deck}-next"))
         .role("button")
-        .label("NEXT")
+        .label(tooltip.clone())
         .focusable(true)
         .size(HEADER_BUTTON_W, HEADER_BUTTON_H)
         .px(0.0)
@@ -217,10 +230,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .on_secondary_press(
             move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| s.deck_next_swap(deck),
         )
-        .help(format!(
-            "Deck {} NEXT - Left-click: with AUTO on, arm or cancel a quantized transition; otherwise load the next track. Right-click: swap the preloaded track on the standby deck.",
-            if deck == 0 { "A (F3)" } else { "B (F4)" }
-        ));
+        .help(tooltip);
     if let Some(pulse_color) = pulse_color {
         next_button = next_button.child(
             el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
@@ -230,9 +240,10 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 .inert(),
         );
     }
-    next_button = next_button.child(label("NEXT", TYPE_BUTTON_SMALL, 750.0, text_color));
+    next_button = next_button
+        .child(rune::icon(&super::icons::SWAP_HORIZONTAL, super::theme::ICON_MD).color(icon_color));
 
-    row()
+    let source_group = row()
         .gap(HEADER_BUTTON_GAP)
         .items_center()
         .shrink_by(0.0)
@@ -262,7 +273,13 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                     .py(0.0)
                     .center()
             }),
-        )
+        );
+
+    row()
+        .gap(5.0)
+        .items_center()
+        .shrink_by(0.0)
+        .child(source_group)
         .children((state.settings.layout == LayoutMode::DualDeck).then_some(next_button))
 }
 
