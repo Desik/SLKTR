@@ -320,7 +320,9 @@ impl LibraryState {
         }
     }
 
-    /// Keep sibling branches and shared tracks when removing a nested source.
+    /// Removes `folder` from `folders` (or excludes it when nested under a remaining root) and
+    /// prunes catalog tracks rooted under `folder` from `entries`, custom crates, and `prepare`
+    /// unless still covered by another remaining root folder. Never deletes source files on disk.
     pub fn remove_folder(&mut self, folder: &Path) -> bool {
         if folder.as_os_str().is_empty()
             || !self
@@ -335,12 +337,71 @@ impl LibraryState {
         if self.folders.iter().any(|root| folder.starts_with(root)) {
             self.excluded_folders.push(folder.to_owned());
         }
+        let remaining_folders = self.folders.clone();
+        let excluded_folders = self.excluded_folders.clone();
+        let should_prune = |path: &Path| {
+            path.starts_with(folder)
+                && !remaining_folders.iter().any(|root| {
+                    path.starts_with(root)
+                        && !excluded_folders.iter().any(|ex| path.starts_with(ex))
+                })
+        };
+        self.entries.retain(|entry| !should_prune(&entry.path));
+        for custom in &mut self.custom_crates {
+            custom.tracks.retain(|track| !should_prune(track));
+        }
+        self.prepare.retain(|path| !should_prune(path));
         if matches!(&self.selection, LibrarySidebarSelection::Folder(p) if p.starts_with(folder)) {
             self.selection = LibrarySidebarSelection::AllTracks;
         }
-        self.expanded_nodes.retain(|selection|!matches!(selection,LibrarySidebarSelection::Folder(p) if p.starts_with(folder)));
+        self.expanded_nodes.retain(
+            |selection| !matches!(selection, LibrarySidebarSelection::Folder(p) if p.starts_with(folder)),
+        );
         self.invalidate_indexes();
         true
+    }
+
+    /// Resets the catalog to a clean empty state without touching source files on disk.
+    pub fn reset(&mut self) {
+        self.entries.clear();
+        self.folders.clear();
+        self.excluded_folders.clear();
+        self.custom_crates.clear();
+        self.virtual_crates.clear();
+        self.prepare.clear();
+        self.played_tracks.clear();
+        self.expanded_nodes.clear();
+        self.selection = LibrarySidebarSelection::AllTracks;
+        self.search_text.clear();
+        self.key_match_only = false;
+        self.bpm_window_pct = None;
+        self.invalidate_indexes();
+    }
+
+    /// Fast O(1) title lookup for a path via `LibraryIndexes`, falling back to file stem.
+    pub fn title_for_path(&self, path: &Path) -> String {
+        let key = path_cache_key(path);
+        self.ensure_indexes();
+        let indexes = self.indexes.borrow();
+        if let Some(slots) = indexes.local_by_key.get(&key)
+            && let Some(entry) = self.entries.get(slots.first)
+            && !entry.title.trim().is_empty()
+        {
+            return entry.title.clone();
+        }
+        if let Some(&idx) = indexes.virtual_by_key.get(&key)
+            && let Some(entry) = indexes.virtual_entries.get(idx)
+            && let Some(virtual_crate) = self.virtual_crates.get(entry.crate_idx)
+            && let Some(playlist) = virtual_playlist_ref(virtual_crate, &entry.playlist)
+            && let Some(track) = playlist.tracks.get(entry.track)
+            && !track.title.trim().is_empty()
+        {
+            return track.title.clone();
+        }
+        path.file_stem().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        )
     }
 
     /// Toggles `path` in the prepare list and returns whether it is now prepared.
@@ -367,6 +428,40 @@ impl LibraryState {
             return false;
         }
         self.is_in_prepare_key(&path_cache_key(path))
+    }
+
+    /// Reorders one track in the PREPARE FIFO queue by `delta` (-1 up, +1 down).
+    pub fn move_prepare(&mut self, index: usize, delta: isize) -> bool {
+        if index >= self.prepare.len() || delta == 0 {
+            return false;
+        }
+        let target = index.saturating_add_signed(delta);
+        if target >= self.prepare.len() || target == index {
+            return false;
+        }
+        self.prepare.swap(index, target);
+        self.invalidate_indexes();
+        true
+    }
+
+    /// Removes the entry at `index` from the PREPARE FIFO queue.
+    pub fn remove_prepare_at(&mut self, index: usize) -> bool {
+        if index >= self.prepare.len() {
+            return false;
+        }
+        self.prepare.remove(index);
+        self.invalidate_indexes();
+        true
+    }
+
+    /// Clears all entries from the PREPARE FIFO queue.
+    pub fn clear_prepare(&mut self) -> bool {
+        if self.prepare.is_empty() {
+            return false;
+        }
+        self.prepare.clear();
+        self.invalidate_indexes();
+        true
     }
 
     fn is_in_prepare_key(&self, path_key: &str) -> bool {
@@ -3059,39 +3154,77 @@ mod tests {
     }
 
     #[test]
-    fn remove_folder_keeps_shared_tracks_and_prunes_stale_selection() {
+    fn remove_folder_prunes_tracks_crates_prepare_and_selection() {
         let mut library = LibraryState::new();
+        let dub_one = PathBuf::from("Library/Dub/one.flac");
+        let dubstep_two = PathBuf::from("Library/Dubstep/two.wav");
+        let other_three = PathBuf::from("Other/three.wav");
         library.entries = vec![
             local_entry("Library/Dub/one.flac", "One", "Artist", "FLAC", None),
-            local_entry("Other/two.wav", "Two", "Artist", "WAV", None),
+            local_entry("Library/Dubstep/two.wav", "Two", "Artist", "WAV", None),
+            local_entry("Other/three.wav", "Three", "Artist", "WAV", None),
         ];
         library.folders = vec![PathBuf::from("Library"), PathBuf::from("Other")];
+        library.create_custom_crate("Set");
+        library.add_tracks_to_crate("Set", vec![dub_one.clone(), other_three.clone()]);
+        library.toggle_prepare(&dub_one);
+        library.toggle_prepare(&other_three);
         let nested = PathBuf::from("Library/Dub");
         library.selection = LibrarySidebarSelection::Folder(nested.clone());
         library
             .expanded_nodes
             .insert(LibrarySidebarSelection::Folder(nested.clone()));
-        let folders = library.sidebar_folder_items();
-        assert_eq!(folders.len(), 2);
+        assert_eq!(library.sidebar_folder_items().len(), 2);
 
+        // Removing a nested subfolder excludes it under the root and prunes only its tracks.
         assert!(library.remove_folder(&nested));
         assert_eq!(library.folders.len(), 2);
         assert_eq!(library.entries.len(), 2);
+        assert!(library.entries.iter().all(|e| e.path != dub_one));
+        assert_eq!(library.custom_crates[0].tracks, vec![other_three.clone()]);
+        assert_eq!(library.prepare, vec![other_three.clone()]);
         assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
         assert!(library.expanded_nodes.is_empty());
         assert!(!library.indexes.borrow().built);
+
         let json = serde_json::to_vec(&library).unwrap();
         let mut library: LibraryState = serde_json::from_slice(&json).unwrap();
         let root = Path::new("Library");
         assert!(!library.folder_includes(root, &nested));
-        assert!(library.folder_includes(root, Path::new("Library/Dubstep/two.wav")));
+        assert!(library.folder_includes(root, &dubstep_two));
         assert!(!library.remove_folder(&nested));
         library.restore_folder(&nested);
         assert!(library.folder_includes(root, &nested));
+
+        // Removing both roots prunes every track rooted under them.
         assert!(library.remove_folder(root));
+        assert_eq!(library.entries.len(), 1);
         assert!(library.remove_folder(&PathBuf::from("Other")));
         assert!(library.folders.is_empty());
-        assert_eq!(library.entries.len(), 2);
+        assert!(library.entries.is_empty());
+        assert!(library.custom_crates[0].tracks.is_empty());
+        assert!(library.prepare.is_empty());
         assert!(!library.remove_folder(&PathBuf::from("Other")));
+
+        // Queue FIFO reorder/remove/clear and full reset.
+        let a = PathBuf::from("A.wav");
+        let b = PathBuf::from("B.wav");
+        let c = PathBuf::from("C.wav");
+        library.toggle_prepare(&a);
+        library.toggle_prepare(&b);
+        library.toggle_prepare(&c);
+        assert!(library.move_prepare(2, -1));
+        assert_eq!(library.prepare, vec![a.clone(), c.clone(), b.clone()]);
+        assert!(library.remove_prepare_at(1));
+        assert_eq!(library.prepare, vec![a, b]);
+        assert!(library.clear_prepare());
+        assert!(library.prepare.is_empty());
+        assert!(!library.clear_prepare());
+
+        library.folders.push(PathBuf::from("Music"));
+        library.reset();
+        assert!(library.folders.is_empty());
+        assert!(library.custom_crates.is_empty());
+        assert!(library.prepare.is_empty());
     }
 }

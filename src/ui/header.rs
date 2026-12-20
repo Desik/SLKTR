@@ -558,7 +558,65 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             |state, _| {
                 state.refresh_output_devices();
             },
-        ));
+        ))
+        .child(el().w_full().py(3.0).child(divider(p)))
+        .child(menu_section_label(p, "LIBRARY"))
+        .child(if state.reset_library_confirm {
+            row()
+                .key("hamburger-reset-library-confirm-row")
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(6.0)
+                .items_center()
+                .radius(HARDWARE_RADIUS)
+                .fill(p.red.alpha(0.14))
+                .border(1.0, p.red.alpha(0.55))
+                .child(
+                    label("RESET ALL LIBRARY DATA?", TYPE_META, 800.0, p.red)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    tiny_button(
+                        p,
+                        "hamburger-reset-library-confirm",
+                        "CONFIRM",
+                        true,
+                        p.red,
+                        |state| {
+                            state.reset_library();
+                            state.close_hamburger();
+                        },
+                    )
+                    .px(6.0),
+                )
+                .child(
+                    tiny_button(
+                        p,
+                        "hamburger-reset-library-cancel",
+                        "CANCEL",
+                        false,
+                        p.muted,
+                        |state| {
+                            state.reset_library_confirm = false;
+                        },
+                    )
+                    .px(5.0),
+                )
+        } else {
+            menu_action_row(
+                p,
+                "hamburger-reset-library",
+                "RESET LIBRARY",
+                Some(("CLEAR ALL", p.red)),
+                None,
+                |state, _| {
+                    state.reset_library_confirm = true;
+                },
+            )
+        });
 
     let scrim = el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

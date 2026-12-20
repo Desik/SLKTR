@@ -556,6 +556,7 @@ impl LibraryWorker {
 #[derive(Default)]
 struct LibraryIo {
     worker: Option<LibraryWorker>,
+    finalized: bool,
     revision: u64,
     writing: Option<u64>,
     pending: Option<Instant>,
@@ -995,6 +996,16 @@ pub struct State {
     autodj_popover_open: bool,
     autodj_anchor: [f32; 4],
     auto_crossfade: AutoCrossfade,
+    pub queue_panel_open: bool,
+    pub reset_library_confirm: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuePanelItem {
+    pub title: String,
+    pub bpm: String,
+    pub key: String,
+    pub preloading: bool,
 }
 
 impl State {
@@ -1356,6 +1367,8 @@ impl State {
             autodj_popover_open: false,
             autodj_anchor: [0.; 4],
             auto_crossfade: AutoCrossfade::default(),
+            queue_panel_open: false,
+            reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
             state.engine.play_deck(0);
@@ -2086,10 +2099,18 @@ impl State {
                     return;
                 }
                 // Keep the deck mirrors from restoring a removed source during the next scan.
+                let still_covered = |p: &Path| {
+                    self.library
+                        .folders
+                        .iter()
+                        .any(|root| self.library.folder_includes(root, p))
+                };
                 for list in [&mut self.crate_a, &mut self.crate_b] {
                     list.folders.retain(|p| self.library.folders.contains(p));
                     list.directories.retain(|p| !p.starts_with(&folder));
                     list.expanded.retain(|p| !p.starts_with(&folder));
+                    list.entries
+                        .retain(|e| !e.path.starts_with(&folder) || still_covered(&e.path));
                 }
                 for deck in 0..2 {
                     self.crate_scan_queue[deck].retain(|p| !p.starts_with(&folder));
@@ -2238,6 +2259,139 @@ impl State {
         };
         self.rebuild_library_cache();
         self.schedule_library_save();
+    }
+
+    pub fn toggle_queue_panel(&mut self) {
+        self.queue_panel_open = !self.queue_panel_open;
+    }
+
+    pub fn library_select_prepare(&mut self) {
+        if self.library_selection == track_meta::LibrarySidebarSelection::Prepare {
+            self.queue_panel_open = !self.queue_panel_open;
+        } else {
+            self.queue_panel_open = true;
+            self.library_select_sidebar(track_meta::LibrarySidebarSelection::Prepare);
+        }
+    }
+
+    pub fn queue_move(&mut self, index: usize, delta: isize) {
+        if self.library.move_prepare(index, delta) {
+            self.rebuild_library_cache();
+            self.schedule_library_save();
+        }
+    }
+
+    pub fn queue_remove(&mut self, index: usize) {
+        if self.library.remove_prepare_at(index) {
+            self.rebuild_library_cache();
+            self.schedule_library_save();
+        }
+    }
+
+    pub fn queue_clear(&mut self) {
+        if self.library.clear_prepare() {
+            self.status = "Cleared Prepare queue.".into();
+            self.rebuild_library_cache();
+            self.schedule_library_save();
+        }
+    }
+
+    pub fn queue_load_to_deck(&mut self, index: usize, deck: usize) {
+        let Some(path) = self.library.prepare.get(index).cloned() else {
+            return;
+        };
+        self.load_library_path(deck, path);
+    }
+
+    pub fn queue_items(&self) -> Vec<QueuePanelItem> {
+        let preloading_key = self
+            .autodj
+            .preloading_path()
+            .map(track_meta::path_cache_key);
+        self.library
+            .prepare
+            .iter()
+            .map(|path| {
+                let key = track_meta::path_cache_key(path);
+                let title = self.library.title_for_path(path);
+                let analysis = self.analysis_cache.get(path);
+                let bpm = analysis
+                    .and_then(|a| a.effective_bpm())
+                    .filter(|bpm| track_meta::is_valid_bpm(*bpm))
+                    .map(|bpm| format!("{bpm:.1}"))
+                    .unwrap_or_default();
+                let key_text = analysis
+                    .and_then(|a| a.key)
+                    .map(|k| k.notation(self.settings.key_notation))
+                    .unwrap_or_default();
+                QueuePanelItem {
+                    title,
+                    bpm,
+                    key: key_text,
+                    preloading: preloading_key.as_deref() == Some(key.as_str()),
+                }
+            })
+            .collect()
+    }
+
+    pub fn reset_library(&mut self) {
+        self.cancel_bulk_analysis();
+        self.analysis_seen.clear();
+        for deck in 0..2 {
+            self.crate_scan[deck] = None;
+            self.crate_scan_queue[deck].clear();
+            self.crate_scanning[deck] = false;
+            self.scanning_root[deck] = None;
+        }
+        self.import_rx = None;
+        self.import_busy = false;
+        self.relink_job = None;
+        self.library.reset();
+        self.crate_a = CrateList::default();
+        self.crate_b = CrateList::default();
+        self.analysis_cache = track_meta::TrackAnalysisCache::default();
+        self.library_selection = track_meta::LibrarySidebarSelection::AllTracks;
+        self.library_search_edit = rune::TextEdit::new("");
+        self.library_key_match_only = false;
+        self.library_bpm_window_active = false;
+        self.library_menu = None;
+        self.reset_library_confirm = false;
+        self.rebuild_library_cache();
+        self.flush_library_save_now();
+        self.status = "Library reset.".into();
+    }
+
+    fn flush_library_save_now(&mut self) {
+        if rune::is_headless() || self.crate_load_failed {
+            return;
+        }
+        self.persistence.pending = None;
+        self.persistence.revision = self.persistence.revision.wrapping_add(1);
+        let version = self.persistence.revision;
+        let snapshot = Box::new(LibrarySnapshot {
+            library: self.library.clone(),
+            decks: [self.crate_a.clone(), self.crate_b.clone()],
+            analysis: self.analysis_cache.clone(),
+        });
+        if let Some(worker) = self.persistence.worker.take() {
+            let _ = worker.jobs.send(LibraryJob::Save(version, snapshot));
+            if worker.jobs.send(LibraryJob::Barrier).is_ok() {
+                while let Ok(result) = worker.results.recv() {
+                    if matches!(result, LibraryResult::Barrier) {
+                        break;
+                    }
+                    self.apply_library_result(result);
+                }
+            }
+            self.persistence.worker = Some(worker);
+        } else {
+            let _ = crate_list::save_default_library_v4(
+                &self.library,
+                &self.crate_a,
+                &self.crate_b,
+                &self.analysis_cache,
+            );
+        }
     }
 
     pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
@@ -2798,6 +2952,7 @@ impl State {
 
     pub fn close_hamburger(&mut self) {
         self.hamburger_open = false;
+        self.reset_library_confirm = false;
     }
 
     pub fn set_hamburger_anchor(&mut self, rect: [f32; 4]) {
@@ -6913,9 +7068,18 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if rune::is_headless() || self.crate_load_failed {
+        self.finish_library_save();
+    }
+}
+
+impl State {
+    // Native shutdown can end the process before Drop. Run the barrier from
+    // Rune's close hook and keep Drop as a fallback without saving twice.
+    fn finish_library_save(&mut self) {
+        if self.persistence.finalized || rune::is_headless() || self.crate_load_failed {
             return;
         }
+        self.persistence.finalized = true;
         // Finish outstanding validation before moving the final state into the writer.
         if let Some(worker) = self.persistence.worker.take() {
             if worker.jobs.send(LibraryJob::Barrier).is_ok() {
@@ -8803,6 +8967,7 @@ fn main() {
             state.shift_held = mods.shift;
         })
         .on_close_request(on_close_request)
+        .on_close(|state, _| state.finish_library_save())
         .on_quit_request(on_quit_request);
     #[cfg(debug_assertions)]
     let app = app.dev_state(State::save_dev_state, State::restore_dev_state);
