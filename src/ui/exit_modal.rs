@@ -40,6 +40,52 @@ fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: b
 }
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
+    if state.stop_pending && !state.show_exit_confirm {
+        let p = palette(state.settings.theme);
+        let buttons = row()
+            .w_full()
+            .justify_end()
+            .gap(8.)
+            .child(
+                modal_button(p, "stop-cancel", "CANCEL", false)
+                    .autofocus()
+                    .on_press(|s: &mut State| s.resolve_stop(false)),
+            )
+            .child(
+                modal_button(p, "stop-confirm", "STOP", false)
+                    .on_press(|s: &mut State| s.resolve_stop(true)),
+            );
+        let detail = label(
+            "Pause both decks, stop samples, mute live inputs and clear FX tails.",
+            TYPE_BUTTON,
+            600.,
+            p.muted,
+        )
+        .wrap()
+        .w_full();
+        let card = col()
+            .key("stop-dialog")
+            .role("dialog")
+            .label("Stop all audio?")
+            .w(EXIT_MODAL_WIDTH)
+            .padding(20.)
+            .gap(14.)
+            .fill(p.panel)
+            .border(1., p.line)
+            .radius(HARDWARE_RADIUS)
+            .modal(false, |s: &mut State| s.resolve_stop(false))
+            .child(label("Stop all audio?", TYPE_PANEL_TITLE, 800., p.ink))
+            .child(detail)
+            .child(buttons);
+        return Some(
+            el().key("stop-overlay")
+                .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .center()
+                .fill(Color::BLACK.alpha(0.72))
+                .on_background_press(|_: &mut State| {})
+                .child(card),
+        );
+    }
     if !state.show_exit_confirm {
         return None;
     }

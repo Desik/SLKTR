@@ -1000,6 +1000,7 @@ pub struct State {
     sidebar_width: f32,
     queue_width: f32,
     fx_visible: bool,
+    stop_pending: bool,
     pub reset_library_confirm: bool,
 }
 
@@ -1376,6 +1377,7 @@ impl State {
             sidebar_width: initial_sidebar_width,
             queue_width,
             fx_visible: true,
+            stop_pending: false,
             reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -1556,6 +1558,14 @@ impl State {
     /// releases FX holds and clears runaway echo/reverb tails. User settings, presets, gains,
     /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
     /// during MIDI learn (it writes parameters directly and never arms learn).
+    fn request_stop(&mut self) {
+        self.stop_pending = true;
+    }
+    fn resolve_stop(&mut self, confirmed: bool) {
+        if std::mem::take(&mut self.stop_pending) && confirmed {
+            self.global_stop();
+        }
+    }
     pub fn global_stop(&mut self) {
         self.disengage_manual_override();
         for deck in 0..2 {
@@ -8728,6 +8738,12 @@ fn meter_px(amplitude: f32) -> f32 {
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.stop_pending && !state.show_exit_confirm {
+        if matches!(event.key, Key::Escape) {
+            state.resolve_stop(false);
+        }
+        return !matches!(event.key, Key::Tab | Key::Enter);
+    }
     if !state.show_exit_confirm && state.autodj_popover_open && matches!(event.key, Key::Escape) {
         state.autodj_popover_open = false;
         return true;
@@ -8840,7 +8856,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.clear_armed_mapping();
                 true
             } else if global_stop_shortcut(event) {
-                state.global_stop();
+                state.request_stop();
                 true
             } else {
                 false
@@ -10288,6 +10304,14 @@ mod tests {
             CrateEntry::from_path(track_b_paused.clone()).unwrap(),
             CrateEntry::from_path(track_next.clone()).unwrap(),
         ];
+        state.request_stop();
+        state.pad_loop_mask = 3;
+        state.resolve_stop(false);
+        assert_eq!(state.pad_loop_mask, 3);
+        state.request_stop();
+        state.resolve_stop(true);
+        assert_eq!(state.pad_loop_mask, 0);
+        assert!(!state.stop_pending);
         state.library.toggle_prepare(&track_next);
         state.rebuild_library_cache();
 
