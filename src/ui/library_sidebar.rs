@@ -30,6 +30,16 @@ static LIBRARY_FOLDER: Icon = Icon {
     view: 12.0,
     body: r#"<path d="M2.5 3.5H5L6.2 5H9.5V9H2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
 };
+static LIBRARY_NEW_CRATE: Icon = Icon {
+    name: "slktr-library-new-crate",
+    view: 12.0,
+    body: r#"<rect x="2" y="2" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 4V8M4 6H8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+static LIBRARY_ADD_FOLDER: Icon = Icon {
+    name: "slktr-library-add-folder",
+    view: 12.0,
+    body: r#"<path d="M2 3.5H4.8L5.8 4.7H8.5V7.2M2 3.5V9H6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 6.5V10M7.25 8.25H10.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
 
 /// Compact sidebar row height; keeps dense trees readable at 720 pt.
 const SIDEBAR_ROW_H: f32 = 26.0;
@@ -280,7 +290,6 @@ fn collection_section(state: &State, p: &Palette) -> El {
     col()
         .w_full()
         .gap(2.0)
-        .child(section_header(p, "COLLECTION"))
         .child(nav_row(
             state,
             p,
@@ -365,21 +374,22 @@ fn folders_section(state: &State, p: &Palette) -> El {
     section
 }
 
-fn action_button(
+fn header_icon_button(
     p: &Palette,
     key: &'static str,
-    caption: &'static str,
+    glyph: &'static Icon,
     accessible: &'static str,
+    help: &'static str,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     el().key(key)
         .role("button")
         .label(accessible)
         .focusable(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(SIDEBAR_ROW_H)
-        .min_h(SIDEBAR_ROW_H)
+        .size(20.0, 20.0)
+        .min_w(20.0)
+        .min_h(20.0)
+        .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
@@ -388,13 +398,45 @@ fn action_button(
         .hover_border(p.control_hover_line)
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
-        .child(label(caption, TYPE_BUTTON_SMALL, 750.0, p.muted))
+        .child(icon(glyph, 12.0).color(p.muted))
+        .help(help)
 }
 
 pub(crate) fn library_sidebar(state: &State) -> El {
     let p = palette(state.settings.theme);
     let drop_hover = state.drag_hover_target(DropTarget::Crate(0));
     let width = state.effective_sidebar_width();
+
+    let header = row()
+        .key("library-sidebar-header")
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .child(
+            mono("COLLECTIONS".to_owned(), TYPE_META, 800.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(header_icon_button(
+            p,
+            "library-sidebar-new-crate",
+            &LIBRARY_NEW_CRATE,
+            "Create new crate",
+            "New crate (+ CRATE)",
+            |state, tx| {
+                state.begin_crate_edit(None, Vec::new());
+                tx.focus(CRATE_EDIT_INPUT_KEY, true);
+            },
+        ))
+        .child(header_icon_button(
+            p,
+            "library-sidebar-add-folder",
+            &LIBRARY_ADD_FOLDER,
+            "Add folder to library",
+            "Add folder (+ FOLDER)",
+            |_, tx| choose_crate_folder(tx),
+        ));
 
     panel_col(p)
         .key("library-sidebar")
@@ -403,7 +445,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
-        .gap(8.0)
+        .gap(6.0)
         .fill(if drop_hover { p.control_hover } else { p.panel })
         .border(
             if drop_hover { 2.0 } else { 1.0 },
@@ -425,6 +467,8 @@ pub(crate) fn library_sidebar(state: &State) -> El {
         .on_drop_hover(|state: &mut State, over: bool, _: &mut Tx| {
             state.set_drag_hover(DropTarget::Crate(0), over);
         })
+        .child(header)
+        .child(divider(p))
         .child(
             col()
                 .key("library-sidebar-sections")
@@ -437,31 +481,6 @@ pub(crate) fn library_sidebar(state: &State) -> El {
                 .child(crates_section(state, p))
                 .child(imported_section(state, p))
                 .child(folders_section(state, p)),
-        )
-        .child(divider(p))
-        .child(
-            row()
-                .key("library-sidebar-actions")
-                .w_full()
-                .gap(4.0)
-                .items_center()
-                .child(action_button(
-                    p,
-                    "library-sidebar-new-crate",
-                    "+ CRATE",
-                    "Create new crate",
-                    |state, tx| {
-                        state.begin_crate_edit(None, Vec::new());
-                        tx.focus(CRATE_EDIT_INPUT_KEY, true);
-                    },
-                ))
-                .child(action_button(
-                    p,
-                    "library-sidebar-add-folder",
-                    "+ FOLDER",
-                    "Add folder to library",
-                    |_, tx| choose_crate_folder(tx),
-                )),
         )
 }
 
