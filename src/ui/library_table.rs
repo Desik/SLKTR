@@ -14,6 +14,7 @@ use crate::track_meta::{
 };
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use std::borrow::Cow;
 
 /// Fixed header and row height so the header stays pixel-aligned with every virtual row.
@@ -839,6 +840,13 @@ pub(crate) fn library_table(state: &State) -> El {
                     .virtual_rows_version(state.library_view_cache.version)
                     .reveal_selected(true)
                     .virtual_selected_row(selected_key.as_deref()),
+            )
+            .scroll_bar_styled(
+                ScrollBarStyle::native(p.dim, p.muted)
+                    .inside()
+                    .always_visible()
+                    .min_thumb(24.0)
+                    .track(p.well),
             )
     };
     panel_col(p)
