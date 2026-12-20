@@ -280,7 +280,17 @@ pub enum PhonesMenuChoice {
 
 /// The action a dropdown item performs. Actions are copyable so menu rows can capture them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetCommand {
+    New,
+    Save,
+    Load,
+    Import,
+    Export,
+    Reset,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownAction {
+    Preset(PresetCommand),
     SelectOutput(usize),
     SelectPhonesOutput(PhonesMenuChoice),
     SelectDeckInput { deck: usize, index: usize },
@@ -1785,6 +1795,26 @@ impl State {
         String::new()
     }
 
+    fn compact(&self) -> bool {
+        self.window_size()[0] < 1440.
+    }
+    fn toggle_sampler_panel(&mut self) {
+        if self.window_size()[1] < ui::INLINE_SAMPLER_HEIGHT {
+            self.sampler_drawer = !self.sampler_drawer;
+            return;
+        }
+        self.settings.sampler_hidden = self.sampler_visible();
+        if let Err(error) = preset::save_settings(&self.settings) {
+            self.status = format!("Could not save sampler preference: {error}");
+        }
+    }
+    fn toggle_analysis(&mut self) {
+        self.library_action(if self.analysis_progress().active {
+            LibraryAction::CancelAnalysis
+        } else {
+            LibraryAction::AnalyzeSelection(AnalysisScope::View)
+        })
+    }
     fn sampler_visible(&self) -> bool {
         !self.settings.sampler_hidden
     }
@@ -3127,7 +3157,7 @@ impl State {
         }
     }
 
-    pub fn select_dropdown(&mut self, action: DropdownAction) {
+    pub fn select_dropdown(&mut self, action: DropdownAction, tx: &mut rune::Tx) {
         self.close_dropdown();
         match action {
             DropdownAction::SelectSampleKit(index) => {
@@ -3183,6 +3213,14 @@ impl State {
                     self.set_theme(*theme);
                 }
             }
+            DropdownAction::Preset(command) => match command {
+                PresetCommand::New => ui::actions::new_preset(tx),
+                PresetCommand::Save => self.save_preset_to_config(),
+                PresetCommand::Load => self.load_preset_from_config(),
+                PresetCommand::Import => ui::actions::import_preset(tx),
+                PresetCommand::Export => ui::actions::save_preset_as(self, tx),
+                PresetCommand::Reset => self.reset_preset_to_default(),
+            },
             DropdownAction::SelectSoundPreset(choice) => match choice {
                 SoundPresetChoice::Factory(index) => self.apply_factory_preset(index),
                 SoundPresetChoice::User => self.load_preset_from_config(),
@@ -8854,6 +8892,26 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if let Key::Function(key) = event.key
+        && !tx.key_repeat()
+        && !event.mods.shift
+    {
+        match key {
+            1 => state.fx_visible = !state.fx_visible,
+            2 => state.toggle_sampler_panel(),
+            3 => state.deck_next(0),
+            4 if state.settings.layout == LayoutMode::DualDeck => state.deck_next(1),
+            5 => state.trigger_autodj_next(),
+            6 => state.toggle_midi_learn(),
+            7 => state.toggle_dropdown(DropdownId::SoundPreset),
+            8 if state.library_visible => ui::actions::choose_crate_folder(tx),
+            9 if state.library_visible => ui::actions::import_crate(tx),
+            10 if state.library_visible => state.toggle_analysis(),
+            12 if state.library_visible => state.toggle_queue_panel(),
+            _ => return false,
+        }
+        return true;
     }
     match &event.key {
         Key::Tab => {

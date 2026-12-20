@@ -67,3 +67,57 @@ pub(super) static MENU: Icon = Icon {
     view: 12.0,
     body: r#"<path fill="currentColor" d="M1 2.25H11V3.65H1ZM1 5.3H11V6.7H1ZM1 8.35H11V9.75H1Z"/>"#,
 };
+
+pub(super) static LIBRARY: Icon = Icon {
+    name: "slktr-library",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M2 2v10M5 2v10M8 3l4 9"/>"#,
+};
+
+pub(super) static CONSOLE: Icon = Icon {
+    name: "slktr-console",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M1.5 1.5h11v11h-11zM4 3.5v7M7 3.5v7M10 3.5v7M2.8 8h2.4M5.8 5.5h2.4M8.8 9h2.4"/>"#,
+};
+
+pub(super) static SAMPLER: Icon = Icon {
+    name: "slktr-sampler",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M2 2h4v4H2zM8 2h4v4H8zM2 8h4v4H2zM8 8h4v4H8z"/>"#,
+};
+
+pub(super) static MIDI: Icon = Icon {
+    name: "slktr-midi",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M1 3h12v8H1zM4 3v5M7 3v5M10 3v5"/>"#,
+};
+
+pub(super) static PRESET: Icon = Icon {
+    name: "slktr-preset",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M2 2h8l2 2v8H2zM5 2v4h4V2M5 12V9h4v3"/>"#,
+};
+
+pub(super) static FOLDER: Icon = Icon {
+    name: "slktr-folder",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M1 11V3h4l2 2h6v6H1M7 6v4M5 8h4"/>"#,
+};
+
+pub(super) static IMPORT: Icon = Icon {
+    name: "slktr-import",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M7 1v8M4 6l3 3 3-3M2 9v3h10V9"/>"#,
+};
+
+pub(super) static ANALYZE: Icon = Icon {
+    name: "slktr-analyze",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M1 7h2l2-5 3 10 2-5h3"/>"#,
+};
+
+pub(super) static QUEUE: Icon = Icon {
+    name: "slktr-queue",
+    view: 14.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.4" d="M1 3h12M1 7h12M1 11h7"/>"#,
+};

@@ -2,16 +2,16 @@
 //! audio/routing & fullscreen popover menu. Leaving a 292 px gap in the center allows the
 //! Master module to extend flush to the top edge of the window.
 
-use super::controls::{
-    dense_chip, dropdown_trigger, labeled_icon_button, tiny_button, tiny_button_tx,
-};
+use super::controls::{dropdown_trigger, tiny_button, tiny_button_tx};
+use super::icons;
 use super::icons::{MENU, RECORD, RESCAN, STOP};
 use super::learn::LearnControl;
 use super::theme::{
-    HARDWARE_RADIUS, HEADER_H, Palette, TYPE_BRAND, TYPE_BUTTON, TYPE_META, divider, label,
+    HARDWARE_RADIUS, HEADER_H, Palette, TYPE_BRAND, TYPE_BUTTON, TYPE_META, divider, label, mono,
     palette, panel_col,
 };
 use crate::midi::mapping::MidiAction;
+use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, MasterSideMode, RecordingUi, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
@@ -82,46 +82,235 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
         .child(icon(&MENU, 11.0).color(if open { p.amber } else { p.ink }))
 }
 
-fn layout_toggle(p: &Palette, state: &State) -> El {
-    let single = state.settings.layout == LayoutMode::SingleDeck;
-    row().gap(2.0).items_center().children(
-        [
-            dense_chip(p, "layout-single", "1 DECK", single, p.deck_a, |state| {
-                if state.settings.layout != LayoutMode::SingleDeck {
-                    state.set_layout(LayoutMode::SingleDeck);
-                }
-            }),
-            dense_chip(p, "layout-dual", "2 DECK", !single, p.deck_b, |state| {
-                if state.settings.layout != LayoutMode::DualDeck {
-                    state.set_layout(LayoutMode::DualDeck);
-                }
-            }),
-        ]
-        .map(|button| header_button(button, 52.0)),
-    )
+pub(super) fn keycap(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: Option<&'static Icon>,
+    active: bool,
+    accent: Color,
+    width: f32,
+) -> El {
+    let color = if active { p.bg } else { p.ink };
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .help(caption)
+        .checked(active)
+        .focusable(true)
+        .size(width, 22.)
+        .shrink_by(0.)
+        .center()
+        .px(4.)
+        .gap(3.)
+        .radius(HARDWARE_RADIUS)
+        .cursor(Cursor::Pointer)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1., if active { accent } else { p.line })
+        .hover_border(accent);
+    if let Some(g) = glyph {
+        button = button.child(icon(g, 14.).color(color));
+    }
+    if glyph.is_none() || width > 30. {
+        button = button.child(label(caption, 9., 750., color));
+    }
+    button
 }
-
-/// Top-level console mode segmented toggle: SELECTOR and DJ MODE share the unified compact top row.
-fn mode_toggle(p: &Palette, state: &State) -> El {
-    let selector = state.console_mode() == ConsoleMode::Selector;
-    let selector_button = dense_chip(
-        p,
-        "mode-selector",
-        "SELECTOR",
-        selector,
-        p.violet,
-        |state| state.set_console_mode(ConsoleMode::Selector),
+fn mix_split_control(state: &State, p: &Palette) -> El {
+    let config = state.autodj.config;
+    let armed = config.mix_armed;
+    let open = state.autodj_popover_open;
+    let tooltip = format!(
+        "Mix ({}) · Left-click: toggle · Right-click: cycle style",
+        config.style.label()
     );
-    let dj_button = dense_chip(p, "mode-dj", "DJ MODE", !selector, p.amber, |state| {
-        state.set_console_mode(ConsoleMode::Dj)
-    });
+    let mix = el()
+        .key("mix-toggle")
+        .role("button")
+        .label("MIX")
+        .help(tooltip)
+        .checked(armed)
+        .focusable(true)
+        .size(30.0, HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if armed { p.amber } else { p.panel_hi })
+        .border(1.0, if armed { p.amber } else { p.line })
+        .hover_fill(if armed { p.amber } else { p.control_hover })
+        .hover_border(if armed { p.amber } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(State::toggle_mix_armed)
+        .on_secondary_press(
+            |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
+        )
+        .child(mono(
+            "MIX".to_owned(),
+            9.0,
+            700.0,
+            if armed { p.bg } else { p.ink },
+        ));
+    let trigger = el()
+        .key("autodj-trigger")
+        .role("button")
+        .label("Mix settings")
+        .help("Mix settings")
+        .checked(open)
+        .focusable(true)
+        .size(18.0, HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if open { p.control_hover } else { p.panel_hi })
+        .border(1.0, if open { p.amber } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if open { p.amber } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(State::toggle_autodj_popover)
+        .child(super::controls::down_chevron(
+            8.0,
+            if open { p.amber } else { p.dim },
+        ));
     row()
-        .gap(2.0)
+        .key("mix-control")
         .items_center()
-        .child(header_button(selector_button, 68.0))
-        .child(header_button(dj_button, 62.0))
+        .gap(0.0)
+        .h(HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .on_layout(|state: &mut State, rect: [f32; 4]| state.autodj_anchor = rect)
+        .child(mix)
+        .child(trigger)
 }
 
+fn left_group(p: &Palette, state: &State, c: bool) -> El {
+    let single = state.settings.layout == LayoutMode::SingleDeck;
+    let sel = state.console_mode() == ConsoleMode::Selector;
+    let curve_active = state.params.get_choice(ParamId::CROSSFADER_CURVE) != 0;
+    let mut auto_mix = row()
+        .items_center()
+        .gap(2.0)
+        .shrink_by(0.0)
+        .child(
+            keycap(
+                p,
+                "header-auto",
+                "AUTO",
+                None,
+                state.autodj.config.auto_enabled,
+                p.green,
+                40.,
+            )
+            .on_press(State::toggle_auto_dj),
+        )
+        .child(mix_split_control(state, p));
+    if !c {
+        auto_mix = auto_mix.child(
+            mono(
+                state.autodj.config.style.label().to_owned(),
+                8.5,
+                700.0,
+                if state.autodj.config.mix_armed {
+                    p.amber
+                } else {
+                    p.dim
+                },
+            )
+            .key("mix-style-readout")
+            .shrink_by(0.0),
+        );
+    }
+    row()
+        .items_center()
+        .gap(6.0)
+        .shrink_by(0.0)
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .shrink_by(0.0)
+                .child(brand(p))
+                .child(hamburger_button(p, state)),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .shrink_by(0.0)
+                .child(
+                    keycap(
+                        p,
+                        "layout-single",
+                        if c { "1D" } else { "1 DECK" },
+                        None,
+                        single,
+                        p.deck_a,
+                        if c { 29. } else { 48. },
+                    )
+                    .on_press(|s: &mut State| s.set_layout(LayoutMode::SingleDeck)),
+                )
+                .child(
+                    keycap(
+                        p,
+                        "layout-dual",
+                        if c { "2D" } else { "2 DECK" },
+                        None,
+                        !single,
+                        p.deck_b,
+                        if c { 29. } else { 48. },
+                    )
+                    .on_press(|s: &mut State| s.set_layout(LayoutMode::DualDeck)),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .shrink_by(0.0)
+                .child(
+                    keycap(
+                        p,
+                        "mode-selector",
+                        if c { "SEL" } else { "SELECTOR" },
+                        None,
+                        sel,
+                        p.violet,
+                        if c { 34. } else { 60. },
+                    )
+                    .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Selector)),
+                )
+                .child(
+                    keycap(
+                        p,
+                        "mode-dj",
+                        if c { "DJ" } else { "DJ MODE" },
+                        None,
+                        !sel,
+                        p.amber,
+                        if c { 29. } else { 54. },
+                    )
+                    .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Dj)),
+                ),
+        )
+        .child(
+            keycap(
+                p,
+                "header-crossfader-curve",
+                state.crossfader_curve_label(c),
+                None,
+                curve_active,
+                p.amber,
+                if c { 42. } else { 46. },
+            )
+            .help("Crossfader curve: Blend / Cut / Linear")
+            .on_press(State::toggle_crossfader_curve)
+            .learn_press(state, ParamId::CROSSFADER_CURVE),
+        )
+        .child(auto_mix)
+}
 fn brand(p: &Palette) -> El {
     row()
         .gap(3.0)
@@ -228,10 +417,6 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     }
 }
 
-fn rule(p: &Palette) -> El {
-    el().w(1.0).h(20.0).fill(p.line)
-}
-
 pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) -> El {
     static MIN: Icon = Icon {
         name: "window-min",
@@ -302,23 +487,8 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
         )
 }
 
-fn global_stop_control(state: &State, p: &Palette) -> El {
-    let stop = labeled_icon_button(p, "global-stop", "PANIC", &STOP, false, p.red)
-        .fill(p.red.alpha(0.14))
-        .border(1.0, p.red.alpha(0.8))
-        .hover_fill(p.red.alpha(0.28))
-        .hover_border(p.red)
-        .label("Global stop / panic")
-        .help(format!(
-            "Global stop: pause both decks, stop sampler loops, mute live inputs, clear FX tails. Shortcut: {}",
-            crate::GLOBAL_STOP_SHORTCUT
-        ))
-        .on_press(|state: &mut State| state.global_stop());
-    header_button(stop, 54.0).learn_press(state, MidiAction::GlobalStop)
-}
-
-fn recording_controls(state: &State, p: &Palette) -> El {
-    let (rec_w, save_w, discard_w, gap) = (44.0, 34.0, 18.0, 2.0);
+fn recording_controls(state: &State, p: &Palette, c: bool) -> El {
+    let (rec_w, save_w, discard_w, gap) = (if c { 26. } else { 53. }, 40., 18., 2.);
     let active = match state.recording {
         RecordingUi::Pending(id) => {
             let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
@@ -342,127 +512,176 @@ fn recording_controls(state: &State, p: &Palette) -> El {
         RecordingUi::Capturing(_) => true,
         RecordingUi::Idle => false,
     };
-    header_button(
-        labeled_icon_button(
-            p,
-            "record",
-            if active { "STOP" } else { "REC" },
-            if active { &STOP } else { &RECORD },
-            active,
-            p.red,
-        )
-        .on_press(|state: &mut State, tx: &mut rune::Tx| state.toggle_recording(tx)),
+    keycap(
+        p,
+        "record",
+        if active { "END" } else { "REC" },
+        Some(&RECORD),
+        active,
+        p.red,
         rec_w,
     )
+    .help(if active {
+        "Stop recording (M)"
+    } else {
+        "Record audio (M)"
+    })
+    .on_press(State::toggle_recording)
     .learn_press(state, MidiAction::ToggleRecord)
 }
-
-/// Slim 34 px left header wing strictly above Deck A:
-/// `SLKTR <version>` · `[ ☰ ]` · `[ 1 DECK | 2 DECK ]` · `[ SELECTOR | DJ MODE ]` ... `[ FX | ISO ]`
-pub(crate) fn left_header_wing(state: &State, compact: bool) -> El {
-    let p = palette(state.settings.theme);
-    panel_col(p)
-        .key("header-left-wing")
-        .w_full()
-        .window_drag()
-        .h(HEADER_WING_H)
-        .min_h(HEADER_WING_H)
-        .shrink_by(0.0)
-        .px(6.0)
-        .py(0.0)
-        .justify_center()
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .items_center()
-                .gap(if compact { 2.0 } else { 6.0 })
-                .child(brand(p))
-                .child(hamburger_button(p, state))
-                .child(layout_toggle(p, state))
-                .child(mode_toggle(p, state))
-                .child(el().grow(1.0).min_w(0.0))
-                .children(
-                    compact.then(|| header_selector(state, p, DropdownId::Skin, p.violet, 55.0)),
-                )
-                .child(recessed_side_toggle(p, state, 0)),
+fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
+    let short = state.window_size()[1] < super::INLINE_SAMPLER_HEIGHT;
+    let sampler = if short {
+        state.sampler_drawer
+    } else {
+        state.sampler_visible()
+    };
+    let key = |id, name, glyph, active, color, w| {
+        keycap(
+            p,
+            id,
+            name,
+            if c { Some(glyph) } else { None },
+            active,
+            color,
+            if c { 26. } else { w },
         )
-}
-
-/// Slim 34 px right header wing strictly above Deck B:
-/// `[ FX | ISO ]` ... `[ PRESET ▼ ] [ NEW ] [ LOAD ] [ SAVE ] [ RESET ] SKIN [ ■■■▼ ] [ MIDI LEARN ] ● REC [ PANIC ] [ Window controls ]`
-pub(crate) fn right_header_wing(state: &State, compact: bool, controls: El) -> El {
-    let p = palette(state.settings.theme);
-    let mut r = row()
-        .w_full()
-        .h_full()
+    };
+    let workspace = row()
         .items_center()
-        .gap(if compact { 1.0 } else { 2.0 })
-        .child(recessed_side_toggle(p, state, 1))
-        .child(el().grow(1.0).min_w(0.0))
-        .child(super::presets::preset_strip(state, compact))
-        .child(rule(p));
-    if !compact {
-        r = r
-            .child(label("SKIN", TYPE_META, 800.0, p.dim).key("header-skin-label"))
-            .child(header_selector(state, p, DropdownId::Skin, p.violet, 55.0));
-    }
-    let r = r
-        .child(header_button(super::learn::learn_toggle(state), 64.0))
-        .child(recording_controls(state, p))
-        .child(rule(p))
-        .child(global_stop_control(state, p))
-        .child(controls);
-    panel_col(p)
-        .key("header-right-wing")
-        .w_full()
-        .window_drag()
-        .h(HEADER_WING_H)
-        .min_h(HEADER_WING_H)
+        .gap(2.0)
         .shrink_by(0.0)
-        .px(if compact { 4.0 } else { 6.0 })
-        .py(0.0)
-        .justify_center()
-        .child(r)
-}
-
-/// Combined slim header wing used only in `SingleDeck` mode where there is no Deck B right wing.
-pub(crate) fn single_deck_header_wing(state: &State, compact: bool, controls: El) -> El {
-    let p = palette(state.settings.theme);
-    panel_col(p)
-        .key("header-single-wing")
-        .w_full()
-        .window_drag()
-        .h(HEADER_WING_H)
-        .min_h(HEADER_WING_H)
-        .shrink_by(0.0)
-        .px(6.0)
-        .py(0.0)
-        .justify_center()
         .child(
-            row()
-                .w_full()
-                .h_full()
-                .items_center()
-                .gap(if compact { 3.0 } else { 5.0 })
-                .child(brand(p))
-                .child(hamburger_button(p, state))
-                .child(layout_toggle(p, state))
-                .child(mode_toggle(p, state))
-                .child(el().grow(1.0).min_w(0.0))
-                .child(super::presets::preset_strip(state, compact))
-                .child(rule(p))
-                .child(label("SKIN", TYPE_META, 800.0, p.dim))
-                .child(header_selector(state, p, DropdownId::Skin, p.violet, 55.0))
-                .child(header_button(super::learn::learn_toggle(state), 64.0))
-                .child(recording_controls(state, p))
-                .child(rule(p))
-                .child(recessed_side_toggle(p, state, 0))
-                .child(global_stop_control(state, p))
-                .child(controls),
+            key(
+                "dj-library-toggle",
+                "LIBRARY",
+                &icons::LIBRARY,
+                state.library_visible,
+                p.amber,
+                52.,
+            )
+            .help("Library (Tab)")
+            .on_press(State::toggle_dj_library),
         )
+        .child(
+            key(
+                "console-toggle",
+                "CONSOLE",
+                &icons::CONSOLE,
+                state.fx_visible,
+                p.green,
+                58.,
+            )
+            .help("Console / Effects rack (F1)")
+            .on_press(|s: &mut State| s.fx_visible = !s.fx_visible),
+        )
+        .child(
+            key(
+                "sampler-toggle",
+                "SAMPLER",
+                &icons::SAMPLER,
+                sampler,
+                p.deck_a,
+                54.,
+            )
+            .help("Sampler (F2)")
+            .on_press(State::toggle_sampler_panel),
+        );
+    let preset_skin = row()
+        .items_center()
+        .gap(2.0)
+        .shrink_by(0.0)
+        .child(super::presets::preset_strip(state, c))
+        .child(header_selector(state, p, DropdownId::Skin, p.violet, 56.));
+    let midi = key(
+        "midi-learn",
+        "MIDI",
+        &icons::MIDI,
+        state.learn.active(),
+        p.learn,
+        36.,
+    )
+    .help("MIDI learn (F6)")
+    .on_press(State::toggle_midi_learn);
+    let record_stop = row()
+        .items_center()
+        .gap(2.0)
+        .shrink_by(0.0)
+        .child(recording_controls(state, p, c))
+        .child(
+            keycap(
+                p,
+                "global-stop",
+                "STOP",
+                Some(&STOP),
+                false,
+                p.control_hover_line,
+                if c { 26. } else { 56. },
+            )
+            .help(format!("Stop all audio ({})", crate::GLOBAL_STOP_SHORTCUT))
+            .on_press(State::request_stop)
+            .learn_press(state, MidiAction::GlobalStop),
+        );
+    row()
+        .items_center()
+        .gap(8.0)
+        .shrink_by(0.0)
+        .child(workspace)
+        .child(preset_skin)
+        .child(midi)
+        .child(record_stop)
+        .child(controls.ml(4.0))
 }
-
+fn wing(p: &Palette, key: &'static str, content: El) -> El {
+    panel_col(p)
+        .key(key)
+        .w_full()
+        .window_drag()
+        .h(HEADER_WING_H)
+        .min_h(HEADER_WING_H)
+        .shrink_by(0.)
+        .px(5.)
+        .py(0.)
+        .justify_center()
+        .child(content)
+}
+fn line(gap: f32) -> El {
+    row().w_full().h_full().items_center().gap(gap)
+}
+pub(crate) fn left_header_wing(state: &State, c: bool) -> El {
+    let p = palette(state.settings.theme);
+    wing(
+        p,
+        "header-left-wing",
+        line(6.0)
+            .child(left_group(p, state, c))
+            .child(el().grow(1.))
+            .child(recessed_side_toggle(p, state, 0)),
+    )
+}
+pub(crate) fn right_header_wing(state: &State, c: bool, controls: El) -> El {
+    let p = palette(state.settings.theme);
+    wing(
+        p,
+        "header-right-wing",
+        line(8.0)
+            .child(recessed_side_toggle(p, state, 1))
+            .child(el().grow(1.))
+            .child(right_group(state, p, c, controls)),
+    )
+}
+pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> El {
+    let p = palette(state.settings.theme);
+    wing(
+        p,
+        "header-single-wing",
+        line(8.0)
+            .child(left_group(p, state, c))
+            .child(el().grow(1.))
+            .child(recessed_side_toggle(p, state, 0))
+            .child(right_group(state, p, c, controls)),
+    )
+}
 fn menu_section_label(p: &Palette, caption: &'static str) -> El {
     el().w_full()
         .px(6.0)
@@ -601,6 +820,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         ))
         .child(el().w_full().py(3.0).child(divider(p)))
         .child(menu_section_label(p, "GENERAL"))
+        .child(super::autodj_popover::curve_controls(state))
         .child(menu_action_row(
             p,
             "hamburger-toggle-fullscreen",
@@ -635,6 +855,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             Some(&RESCAN),
             |state, _| {
                 state.refresh_output_devices();
+                state.rescan_midi();
             },
         ))
         .child(el().w_full().py(3.0).child(divider(p)))

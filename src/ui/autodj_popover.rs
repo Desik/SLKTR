@@ -64,8 +64,34 @@ fn section(p: &Palette, caption: &'static str, chips: Vec<El>) -> El {
         .child(row().w_full().items_center().gap(4.0).children(chips))
 }
 
-/// Full-window AutoDJ popover overlay, including its transparent dismiss scrim. Returns
-/// `None` unless `state.autodj_popover_open` is set.
+/// Shared with the general settings menu. The MIX popover no longer repeats the crossfader curve.
+pub(super) fn curve_controls(state: &State) -> El {
+    use crate::params::ParamId;
+    let p = palette(state.settings.theme);
+    let id = ParamId::CROSSFADER_CURVE;
+    section(
+        p,
+        "CROSSFADER",
+        ["BLEND", "CUT", "LIN"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                option_chip(
+                    p,
+                    format!("curve-{i}"),
+                    name,
+                    state.params.get_choice(id) == i,
+                    p.amber,
+                    move |s| {
+                        if !s.arm_learn(id) {
+                            s.params.set(id, i as f32);
+                        }
+                    },
+                )
+            })
+            .collect(),
+    )
+}
 pub(crate) fn overlay(state: &State) -> Option<El> {
     if !state.autodj_popover_open {
         return None;
@@ -184,6 +210,14 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
         .border(1.0, p.line)
         .radius(HARDWARE_RADIUS)
         .on_press(|_: &mut State| {})
+        .child(option_chip(
+            p,
+            "mix-armed",
+            "ARM MIX",
+            state.autodj.config.mix_armed,
+            p.amber,
+            State::toggle_mix_armed,
+        ))
         .child(section(p, "STYLE", style_chips))
         .child(section(p, "LENGTH", length_chips))
         .child(section(p, "BPM MATCH", bpm_chips))

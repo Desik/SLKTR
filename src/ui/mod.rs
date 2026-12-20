@@ -55,7 +55,8 @@ fn dropdown_overlay(state: &State) -> Option<El> {
         .fill(Color::TRANSPARENT)
         .on_background_press(|state: &mut State| state.close_dropdown());
     Some(
-        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        el().key("dropdown-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .child(scrim)
             .child(menu.el.absolute(menu_x, menu_y)),
     )
@@ -72,7 +73,7 @@ pub(crate) fn edit_bay_width(layout: LayoutMode, window_width: f32) -> f32 {
                 (430.0 + (window_width - 1_920.0) * 0.14).min(600.0)
             } else {
                 let column = (window_width - 20.0 - 12.0 - 8.0 * 4.0 - 4.0) / 5.0;
-                (column + 124.0).clamp(384.0, 430.0)
+                (column + 124.0).clamp(408.0, 430.0)
             }
         }
         LayoutMode::SingleDeck => {
@@ -108,7 +109,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let is_full_screen = cx.is_full_screen();
     let maximized = cx.is_maximized();
     let controls = header::window_controls(p, maximized, is_full_screen);
-    let compact_header = width < 1600.0;
+    let compact_header = width < 1440.0;
     let layout = state.settings.layout;
     let edit_width = edit_bay_width(layout, width);
     let short = height < INLINE_SAMPLER_HEIGHT;
@@ -279,14 +280,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         body
     };
-    let mut content = col()
-        .w_full()
-        .h_full()
-        .px(10.0)
-        .pt(0.0)
-        .pb(if short { 4.0 } else { 8.0 })
-        .gap(gap)
-        .child(body);
+    let mut content = col().w_full().h_full().padding(10.0).gap(gap).child(body);
     if show_sampler || drawer {
         content = content.child(
             probe(
@@ -296,10 +290,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .key("sampler-panel"),
         );
     }
-    let content = content.child(probe(
-        footer::footer(state, show_sampler || drawer, short),
-        "footer",
-    ));
+    if state.learn.active() {
+        content = content.child(
+            row()
+                .key("midi-mapping-tools")
+                .w_full()
+                .items_center()
+                .gap(8.)
+                .child(learn::feedback(state, short).unwrap_or_else(|| el().grow(1.)))
+                .child(learn::learn_bar(state)),
+        );
+    }
+    let content = content.child(probe(footer::footer(state, short), "footer"));
 
     let mut root = col()
         .w_full()

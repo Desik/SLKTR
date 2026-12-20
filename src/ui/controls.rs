@@ -1708,6 +1708,18 @@ fn dropdown_trigger_impl(
         .on_layout(move |state: &mut State, rect: [f32; 4]| {
             state.set_dropdown_anchor(id, rect);
         });
+    if id == DropdownId::SoundPreset {
+        trigger = trigger
+            .help(format!("Preset menu (F7) · {value}"))
+            .justify_center();
+        return if state.compact() {
+            trigger.child(icon(&super::icons::PRESET, 14.).color(p.muted))
+        } else {
+            trigger
+                .child(super::theme::label("PRESET", 9., 750., p.ink))
+                .child(down_chevron(8., p.muted))
+        };
+    }
     if field {
         if let Some(colors) = skin_swatches {
             // The skin face is a palette strip only: no value label and no chevron.
@@ -1839,6 +1851,12 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
             }
         }
         DropdownId::SoundPreset => {
+            options.extend(super::presets::COMMANDS.map(|command| MenuOption {
+                label: format!("{command:?}"),
+                action: DropdownAction::Preset(command),
+                active: false,
+                swatches: None,
+            }));
             options.extend(
                 SOUND_PRESET_LABELS
                     .iter()
@@ -1927,7 +1945,7 @@ fn dropdown_row(
         })
         .hover_fill(p.panel_hi)
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.select_dropdown(action))
+        .on_press(move |state: &mut State, tx: &mut rune::Tx| state.select_dropdown(action, tx))
         .child(marker)
         .child(
             super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)

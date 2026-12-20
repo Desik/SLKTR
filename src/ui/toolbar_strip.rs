@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::actions::{choose_crate_folder, import_crate};
-use super::controls::{crossfader_widget, down_chevron, tiny_button, tiny_button_tx};
+use super::controls::crossfader_widget;
 use super::dj_master::PANEL_WIDTH;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
@@ -13,7 +13,7 @@ use super::theme::{
 };
 use crate::State;
 use crate::preset::LayoutMode;
-use rune::{Color, Cursor, El, TextStyle, el, row, text, text_input};
+use rune::{Color, Cursor, El, TextStyle, el, row, text_input};
 
 /// Fixed strip height, matching the toolbar slot beneath the Deck A / Master / Deck B row.
 const TOOLBAR_H: f32 = 44.0;
@@ -191,147 +191,82 @@ fn center_crossfader_panel(state: &State, p: &Palette) -> El {
         .child(crossfader_widget(state))
 }
 
-/// Compact AutoDJ summary trigger in the right toolbar panel: `MIX: BASS · 8B · ±8% ▾`.
-/// Its window rect anchors the dark matte popover strictly beneath it. Styled after the
-/// palette's matte hardware chips; amber when MIX is armed, otherwise quiet silkscreen.
-fn autodj_trigger(state: &State, p: &Palette) -> El {
-    let config = state.autodj.config;
-    let summary = format!(
-        "MIX: {} · {} · {}",
-        config.style.label(),
-        config.length.label(),
-        config.bpm_window.label()
-    );
-    let open = state.autodj_popover_open;
-    let accent = if config.mix_armed {
-        super::theme::AMBER
-    } else {
-        super::theme::GREEN
-    };
-    el().key("autodj-trigger")
-        .role("button")
-        .label(format!("AutoDJ transition settings: {summary}"))
-        .checked(open)
-        .focusable(true)
-        .h(26.0)
-        .min_h(26.0)
-        .px(6.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if open { p.control_hover } else { p.panel_hi })
-        .border(1.0, if open { accent } else { p.line })
-        .hover_fill(p.control_hover)
-        .hover_border(if open { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_layout(|state: &mut State, rect: [f32; 4]| state.autodj_anchor = rect)
-        .on_press(|state: &mut State| {
-            let opening = !state.autodj_popover_open;
-            state.autodj_popover_open = opening;
-            if opening {
-                state.close_hamburger();
-                state.close_dropdown();
-            }
-        })
-        .child(
-            row()
-                .items_center()
-                .gap(4.0)
-                .shrink_by(0.0)
-                .child(
-                    text(summary)
-                        .font(TextStyle::new(10.0, 700.0).mono())
-                        .color(if config.mix_armed {
-                            super::theme::AMBER
-                        } else {
-                            p.muted
-                        }),
-                )
-                .child(down_chevron(8.0, if open { accent } else { p.dim })),
-        )
-}
-
 fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
     let (matched, total) = state.library_counts();
     let count = mono(track_count_text(matched, total), TYPE_META, 700.0, p.muted)
         .key("library-track-count")
         .shrink_by(0.0);
-    let progress = state.analysis_progress();
-    let mut controls = row()
+    let c = state.compact();
+    let action = |id, name, glyph, w| {
+        super::header::keycap(
+            p,
+            id,
+            name,
+            if c { Some(glyph) } else { None },
+            false,
+            p.deck_b,
+            if c { 26. } else { w },
+        )
+    };
+    let n = state.library_prepare_count();
+    let mut queue = super::header::keycap(
+        p,
+        "library-queue-toggle",
+        "QUEUE",
+        c.then_some(&super::icons::QUEUE),
+        state.queue_panel_open,
+        p.deck_a,
+        if c { 26. } else { 48. },
+    )
+    .help("Queue (F12)")
+    .on_press(State::toggle_queue_panel);
+    let badge = el()
+        .px(3.)
+        .radius(3.)
+        .fill(p.well)
+        .child(mono(n.to_string(), 9., 800., p.deck_a));
+    queue = queue.w(if c { 62. } else { 90. }).child(badge);
+    let active = state.analysis_progress().active;
+    let controls = row()
         .w_full()
         .h_full()
         .items_center()
-        .gap(if progress.active { 4.0 } else { 6.0 })
-        .px(8.0)
-        .child(tiny_button_tx(
-            p,
-            "library-add-folder",
-            "+ FOLDER",
-            false,
-            p.deck_b,
-            |_, tx| choose_crate_folder(tx),
-        ))
-        .child(tiny_button_tx(
-            p,
-            "library-import",
-            "IMPORT",
-            false,
-            p.deck_b,
-            |_, tx| import_crate(tx),
-        ));
-    if progress.active {
-        controls = controls
-            .child(
-                mono(
-                    format!("ANALYZING {}/{}", progress.done, progress.total),
-                    TYPE_META,
-                    700.0,
-                    p.amber,
-                )
-                .key("library-analysis-progress")
-                .shrink_by(0.0),
+        .gap(5.)
+        .px(6.)
+        .child(
+            action("library-add-folder", "+ FOLDER", &super::icons::FOLDER, 62.)
+                .help("Add folder (F8)")
+                .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx)),
+        )
+        .child(
+            action("library-import", "IMPORT", &super::icons::IMPORT, 54.)
+                .help("Import crate (F9)")
+                .on_press(|_: &mut State, tx: &mut rune::Tx| import_crate(tx)),
+        )
+        .child(
+            action(
+                "library-analyze",
+                if active { "CANCEL" } else { "ANALYZE" },
+                if active {
+                    &super::icons::STOP
+                } else {
+                    &super::icons::ANALYZE
+                },
+                60.,
             )
-            .child(
-                tiny_button(p, "library-analyze", "CANCEL", true, p.amber, |state| {
-                    state.library_action(crate::LibraryAction::CancelAnalysis)
-                })
-                .px(4.0),
-            );
-    } else {
-        controls = controls.child(tiny_button(
-            p,
-            "library-analyze",
-            "ANALYZE",
-            false,
-            p.amber,
-            |state| {
-                state.library_action(crate::LibraryAction::AnalyzeSelection(
-                    crate::AnalysisScope::View,
-                ))
-            },
-        ));
-    }
-    let queue_count = state.library_prepare_count();
-    let queue_caption = format!("QUEUE ({queue_count})");
-    let queue_toggle = filter_chip(
-        p,
-        "library-queue-toggle",
-        &queue_caption,
-        "Toggle right-side Queue panel",
-        state.queue_panel_open,
-        p.deck_a,
-        State::toggle_queue_panel,
-    );
-
-    controls = controls
-        .child(autodj_trigger(state, p))
-        .child(queue_toggle)
-        .child(el().grow(1.0).min_w(0.0))
+            .help(if active {
+                "Cancel analysis (F10)"
+            } else {
+                "Analyze tracks (F10)"
+            })
+            .on_press(State::toggle_analysis),
+        )
+        .child(queue)
+        .child(el().grow(1.).min_w(0.))
         .child(count);
-
     let panel = if align_under_master {
         // Single-deck mode: keep the panel at the right edge under Master but let it take its
-        // intrinsic width (at least the 292 px Master width) so the AutoDJ trigger never clips.
+        // intrinsic width (at least the 292 px Master width) to fit the import and queue controls.
         panel_col(p)
             .key("library-toolbar-right")
             .min_w(PANEL_WIDTH)
