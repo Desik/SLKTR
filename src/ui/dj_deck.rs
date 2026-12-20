@@ -6,11 +6,13 @@ use super::controls::{custom_stacked_compact_knob, stacked_compact_knob, tiny_bu
 use super::deck::{self, ResolvedGrid};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_META, TYPE_TRACK, label, palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_TRACK, label,
+    palette, panel_col,
 };
-use crate::State;
 use crate::audio::clock::ClockFrame;
 use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
+use crate::autodj::NextArmState;
+use crate::{LayoutMode, State};
 
 use crate::params::ParamId;
 use rune::{
@@ -33,21 +35,15 @@ const OVERVIEW_BAND: f32 = 4.0;
 /// Overview hardware columns (three of the engine's 384 buckets each).
 const OVERVIEW_COLUMNS: usize = 128;
 /// Compact FILE / LIVE / NEXT source switches.
-const HEADER_BUTTON_W: f32 = 38.0;
+const HEADER_BUTTON_W: f32 = 44.0;
 const HEADER_BUTTON_H: f32 = 20.0;
-const HEADER_BUTTON_GAP: f32 = 3.0;
+const HEADER_BUTTON_GAP: f32 = 5.0;
 /// Shared right-hand vertical control column.
 const RIGHT_COLUMN_W: f32 = 60.0;
 const RIGHT_KNOB_SLOT_W: f32 = 56.0;
 const RIGHT_DIAL_SIZE: f32 = 28.0;
 /// Slim beat-phase micro-meter track width.
 const PULSE_TRACK_W: f32 = 24.0;
-/// Tuned LIVE mode footprint that keeps the deck within the compact DJ deck height.
-const LIVE_WAVE_H: f32 = 84.0;
-const LIVE_KNOB_GRID_W: f32 = 280.0;
-const LIVE_KNOB_GRID_H: f32 = 96.0;
-const LIVE_PRESET_ACTIONS_W: f32 = 110.0;
-/// Vertical rhythm shared by the panel, its columns and the transport stack.
 const DECK_GAP: f32 = 4.0;
 
 /// A pre-resolved hot-cue marker for the zoomed beatgrid waveform.
@@ -133,7 +129,10 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
 fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let empty_name =
         state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
-    let title_color = if empty_name { p.dim } else { p.ink };
+    let live = state.deck_source_live(deck);
+    let title_color = if !live && empty_name { p.dim } else { p.ink };
+    let up_next =
+        state.autodj_visual_state().up_next_deck == Some(deck.min(1)) && !state.deck_loading[deck];
     row()
         .key(format!("dj-deck-{deck}-header"))
         .w_full()
@@ -151,13 +150,28 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
             .shrink_by(0.0),
         )
         .child(
-            label(deck::deck_name(state, deck), TYPE_TRACK, 650.0, title_color)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
+            label(
+                &if live {
+                    state.live_input_identity(deck)
+                } else {
+                    deck::deck_name(state, deck).to_owned()
+                },
+                TYPE_TRACK,
+                650.0,
+                title_color,
+            )
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
         )
         .children(state.deck_loading[deck].then(|| {
             deck::badge("LOADING", p.panel_hi, p.amber).key(format!("dj-deck-{deck}-loading"))
+        }))
+        .children(up_next.then(|| {
+            deck::badge("UP NEXT", p.green.alpha(0.18), p.green)
+                .key(format!("dj-deck-{deck}-up-next"))
+                .border(1.0, p.green.alpha(0.65))
+                .shrink_by(0.0)
         }))
         .child(dj_header_controls(state, p, deck, accent))
 }
@@ -165,6 +179,58 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
 /// FILE, LIVE and NEXT source switches. DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
+    let next_state = state.autodj_visual_state().deck_next[deck.min(1)];
+
+    let (face_fill, border_color, text_color) = match next_state {
+        NextArmState::Idle => (p.panel_hi, p.line, p.muted),
+        NextArmState::ArmedWaitingDownbeat => (p.panel_hi, p.green, p.ink),
+        NextArmState::Decoding => (p.panel_hi, p.amber, p.ink),
+        NextArmState::Mixing => (p.green, p.green, p.bg),
+    };
+    let pulse_color = match next_state {
+        NextArmState::ArmedWaitingDownbeat => Some(p.green),
+        NextArmState::Decoding => Some(p.amber),
+        NextArmState::Idle | NextArmState::Mixing => None,
+    };
+    let mut next_button = el()
+        .key(format!("dj-deck-{deck}-next"))
+        .role("button")
+        .label("NEXT")
+        .focusable(true)
+        .size(HEADER_BUTTON_W, HEADER_BUTTON_H)
+        .px(0.0)
+        .py(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(face_fill)
+        .border(1.0, border_color)
+        .hover_fill(match next_state {
+            NextArmState::Mixing => p.green,
+            _ => p.control_hover,
+        })
+        .hover_border(match next_state {
+            NextArmState::Idle => p.control_hover_line,
+            _ => border_color,
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.deck_next_press(deck))
+        .on_secondary_press(
+            move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| s.deck_next_swap(deck),
+        )
+        .help(format!(
+            "Deck {} NEXT - Left-click: with AUTO on, arm or cancel a quantized transition; otherwise load the next track. Right-click: swap the preloaded track on the standby deck.",
+            if deck == 0 { "A (F3)" } else { "B (F4)" }
+        ));
+    if let Some(pulse_color) = pulse_color {
+        next_button = next_button.child(
+            el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                .radius(1.0)
+                .fill(pulse_color.alpha(0.7))
+                .live_opacity(&state.live_autodj_pulse)
+                .inert(),
+        );
+    }
+    next_button = next_button.child(label("NEXT", TYPE_BUTTON_SMALL, 750.0, text_color));
 
     row()
         .gap(HEADER_BUTTON_GAP)
@@ -188,18 +254,6 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                     accent,
                     move |state| state.set_deck_source(deck, true),
                 ),
-                tiny_button(
-                    p,
-                    format!("dj-deck-{deck}-next"),
-                    "NEXT",
-                    false,
-                    accent,
-                    move |s| s.deck_next(deck),
-                )
-                .help(format!(
-                    "Load next track on deck {}",
-                    if deck == 0 { "A (F3)" } else { "B (F4)" }
-                )),
             ]
             .map(|button| {
                 button
@@ -209,20 +263,54 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                     .center()
             }),
         )
+        .children((state.settings.layout == LayoutMode::DualDeck).then_some(next_button))
 }
 
 /// Artist and time, followed by phase, tempo, key and Q / KEY / SYNC / MASTER.
 fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    if state.deck_source_live(deck) {
+        let name = state.live_preset_active[deck].map_or_else(
+            || "CUSTOM".to_owned(),
+            |slot| format!("{:02} {}", slot + 1, state.live_presets[deck][slot].label),
+        );
+        let values = crate::live_preset_values_text(
+            state.live_buf_ms[deck],
+            state.live_hpf_hz[deck],
+            state.live_width_pct[deck],
+        );
+        return row()
+            .w_full()
+            .h(META_ROW_H)
+            .items_center()
+            .gap(5.)
+            .child(
+                label(&format!("{name} · {values}"), TYPE_META, 650., p.muted)
+                    .truncate()
+                    .min_w(0.),
+            )
+            .child(
+                text(state.live_input_stats[deck].get().to_string())
+                    .font(TextStyle::new(9., 600.).mono())
+                    .color(p.dim)
+                    .live_text(&state.live_input_stats[deck]),
+            );
+    }
     let clock = state.clock_frame();
     let index = deck.min(1);
     let is_master = clock.active_master == index as u8;
     let locked = clock.phase_locked[index];
     let warning = state.deck_time_warning[deck];
 
-    let mut live_time = text(state.live_time_pair[deck].get().to_string())
+    let narrow = state.settings.layout == LayoutMode::DualDeck && state.window_size()[0] < 1480.;
+    let time = if narrow {
+        &state.live_remaining_tenths[deck]
+    } else {
+        &state.live_time_pair[deck]
+    };
+    let mut live_time = text(time.get().to_string())
         .font(TextStyle::new(9.0, 650.0).mono().features("'tnum' 1"))
         .color(if warning { p.red } else { p.muted })
-        .live_text(&state.live_time_pair[deck])
+        .live_text(time)
         .shrink_by(0.0);
     if warning {
         live_time = live_time.live_opacity(&state.live_time_warning[deck]);
@@ -230,7 +318,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
 
     let artist = state.deck_artist(deck);
     let mut left = row().grow(1.0).min_w(0.0).clip_x().items_center().gap(2.0);
-    if !artist.is_empty() {
+    if !artist.is_empty() && !narrow {
         left = left
             .child(
                 label(artist, 9.0, 600.0, p.muted)
@@ -245,7 +333,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
     let key_badge = match state.deck_analysis(deck).and_then(|analysis| analysis.key) {
         Some(key) => {
             let notation = key.notation(state.settings.key_notation);
-            el().px(2.0)
+            el().min_w(32.)
+                .px(7.)
                 .h(20.0)
                 .center()
                 .shrink_by(0.0)
@@ -255,7 +344,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
                 .child(label(&notation, TYPE_META, 800.0, p.amber))
         }
         None => el()
-            .px(2.0)
+            .min_w(32.)
+            .px(7.)
             .h(20.0)
             .center()
             .shrink_by(0.0)
@@ -274,7 +364,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
 
     let readouts = row()
         .items_center()
-        .gap(3.0)
+        .gap(5.)
         .shrink_by(0.0)
         .child(dj_beat_pulse_indicator(state, p, deck, accent, &clock))
         .child(bpm)
@@ -285,7 +375,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
     let master = state.params.get_bool(ParamId::DECK_MASTERS[deck]);
     let buttons = row()
         .items_center()
-        .gap(2.0)
+        .gap(5.)
         .shrink_by(0.0)
         .child(
             tiny_button(
@@ -302,7 +392,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
                     }
                 },
             )
-            .size(20.0, 20.0)
+            .size(32., 20.)
             .px(0.0)
             .py(0.0)
             .center()
@@ -318,7 +408,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
                 p.amber,
                 move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
             )
-            .px(2.0)
+            .px(7.0)
             .py(0.0)
             .h(20.0)
             .min_h(20.0)
@@ -335,7 +425,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
                 if locked { p.green } else { accent },
                 move |state| state.toggle_param(ParamId::DECK_SYNCS[deck]),
             )
-            .px(2.0)
+            .px(7.0)
             .py(0.0)
             .h(20.0)
             .min_h(20.0)
@@ -352,7 +442,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
                 accent,
                 move |state| state.toggle_deck_master(deck),
             )
-            .px(2.0)
+            .px(7.0)
             .py(0.0)
             .h(20.0)
             .min_h(20.0)
@@ -368,12 +458,12 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
         .min_h(META_ROW_H)
         .items_center()
         .justify_between()
-        .gap(3.0)
+        .gap(5.)
         .child(left)
         .child(
             row()
                 .items_center()
-                .gap(3.0)
+                .gap(5.)
                 .shrink_by(0.0)
                 .child(readouts)
                 .child(buttons),
@@ -479,7 +569,7 @@ fn dj_beat_pulse_indicator(
 }
 
 /// Left main column: FILE gets the zoomed waveform, transport, slim overview and hot cues;
-/// LIVE keeps the scrolling input waveform, control bar, 2x2 knobs and quick presets.
+/// LIVE shares the waveform, transport, overview and pad slots with FILE.
 fn dj_main_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     if state.deck_source_live(deck) {
         dj_live_column(state, deck, accent)
@@ -893,97 +983,207 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
             .inert(),
         );
     }
+    if duration > 0.0
+        && let Some(marker) = state.autodj_visual_state().mix_out
+        && marker.deck == deck.min(1)
+        && marker.position.is_finite()
+    {
+        let position = marker.position.clamp(0.0, 1.0);
+        let color = p.green.alpha(0.85);
+        well = well.child(
+            canvas_with(move |[width, height], _scale| {
+                draw_overview_mix_out(width, height, position, color)
+            })
+            .role("img")
+            .label("AutoDJ mix-out point")
+            .key(format!("dj-deck-{deck}-overview-mixout"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .inert(),
+        );
+    }
     well
 }
 
-/// LIVE mode keeps its full waveform, input bar, 2x2 knobs and quick presets inside the compact
-/// left column: knobs stack above a full-width preset/action row so no pad or label clips.
-fn dj_live_column(state: &State, deck: usize, accent: Color) -> El {
-    col()
-        .key(format!("dj-deck-{deck}-live-column"))
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .gap(DECK_GAP)
-        .child(deck::live_wave_slot(state, deck, accent, LIVE_WAVE_H))
-        .child(deck::live_control_bar(state, deck, accent))
-        .child(col().w_full().items_center().child(deck::live_knob_grid(
-            state,
-            deck,
-            accent,
-            LIVE_KNOB_GRID_W,
-            LIVE_KNOB_GRID_H,
-        )))
-        .child(deck::live_bottom_row(state, deck, LIVE_PRESET_ACTIONS_W))
+/// Paints the AutoDJ mix-out marker as crisp dashed vertical line with a small top cap.
+fn draw_overview_mix_out(width: f32, height: f32, position: f32, color: Color) -> Shape {
+    let mut shape = Shape::new();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return shape;
+    }
+    let line_w = 2.0_f32.min(width);
+    let x = (position * width - line_w * 0.5).clamp(0.0, (width - line_w).max(0.0));
+    let dash = 4.0_f32;
+    let gap = 3.0_f32;
+    let mut y = 0.0_f32;
+    while y < height {
+        let h = dash.min(height - y);
+        if h > 0.0 {
+            shape = shape.rect([x, y, line_w, h], color);
+        }
+        y += dash + gap;
+    }
+    if width >= 4.0 && height >= 4.0 {
+        let cx = (position * width).clamp(2.0, width - 2.0);
+        shape = shape.fill(
+            [[cx, 0.0], [cx + 2.0, 2.0], [cx, 4.0], [cx - 2.0, 2.0]],
+            color,
+        );
+    }
+    shape
 }
 
-/// Identical right-hand vertical control column for both Deck A and Deck B: GAIN, PITCH,
-/// nudge minus/plus and ZOOM, with all captions centered directly under each dial.
-fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+fn dj_live_column(state: &State, deck: usize, accent: Color) -> El {
+    let single = state.settings.layout == LayoutMode::SingleDeck;
     col()
-        .key(format!("dj-deck-{deck}-side-controls"))
-        .w(RIGHT_COLUMN_W)
-        .h_full()
-        .min_h(0.0)
-        .shrink_by(0.0)
-        .items_center()
-        .justify_between()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
         .gap(DECK_GAP)
-        .child(stacked_compact_knob(
-            state,
-            format!("dj-deck-{deck}-gain"),
-            "GAIN",
-            ParamId::DECK_GAINS[deck],
+        .child(
+            deck::live_wave_canvas(state, deck, accent)
+                .grow(2.)
+                .min_h(ZOOM_WAVE_H),
+        )
+        .child(deck::live_control_bar(state, deck, accent).shrink_by(0.))
+        .child(
+            deck::live_meters(state, deck)
+                .grow(1.)
+                .min_h(OVERVIEW_WAVE_H),
+        )
+        .child(deck::live_bottom_row(state, deck, if single { 155. } else { 59. }).shrink_by(0.))
+}
+
+fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    if state.deck_source_live(deck) {
+        return deck::live_knob_column(state, deck, accent, RIGHT_COLUMN_W);
+    }
+    let id = ParamId::DECK_PITCHES[deck];
+    let pitch = state.param(id);
+    let wide = state.wide_pitch[deck] || pitch.abs() > 8.;
+    let step = |direction: i8| {
+        let up = direction > 0;
+        super::controls::icon_momentary_button(
+            p,
+            format!("deck-{deck}-nudge-{direction}"),
+            if up {
+                "Increase pitch"
+            } else {
+                "Decrease pitch"
+            },
+            if up {
+                &super::controls::PLUS_ICON
+            } else {
+                &super::controls::MINUS_ICON
+            },
+            false,
             accent,
-            RIGHT_DIAL_SIZE,
-            RIGHT_KNOB_SLOT_W,
-        ))
+            move |s, down| s.pitch_press(deck, direction, down),
+        )
+        .size(26., 26.)
+        .help("Step 0.1% · Hold to repeat · Shift + hold to bend")
+    };
+    let reset = tiny_button(
+        p,
+        format!("pitch-zero-{deck}"),
+        "0%",
+        false,
+        accent,
+        move |s| s.set_param(id, 0.),
+    )
+    .size(26., 26.)
+    .px(0.)
+    .py(0.)
+    .center()
+    .help("Reset pitch");
+    let range = super::header::keycap(
+        p,
+        format!("pitch-range-{deck}"),
+        if wide { "PITCH ±12%" } else { "PITCH ±8%" },
+        None,
+        false,
+        p.muted,
+        RIGHT_COLUMN_W,
+    )
+    .size(RIGHT_COLUMN_W, CONTROL_H_SMALL)
+    .px(0.)
+    .center()
+    .on_press(move |s: &mut State| {
+        if s.param(id).abs() <= 8. {
+            s.wide_pitch[deck] = !wide;
+        } else {
+            s.status = "Return pitch to ±8% before narrowing the range".into();
+        }
+    });
+    let zoom = custom_stacked_compact_knob(
+        p,
+        format!("dj-deck-{deck}-zoom"),
+        "ZOOM",
+        format!("{:.1}s", state.deck_wave_zoom(deck)),
+        state.deck_wave_zoom_fraction(deck),
+        accent,
+        RIGHT_DIAL_SIZE,
+        RIGHT_KNOB_SLOT_W,
+        move |s: &mut State, f| s.set_deck_wave_zoom_fraction(deck, f),
+        move |s: &mut State| s.reset_deck_wave_zoom(deck),
+    );
+    col()
+        .w(RIGHT_COLUMN_W)
+        .shrink_by(0.)
+        .h_full()
+        .items_center()
+        .gap(DECK_GAP)
         .child(
             col()
-                .w_full()
-                .grow(2.0)
-                .min_h(0.0)
-                .h(ZOOM_WAVE_H - 14.0)
+                .h(HEADER_ROW_H + META_ROW_H + 2.)
+                .shrink_by(0.)
                 .items_center()
-                .child(pitch_fader(state, p, deck))
-                .child(super::theme::mono(
-                    format!("{:+.1}%", state.param(ParamId::DECK_PITCHES[deck])),
-                    9.0,
-                    600.0,
-                    p.dim,
+                .child(stacked_compact_knob(
+                    state,
+                    format!("dj-deck-{deck}-gain"),
+                    "GAIN",
+                    ParamId::DECK_GAINS[deck],
+                    accent,
+                    24.,
+                    RIGHT_KNOB_SLOT_W,
                 )),
         )
-        .child(deck::nudge_group(state, deck, accent, RIGHT_KNOB_SLOT_W))
         .child(
             row()
+                .grow(2.)
+                .min_h(ZOOM_WAVE_H)
+                .w_full()
                 .items_center()
-                .gap(3.0)
-                .child(el().w(11.0).h(1.0).fill(p.dim))
-                .child(label("Pitch", 8.0, 700.0, p.muted))
-                .child(el().w(11.0).h(1.0).fill(p.dim)),
+                .justify_between()
+                .child(pitch_fader(state, p, deck))
+                .child(
+                    col()
+                        .gap(6.)
+                        .items_center()
+                        .child(step(1))
+                        .child(reset)
+                        .child(step(-1)),
+                ),
         )
+        .child(range)
         .child(
             col()
-                .w_full()
-                .grow(1.0)
-                .h(OVERVIEW_WAVE_H + 28.0)
+                .grow(1.)
+                .min_h(OVERVIEW_WAVE_H)
                 .items_center()
-                .justify_center()
-                .child(custom_stacked_compact_knob(
-                    p,
-                    format!("dj-deck-{deck}-zoom"),
-                    "ZOOM",
-                    format!("{:.1}s", state.deck_wave_zoom(deck)),
-                    state.deck_wave_zoom_fraction(deck),
+                .child(super::theme::mono(
+                    format!("{pitch:+.1}%"),
+                    12.,
+                    700.,
                     accent,
-                    RIGHT_DIAL_SIZE,
-                    RIGHT_KNOB_SLOT_W,
-                    move |state: &mut State, fraction: f32| {
-                        state.set_deck_wave_zoom_fraction(deck, fraction);
-                    },
-                    move |state: &mut State| state.reset_deck_wave_zoom(deck),
                 )),
+        )
+        .child(
+            el().h(deck::HOT_CUE_STRIP_H).w_full().child(
+                col()
+                    .pin(Some(0.), None, Some(0.), Some(0.))
+                    .items_center()
+                    .child(zoom),
+            ),
         )
 }
 
@@ -993,8 +1193,7 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
     let wide = state.wide_pitch[deck] || pitch.abs() > 8.0;
     let range = if wide { 12.0 } else { 8.0 };
     let fraction = 0.5 + pitch / (2.0 * range);
-    let slider = el()
-        .key(format!("dj-deck-{deck}-pitch"))
+    el().key(format!("dj-deck-{deck}-pitch"))
         .role("slider")
         .label("Pitch percentage")
         .focusable(true)
@@ -1022,8 +1221,13 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
         )
         .children((0..=10).map(|i| {
             col()
-                .pin(Some(5.0), Some(5.0), None, Some(5.0))
-                .w(4.0)
+                .pin(
+                    Some(if i == 5 { 0. } else { 5. }),
+                    Some(5.0),
+                    None,
+                    Some(5.0),
+                )
+                .w(if i == 5 { 26. } else { 4. })
                 .justify_end()
                 .child(
                     el().h_frac((i as f32 / 10.0).max(0.001))
@@ -1047,39 +1251,5 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
                     ),
                 ),
         )
-        .learn_area(super::learn::selection(state, id));
-    row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_center()
-        .child(
-            super::header::keycap(
-                p,
-                format!("pitch-range-{deck}"),
-                if wide { "±12%" } else { "±8%" },
-                None,
-                false,
-                p.muted,
-                25.,
-            )
-            .on_press(move |state: &mut State| {
-                if state.param(id).abs() <= 8.0 {
-                    state.wide_pitch[deck] = !wide;
-                } else {
-                    state.status = "Return pitch to ±8% before narrowing the range".into();
-                }
-            })
-            .size(25.0, 14.0)
-            .px(0.0)
-            .py(0.0)
-            .center(),
-        )
-        .child(slider)
-        .child(
-            col()
-                .h_full()
-                .justify_between()
-                .children(["+%", "0%", "−%"].map(|t| label(t, 7.0, 600.0, p.dim))),
-        )
+        .learn_area(super::learn::selection(state, id))
 }
