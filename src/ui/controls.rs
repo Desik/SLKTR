@@ -1088,11 +1088,6 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
 const CROSSFADER_WIDGET_H: f32 = 38.0;
 const CROSSFADER_BUTTON_SIZE: f32 = 26.0;
 const CROSSFADER_GAP: f32 = 6.0;
-/// Slim flat hardware toggle row stacked above the crossfader slot.
-const CROSSFADER_TOGGLE_H: f32 = 14.0;
-const CROSSFADER_TOGGLE_GAP: f32 = 4.0;
-const CROSSFADER_STACK_GAP: f32 = 2.0;
-/// Shared inner width that fits both the toolbar centre panel and the COLOR / GLUE bay.
 const CROSSFADER_TOTAL_W: f32 = super::dj_master::PANEL_WIDTH - 16.0;
 const CROSSFADER_SLIDER_H: f32 = 18.0;
 const CROSSFADER_HANDLE_W: f32 = 26.0;
@@ -1288,44 +1283,6 @@ fn crossfader_side_button(
         )
 }
 
-/// Slim flat hardware toggle used in the crossfader stack: a recessed matte key that lights
-/// with its accent fill only while active.
-fn crossfader_toggle(
-    p: &Palette,
-    key: &'static str,
-    caption: &str,
-    accessible: &str,
-    active: bool,
-    accent: Color,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .checked(active)
-        .focusable(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(CROSSFADER_TOGGLE_H)
-        .min_h(CROSSFADER_TOGGLE_H)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .child(super::theme::label(
-            caption,
-            8.5,
-            800.0,
-            if active { p.bg } else { p.muted },
-        ))
-}
-
-/// Reusable flat matte hardware crossfader shared by the DJ library toolbar (under Master)
-/// and the Selector COLOR / GLUE bay: 26 px square `A` / `B` auto-fade buttons flank a stack
-/// of slim hardware toggles (`BLEND/CUT`, teal `AUTO`, amber-armed `MIX: <style>`) above the
-/// full-width ticked slot and unobstructed thumb.
 pub(super) fn crossfader_widget(state: &State) -> El {
     let p = super::theme::palette(state.settings.theme);
     state.publish_live_controls();
@@ -1394,88 +1351,6 @@ pub(super) fn crossfader_widget(state: &State) -> El {
             .child(el().size(2.0, 12.0).fill(p.ink)),
     );
 
-    let cut = state.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
-    let curve = crossfader_toggle(
-        p,
-        "crossfader-curve",
-        if cut { "CUT" } else { "BLEND" },
-        "Toggle crossfader curve BLEND / CUT",
-        cut,
-        p.amber,
-    )
-    .grow(0.85)
-    .on_press(|state: &mut State| state.toggle_crossfader_curve())
-    .learn_press(state, ParamId::CROSSFADER_CURVE)
-    .help("Crossfader curve: BLEND (equal power) / CUT (sharp drop)");
-
-    let auto_enabled = state.autodj.config.auto_enabled;
-    let auto = crossfader_toggle(
-        p,
-        "crossfader-auto",
-        "AUTO",
-        "Toggle AutoDJ AUTO",
-        auto_enabled,
-        super::theme::GREEN,
-    )
-    .grow(0.85)
-    .on_press(|state: &mut State| state.toggle_auto_dj())
-    .help("AutoDJ: automatic transitions between decks");
-
-    let next_active = matches!(
-        state.autodj.phase,
-        crate::autodj::AutoDjPhase::Preloading | crate::autodj::AutoDjPhase::Transitioning { .. }
-    );
-    let next = crossfader_toggle(
-        p,
-        "crossfader-next",
-        "NEXT",
-        "Immediately transition to the next track",
-        next_active,
-        p.deck_a,
-    )
-    .grow(0.85)
-    .on_press(|state: &mut State| state.trigger_autodj_next())
-    .help("AutoDJ NEXT: immediately transition to the next queued track");
-
-    let mix_armed = state.autodj.config.mix_armed;
-    let style = state.autodj.config.style;
-    let mix_caption = format!("MIX: {}", style.label());
-    let mix_accessible = format!(
-        "AutoDJ MIX {}, left-click toggles armed, right-click cycles style",
-        style.label()
-    );
-    let mix = crossfader_toggle(
-        p,
-        "crossfader-mix",
-        &mix_caption,
-        &mix_accessible,
-        mix_armed,
-        super::theme::AMBER,
-    )
-    .grow(1.45)
-    .on_press(|state: &mut State| {
-        state.autodj.config.mix_armed = !state.autodj.config.mix_armed;
-    })
-    .on_secondary_press(
-        |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
-            state.autodj.config.style = state.autodj.config.style.next();
-        },
-    )
-    .help("AutoDJ MIX: left-click toggles armed; right-click cycles style");
-
-    let toggles = row()
-        .w(travel)
-        .min_w(travel)
-        .h(CROSSFADER_TOGGLE_H)
-        .min_h(CROSSFADER_TOGGLE_H)
-        .shrink_by(0.0)
-        .items_center()
-        .gap(CROSSFADER_TOGGLE_GAP)
-        .child(curve)
-        .child(auto)
-        .child(next)
-        .child(mix);
-
     row()
         .key("crossfader-widget")
         .w(total_width)
@@ -1502,8 +1377,6 @@ pub(super) fn crossfader_widget(state: &State) -> El {
                 .h(CROSSFADER_WIDGET_H)
                 .justify_center()
                 .items_center()
-                .gap(CROSSFADER_STACK_GAP)
-                .child(toggles)
                 .child(slider),
         )
         .child(crossfader_side_button(
