@@ -1209,7 +1209,7 @@ mod tests {
         learn.toggle();
         assert!(learn.arm_action(action));
         assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
-        assert_eq!(ParamId::COUNT, 212, "hot cues use MidiAction, not ParamId");
+        assert_eq!(ParamId::COUNT, 216, "hot cues use MidiAction, not ParamId");
 
         let table = MappingTable::builtin();
         let params = ParamStore::new();

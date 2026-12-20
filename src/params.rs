@@ -325,7 +325,7 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 56..58 - deck/transport.
     linear("Deck gain", "dB", -60.0, 12.0, 0.0),
     linear("Deck pitch", "%", -12.0, 12.0, 0.0),
-    boolean("Deck loop", true),
+    boolean("Deck loop", false),
     // 59 - live input.
     linear("Input gain", "dB", -60.0, 12.0, 0.0),
     // 60..64 - Phase 3 transport and input.
@@ -371,7 +371,7 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 94..100 - SLKTR 0.1.0 Deck B. Existing DECK_* parameters remain Deck A.
     linear("Deck B gain", "dB", -60.0, 12.0, 0.0),
     linear("Deck B pitch", "%", -12.0, 12.0, 0.0),
-    boolean("Deck B loop", true),
+    boolean("Deck B loop", false),
     linear("Deck B cue point", "s", 0.0, 3_600.0, 0.0),
     linear("Deck B loop A", "s", 0.0, 3_600.0, 0.0),
     linear("Deck B loop B", "s", 0.0, 3_600.0, 0.0),
@@ -508,10 +508,16 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     boolean("Deck A key lock", false),
     boolean("Deck B key lock", false),
     boolean("Echo clock sync", false),
+    log("Deck A filter cutoff", "Hz", 40.0, 20_000.0, 20_000.0),
+    log("Deck B filter cutoff", "Hz", 40.0, 20_000.0, 20_000.0),
+    linear("Deck A filter resonance", "Q", 0.2, 12.0, 0.7),
+    linear("Deck B filter resonance", "Q", 0.2, 12.0, 0.7),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 212;
+    pub const COUNT: usize = 216;
+    pub const DECK_FILTERS: [Self; 2] = [Self(212), Self(213)];
+    pub const DECK_RESONANCES: [Self; 2] = [Self(214), Self(215)];
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -1051,7 +1057,7 @@ mod tests {
             ParamId::DECK_KEY_LOCKS,
             [ParamId::DECK_A_KEY_LOCK, ParamId::DECK_B_KEY_LOCK]
         );
-        assert_eq!(ParamId::COUNT, 212);
+        assert_eq!(ParamId::COUNT, 216);
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
         assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");

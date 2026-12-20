@@ -2402,6 +2402,7 @@ pub(crate) struct Dsp {
     reverb_type: Smoothed,
     reverb_gate: Smoothed,
     reverb_return: Smoothed,
+    deck_filters: [DubFilter; DECK_COUNT],
     wash: [DubFilter; DECK_COUNT],
     dub_filter_music: DubFilter,
     dub_filter_master: DubFilter,
@@ -2498,6 +2499,7 @@ impl Dsp {
             reverb_type: Smoothed::with_coeff(0.0, 0.001),
             reverb_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             reverb_return: Smoothed::with_coeff(0.55, PUNCH_SMOOTH_COEFF),
+            deck_filters: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
             wash: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
             dub_filter_music: DubFilter::new(ENGINE_RATE as f32),
             dub_filter_master: DubFilter::new(ENGINE_RATE as f32),
@@ -2570,6 +2572,9 @@ impl Dsp {
             self.echo.clear();
             self.reverb.clear();
             self.spring.clear();
+            for filter in &mut self.deck_filters {
+                filter.reset_if_active();
+            }
             self.dub_filter_music.reset_if_active();
             self.dub_filter_master.reset_if_active();
         }
@@ -2983,6 +2988,16 @@ impl Dsp {
         self.limiter_ceiling.set(limiter_ceiling);
         self.reverb_type
             .set(if reverb_type == 0 { 0.0 } else { 1.0 });
+        for (deck, filter) in self.deck_filters.iter_mut().enumerate() {
+            let id = ParamId::DECK_FILTERS[deck];
+            let cutoff = params.get(id);
+            filter.set_targets(
+                cutoff,
+                params.get(ParamId::DECK_RESONANCES[deck]),
+                FilterMode::Low,
+                cutoff < id.spec().max,
+            );
+        }
         for (filter, target) in self.wash.iter_mut().zip(&shared.wash_hz) {
             let hz = f32::from_bits(target.load(ORDER));
             filter.set_targets(hz, 0.707, FilterMode::High, hz > 0.0);
@@ -3218,6 +3233,11 @@ impl Dsp {
                 post_a[0] * cue_gain[0] + post_b[0] * cue_gain[1] + sample_output.cue[0],
                 post_a[1] * cue_gain[0] + post_b[1] * cue_gain[1] + sample_output.cue[1],
             ];
+            // Keep the original samples for FX bypass. The global Dub Filter stays downstream.
+            let clean_a = post_a;
+            let clean_b = post_b;
+            let post_a = self.deck_filters[0].process(post_a);
+            let post_b = self.deck_filters[1].process(post_b);
             let mut dry = [
                 post_a[0] * xfade[0] * fx_gate[0] + post_b[0] * xfade[1] * fx_gate[1],
                 post_a[1] * xfade[0] * fx_gate[0] + post_b[1] * xfade[1] * fx_gate[1],
@@ -3225,10 +3245,10 @@ impl Dsp {
             // A deck with FX OFF leaves the filtered colour path entirely; this clean signal is
             // summed back in immediately before Bus Glue, master gain and the limiter.
             let bypass = [
-                post_a[0] * xfade[0] * (1.0 - fx_gate[0])
-                    + post_b[0] * xfade[1] * (1.0 - fx_gate[1]),
-                post_a[1] * xfade[0] * (1.0 - fx_gate[0])
-                    + post_b[1] * xfade[1] * (1.0 - fx_gate[1]),
+                clean_a[0] * xfade[0] * (1.0 - fx_gate[0])
+                    + clean_b[0] * xfade[1] * (1.0 - fx_gate[1]),
+                clean_a[1] * xfade[0] * (1.0 - fx_gate[0])
+                    + clean_b[1] * xfade[1] * (1.0 - fx_gate[1]),
             ];
             let mut echo_input = [
                 post_a[0] * deck_echo[0] * xfade[0] * fx_gate[0]
@@ -3658,8 +3678,8 @@ mod tests {
     }
 
     #[test]
-    fn transition_wash_attenuates_only_the_selected_deck() {
-        fn level(deck: usize, wash: bool) -> f32 {
+    fn wash_and_deck_filter_attenuate_only_the_selected_deck() {
+        fn level(deck: usize, wash: bool, filtered: Option<usize>) -> f32 {
             let shared = test_shared();
             let mut dsp = test_dsp();
             shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
@@ -3667,6 +3687,10 @@ mod tests {
                 .params
                 .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
             Engine::publish_track(&shared, deck, test_sine_track(1), true, false).unwrap();
+            if let Some(target) = filtered {
+                shared.params.set(ParamId::DECK_FILTERS[target], 40.);
+                shared.params.set(ParamId::DECK_RESONANCES[target], 1.2);
+            }
             if wash {
                 shared.wash_hz[0].store(4000.0f32.to_bits(), ORDER);
             }
@@ -3678,10 +3702,15 @@ mod tests {
             assert!(shared.fader_muted[1 - deck].load(ORDER));
             output.iter().map(|v| v * v).sum::<f32>().sqrt()
         }
-        let dry = level(0, false);
-        assert!(dry > 0.01 && level(0, true) < dry * 0.1);
-        let incoming = level(1, false);
-        assert!(incoming > 0.01 && (level(1, true) - incoming).abs() < 0.001);
+        let dry = level(0, false, None);
+        assert!(dry > 0.01 && level(0, true, None) < dry * 0.1);
+        for deck in 0..2 {
+            let baseline = level(deck, false, None);
+            assert!(level(deck, false, Some(deck)) < baseline * 0.5);
+            assert_eq!(level(deck, false, Some(1 - deck)), baseline);
+        }
+        let incoming = level(1, false, None);
+        assert!(incoming > 0.01 && (level(1, true, None) - incoming).abs() < 0.001);
     }
 
     #[test]
