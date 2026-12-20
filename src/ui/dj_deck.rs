@@ -1054,21 +1054,23 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
         .min_h(0.0)
         .items_center()
         .child(
-            tiny_button(
+            super::header::keycap(
                 p,
                 format!("pitch-range-{deck}"),
                 if wide { "±12%" } else { "±8%" },
+                None,
                 false,
                 p.muted,
-                move |state| {
-                    if state.param(id).abs() <= 8.0 {
-                        state.wide_pitch[deck] = !wide;
-                    } else {
-                        state.status = "Return pitch to ±8% before narrowing the range".into();
-                    }
-                },
+                25.,
             )
-            .size(21.0, 14.0)
+            .on_press(move |state: &mut State| {
+                if state.param(id).abs() <= 8.0 {
+                    state.wide_pitch[deck] = !wide;
+                } else {
+                    state.status = "Return pitch to ±8% before narrowing the range".into();
+                }
+            })
+            .size(25.0, 14.0)
             .px(0.0)
             .py(0.0)
             .center(),
