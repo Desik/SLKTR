@@ -31,6 +31,7 @@ impl TransitionStyle {
             Self::QuickCut => "CUT",
         }
     }
+
     pub fn next(self) -> Self {
         match self {
             Self::Blend => Self::BassSwap,
@@ -1701,6 +1702,22 @@ mod tests {
         let mut analysis = TrackAnalysis::default();
         analysis.set_bpm(bpm, 1.0);
         analysis
+    }
+
+    #[test]
+    fn transition_style_next_cycles_all_styles_in_order() {
+        let mut style = TransitionStyle::Blend;
+        for expected in [
+            TransitionStyle::Blend,
+            TransitionStyle::BassSwap,
+            TransitionStyle::EchoOut,
+            TransitionStyle::FilterWash,
+            TransitionStyle::QuickCut,
+            TransitionStyle::Blend,
+        ] {
+            assert_eq!(style, expected);
+            style = style.next();
+        }
     }
 
     #[test]

@@ -2992,14 +2992,50 @@ impl State {
         if self.arm_learn(ParamId::CROSSFADER_CURVE) {
             return;
         }
-        let cut = self.params.get_choice(ParamId::CROSSFADER_CURVE) == 1;
-        self.params
-            .set(ParamId::CROSSFADER_CURVE, if cut { 0.0 } else { 1.0 });
-        self.status = if cut {
-            "Crossfader curve: Blend (equal power).".into()
-        } else {
-            "Crossfader curve: Cut (sharp drop).".into()
+        let next = (self.params.get_choice(ParamId::CROSSFADER_CURVE) + 1) % 3;
+        self.params.set(ParamId::CROSSFADER_CURVE, next as f32);
+        self.status = match next {
+            0 => "Crossfader curve: Blend (equal power).".into(),
+            1 => "Crossfader curve: Cut (sharp drop).".into(),
+            _ => "Crossfader curve: Linear.".into(),
         };
+    }
+
+    pub fn crossfader_curve_label(&self, compact: bool) -> &'static str {
+        match self.params.get_choice(ParamId::CROSSFADER_CURVE) {
+            1 => "CUT",
+            2 => {
+                if compact {
+                    "LIN"
+                } else {
+                    "LINEAR"
+                }
+            }
+            _ => "BLEND",
+        }
+    }
+
+    pub fn toggle_mix_armed(&mut self) {
+        self.autodj.config.mix_armed = !self.autodj.config.mix_armed;
+        self.status = if self.autodj.config.mix_armed {
+            format!("Mix armed ({}).", self.autodj.config.style.label())
+        } else {
+            "Mix disarmed.".into()
+        };
+    }
+
+    pub fn cycle_mix_style(&mut self) {
+        self.autodj.config.style = self.autodj.config.style.next();
+        self.status = format!("Mix style: {}.", self.autodj.config.style.label());
+    }
+
+    pub fn toggle_autodj_popover(&mut self) {
+        let opening = !self.autodj_popover_open;
+        self.autodj_popover_open = opening;
+        if opening {
+            self.close_hamburger();
+            self.close_dropdown();
+        }
     }
 
     pub fn dropdown_open(&self) -> Option<DropdownId> {
@@ -10534,5 +10570,39 @@ mod tests {
         assert!(saved.prepare.is_empty());
         assert!(saved_analysis.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase3d_blend_cycle_and_mix_controls() {
+        let mut state = State::new();
+        assert_eq!(state.params.get_choice(ParamId::CROSSFADER_CURVE), 0);
+        assert_eq!(state.crossfader_curve_label(false), "BLEND");
+
+        state.toggle_crossfader_curve();
+        assert_eq!(state.params.get_choice(ParamId::CROSSFADER_CURVE), 1);
+        assert_eq!(state.crossfader_curve_label(false), "CUT");
+
+        state.toggle_crossfader_curve();
+        assert_eq!(state.params.get_choice(ParamId::CROSSFADER_CURVE), 2);
+        assert_eq!(state.crossfader_curve_label(false), "LINEAR");
+        assert_eq!(state.crossfader_curve_label(true), "LIN");
+
+        state.toggle_crossfader_curve();
+        assert_eq!(state.params.get_choice(ParamId::CROSSFADER_CURVE), 0);
+        assert_eq!(state.crossfader_curve_label(false), "BLEND");
+
+        // MIX left-click toggles mix_armed without changing style; right-click cycles style.
+        let initial_style = state.autodj.config.style;
+        assert!(!state.autodj.config.mix_armed);
+        state.toggle_mix_armed();
+        assert!(state.autodj.config.mix_armed);
+        assert_eq!(state.autodj.config.style, initial_style);
+
+        state.cycle_mix_style();
+        assert_eq!(state.autodj.config.style, initial_style.next());
+        assert!(state.autodj.config.mix_armed);
+
+        state.toggle_mix_armed();
+        assert!(!state.autodj.config.mix_armed);
     }
 }
