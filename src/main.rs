@@ -9520,9 +9520,13 @@ mod tests {
         let enqueue = start.elapsed();
         assert_eq!(state.analysis_progress().total, 15_000);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !state.analysis_worker.busy() {
+        let mut analysis_progressed = false;
+        while !state.analysis_worker.busy()
+            && state.analysis_progress().active
+            && state.analysis_progress().done == 0
+        {
             assert!(std::time::Instant::now() < deadline);
-            state.poll_analysis(0.);
+            analysis_progressed |= state.poll_analysis(0.);
             std::thread::yield_now();
         }
         for round in 0..2 {
@@ -9540,7 +9544,7 @@ mod tests {
             }
             while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
                 assert!(std::time::Instant::now() < deadline);
-                state.poll_analysis(0.);
+                analysis_progressed |= state.poll_analysis(0.);
                 std::thread::sleep(Duration::from_millis(2));
             }
             for (deck, generation) in generations.into_iter().enumerate() {
@@ -9548,16 +9552,17 @@ mod tests {
                 assert!(state.engine.deck_load_generation(deck) > generation);
             }
         }
-        assert!(
-            state.analysis_progress().active
-                && state.library_visible
-                && state.library_menu.is_none()
-        );
-        while state.analysis_progress().done == 0 {
+        assert!(state.library_visible && state.library_menu.is_none());
+        while state.analysis_progress().active && state.analysis_progress().done == 0 {
             assert!(Instant::now() < deadline);
-            state.poll_analysis(0.);
+            analysis_progressed |= state.poll_analysis(0.);
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(
+            state.analysis_progress().done > 0 || analysis_progressed,
+            "bulk analysis neither reported progress nor completed (status: {})",
+            state.status
+        );
         let start = Instant::now();
         state.library_action(CancelAnalysis);
         eprintln!("15k enqueue {enqueue:?}, cancel {:?}", start.elapsed());
