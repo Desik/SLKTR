@@ -27,9 +27,9 @@
 
 ## What’s new in 0.1.6
 
-- **Two decks, one library.** Switch to DJ Mode to zoom into waveforms, jump by beats and loop a phrase. Switch back to Selector and keep your place in the crate.
-- **Line up the next tune.** Hit **+** to build a queue. Let **AUTO** work through it, or use the handoff button to bring in the next track on the bar.
-- **Make the transition yours.** Right-click **MIX** to cycle through five styles, from Bass Swap to Echo Out. Move the crossfader to take over.
+- **Mix in DJ Mode.** Zoom into waveforms, jump by beats and loop a phrase. Shape each deck with its own filter.
+- **Line up the next tune.** Queue tracks with **Add to Prepare**. Turn on **AUTO** to mix between two file decks, then move the crossfader to take over.
+- **Dig through your library.** Filter by key or tempo, edit crates in place and analyze a selection while the music plays.
 
 Deck looping now defaults to off. [Read the full changelog](CHANGELOG.md).
 
@@ -52,7 +52,7 @@ Runtime testing on macOS is still pending.
 
 - **Make some space.** Hold **X** to take the bass out of Deck A. Release it on the first beat of the next bar. Try **Z** and **X** together to cut the sub too.
 - **Catch a snare.** Tap **B** in time with the tune, choose **SYNC** on Tape Echo, then hold **D** just for the snare hit. Let go and listen to the repeats.
-- **Answer the echo.** Choose **Reggae** in the sample player and tap **T** for melodica. Hold **S** for a short burst of dub siren.
+- **Answer the echo.** Choose **Reggae** in the sample player and tap **R** for melodica. Hold **S** for a short burst of dub siren.
 - **Play it back.** Press **M** to start and stop recording the master. Each take is a stereo WAV of up to three minutes.
 
 ## Bring your own music

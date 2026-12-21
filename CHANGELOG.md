@@ -10,9 +10,10 @@
 
 ### AutoDJ and the queue
 
-- Add tracks to PREPARE with **+**. The resizable QUEUE panel shows what’s loading and which deck is ready. AUTO plays the queue first, then follows the current library view.
-- Choose Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles, then use the deck handoff button to time the transition to the next bar. Click again to cancel before it starts.
-- Move the crossfader to take over mid-transition. Right-click the idle deck’s handoff button to swap out the upcoming track.
+- Select tracks in the library and choose **Add to Prepare**. The resizable QUEUE panel shows what’s loading and which deck is ready. AUTO plays the queue first, then follows the current library view.
+- Choose Blend, Bass Swap, Echo Out, Filter Wash or Quick Cut. Right-click MIX to cycle styles.
+- With **AUTO** on and two file decks, press the handoff button to arm a transition. SLKTR uses the beat grid when available. Press again to cancel, or move the crossfader during the mix to take over.
+- With **AUTO** off, the handoff button loads the next eligible track on that deck.
 
 ### Library and analysis
 
