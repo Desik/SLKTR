@@ -67,7 +67,7 @@ struct ZoomWave {
     duration: f64,
     zoom_secs: f64,
     peaks: Option<Arc<[f32]>>,
-    grid: ResolvedGrid,
+    grid: Arc<ResolvedGrid>,
     cues: Vec<ZoomCue>,
     cue_bounds: Option<crate::autodj::AutoCueBounds>,
     playhead: Arc<AtomicU64>,
@@ -170,7 +170,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
     let live = state.deck_source_live(deck);
     let title_color = if !live && empty_name { p.dim } else { p.ink };
-    let visual = state.autodj_visual_state();
+    let visual = state.cached_autodj_visual();
     let up_next = visual.up_next_deck == Some(deck.min(1)) && !state.deck_loading[deck];
     let handoff = visual.handoff[deck.min(1)];
     let single_mix = visual
@@ -304,10 +304,14 @@ fn single_deck_mix_badge(p: &Palette, deck: usize, mix: &SingleDeckMixState) -> 
 /// DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
-    let handoff = state.autodj_visual_state().handoff[deck.min(1)];
-    let disabled = !handoff.enabled || handoff.arm_state == NextArmState::Mixing;
-    let lit = !disabled && handoff.active;
-    let tooltip = if handoff.arm_state == NextArmState::Idle && handoff.enabled {
+    let handoff = state.cached_autodj_visual().handoff[deck.min(1)];
+    let mixing = handoff.arm_state == NextArmState::Mixing;
+    let interactive = handoff.enabled && !mixing;
+    let lit = mixing || (interactive && handoff.active);
+    let dimmed = !interactive && !mixing;
+    let tooltip = if mixing && state.settings.layout == LayoutMode::SingleDeck {
+        "Handing off to next track".to_owned()
+    } else if handoff.arm_state == NextArmState::Idle && handoff.enabled {
         if state.settings.layout == LayoutMode::SingleDeck {
             "Handoff to next track".to_owned()
         } else {
@@ -321,14 +325,14 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
     };
 
     let target_accent = deck::deck_accent(p, 1 - deck.min(1));
-    let (face_fill, border_color, icon_color) = if disabled {
+    let (face_fill, border_color, icon_color) = if dimmed {
         (p.panel_hi, p.line, p.dim)
     } else if lit {
         (target_accent, target_accent, p.bg)
     } else {
         (p.panel_hi, p.line, target_accent)
     };
-    let pulse_color = if disabled {
+    let armed_pulse_color = if !interactive {
         None
     } else {
         match handoff.arm_state {
@@ -356,7 +360,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .role("button")
         .label(tooltip.clone())
         .checked(lit)
-        .focusable(true)
+        .focusable(interactive)
         .size(HEADER_HANDOFF_W, HEADER_BUTTON_H)
         .px(0.0)
         .py(0.0)
@@ -364,27 +368,35 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .radius(HARDWARE_RADIUS)
         .fill(face_fill)
         .border(1.0, border_color)
-        .hover_fill(if disabled {
-            p.panel_hi
+        .hover_fill(if !interactive {
+            face_fill
         } else if lit {
             target_accent
         } else {
             p.control_hover
         })
-        .hover_border(if disabled { p.line } else { target_accent })
+        .hover_border(if !interactive {
+            border_color
+        } else {
+            target_accent
+        })
         .help(tooltip)
-        .disabled(disabled)
-        .opacity(if disabled { 0.45 } else { 1.0 });
-    if !disabled {
+        .disabled(!interactive);
+    if mixing && handoff.pulsing {
+        next_button = next_button.live_opacity(&state.live_autodj_pulse);
+    } else {
+        next_button = next_button.opacity(if dimmed { 0.45 } else { 1.0 });
+    }
+    if interactive {
         next_button = next_button
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State| {
-                if handoff.enabled {
+                if handoff.enabled && !s.autodj.is_busy() {
                     s.handoff_press(deck);
                 }
             });
     }
-    if let Some(pulse_color) = pulse_color {
+    if let Some(pulse_color) = armed_pulse_color {
         next_button = next_button.child(
             el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
                 .radius(1.0)
@@ -499,18 +511,44 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
             state.live_width_pct[deck],
         );
         let summary = format!("{name} · {values}");
+        let live_on = state.deck_live_is_on(deck);
+        let mut left = row()
+            .min_w(0.0)
+            .shrink_by(1.0)
+            .clip_x()
+            .items_center()
+            .gap(4.0);
+        if !live_on {
+            left = left.child(
+                el().key(format!("dj-deck-{deck}-standby"))
+                    .role("status")
+                    .label("Live input standby")
+                    .h(16.0)
+                    .px(4.0)
+                    .shrink_by(0.0)
+                    .radius(1.5)
+                    .fill(p.well)
+                    .border(1.0, p.line)
+                    .center()
+                    .child(label("STANDBY", 8.0, 800.0, p.muted)),
+            );
+        }
+        left = left.child(
+            label(
+                &summary,
+                TYPE_META,
+                650.,
+                if live_on { p.muted } else { p.dim },
+            )
+            .truncate()
+            .min_w(0.),
+        );
         return row()
             .w_full()
             .h(META_ROW_H)
             .items_center()
             .gap(5.)
-            .child(
-                row().min_w(0.0).shrink_by(1.0).clip_x().child(
-                    label(&summary, TYPE_META, 650., p.muted)
-                        .truncate()
-                        .min_w(0.),
-                ),
-            )
+            .child(left)
             .child(
                 text(state.live_input_stats[deck].get().to_string())
                     .font(TextStyle::new(9., 600.).mono())
@@ -533,14 +571,18 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
     } else {
         &state.live_time_pair[deck]
     };
-    let time_min_w = if narrow { 54.0 } else { 108.0 };
+    let time_min_w = if narrow { 0.0 } else { 108.0 };
     let mut live_time = text(time.get().to_string())
         .font(TextStyle::new(9.0, 650.0).mono().features("'tnum' 1"))
         .color(if warning { p.red } else { p.muted })
         .live_text(time)
         .min_w(time_min_w)
-        .shrink_by(0.0)
         .clip_x();
+    if narrow {
+        live_time = live_time.shrink_by(1.0).truncate();
+    } else {
+        live_time = live_time.shrink_by(0.0);
+    }
     if warning {
         live_time = live_time.live_opacity(&state.live_time_warning[deck]);
     }
@@ -822,6 +864,8 @@ fn dj_file_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
                 .w_full()
                 .h(CONTROL_H_SMALL)
                 .min_h(CONTROL_H_SMALL)
+                .min_w(0.0)
+                .clip_y()
                 .items_center()
                 .child(deck::transport_buttons(state, deck, accent)),
         )
@@ -850,7 +894,7 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
                 .collect();
             (overlay.grid, cues)
         }
-        None => (ResolvedGrid::default(), Vec::new()),
+        None => (Arc::new(ResolvedGrid::default()), Vec::new()),
     };
     let data = ZoomWave {
         duration,
@@ -858,7 +902,7 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         peaks: state.deck_zoom_peaks(deck),
         grid,
         cues,
-        cue_bounds: state.autodj_visual_state().cue_bounds[deck.min(1)],
+        cue_bounds: state.cached_autodj_visual().cue_bounds[deck.min(1)],
         playhead: state.live_playhead_seconds[deck].clone(),
         accent,
         ink: p.ink,
@@ -1232,7 +1276,7 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         well = well.child(layer);
     }
     if duration > 0.0
-        && let Some(marker) = state.autodj_visual_state().mix_out
+        && let Some(marker) = state.cached_autodj_visual().mix_out
         && marker.deck == deck.min(1)
         && marker.position.is_finite()
     {
@@ -1513,6 +1557,7 @@ fn deck_drop_button(
         .role("button")
         .label(caption)
         .focusable(true)
+        .press_on_return()
         .h(DECK_DROP_BUTTON_H)
         .min_h(DECK_DROP_BUTTON_H)
         .w(DECK_DROP_BUTTON_W)
@@ -1539,16 +1584,28 @@ fn deck_drop_button(
 /// Confirmation dialog when a dragged track is dropped onto a deck that is currently playing.
 /// Styled like the shared Stop/Exit modal: dimmed backdrop, centered flat hardware card.
 pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
-    let pending = state.pending_deck_drop.as_ref()?;
+    let pending = state.pending_deck_drop()?;
     let p = palette(state.settings.theme);
     let deck = pending.deck.min(1);
     let deck_letter = if deck == 0 { "A" } else { "B" };
     let accent = deck::deck_accent(p, deck);
-    let title = "LOAD TRACK?";
-    let question = format!(
-        "Deck {deck_letter} is currently playing. Load '{}' anyway?",
-        pending.title
-    );
+    let (title, question) = if pending.was_live {
+        (
+            "SWITCH TO FILE & LOAD?",
+            format!(
+                "Deck {deck_letter} currently has a LIVE input active. Switch to FILE and load '{}'?",
+                pending.title
+            ),
+        )
+    } else {
+        (
+            "LOAD ON PLAYING DECK?",
+            format!(
+                "Deck {deck_letter} is currently playing. Load '{}' anyway?",
+                pending.title
+            ),
+        )
+    };
 
     let header = row()
         .w_full()
@@ -1571,11 +1628,11 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
     let cancel = deck_drop_button(p, "deck-drop-cancel", "CANCEL", accent, false)
         .label("Cancel loading track (Esc)")
         .help("Keep the current track (Esc)")
+        .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_deck_drop());
     let load = deck_drop_button(p, "deck-drop-confirm", "LOAD", accent, true)
         .label("Load track (Enter)")
         .help("Replace the playing track (Enter)")
-        .autofocus()
         .on_press(|state: &mut State| state.confirm_pending_deck_drop());
     let actions = row()
         .w_full()
@@ -1621,7 +1678,7 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
 
 /// Confirmation dialog when switching a playing FILE deck to LIVE, or an active LIVE deck to FILE.
 pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
-    let pending = state.pending_source_switch?;
+    let pending = state.pending_source_switch()?;
     let p = palette(state.settings.theme);
     let deck = pending.deck.min(1);
     let deck_letter = if deck == 0 { "A" } else { "B" };
@@ -1661,11 +1718,11 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     let cancel = deck_drop_button(p, "source-switch-cancel", "CANCEL", accent, false)
         .label("Cancel source switch (Esc)")
         .help("Keep the current deck source (Esc)")
+        .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_source_switch());
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
         .label("Confirm source switch (Enter)")
         .help("Switch the deck source (Enter)")
-        .autofocus()
         .on_press(|state: &mut State| state.confirm_pending_source_switch());
     let actions = row()
         .w_full()

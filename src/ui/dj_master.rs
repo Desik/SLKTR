@@ -24,7 +24,7 @@ const CENTER_DIAL_SIZE: f32 = 27.0;
 /// Enlarged dial diameter (~25% larger) for all four side-column knobs in both FX and ISO modes.
 const SIDE_DIAL_SIZE: f32 = 30.0;
 /// Enlarged width of each vertical LED channel meter bar.
-const METER_WIDTH: f32 = 14.0;
+pub(super) const METER_WIDTH: f32 = 14.0;
 /// Horizontal GR ladder geometry in the top-center readout chip.
 const GR_BAR_W: f32 = 76.0;
 const GR_BAR_H: f32 = 5.0;

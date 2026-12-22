@@ -16,6 +16,7 @@ fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: b
         .role("button")
         .label(caption)
         .focusable(true)
+        .press_on_return()
         .h(EXIT_BUTTON_H)
         .min_h(EXIT_BUTTON_H)
         .w(EXIT_BUTTON_W)
@@ -40,8 +41,8 @@ fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: b
 }
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
-    let stop = !state.show_exit_confirm;
-    if stop && !state.stop_pending {
+    let stop = !state.show_exit_confirm();
+    if stop && !state.stop_pending() {
         return None;
     }
     let p = palette(state.settings.theme);
