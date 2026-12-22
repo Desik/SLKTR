@@ -34,8 +34,8 @@ use crate::crate_list::{
 #[cfg(any(debug_assertions, test))]
 use crate::crate_list::{CrateEntry, MediaKind, VirtualCrate};
 use crate::drop_files::{
-    DropAction, DropBatch, DropHover, DropTarget, SUPPORTED_AUDIO_LABEL, plan_drop,
-    summarize_paths, target_label,
+    DropAction, DropBatch, DropHover, DropTarget, PendingDeckDrop, SUPPORTED_AUDIO_LABEL,
+    TrackDragPayload, TrackDropTarget, plan_drop, summarize_paths, target_label,
 };
 use crate::track_meta::{
     ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
@@ -766,6 +766,22 @@ impl MasterSideMode {
     }
 }
 
+/// Confirmation modal state when switching a playing or live deck between FILE and LIVE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingSourceSwitch {
+    pub deck: usize,
+    pub target_live: bool,
+}
+
+/// Mutually exclusive header settings popover state (`AUTO` vs `MIX`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeaderPopover {
+    #[default]
+    None,
+    Auto,
+    Mix,
+}
+
 pub const MIN_WAVE_ZOOM_SECS: f32 = 2.0;
 pub const MAX_WAVE_ZOOM_SECS: f32 = 32.0;
 pub const DEFAULT_WAVE_ZOOM_SECS: f32 = 8.0;
@@ -863,6 +879,16 @@ pub struct State {
     /// Which deck/crate/pad is under a desktop drag right now. The UI draws accent borders
     /// from this; every drop, reject and drag-leave clears it.
     pub drag_hover: DropHover,
+    /// Active in-app track drag hover target (Deck A, Deck B, or Queue insertion slot).
+    pub track_drag_hover: Option<TrackDropTarget>,
+    /// Confirmation modal state when dropping a track onto a currently playing deck.
+    pub pending_deck_drop: Option<PendingDeckDrop>,
+    /// Confirmation modal state when switching a playing or LIVE deck between FILE and LIVE.
+    pub pending_source_switch: Option<PendingSourceSwitch>,
+    /// Active visible deck index (`0` or `1`) when `LayoutMode::SingleDeck` is selected.
+    /// Remains pinned to the outgoing deck during a shadow-deck transition and flips only
+    /// after post-mute cleanup completes.
+    pub visible_single_deck: usize,
     pending_crate_load: [Option<(usize, std::path::PathBuf)>; 2],
     pub input_devices: Vec<rune::AudioInputDevice>,
     pub deck_input_status: [String; 2],
@@ -1007,8 +1033,9 @@ pub struct State {
     last_remaining_tenths: [i64; 2],
     autodj: autodj::AutoDjEngine,
     autodj_clock: f64,
-    autodj_popover_open: bool,
-    autodj_anchor: [f32; 4],
+    pub header_popover: HeaderPopover,
+    pub auto_popover_anchor: [f32; 4],
+    pub mix_popover_anchor: [f32; 4],
     auto_crossfade: AutoCrossfade,
     pub queue_panel_open: bool,
     sidebar_width: f32,
@@ -1020,6 +1047,7 @@ pub struct State {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuePanelItem {
+    pub path: PathBuf,
     pub title: String,
     pub bpm: String,
     pub key: String,
@@ -1311,6 +1339,10 @@ impl State {
             status,
             show_exit_confirm: false,
             exit_confirmed: false,
+            track_drag_hover: None,
+            pending_deck_drop: None,
+            pending_source_switch: None,
+            visible_single_deck: 0,
             recording: RecordingUi::Idle,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
@@ -1388,8 +1420,9 @@ impl State {
             last_remaining_tenths: [i64::MIN; 2],
             autodj: Default::default(),
             autodj_clock: 0.0,
-            autodj_popover_open: false,
-            autodj_anchor: [0.; 4],
+            header_popover: HeaderPopover::None,
+            auto_popover_anchor: [0.; 4],
+            mix_popover_anchor: [0.; 4],
             auto_crossfade: AutoCrossfade::default(),
             queue_panel_open: false,
             sidebar_width: initial_sidebar_width,
@@ -1691,7 +1724,6 @@ impl State {
     }
 
     pub fn set_layout(&mut self, layout: LayoutMode) {
-        self.disengage_manual_override();
         self.close_dropdown();
         for deck in 0..2 {
             self.pitch_press(deck, 0, false);
@@ -1699,10 +1731,26 @@ impl State {
         self.settings.layout = layout;
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
         if layout == LayoutMode::SingleDeck {
-            self.crate_deck = 0;
+            let active_deck = match self.autodj.phase {
+                autodj::AutoDjPhase::Transitioning { source_deck, .. } => source_deck.min(1),
+                _ if self.engine.is_playing_deck(1) && !self.engine.is_playing_deck(0) => 1,
+                _ => 0,
+            };
+            self.visible_single_deck = active_deck;
+            self.crate_deck = active_deck;
+            let transitioning_or_cleanup =
+                self.autodj.is_transitioning() || self.autodj.is_cleanup_pending();
+            if !transitioning_or_cleanup {
+                let side = if active_deck == 0 { -1.0 } else { 1.0 };
+                self.params.set(ParamId::CROSSFADER, side);
+            }
+            self.params.set_bool(
+                ParamId::SINGLE_DECK_MODE,
+                !transitioning_or_cleanup && active_deck == 0,
+            );
+        } else {
+            self.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
         }
-        self.params
-            .set_bool(ParamId::SINGLE_DECK_MODE, layout == LayoutMode::SingleDeck);
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => format!("Console layout: {}.", layout.label()),
             Err(error) => format!("Could not save settings: {error}"),
@@ -1718,7 +1766,7 @@ impl State {
     }
 
     pub fn set_console_mode(&mut self, mode: ConsoleMode) {
-        self.autodj_popover_open = false;
+        self.header_popover = HeaderPopover::None;
         self.close_dropdown();
         self.settings.console_mode = mode;
         self.master_side_mode = [MasterSideMode::for_console_mode(mode); 2];
@@ -1750,7 +1798,7 @@ impl State {
     }
 
     pub fn toggle_dj_library(&mut self) {
-        self.autodj_popover_open = false;
+        self.header_popover = HeaderPopover::None;
         self.library_visible = !self.library_visible;
         self.library_menu = None;
         self.library_cancel_create_crate();
@@ -2381,6 +2429,83 @@ impl State {
         self.load_library_path(deck, path);
     }
 
+    pub fn set_track_drag_hover(&mut self, target: Option<TrackDropTarget>) {
+        self.track_drag_hover = target;
+    }
+
+    pub fn is_deck_track_drag_hovered(&self, deck: usize) -> bool {
+        matches!(
+            (deck.min(1), self.track_drag_hover),
+            (0, Some(TrackDropTarget::DeckA)) | (1, Some(TrackDropTarget::DeckB))
+        )
+    }
+
+    pub fn queue_drop_insert_index(&self) -> Option<usize> {
+        match self.track_drag_hover {
+            Some(TrackDropTarget::Queue { insert_index }) => Some(insert_index),
+            _ => None,
+        }
+    }
+
+    pub fn handle_track_drop(&mut self, payload: TrackDragPayload, target: TrackDropTarget) {
+        self.track_drag_hover = None;
+        match target {
+            TrackDropTarget::Queue { insert_index } => {
+                let changed = match payload {
+                    TrackDragPayload::QueueItem { source_index, .. } => {
+                        self.library.reorder_prepare(source_index, insert_index)
+                    }
+                    TrackDragPayload::LibraryTrack { path, title } => {
+                        let ok = self.library.insert_prepare_at(&path, insert_index);
+                        if ok {
+                            self.status = format!("Queued: {title}");
+                        }
+                        ok
+                    }
+                };
+                if changed {
+                    self.rebuild_library_cache();
+                    self.schedule_library_save();
+                }
+            }
+            TrackDropTarget::DeckA | TrackDropTarget::DeckB => {
+                let deck = usize::from(target == TrackDropTarget::DeckB);
+                let path = payload.path().to_path_buf();
+                let title = payload.title().to_owned();
+                if self.engine.is_playing_deck(deck) || self.deck_playing[deck] {
+                    self.pending_deck_drop = Some(PendingDeckDrop { deck, path, title });
+                } else {
+                    self.load_dropped_track_paused(deck, path);
+                }
+            }
+        }
+    }
+
+    pub fn confirm_pending_deck_drop(&mut self) {
+        if let Some(pending) = self.pending_deck_drop.take() {
+            self.load_dropped_track_paused(pending.deck, pending.path);
+        }
+    }
+
+    pub fn cancel_pending_deck_drop(&mut self) {
+        self.pending_deck_drop = None;
+    }
+
+    fn load_dropped_track_paused(&mut self, deck: usize, path: PathBuf) {
+        let deck = deck.min(1);
+        self.library_menu = None;
+        if self.autodj.is_transitioning() {
+            self.disengage_manual_override();
+        } else {
+            self.auto_crossfade.cancel();
+            self.autodj.clear_preload_for_deck(deck);
+        }
+        self.request_external_track(deck, path.clone(), false);
+        self.library.mark_played(&path);
+        self.schedule_library_save();
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+    }
+
     fn queue_item(&self, index: usize) -> Option<QueuePanelItem> {
         let visual = self.autodj.visual_state(self);
         let preloading_key = self
@@ -2401,6 +2526,7 @@ impl State {
                 .map(|k| k.notation(self.settings.key_notation))
                 .unwrap_or_default();
             QueuePanelItem {
+                path: path.clone(),
                 title,
                 bpm,
                 key: key_text,
@@ -2425,6 +2551,30 @@ impl State {
 
     pub fn autodj_visual_state(&self) -> autodj::AutoDjVisualState {
         self.autodj.visual_state(self)
+    }
+
+    /// Advances the AutoDJ state machine by `audio_elapsed` seconds and applies post-cleanup
+    /// 1-deck visibility flips and audio crossfader mode synchronization.
+    pub fn step_autodj(&mut self, audio_elapsed: f32, ended: [bool; 2]) -> bool {
+        let mut dj = std::mem::take(&mut self.autodj);
+        let mut changed = dj.tick_with_ended(self, audio_elapsed, ended);
+        let completed_target = dj.take_completed_target_deck();
+        let transitioning_or_cleanup = dj.is_transitioning() || dj.is_cleanup_pending();
+        self.autodj = dj;
+        if let Some(target_deck) = completed_target
+            && self.settings.layout == LayoutMode::SingleDeck
+            && self.visible_single_deck != target_deck
+        {
+            self.visible_single_deck = target_deck.min(1);
+            self.crate_deck = self.visible_single_deck;
+            changed = true;
+        }
+        if self.settings.layout == LayoutMode::SingleDeck {
+            let allow_single_lock = !transitioning_or_cleanup && self.visible_single_deck == 0;
+            self.params
+                .set_bool(ParamId::SINGLE_DECK_MODE, allow_single_lock);
+        }
+        changed
     }
 
     pub fn reset_library(&mut self) {
@@ -3040,17 +3190,39 @@ impl State {
         }
     }
 
+    pub fn handoff_press(&mut self, deck: usize) {
+        self.deck_next_press(deck);
+    }
+
+    pub fn swap_standby_press(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        let target = if self.settings.layout == LayoutMode::SingleDeck {
+            1 - self.visible_single_deck.min(1)
+        } else {
+            let playing = [
+                self.engine.is_playing_deck(0) || self.deck_playing[0],
+                self.engine.is_playing_deck(1) || self.deck_playing[1],
+            ];
+            match (playing[0], playing[1]) {
+                (true, false) => 1,
+                (false, true) => 0,
+                (true, true) => return,
+                (false, false) => deck,
+            }
+        };
+        let mut dj = std::mem::take(&mut self.autodj);
+        self.autodj_clock = self.engine.rendered_seconds();
+        dj.swap_standby_preload(self, target);
+        self.autodj = dj;
+    }
+
     pub fn deck_next_press(&mut self, deck: usize) {
         let deck = deck.min(1);
-        if self.autodj.config.auto_enabled {
-            self.auto_crossfade.cancel();
-            let mut dj = std::mem::take(&mut self.autodj);
-            self.autodj_clock = self.engine.rendered_seconds();
-            dj.trigger_deck_next(self, deck);
-            self.autodj = dj;
-        } else {
-            self.deck_next(deck);
-        }
+        self.auto_crossfade.cancel();
+        let mut dj = std::mem::take(&mut self.autodj);
+        self.autodj_clock = self.engine.rendered_seconds();
+        dj.trigger_handoff(self, deck);
+        self.autodj = dj;
     }
 
     pub fn deck_next_swap(&mut self, deck: usize) {
@@ -3059,17 +3231,6 @@ impl State {
         self.autodj_clock = self.engine.rendered_seconds();
         dj.swap_standby_preload(self, deck);
         self.autodj = dj;
-    }
-
-    fn deck_next(&mut self, deck: usize) {
-        let mut dj = std::mem::take(&mut self.autodj);
-        let path = dj.take_deck_path(self);
-        self.autodj = dj;
-        if let Some(path) = path {
-            self.load_library_path(deck, path);
-        } else {
-            self.status = "No eligible track in queue or library.".into();
-        }
     }
     pub fn trigger_autodj_next(&mut self) {
         self.auto_crossfade.cancel();
@@ -3104,7 +3265,9 @@ impl State {
             self.auto_crossfade.cancel();
             let mut dj = std::mem::take(&mut self.autodj);
             self.autodj_clock = self.engine.rendered_seconds();
-            dj.trigger(self, usize::from(side > 0.0));
+            if let Err(reason) = dj.trigger(self, usize::from(side > 0.0)) {
+                self.status = reason.to_owned();
+            }
             self.autodj = dj;
             return;
         }
@@ -3155,6 +3318,14 @@ impl State {
         }
     }
 
+    pub fn mix_button_press(&mut self) {
+        if self.settings.layout == LayoutMode::SingleDeck {
+            self.deck_next_press(self.visible_single_deck);
+        } else {
+            self.toggle_mix_armed();
+        }
+    }
+
     pub fn toggle_mix_armed(&mut self) {
         self.autodj.config.mix_armed = !self.autodj.config.mix_armed;
         self.status = if self.autodj.config.mix_armed {
@@ -3169,13 +3340,24 @@ impl State {
         self.status = format!("Mix style: {}.", self.autodj.config.style.label());
     }
 
-    pub fn toggle_autodj_popover(&mut self) {
-        let opening = !self.autodj_popover_open;
-        self.autodj_popover_open = opening;
-        if opening {
-            self.close_hamburger();
-            self.close_dropdown();
+    pub fn toggle_header_popover(&mut self, target: HeaderPopover) {
+        if self.header_popover == target {
+            self.header_popover = HeaderPopover::None;
+        } else {
+            self.header_popover = target;
+            if target != HeaderPopover::None {
+                self.close_hamburger();
+                self.close_dropdown();
+            }
         }
+    }
+
+    pub fn close_header_popover(&mut self) {
+        self.header_popover = HeaderPopover::None;
+    }
+
+    pub fn is_header_popover_open(&self, target: HeaderPopover) -> bool {
+        self.header_popover == target
     }
 
     pub fn dropdown_open(&self) -> Option<DropdownId> {
@@ -3480,6 +3662,37 @@ impl State {
     /// The decoded peak envelope for the deck waveform, shared with zero audio-thread work.
     pub fn deck_overview(&self, deck: usize) -> Option<std::sync::Arc<[f32]>> {
         self.engine.track_deck_overview(deck)
+    }
+
+    pub fn request_deck_source(&mut self, deck: usize, live: bool) {
+        let deck = deck.min(1);
+        let current_live = self.deck_source_live(deck);
+        if current_live == live {
+            return;
+        }
+        let guard_needed = if live {
+            self.engine.is_playing_deck(deck) || self.deck_playing[deck]
+        } else {
+            current_live
+        };
+        if guard_needed {
+            self.pending_source_switch = Some(PendingSourceSwitch {
+                deck,
+                target_live: live,
+            });
+        } else {
+            self.set_deck_source(deck, live);
+        }
+    }
+
+    pub fn confirm_pending_source_switch(&mut self) {
+        if let Some(pending) = self.pending_source_switch.take() {
+            self.set_deck_source(pending.deck, pending.target_live);
+        }
+    }
+
+    pub fn cancel_pending_source_switch(&mut self) {
+        self.pending_source_switch = None;
     }
 
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
@@ -4469,10 +4682,10 @@ impl State {
         }
     }
 
-    /// In 1 DECK mode the only visible deck (and therefore crate) is Deck A.
+    /// In 1 DECK mode the only visible deck (and therefore crate) is `visible_single_deck`.
     pub fn active_crate_deck(&self) -> usize {
         if self.settings.layout == LayoutMode::SingleDeck {
-            0
+            self.visible_single_deck.min(1)
         } else {
             self.crate_deck.min(1)
         }
@@ -5849,7 +6062,7 @@ impl State {
 
     pub fn open_crate(&mut self, deck: usize) {
         self.close_dropdown();
-        self.autodj_popover_open = false;
+        self.header_popover = HeaderPopover::None;
         self.library_visible = true;
         self.library_focus_pending = true;
         self.crate_deck = self.crate_deck_target(deck);
@@ -7370,12 +7583,10 @@ impl State {
             self.live_time_warning[deck].set(pulse);
         }
         // Dispatch only after MIDI, load completions and both audio playheads are current.
-        let mut dj = std::mem::take(&mut self.autodj);
         let clock = self.engine.rendered_seconds();
         let audio_elapsed = (clock - self.autodj_clock).max(0.0) as f32;
         self.autodj_clock = clock;
-        changed |= dj.tick_with_ended(self, audio_elapsed, ended);
-        self.autodj = dj;
+        changed |= self.step_autodj(audio_elapsed, ended);
         // Keep continuous control visuals (crossfader, isolators) live even when AutoDJ only
         // moves parameters and the structural view rebuild flag stays false.
         self.publish_live_controls();
@@ -8998,14 +9209,45 @@ fn meter_px(amplitude: f32) -> f32 {
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.pending_source_switch.is_some() && !state.show_exit_confirm {
+        match event.key {
+            Key::Escape => {
+                state.cancel_pending_source_switch();
+                return true;
+            }
+            Key::Enter if !tx.key_repeat() => {
+                state.confirm_pending_source_switch();
+                return true;
+            }
+            Key::Tab => return false,
+            _ => return true,
+        }
+    }
+    if state.pending_deck_drop.is_some() && !state.show_exit_confirm {
+        match event.key {
+            Key::Escape => {
+                state.cancel_pending_deck_drop();
+                return true;
+            }
+            Key::Enter if !tx.key_repeat() => {
+                state.confirm_pending_deck_drop();
+                return true;
+            }
+            Key::Tab => return false,
+            _ => return true,
+        }
+    }
     if state.stop_pending && !state.show_exit_confirm {
         if matches!(event.key, Key::Escape) {
             state.resolve_stop(false);
         }
         return !matches!(event.key, Key::Tab | Key::Enter);
     }
-    if !state.show_exit_confirm && state.autodj_popover_open && matches!(event.key, Key::Escape) {
-        state.autodj_popover_open = false;
+    if !state.show_exit_confirm
+        && state.header_popover != HeaderPopover::None
+        && matches!(event.key, Key::Escape)
+    {
+        state.close_header_popover();
         return true;
     }
     if matches!(event.key, Key::Function(11))
@@ -9076,7 +9318,14 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         match key {
             1 => state.fx_visible = !state.fx_visible,
             2 => state.toggle_sampler_panel(),
-            3 => state.deck_next_press(0),
+            3 => {
+                let deck = if state.settings.layout == LayoutMode::SingleDeck {
+                    state.visible_single_deck
+                } else {
+                    0
+                };
+                state.deck_next_press(deck);
+            }
             4 if state.settings.layout == LayoutMode::DualDeck => state.deck_next_press(1),
             5 => state.trigger_autodj_next(),
             6 => state.toggle_midi_learn(),
@@ -9143,12 +9392,22 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Text(text) if text == " " => {
-            state.toggle_play(0);
+            let deck = if state.settings.layout == LayoutMode::SingleDeck {
+                state.visible_single_deck
+            } else {
+                0
+            };
+            state.toggle_play(deck);
             true
         }
         Key::Text(text) if matches!(text.as_str(), "1" | "2" | "3" | "4") => {
             let index = text.parse::<usize>().unwrap_or(1) - 1;
-            state.toggle_band_kill(0, index);
+            let deck = if state.settings.layout == LayoutMode::SingleDeck {
+                state.visible_single_deck
+            } else {
+                0
+            };
+            state.toggle_band_kill(deck, index);
             true
         }
         Key::Text(text) if matches!(text.as_str(), "5" | "6" | "7" | "8") => {
@@ -10592,16 +10851,6 @@ mod tests {
         state.library.toggle_prepare(&track_a);
         state.library.toggle_prepare(&track_b_paused);
         state.rebuild_library_cache();
-        state.deck_next(0);
-        assert_eq!(state.deck_track_paths[0].as_ref(), Some(&track_a));
-        assert_ne!(state.deck_track_paths[1].as_ref(), Some(&track_b_paused));
-        state.deck_next(1);
-        assert_eq!(
-            state.deck_track_paths,
-            [Some(track_a.clone()), Some(track_b_paused.clone())]
-        );
-        assert!(!state.autodj.is_transitioning());
-        assert!(state.library.prepare.is_empty());
         state.request_stop();
         state.pad_loop_mask = 3;
         state.resolve_stop(false);
@@ -10610,6 +10859,7 @@ mod tests {
         state.resolve_stop(true);
         assert_eq!(state.pad_loop_mask, 0);
         assert!(!state.stop_pending);
+        state.library.clear_prepare();
         state.library.toggle_prepare(&track_next);
         state.rebuild_library_cache();
 
