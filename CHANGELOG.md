@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.7 - 2026-12-22
+
+### AutoDJ, handoff and 1-Deck mixing
+
+- **Unified opposite-deck handoff & shadow deck.** Left-clicking the directional handoff button (`→◉` / `◉←`) or pressing `F3`/`F4` always runs a quantized transition to the opposite deck — one-shot when `AUTO` is off, continuous when `AUTO` is on. `AUTO`, `MIX`, and handoff now work identically in `1 DECK` mode using the hidden shadow deck, keeping the outgoing deck visible with a `"Mixing to …"` progress badge until post-mute cleanup finishes.
+- **Automix types & silence trimming.** Added `SMART`, `TRIM INTRO/OUTRO`, `FADE OUT / CUT IN`, and `BACK-TO-BACK` modes plus `TRIM SILENCE (-48 dB)` (default ON) with dimmed waveform skip overlays and `IN`/`OUT` markers when `AUTO` is active.
+- **Immediate both-playing pickup & honest handoff states.** Enabling `AUTO` while both decks play resolves the active source deck via crossfader position (breaking center ties with `MASTER`) and schedules immediately. Only the active source deck's handoff button is enabled; it pulses throughout active transitions and cleanup while the standby deck stays dimmed. Dedicated `↻` swap-disc buttons reroll the paused standby or shadow track on left-click.
+
+### Library, drag-and-drop and safeguards
+
+- **Drag-and-drop & smart double-click.** Drag tracks from the library onto Deck A, Deck B, or `QUEUE`, and drag rows inside `QUEUE` to reorder with a live insertion line. Double-clicking a library track loads paused onto an empty or paused non-LIVE deck first. `QUEUE` now opens by default when the Library is active.
+- **Unified load & source-switch guards.** Loading onto a playing or active `LIVE` deck, or switching `FILE ↔ LIVE` on a playing/active deck, opens a keyboard-isolated confirmation modal (`Enter`/`Escape`). Added an explicit `ON`/`OFF` power switch beside `MUTE` on `LIVE` decks (switching `LIVE → FILE` while `OFF` skips the modal) and updated inactive LIVE preset pads to match FILE hot-cue anatomy.
+
+### Interface, popovers and performance
+
+- **Split & unified popovers.** Separated `AUTO` (vertical `TYPE` list with descriptions + `TRIM SILENCE`) and `MIX` (`STYLE`, `LENGTH`, `BPM MATCH`) popovers and unified `AUTO`, `MIX`, and `Settings` onto one elevated shell, dropdown surface, and segmented control style.
+- **Unified 1-Deck layout & header color system.** Kept the 5-column horizontal FX rack consistent across `1 DECK` and `2 DECK` (both `LIBRARY ON` and `OFF`), unlocked `CONSOLE` toggling in `1 DECK` mode, restored bright skin-matched header accents, and added 3-state crossfader curve color coding (`BLEND` / `CUT` / `LIN`).
+- **Performance & audio stability.** Generalized single-deck audio lock to whichever deck is live, finalized macro/gain/curve restoration on manual takeover, moved LIVE waveforms to zero-rebuild `canvas_with_live`, cached AutoDJ visuals/cue bounds/beatgrids, and wrapped `TrackAnalysisCache` in `Arc` for O(1) persistence snapshots.
+
 ## 0.1.6 - 2026-12-21
 
 ### Decks and mixing
