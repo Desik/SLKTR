@@ -11315,4 +11315,779 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn phase1_handoff_one_shot_and_mix_rejection_status() {
+        if std::env::var_os("SLKTR_PHASE1_HANDOFF_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase1-handoff-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase1_handoff_one_shot_and_mix_rejection_status",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE1_HANDOFF_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase1-handoff-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1200i16).unwrap();
+                writer.write_sample(1200i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        let track_a = make_wav("track-a.wav", 2.0);
+        let track_b = make_wav("track-b.wav", 2.0);
+
+        let mut state = State::new();
+        state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        state.params.set(ParamId::CROSSFADER, -1.0);
+        state.staged_clock = Some(ClockFrame::default());
+        state.analysis_cache.clear();
+        state.library = library::LibraryState::new();
+        state.library.entries = vec![
+            CrateEntry::from_path(track_a.clone()).unwrap(),
+            CrateEntry::from_path(track_b.clone()).unwrap(),
+        ];
+        state.rebuild_library_cache();
+
+        state.load_library_path(0, track_a.clone());
+        state.load_track_internal(1, track_b.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        state.deck_loading = [false, false];
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        assert_eq!(state.engine.take_deck_load_error(1), None);
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        assert!(!state.autodj.config.auto_enabled);
+
+        let deck_a_before = state.deck_track_paths[0].clone();
+        state.deck_next_press(0);
+        assert!(
+            matches!(
+                state.autodj.phase,
+                autodj::AutoDjPhase::Transitioning {
+                    source_deck: 0,
+                    target_deck: 1,
+                    ..
+                }
+            ),
+            "one-shot handoff should transition A->B, got {:?}",
+            state.autodj.phase
+        );
+        assert!(state.autodj.is_transitioning());
+        assert_eq!(
+            state.deck_track_paths[0], deck_a_before,
+            "one-shot handoff must never clobber the source deck"
+        );
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_b.as_path())
+        );
+        assert!(
+            !state.autodj.config.auto_enabled,
+            "one-shot handoff leaves AUTO off"
+        );
+
+        // An armed MIX trigger rejected while transitioning reports a readable status reason.
+        state.autodj.config.mix_armed = true;
+        state.status.clear();
+        state.start_auto_crossfade(1.0);
+        assert!(
+            state.status.starts_with("MIX:") && !state.status.trim().is_empty(),
+            "rejected MIX trigger must publish a status reason, got {:?}",
+            state.status
+        );
+        assert!(
+            state.autodj.is_transitioning(),
+            "rejected MIX must not disturb the handoff"
+        );
+        state.autodj.config.mix_armed = false;
+
+        // Tick through transition completion, then poll post-mute cleanup like the UI loop
+        // does until the mixer confirms the outgoing deck is silent.
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick_with_ended(&mut state, 10.0, [false, false]);
+        state.autodj = dj;
+        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Idle);
+        let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut dj = std::mem::take(&mut state.autodj);
+            dj.tick_with_ended(&mut state, 0.0, [false, false]);
+            state.autodj = dj;
+            if !state.engine.is_playing_deck(0) && !state.deck_playing[0] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < cleanup_deadline,
+                "cleanup should pause the outgoing deck once the mixer is silent"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!state.autodj.is_transitioning());
+        assert_eq!(state.deck_track_paths[0], deck_a_before);
+
+        // Remaining in manual control must not schedule another transition.
+        let mut dj = std::mem::take(&mut state.autodj);
+        dj.tick_with_ended(&mut state, 1.0, [false, false]);
+        state.autodj = dj;
+        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Idle);
+        assert!(!state.autodj.is_transitioning());
+        assert!(!state.autodj.config.auto_enabled);
+        assert_eq!(state.deck_track_paths[0], deck_a_before);
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_b.as_path())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase1_playing_deck_drop_confirmation_and_queue_reorder() {
+        if std::env::var_os("SLKTR_PHASE1_DROP_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase1-drop-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase1_playing_deck_drop_confirmation_and_queue_reorder",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE1_DROP_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase1-drop-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1200i16).unwrap();
+                writer.write_sample(1200i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        let track_a = make_wav("track-a.wav", 2.0);
+        let dropped = make_wav("dropped.wav", 2.0);
+        let q1 = make_wav("q1.wav", 0.5);
+        let q2 = make_wav("q2.wav", 0.5);
+        let q3 = make_wav("q3.wav", 0.5);
+        let queued = make_wav("queued.wav", 0.5);
+
+        let mut state = State::new();
+        state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        state.staged_clock = Some(ClockFrame::default());
+        state.library = library::LibraryState::new();
+        state.library.entries = vec![
+            CrateEntry::from_path(track_a.clone()).unwrap(),
+            CrateEntry::from_path(dropped.clone()).unwrap(),
+            CrateEntry::from_path(queued.clone()).unwrap(),
+        ];
+        state.rebuild_library_cache();
+
+        let wait_loads = |state: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state.deck_loading = [false, false];
+        };
+
+        // Playing Deck A refuses an immediate drop and asks for confirmation.
+        state.load_library_path(0, track_a.clone());
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        state.engine.play_deck(0);
+        state.deck_playing = [true, false];
+
+        state.handle_track_drop(
+            TrackDragPayload::LibraryTrack {
+                path: dropped.clone(),
+                title: "Dropped Track".into(),
+            },
+            TrackDropTarget::DeckA,
+        );
+        let pending = state
+            .pending_deck_drop
+            .as_ref()
+            .expect("playing deck drop must wait for confirmation");
+        assert_eq!(pending.deck, 0);
+        assert_eq!(pending.path, dropped);
+        assert_eq!(pending.title, "Dropped Track");
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(track_a.as_path()),
+            "Deck A must keep the playing track until confirmation"
+        );
+
+        state.confirm_pending_deck_drop();
+        assert!(state.pending_deck_drop.is_none());
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(dropped.as_path()),
+            "confirmed drop loads onto Deck A"
+        );
+        assert!(
+            !state.engine.is_playing_deck(0),
+            "confirmed drop must load paused (autoplay = false)"
+        );
+
+        // Queue drops reorder an existing QueueItem and insert a LibraryTrack at the index.
+        state.library.toggle_prepare(&q1);
+        state.library.toggle_prepare(&q2);
+        state.library.toggle_prepare(&q3);
+        state.handle_track_drop(
+            TrackDragPayload::QueueItem {
+                source_index: 2,
+                path: q3.clone(),
+                title: "Q3".into(),
+            },
+            TrackDropTarget::Queue { insert_index: 0 },
+        );
+        assert_eq!(
+            state.library.prepare,
+            vec![q3.clone(), q1.clone(), q2.clone()]
+        );
+        state.handle_track_drop(
+            TrackDragPayload::LibraryTrack {
+                path: queued.clone(),
+                title: "Queued Track".into(),
+            },
+            TrackDropTarget::Queue { insert_index: 1 },
+        );
+        assert_eq!(
+            state.library.prepare,
+            vec![q3, queued, q1, q2],
+            "library drop inserts at the requested queue index"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase1_single_deck_mix_shadow_deck_and_no_flip_until_complete() {
+        if std::env::var_os("SLKTR_PHASE1_SHADOW_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase1-shadow-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase1_single_deck_mix_shadow_deck_and_no_flip_until_complete",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE1_SHADOW_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase1-shadow-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1200i16).unwrap();
+                writer.write_sample(1200i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        let track_a = make_wav("track-a.wav", 2.0);
+        let track_b = make_wav("track-b.wav", 2.0);
+
+        let mut state = State::new();
+        state.set_layout(LayoutMode::SingleDeck);
+        assert_eq!(state.visible_single_deck, 0);
+        state.analysis_cache.clear();
+        state.staged_clock = Some(ClockFrame::default());
+        state.library = library::LibraryState::new();
+        let mut entry_b = CrateEntry::from_path(track_b.clone()).unwrap();
+        entry_b.title = "Track B".into();
+        state.library.entries = vec![CrateEntry::from_path(track_a.clone()).unwrap(), entry_b];
+        state.library.toggle_prepare(&track_b);
+        state.rebuild_library_cache();
+
+        let wait_loads = |state: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state.deck_loading = [false, false];
+        };
+
+        state.load_library_path(0, track_a.clone());
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        assert!(!state.autodj.config.auto_enabled);
+
+        state.mix_button_press();
+        wait_loads(&mut state);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !state.autodj.is_transitioning() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shadow deck preload should start a one-shot transition"
+            );
+            state.step_autodj(0.05, [false, false]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            state.visible_single_deck, 0,
+            "1-Deck must stay on outgoing Deck A during the shadow transition"
+        );
+        assert!(
+            !state.params.get_bool(ParamId::SINGLE_DECK_MODE),
+            "shadow transition must unlock the audio crossfader"
+        );
+        let mix = state
+            .autodj_visual_state()
+            .single_deck_mix
+            .expect("active shadow mix telemetry");
+        assert_eq!(mix.incoming_title.as_deref(), Some("Track B"));
+        assert!((0.0..=1.0).contains(&mix.progress));
+        let progress_before = mix.progress;
+
+        state.step_autodj(0.5, [false, false]);
+        let mix = state
+            .autodj_visual_state()
+            .single_deck_mix
+            .expect("shadow mix remains active after progress tick");
+        assert!(
+            mix.progress > progress_before && (0.0..=1.0).contains(&mix.progress),
+            "shadow mix progress should advance within 0..=1, got {} -> {}",
+            progress_before,
+            mix.progress
+        );
+        assert_eq!(mix.incoming_title.as_deref(), Some("Track B"));
+
+        state.set_layout(LayoutMode::DualDeck);
+        state.set_layout(LayoutMode::SingleDeck);
+        assert!(
+            state.autodj.is_transitioning(),
+            "mid-transition layout toggle must not interrupt the shadow mix"
+        );
+        assert_eq!(state.visible_single_deck, 0);
+
+        state.step_autodj(10.0, [false, false]);
+        assert_eq!(
+            state.visible_single_deck, 0,
+            "1-Deck must not flip before post-mute cleanup finishes"
+        );
+        let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.autodj.is_cleanup_pending() || state.engine.is_playing_deck(0) {
+            assert!(
+                std::time::Instant::now() < cleanup_deadline,
+                "post-mute cleanup should finish and pause the outgoing deck"
+            );
+            state.step_autodj(0.0, [false, false]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            state.visible_single_deck, 1,
+            "1-Deck flips to incoming Deck B only after cleanup completes"
+        );
+        assert!(state.autodj_visual_state().single_deck_mix.is_none());
+        assert!(state.engine.is_playing_deck(1));
+        assert!(
+            !state.params.get_bool(ParamId::SINGLE_DECK_MODE),
+            "incoming Deck B stays audible after the 1-Deck flip"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase1_single_deck_auto_schedules_shadow_deck_transition() {
+        if std::env::var_os("SLKTR_PHASE1_AUTO_SINGLE_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase1-auto-single-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase1_single_deck_auto_schedules_shadow_deck_transition",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE1_AUTO_SINGLE_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "slktr-phase1-auto-single-wavs-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1200i16).unwrap();
+                writer.write_sample(1200i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        let track_a = make_wav("track-a.wav", 2.0);
+        let track_b = make_wav("track-b.wav", 2.0);
+
+        let mut state = State::new();
+        state.set_layout(LayoutMode::SingleDeck);
+        assert_eq!(state.visible_single_deck, 0);
+        state.analysis_cache.clear();
+        state.staged_clock = Some(ClockFrame::default());
+        state.library = library::LibraryState::new();
+        state.library.entries = vec![
+            CrateEntry::from_path(track_a.clone()).unwrap(),
+            CrateEntry::from_path(track_b.clone()).unwrap(),
+        ];
+        state.library.toggle_prepare(&track_b);
+        state.rebuild_library_cache();
+
+        let wait_loads = |state: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state.deck_loading = [false, false];
+        };
+        state.load_library_path(0, track_a.clone());
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        state.autodj.config.auto_enabled = true;
+        assert_eq!(
+            state.autodj.block_reason(&state),
+            None,
+            "1-Deck AUTO must not be blocked by the layout"
+        );
+
+        state.step_autodj(0.05, [false, false]);
+        wait_loads(&mut state);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !state.autodj.is_transitioning() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "AUTO in 1-Deck mode should preload the shadow deck and start transitioning"
+            );
+            state.step_autodj(0.05, [false, false]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.autodj.is_transitioning());
+        assert_eq!(state.visible_single_deck, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase1_swap_standby_left_click_and_split_popovers() {
+        if std::env::var_os("SLKTR_PHASE1_SWAP_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "slktr-phase1-swap-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&appdata).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::phase1_swap_standby_left_click_and_split_popovers",
+                    "--nocapture",
+                ])
+                .env("SLKTR_PHASE1_SWAP_CHILD", "1")
+                .env("APPDATA", &appdata)
+                .env("XDG_CONFIG_HOME", &appdata)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let mut state = State::new();
+        assert_eq!(state.header_popover, HeaderPopover::None);
+        state.toggle_header_popover(HeaderPopover::Auto);
+        assert!(state.is_header_popover_open(HeaderPopover::Auto));
+        assert!(!state.is_header_popover_open(HeaderPopover::Mix));
+        state.toggle_header_popover(HeaderPopover::Mix);
+        assert!(state.is_header_popover_open(HeaderPopover::Mix));
+        assert!(
+            !state.is_header_popover_open(HeaderPopover::Auto),
+            "opening MIX closes AUTO"
+        );
+        state.toggle_header_popover(HeaderPopover::Mix);
+        assert_eq!(state.header_popover, HeaderPopover::None);
+        state.toggle_header_popover(HeaderPopover::Auto);
+        state.close_header_popover();
+        assert_eq!(state.header_popover, HeaderPopover::None);
+
+        let dir =
+            std::env::temp_dir().join(format!("slktr-phase1-swap-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let frames = (sr as f32 * secs) as usize;
+            for _ in 0..frames {
+                writer.write_sample(1200i16).unwrap();
+                writer.write_sample(1200i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        let track_a = make_wav("track-a.wav", 4.0);
+        let track_b = make_wav("track-b.wav", 4.0);
+        let track_c = make_wav("track-c.wav", 4.0);
+        let track_d = make_wav("track-d.wav", 4.0);
+
+        state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        state.params.set(ParamId::CROSSFADER, -1.0);
+        state.staged_clock = Some(ClockFrame::default());
+        state.analysis_cache.clear();
+        state.library = library::LibraryState::new();
+        state.library.entries = vec![
+            CrateEntry::from_path(track_a.clone()).unwrap(),
+            CrateEntry::from_path(track_b.clone()).unwrap(),
+            CrateEntry::from_path(track_c.clone()).unwrap(),
+            CrateEntry::from_path(track_d.clone()).unwrap(),
+        ];
+        state.library.toggle_prepare(&track_c);
+        state.library.toggle_prepare(&track_d);
+        state.rebuild_library_cache();
+
+        let wait_loads = |state: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state.deck_loading = [false, false];
+        };
+
+        // 2 DECK: Deck A plays while left-click ↻ swaps the paused standby on Deck B.
+        state.load_library_path(0, track_a.clone());
+        state.load_track_internal(1, track_b.clone());
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        assert_eq!(state.engine.take_deck_load_error(1), None);
+        state.engine.play_deck(0);
+        state.engine.pause_deck(1);
+        state.deck_playing = [true, false];
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_b.as_path())
+        );
+
+        state.swap_standby_press(0);
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(1), None);
+        assert!(
+            state.engine.is_playing_deck(0) && state.deck_playing[0],
+            "2-Deck swap must leave Deck A playing untouched"
+        );
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(track_a.as_path())
+        );
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_c.as_path()),
+            "standby Deck B swaps to the first queued track"
+        );
+        assert!(
+            !state.engine.is_playing_deck(1),
+            "swapped standby track must load paused"
+        );
+        assert_eq!(state.library.prepare, vec![track_d.clone()]);
+        assert!(!state.autodj.is_transitioning());
+
+        // 1 DECK: the hidden shadow deck (Deck B) swaps while visible Deck A keeps playing.
+        state.set_layout(LayoutMode::SingleDeck);
+        assert_eq!(state.visible_single_deck, 0);
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_c.as_path())
+        );
+        state.swap_standby_press(0);
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(1), None);
+        assert!(
+            state.engine.is_playing_deck(0) && state.deck_playing[0],
+            "1-Deck swap must keep the visible deck playing uninterrupted"
+        );
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(track_a.as_path())
+        );
+        assert_eq!(state.visible_single_deck, 0);
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_d.as_path()),
+            "shadow Deck B swaps to the next queued candidate"
+        );
+        assert!(
+            !state.engine.is_playing_deck(1),
+            "shadow standby must remain loaded paused"
+        );
+        assert!(state.library.prepare.is_empty());
+        assert!(!state.autodj.is_transitioning());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phase1_source_switch_guard_warns_on_playing_or_live_deck() {
+        let mut state = State::new();
+
+        // Playing FILE deck -> LIVE opens confirmation guard instead of switching immediately.
+        state.deck_playing[0] = true;
+        state.request_deck_source(0, true);
+        assert_eq!(
+            state.pending_source_switch,
+            Some(PendingSourceSwitch {
+                deck: 0,
+                target_live: true,
+            })
+        );
+        assert!(!state.deck_source_live(0));
+        state.cancel_pending_source_switch();
+        assert!(state.pending_source_switch.is_none());
+        assert!(!state.deck_source_live(0));
+
+        // Paused FILE deck -> LIVE switches immediately with no confirmation modal.
+        state.deck_playing[0] = false;
+        state.request_deck_source(0, true);
+        assert!(state.pending_source_switch.is_none());
+
+        // Active LIVE deck -> FILE opens confirmation guard and confirms/cancels cleanly.
+        state.params.set(ParamId::DECK_A_SOURCE, 1.0);
+        assert!(state.deck_source_live(0));
+        state.request_deck_source(0, false);
+        assert_eq!(
+            state.pending_source_switch,
+            Some(PendingSourceSwitch {
+                deck: 0,
+                target_live: false,
+            })
+        );
+        assert!(state.deck_source_live(0));
+        state.confirm_pending_source_switch();
+        assert!(state.pending_source_switch.is_none());
+        assert!(!state.deck_source_live(0));
+    }
 }
