@@ -45,12 +45,14 @@ pub enum TrackDropTarget {
     Queue { insert_index: usize },
 }
 
-/// Confirmation modal state when a dragged track is dropped onto a currently playing deck.
+/// Confirmation modal state when a track load targets a currently playing or LIVE deck.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDeckDrop {
     pub deck: usize,
     pub path: PathBuf,
     pub title: String,
+    pub autoplay: bool,
+    pub was_live: bool,
 }
 
 /// A place a desktop drag can land. Indices are zero-based and normalized on construction.

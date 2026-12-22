@@ -30,6 +30,22 @@ const BPM_W: f32 = 68.0;
 const KEY_W: f32 = 64.0;
 const TIME_W: f32 = 56.0;
 const LOAD_W: f32 = 94.0;
+/// Responsive breakpoints, measured on the row content width. Below `COMPACT_TABLE_W` the table
+/// hides TIME and compacts its fixed columns; below `NARROW_TABLE_W` it also hides KEY so Title
+/// and Artist keep usable widths on `1280x720` and `1360x720` single-deck windows.
+const COMPACT_TABLE_W: f32 = 700.0;
+const NARROW_TABLE_W: f32 = 600.0;
+const COMPACT_STATUS_W: f32 = 56.0;
+const COMPACT_BPM_W: f32 = 56.0;
+const COMPACT_KEY_W: f32 = 56.0;
+const COMPACT_LOAD_W: f32 = 80.0;
+const COMPACT_DUAL_LOAD_W: f32 = 88.0;
+const COMPACT_GAP: f32 = 5.0;
+const COMPACT_SINGLE_LOAD_BTN_W: f32 = 44.0;
+const TITLE_MIN_W: f32 = 170.0;
+const ARTIST_MIN_W: f32 = 110.0;
+/// `panel_col` border + padding on both sides plus the row's shared horizontal inset.
+const TABLE_CHROME_W: f32 = 2.0 * (1.0 + 14.0 + TABLE_PX);
 /// Compact row action button height.
 const ACTION_H: f32 = 18.0;
 
@@ -43,6 +59,71 @@ const MENU_MARGIN: f32 = 6.0;
 
 fn fixed_cell(width: f32) -> El {
     row().w(width).min_w(width).shrink_by(0.0).items_center()
+}
+
+/// Responsive column geometry shared by the fixed header and every virtual row so both stay
+/// pixel-aligned at every width breakpoint.
+#[derive(Clone, Copy)]
+struct TableColumns {
+    status_w: f32,
+    bpm_w: f32,
+    key_w: Option<f32>,
+    time_w: Option<f32>,
+    load_w: f32,
+    gap: f32,
+    title_min_w: f32,
+    artist_min_w: f32,
+    single: bool,
+    compact: bool,
+}
+
+impl TableColumns {
+    fn for_state(state: &State) -> Self {
+        let available = table_content_width(state);
+        let single = state.settings.layout == crate::LayoutMode::SingleDeck;
+        if available < COMPACT_TABLE_W {
+            let show_key = available >= NARROW_TABLE_W;
+            Self {
+                status_w: COMPACT_STATUS_W,
+                bpm_w: COMPACT_BPM_W,
+                key_w: show_key.then_some(COMPACT_KEY_W),
+                time_w: None,
+                load_w: if single {
+                    COMPACT_LOAD_W
+                } else {
+                    COMPACT_DUAL_LOAD_W
+                },
+                gap: COMPACT_GAP,
+                title_min_w: TITLE_MIN_W,
+                artist_min_w: ARTIST_MIN_W,
+                single,
+                compact: true,
+            }
+        } else {
+            Self {
+                status_w: STATUS_W,
+                bpm_w: BPM_W,
+                key_w: Some(KEY_W),
+                time_w: Some(TIME_W),
+                load_w: LOAD_W,
+                gap: TABLE_GAP,
+                title_min_w: 0.0,
+                artist_min_w: 0.0,
+                single,
+                compact: false,
+            }
+        }
+    }
+}
+
+/// Width available to the table's column track: the library area minus the sidebar, both
+/// splitters, the optional queue rail, and the table panel's border, padding and row inset.
+fn table_content_width(state: &State) -> f32 {
+    let mut width = state.library_window_width() - state.effective_sidebar_width() - 6.0;
+    if state.queue_panel_open {
+        width -= state.effective_queue_width() + 6.0;
+    }
+    (width - TABLE_CHROME_W).max(0.0)
 }
 
 fn sort_slug(column: LibrarySortColumn) -> &'static str {
@@ -103,66 +184,71 @@ fn sort_header(
 }
 
 fn table_header(state: &State, p: &Palette) -> El {
-    row()
+    let cols = TableColumns::for_state(state);
+    let mut header = row()
         .key("library-table-header")
         .w_full()
         .h(HEADER_H)
         .min_h(HEADER_H)
         .shrink_by(0.0)
         .px(TABLE_PX)
-        .gap(TABLE_GAP)
+        .gap(cols.gap)
         .items_center()
         .fill(p.panel_hi)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .child(sort_header(
             state,
             p,
-            fixed_cell(STATUS_W),
+            fixed_cell(cols.status_w),
             "STATUS",
             LibrarySortColumn::Status,
         ))
         .child(sort_header(
             state,
             p,
-            row().grow(3.0).min_w(0.),
+            row().grow(3.0).min_w(cols.title_min_w),
             "TITLE",
             LibrarySortColumn::Title,
         ))
         .child(sort_header(
             state,
             p,
-            row().grow(2.0).min_w(0.),
+            row().grow(2.0).min_w(cols.artist_min_w),
             "ARTIST",
             LibrarySortColumn::Artist,
         ))
         .child(sort_header(
             state,
             p,
-            fixed_cell(BPM_W).justify_end(),
+            fixed_cell(cols.bpm_w).justify_end(),
             "BPM",
             LibrarySortColumn::Bpm,
-        ))
-        .child(sort_header(
+        ));
+    if let Some(key_w) = cols.key_w {
+        header = header.child(sort_header(
             state,
             p,
-            fixed_cell(KEY_W),
+            fixed_cell(key_w),
             "KEY",
             LibrarySortColumn::Key,
-        ))
-        .child(sort_header(
+        ));
+    }
+    if let Some(time_w) = cols.time_w {
+        header = header.child(sort_header(
             state,
             p,
-            fixed_cell(TIME_W).justify_end(),
+            fixed_cell(time_w).justify_end(),
             "TIME",
             LibrarySortColumn::Time,
-        ))
-        .child(
-            fixed_cell(LOAD_W)
-                .justify_center()
-                .h(22.0)
-                .min_h(22.0)
-                .child(label("LOAD", TYPE_META, 750.0, p.dim)),
-        )
+        ));
+    }
+    header.child(
+        fixed_cell(cols.load_w)
+            .justify_center()
+            .h(22.0)
+            .min_h(22.0)
+            .child(label("LOAD", TYPE_META, 750.0, p.dim)),
+    )
 }
 
 fn status_badge(p: &Palette, status: LibraryTrackStatus) -> El {
@@ -233,13 +319,13 @@ fn row_action_button(
         ))
 }
 
-fn relink_button(p: &Palette, index: usize) -> El {
+fn relink_button(p: &Palette, index: usize, width: f32) -> El {
     el().key(format!("library-row-{index}-relink"))
         .role("button")
         .label("Relink missing track")
         .focusable(true)
-        .w(LOAD_W)
-        .min_w(LOAD_W)
+        .w(width)
+        .min_w(width)
         .h(ACTION_H)
         .min_h(ACTION_H)
         .shrink_by(0.0)
@@ -293,59 +379,90 @@ fn render_row(state: &State, index: usize) -> El {
     let missing = view.missing;
     let path = view.path;
 
-    let single = state.settings.layout == crate::LayoutMode::SingleDeck;
-    let status_cell = fixed_cell(STATUS_W).child(status_badge(p, view.status));
+    let cols = TableColumns::for_state(state);
+    let single = cols.single;
+    let single_target = state.visible_single_deck.min(1);
+    let single_b = single && single_target == 1;
+    let status_cell = fixed_cell(cols.status_w).child(status_badge(p, view.status));
     let title = label(&title_text, TYPE_BUTTON_SMALL, 600.0, p.ink)
         .truncate()
         .grow(3.0)
-        .min_w(0.0);
+        .min_w(cols.title_min_w);
     let artist = label(&artist_text, TYPE_META, 550.0, p.muted)
         .truncate()
         .grow(2.0)
-        .min_w(0.0);
-    let bpm = fixed_cell(BPM_W)
+        .min_w(cols.artist_min_w);
+    let bpm = fixed_cell(cols.bpm_w)
         .justify_end()
         .child(mono(bpm_text, TYPE_META, 650.0, data_color).shrink_by(0.0));
-    let key_cell = fixed_cell(KEY_W)
-        .gap(4.0)
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(harmonic_dot_color(p, view.harmonic))
-                .shrink_by(0.0),
-        )
-        .child(mono(key_text, TYPE_META, 700.0, data_color).shrink_by(0.0));
-    let time = fixed_cell(TIME_W)
-        .justify_end()
-        .child(mono(time_text, TYPE_META, 600.0, data_color).shrink_by(0.0));
+    let key_cell = cols.key_w.map(|key_w| {
+        fixed_cell(key_w)
+            .gap(4.0)
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(harmonic_dot_color(p, view.harmonic))
+                    .shrink_by(0.0),
+            )
+            .child(mono(key_text, TYPE_META, 700.0, data_color).shrink_by(0.0))
+    });
+    let time_cell = cols.time_w.map(|time_w| {
+        fixed_cell(time_w)
+            .justify_end()
+            .child(mono(time_text, TYPE_META, 600.0, data_color).shrink_by(0.0))
+    });
     let load = if missing {
-        fixed_cell(LOAD_W)
+        fixed_cell(cols.load_w)
             .justify_center()
-            .child(relink_button(p, index))
+            .child(relink_button(p, index, cols.load_w))
     } else {
         let load_a_path = path.clone();
         let load_b_path = path.clone();
-        fixed_cell(LOAD_W)
+        let load_a_caption = if single {
+            if single_b { "LOAD B" } else { "LOAD A" }
+        } else {
+            "A"
+        };
+        let load_a_label = if single {
+            if single_b {
+                "Load track to Deck B"
+            } else {
+                "Load track to Deck A"
+            }
+        } else {
+            "Load track to Deck A"
+        };
+        let load_a_accent = if single_b { p.deck_b } else { p.deck_a };
+        let load_a_w = if single {
+            if cols.compact {
+                COMPACT_SINGLE_LOAD_BTN_W
+            } else {
+                51.0
+            }
+        } else {
+            24.0
+        };
+        fixed_cell(cols.load_w)
             .justify_center()
             .gap(3.0)
             .child(
                 row_action_button(
                     p,
                     format!("library-row-{index}-load-a"),
-                    if single { "LOAD A" } else { "A" },
-                    "Load track to Deck A",
-                    p.deck_a,
+                    load_a_caption,
+                    load_a_label,
+                    load_a_accent,
                     false,
                     move |state| {
                         let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
-                            state.visible_single_deck
+                            state.visible_single_deck.min(1)
                         } else {
                             0
                         };
                         state.load_library_path(target, load_a_path.clone());
                     },
                 )
-                .w(if single { 51. } else { 24. })
+                .w(load_a_w)
                 .min_w(24.),
             )
             .children((!single).then(|| {
@@ -383,7 +500,7 @@ fn render_row(state: &State, index: usize) -> El {
     let press_path = path.clone();
     let double_path = path.clone();
 
-    let built = row()
+    let mut built = row()
         .role("button")
         .label(accessible)
         .focusable(true)
@@ -392,7 +509,7 @@ fn render_row(state: &State, index: usize) -> El {
         .min_h(ROW_H)
         .shrink_by(0.0)
         .px(TABLE_PX)
-        .gap(TABLE_GAP)
+        .gap(cols.gap)
         .items_center()
         .radius(HARDWARE_RADIUS)
         .fill(fill)
@@ -414,21 +531,20 @@ fn render_row(state: &State, index: usize) -> El {
         )
         .on_double_press(move |state: &mut State| {
             if !missing {
-                let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
-                    state.visible_single_deck
-                } else {
-                    0
-                };
-                state.load_library_path(target, double_path.clone());
+                state.load_library_double_click(double_path.clone());
             }
         })
         .child(status_cell)
         .child(title)
         .child(artist)
-        .child(bpm)
-        .child(key_cell)
-        .child(time)
-        .child(load);
+        .child(bpm);
+    if let Some(key_cell) = key_cell {
+        built = built.child(key_cell);
+    }
+    if let Some(time_cell) = time_cell {
+        built = built.child(time_cell);
+    }
+    let built = built.child(load);
     if missing {
         built
     } else {
@@ -576,23 +692,48 @@ fn track_menu(
     anchor: [f32; 2],
     rows: &mut Vec<El>,
 ) {
-    let load_a = path.to_path_buf();
-    rows.push(menu_item(
-        p,
-        "library-menu-load-deck-a".to_owned(),
-        "Load to Deck A",
-        false,
-        move |state, _| state.load_library_path(0, load_a.clone()),
-    ));
-    if state.settings.layout == crate::LayoutMode::DualDeck {
-        let load_b = path.to_path_buf();
-        rows.push(menu_item(
-            p,
-            "library-menu-load-deck-b".to_owned(),
-            "Load to Deck B",
-            false,
-            move |state, _| state.load_library_path(1, load_b.clone()),
-        ));
+    match state.settings.layout {
+        crate::LayoutMode::SingleDeck => {
+            let target = state.visible_single_deck.min(1);
+            let load = path.to_path_buf();
+            let key = if target == 1 {
+                "library-menu-load-deck-b"
+            } else {
+                "library-menu-load-deck-a"
+            };
+            let caption = if target == 1 {
+                "Load to Deck B"
+            } else {
+                "Load to Deck A"
+            };
+            rows.push(menu_item(
+                p,
+                key.to_owned(),
+                caption,
+                false,
+                move |state, _| {
+                    state.load_library_path(target, load.clone());
+                },
+            ));
+        }
+        crate::LayoutMode::DualDeck => {
+            let load_a = path.to_path_buf();
+            rows.push(menu_item(
+                p,
+                "library-menu-load-deck-a".to_owned(),
+                "Load to Deck A",
+                false,
+                move |state, _| state.load_library_path(0, load_a.clone()),
+            ));
+            let load_b = path.to_path_buf();
+            rows.push(menu_item(
+                p,
+                "library-menu-load-deck-b".to_owned(),
+                "Load to Deck B",
+                false,
+                move |state, _| state.load_library_path(1, load_b.clone()),
+            ));
+        }
     }
     let prepare = path.to_path_buf();
     rows.push(menu_item(
@@ -889,7 +1030,14 @@ pub(crate) fn library_table(state: &State) -> El {
                         |state, index| Cow::Owned(state.library_row_key(index)),
                         render_row,
                     )
-                    .virtual_rows_version(state.library_view_cache.version)
+                    .virtual_rows_version({
+                        let mut version = state.library_view_cache.version;
+                        if state.settings.layout == crate::LayoutMode::SingleDeck {
+                            version ^=
+                                (1u64 << 63) | ((state.visible_single_deck.min(1) as u64) << 62);
+                        }
+                        version
+                    })
                     .reveal_selected(true)
                     .virtual_selected_row(selected_key.as_deref()),
             )

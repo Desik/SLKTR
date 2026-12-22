@@ -189,8 +189,10 @@ fn queue_insert_line(p: &Palette, at_top: bool) -> El {
 
 /// Virtual row slot (28 px) around one queue row. Accepts in-app track drags as a reorder / insert
 /// target and draws the horizontal insertion line at the slot boundary the drop would use.
+#[allow(clippy::too_many_arguments)]
 fn queue_row_slot(
     single: bool,
+    single_target: usize,
     p: &Palette,
     pulse: &Live<f32>,
     index: usize,
@@ -229,7 +231,7 @@ fn queue_row_slot(
                 state.handle_track_drop(payload.clone(), TrackDropTarget::Queue { insert_index });
             },
         )
-        .child(queue_row(single, p, pulse, index, item));
+        .child(queue_row(single, single_target, p, pulse, index, item));
     if insert_index == Some(index) {
         slot = slot.child(queue_insert_line(p, true));
     } else if insert_index == Some(count) && index + 1 == count {
@@ -240,11 +242,14 @@ fn queue_row_slot(
 
 fn queue_row(
     single: bool,
+    single_target: usize,
     p: &Palette,
     pulse: &Live<f32>,
     index: usize,
     item: &crate::QueuePanelItem,
 ) -> El {
+    let target = single_target.min(1);
+    let single_b = single && target == 1;
     let is_top = index == 0;
     let highlight = if item.preloading {
         p.amber
@@ -299,12 +304,16 @@ fn queue_row(
         .child(row_action_button(
             p,
             format!("queue-row-{index}-load-a"),
-            "A",
-            format!("Load {} to Deck A", item.title),
-            p.deck_a,
+            if single_b { "B" } else { "A" },
+            format!(
+                "Load {} to Deck {}",
+                item.title,
+                if single_b { "B" } else { "A" }
+            ),
+            if single_b { p.deck_b } else { p.deck_a },
             move |state| {
                 let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
-                    state.visible_single_deck
+                    state.visible_single_deck.min(1)
                 } else {
                     0
                 };
@@ -357,6 +366,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
     let p = palette(state.settings.theme);
     let count = state.library_prepare_count();
     let drop_insert = state.queue_drop_insert_index();
+    let single_target = state.visible_single_deck.min(1);
 
     let header = row()
         .key("queue-panel-header")
@@ -431,6 +441,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
                         };
                         queue_row_slot(
                             s.settings.layout == crate::LayoutMode::SingleDeck,
+                            single_target,
                             palette(s.settings.theme),
                             &s.live_autodj_pulse,
                             i,
@@ -442,7 +453,8 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 )
                 .virtual_rows_version({
                     let mut version = state.queue_rows_version()
-                        ^ (u64::from(state.settings.layout == crate::LayoutMode::SingleDeck) << 63);
+                        ^ (u64::from(state.settings.layout == crate::LayoutMode::SingleDeck) << 63)
+                        ^ (u64::from(state.visible_single_deck.min(1) == 1) << 62);
                     if let Some(slot) = drop_insert {
                         version ^= (slot as u64)
                             .wrapping_add(1)
