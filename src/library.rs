@@ -113,11 +113,21 @@ impl LibraryState {
     }
 
     /// Drops all derived search, sidebar, folder and path caches. Call this after mutating the
-    /// public persisted/runtime fields directly (or after changing the shared analysis cache);
-    /// LibraryState's own mutating methods invalidate automatically.
+    /// public persisted/runtime fields directly; LibraryState's own mutating methods invalidate
+    /// automatically. When only analysis values changed, prefer [`Self::invalidate_analysis`].
     pub fn invalidate_indexes(&mut self) {
         self.data_revision = self.data_revision.wrapping_add(1);
         *self.indexes.get_mut() = LibraryIndexes::default();
+        *self.view_memo.get_mut() = None;
+    }
+
+    /// Drops only the cached analysis snapshot while keeping the search, sidebar, folder, path
+    /// and prepare indexes intact. Call this after BPM, key or fallback artist values change in
+    /// the shared [`TrackAnalysisCache`].
+    #[allow(dead_code)]
+    pub fn invalidate_analysis(&mut self) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.indexes.get_mut().analysis = None;
         *self.view_memo.get_mut() = None;
     }
 
@@ -404,14 +414,36 @@ impl LibraryState {
         )
     }
 
+    /// Resolves a normalized `path_cache_key` to its stored path and display title using the
+    /// cached indexes, preferring a local entry over an imported track. Returns `None` when the
+    /// key is unknown.
+    #[allow(dead_code)]
+    pub fn entry_meta_by_key(&self, key: &str) -> Option<(PathBuf, String)> {
+        self.ensure_indexes();
+        let indexes = self.indexes.borrow();
+        if let Some(slots) = indexes.local_by_key.get(key)
+            && let Some(entry) = self.entries.get(slots.first)
+        {
+            return Some((entry.path.clone(), display_title(&entry.title, &entry.path)));
+        }
+        if let Some(&idx) = indexes.virtual_by_key.get(key)
+            && let Some(entry) = indexes.virtual_entries.get(idx)
+            && let Some(virtual_crate) = self.virtual_crates.get(entry.crate_idx)
+            && let Some(playlist) = virtual_playlist_ref(virtual_crate, &entry.playlist)
+            && let Some(track) = playlist.tracks.get(entry.track)
+        {
+            return Some((track.path.clone(), display_title(&track.title, &track.path)));
+        }
+        None
+    }
+
     /// Toggles `path` in the prepare list and returns whether it is now prepared.
     pub fn toggle_prepare(&mut self, path: &Path) -> bool {
         if path.as_os_str().is_empty() {
             return false;
         }
         let key = path_cache_key(path);
-        self.ensure_indexes();
-        let existing = { self.indexes.borrow().prepare_position.get(&key).copied() };
+        let existing = self.prepare_position_for_key(&key);
         let added = if let Some(position) = existing {
             self.prepare.remove(position);
             false
@@ -419,8 +451,55 @@ impl LibraryState {
             self.prepare.push(path.to_path_buf());
             true
         };
-        self.invalidate_indexes();
+        self.prepare_changed();
         added
+    }
+
+    /// Appends paths to the PREPARE FIFO queue, skipping empty paths and duplicates already in
+    /// the queue or earlier in `paths`. Returns true when at least one path was added.
+    #[allow(dead_code)]
+    pub fn add_to_prepare(&mut self, paths: Vec<PathBuf>) -> bool {
+        let mut seen: HashSet<String> = self
+            .prepare
+            .iter()
+            .map(|path| path_cache_key(path))
+            .collect();
+        let before = self.prepare.len();
+        for path in paths {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            if seen.insert(path_cache_key(&path)) {
+                self.prepare.push(path);
+            }
+        }
+        if self.prepare.len() == before {
+            return false;
+        }
+        self.prepare_changed();
+        true
+    }
+
+    /// Removes every path matching `paths` from the PREPARE FIFO queue. Returns true when at
+    /// least one entry was removed.
+    #[allow(dead_code)]
+    pub fn remove_from_prepare(&mut self, paths: Vec<PathBuf>) -> bool {
+        let keys: HashSet<String> = paths
+            .iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path_cache_key(path))
+            .collect();
+        if keys.is_empty() || self.prepare.is_empty() {
+            return false;
+        }
+        let before = self.prepare.len();
+        self.prepare
+            .retain(|path| !keys.contains(&path_cache_key(path)));
+        if self.prepare.len() == before {
+            return false;
+        }
+        self.prepare_changed();
+        true
     }
 
     pub fn is_in_prepare(&self, path: &Path) -> bool {
@@ -441,7 +520,7 @@ impl LibraryState {
             return false;
         }
         self.prepare.swap(index, target);
-        self.invalidate_indexes();
+        self.prepare_changed();
         true
     }
 
@@ -457,7 +536,7 @@ impl LibraryState {
         let item = self.prepare.remove(from);
         let dest = if clamped > from { clamped - 1 } else { clamped };
         self.prepare.insert(dest, item);
-        self.invalidate_indexes();
+        self.prepare_changed();
         true
     }
 
@@ -467,14 +546,13 @@ impl LibraryState {
             return false;
         }
         let key = path_cache_key(path);
-        self.ensure_indexes();
-        let existing = { self.indexes.borrow().prepare_position.get(&key).copied() };
+        let existing = self.prepare_position_for_key(&key);
         if let Some(from) = existing {
             return self.reorder_prepare(from, insert_index);
         }
         let dest = insert_index.min(self.prepare.len());
         self.prepare.insert(dest, path.to_path_buf());
-        self.invalidate_indexes();
+        self.prepare_changed();
         true
     }
 
@@ -484,7 +562,7 @@ impl LibraryState {
             return false;
         }
         self.prepare.remove(index);
-        self.invalidate_indexes();
+        self.prepare_changed();
         true
     }
 
@@ -494,18 +572,66 @@ impl LibraryState {
             return false;
         }
         self.prepare.clear();
-        self.invalidate_indexes();
+        self.prepare_changed();
         true
     }
 
+    /// Finds the first prepare position for `key` without forcing a full index build.
+    fn prepare_position_for_key(&self, key: &str) -> Option<usize> {
+        {
+            let indexes = self.indexes.borrow();
+            if indexes.built {
+                return indexes.prepare_position.get(key).copied();
+            }
+        }
+        self.prepare
+            .iter()
+            .position(|path| path_cache_key(path) == key)
+    }
+
+    /// Refreshes view-dependent state after a prepare mutation. When the full index is already
+    /// built, only the prepare fields are rebuilt so local, imported, folder, custom-crate and
+    /// analysis caches survive.
+    fn prepare_changed(&mut self) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+        *self.view_memo.get_mut() = None;
+        let indexes = self.indexes.get_mut();
+        if !indexes.built {
+            return;
+        }
+        indexes.prepare_keys.clear();
+        indexes.prepare_position.clear();
+        indexes.prepare_rows.clear();
+        for (position, path) in self.prepare.iter().enumerate() {
+            let key = path_cache_key(path);
+            if !indexes.prepare_keys.insert(key.clone()) {
+                continue;
+            }
+            indexes.prepare_position.insert(key.clone(), position);
+            if let Some(slots) = indexes.local_by_key.get(&key) {
+                indexes.prepare_rows.push(RowRef::Local(slots.last));
+            } else if let Some(&virtual_index) = indexes.virtual_by_key.get(&key) {
+                indexes.prepare_rows.push(RowRef::Virtual(virtual_index));
+            }
+        }
+    }
+
     fn is_in_prepare_key(&self, path_key: &str) -> bool {
-        self.ensure_indexes();
-        self.indexes.borrow().prepare_keys.contains(path_key)
+        {
+            let indexes = self.indexes.borrow();
+            if indexes.built {
+                return indexes.prepare_keys.contains(path_key);
+            }
+        }
+        self.prepare
+            .iter()
+            .any(|path| path_cache_key(path) == path_key)
     }
 
     pub fn mark_played(&mut self, path: &Path) {
         if !path.as_os_str().is_empty() && self.played_tracks.insert(path_cache_key(path)) {
-            self.invalidate_indexes();
+            self.data_revision = self.data_revision.wrapping_add(1);
+            *self.view_memo.get_mut() = None;
         }
     }
 
@@ -3022,7 +3148,12 @@ mod tests {
             ]
         );
         assert!(!library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
+        assert!(
+            library.indexes.borrow().built,
+            "prepare toggle keeps indexes"
+        );
         assert!(!library.is_in_prepare(Path::new("Library/Dub/Alpha.flac")));
+        assert_eq!(library.indexes.borrow().prepare_rows.len(), 1);
         assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Beta.wav".into()));
         assert_eq!(library.sidebar_custom_crates()[0].count, 3);
 
@@ -3091,7 +3222,12 @@ mod tests {
             Some(100.0),
             Some(MusicalKey::minor(9)),
         );
-        library.invalidate_indexes();
+        library.invalidate_analysis();
+        assert!(
+            library.indexes.borrow().built,
+            "analysis invalidation keeps search and folder indexes"
+        );
+        assert_eq!(library.sidebar_folder_items()[0].count, 1);
         library.rebuild_view_cache(
             &cache,
             CrateReference {

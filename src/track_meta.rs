@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Tempo values outside this range are treated as missing rather than displayed as a bogus BPM.
 pub const MIN_BPM: f64 = 40.0;
@@ -703,10 +704,21 @@ pub struct CachedTrackAnalysis {
 /// Persisted once at the top level of `crate.json`. Every lookup here is a pure in-memory map
 /// operation. Fingerprint reads (`std::fs::metadata`) happen only at scan, import and track-load
 /// boundaries, never from `analysis_for_path` / `analysis_for_virtual` or Rune rendering.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(transparent)]
+///
+/// The map lives behind an `Arc`, so cloning the cache into a persistence snapshot is O(1).
+/// Writes use `Arc::make_mut` and only clone the map if another owner still shares it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackAnalysisCache {
-    entries: BTreeMap<String, CachedTrackAnalysis>,
+    entries: Arc<BTreeMap<String, CachedTrackAnalysis>>,
+}
+
+impl Serialize for TrackAnalysisCache {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.entries.as_ref().serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for TrackAnalysisCache {
@@ -739,7 +751,9 @@ impl<'de> Deserialize<'de> for TrackAnalysisCache {
                 }
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries: Arc::new(entries),
+        })
     }
 }
 
@@ -771,7 +785,7 @@ impl TrackAnalysisCache {
 
     /// Mutable lookup for UI actions such as the 0.5x/2x BPM override.
     pub fn get_mut(&mut self, path: &Path) -> Option<&mut TrackAnalysis> {
-        self.entries
+        Arc::make_mut(&mut self.entries)
             .get_mut(&path_cache_key(path))
             .map(|entry| &mut entry.analysis)
     }
@@ -794,7 +808,7 @@ impl TrackAnalysisCache {
     ) {
         analysis.fingerprint = fingerprint;
         let key = path_cache_key(&path);
-        self.entries.insert(
+        Arc::make_mut(&mut self.entries).insert(
             key,
             CachedTrackAnalysis {
                 path,
@@ -817,15 +831,16 @@ impl TrackAnalysisCache {
         fingerprint: FileFingerprint,
         mut analysis: TrackAnalysis,
     ) {
-        if let Some(existing) = self.get(&path).cloned() {
-            analysis.fill_missing_from(&existing);
-            analysis.bpm_multiplier = existing.bpm_multiplier;
+        let key = path_cache_key(&path);
+        if let Some(existing) = self.entries.get(&key) {
+            analysis.fill_missing_from(&existing.analysis);
+            analysis.bpm_multiplier = existing.analysis.bpm_multiplier;
         }
         self.insert(path, fingerprint, analysis);
     }
 
     pub fn remove(&mut self, path: &Path) -> Option<CachedTrackAnalysis> {
-        self.entries.remove(&path_cache_key(path))
+        Arc::make_mut(&mut self.entries).remove(&path_cache_key(path))
     }
 
     /// Removes cached analyses whose normalized path is not referenced by either crate or a
@@ -835,13 +850,14 @@ impl TrackAnalysisCache {
         referenced: impl IntoIterator<Item = &'a Path>,
     ) -> usize {
         let keep: HashSet<String> = referenced.into_iter().map(path_cache_key).collect();
-        let before = self.entries.len();
-        self.entries.retain(|key, _| keep.contains(key));
-        before - self.entries.len()
+        let entries = Arc::make_mut(&mut self.entries);
+        let before = entries.len();
+        entries.retain(|key, _| keep.contains(key));
+        before - entries.len()
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = Arc::new(BTreeMap::new());
     }
 }
 
