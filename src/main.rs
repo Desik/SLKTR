@@ -773,6 +773,15 @@ pub struct PendingSourceSwitch {
     pub target_live: bool,
 }
 
+/// Mutually exclusive confirmation modal state so only one dialog can ever be active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingModal {
+    Exit,
+    Stop,
+    DeckDrop(PendingDeckDrop),
+    SourceSwitch(PendingSourceSwitch),
+}
+
 /// Mutually exclusive header settings popover state (`AUTO` vs `MIX`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeaderPopover {
@@ -881,20 +890,23 @@ pub struct State {
     pub drag_hover: DropHover,
     /// Active in-app track drag hover target (Deck A, Deck B, or Queue insertion slot).
     pub track_drag_hover: Option<TrackDropTarget>,
-    /// Confirmation modal state when dropping a track onto a currently playing deck.
-    pub pending_deck_drop: Option<PendingDeckDrop>,
-    /// Confirmation modal state when switching a playing or LIVE deck between FILE and LIVE.
-    pub pending_source_switch: Option<PendingSourceSwitch>,
+    /// Mutually exclusive active confirmation modal (Exit, Stop, DeckDrop, or SourceSwitch).
+    pub pending_modal: Option<PendingModal>,
     /// Active visible deck index (`0` or `1`) when `LayoutMode::SingleDeck` is selected.
     /// Remains pinned to the outgoing deck during a shadow-deck transition and flips only
     /// after post-mute cleanup completes.
     pub visible_single_deck: usize,
+    /// Tracks which deck each physical momentary-kill key (`z`, `x`, `c`, `v`) activated so
+    /// releasing Shift before the key never latches the wrong deck.
+    held_momentary_kills: [Option<usize>; 4],
     pending_crate_load: [Option<(usize, std::path::PathBuf)>; 2],
     pub input_devices: Vec<rune::AudioInputDevice>,
     pub deck_input_status: [String; 2],
     pub deck_input_underruns: [u64; 2],
     pub deck_input_overruns: [u64; 2],
     pub live_input_stats: [LiveText; 2],
+    /// Runtime-only live input power state per deck (true = ON/active, false = OFF/standby).
+    pub deck_live_enabled: [bool; 2],
     /// Runtime-only live input silence per deck. The capture stream stays warm while muted.
     pub deck_input_muted: [bool; 2],
     /// Per-deck [L, R] live input meter levels, normalized 0..=1 and smoothed at the poll rate.
@@ -907,6 +919,10 @@ pub struct State {
     pub live_input_clip: [bool; 2],
     /// Rolling live-input peak history per deck: 192 bins, chronological oldest to newest.
     pub live_input_waveform: [[f32; INPUT_WAVEFORM_BINS]; 2],
+    /// Shared live-input waveform buffers read by `canvas_with_live` without full-tree rebuilds.
+    pub live_input_waveform_shared: [Arc<std::sync::Mutex<[f32; INPUT_WAVEFORM_BINS]>>; 2],
+    /// Revision handle bumped at 30 Hz when a LIVE deck's waveform updates.
+    pub live_input_wave_rev: [LiveRev; 2],
     /// Runtime LIVE jitter-buffer target per deck (15..=80 ms, default 25 ms).
     pub live_buf_ms: [f32; 2],
     /// Runtime LIVE high-pass cutoff per deck (0 = OFF, else 20..=150 Hz).
@@ -948,8 +964,6 @@ pub struct State {
     source_override: bool,
 
     pub status: String,
-    /// Custom in-app exit confirmation modal visibility.
-    pub show_exit_confirm: bool,
     /// Top-left hamburger audio/routing menu visibility and trigger anchor.
     pub hamburger_open: bool,
     hamburger_anchor: [f32; 4],
@@ -1041,7 +1055,6 @@ pub struct State {
     sidebar_width: f32,
     queue_width: f32,
     fx_visible: bool,
-    stop_pending: bool,
     pub reset_library_confirm: bool,
 }
 
@@ -1303,6 +1316,7 @@ impl State {
             deck_input_underruns: [0; 2],
             deck_input_overruns: [0; 2],
             live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
+            deck_live_enabled: [true; 2],
             deck_input_muted: [false; 2],
             live_input_meters: std::array::from_fn(|_| std::array::from_fn(|_| Live::new(0.0))),
             live_input_segments: std::array::from_fn(|_| {
@@ -1311,6 +1325,10 @@ impl State {
             live_input_info: std::array::from_fn(|_| LiveText::new("—")),
             live_input_clip: [false; 2],
             live_input_waveform: [[0.0; INPUT_WAVEFORM_BINS]; 2],
+            live_input_waveform_shared: std::array::from_fn(|_| {
+                Arc::new(std::sync::Mutex::new([0.0; INPUT_WAVEFORM_BINS]))
+            }),
+            live_input_wave_rev: std::array::from_fn(|_| LiveRev::new()),
             live_buf_ms,
             live_hpf_hz,
             live_width_pct,
@@ -1337,12 +1355,11 @@ impl State {
             fx_hold: [false; 2],
             source_override,
             status,
-            show_exit_confirm: false,
             exit_confirmed: false,
             track_drag_hover: None,
-            pending_deck_drop: None,
-            pending_source_switch: None,
+            pending_modal: None,
             visible_single_deck: 0,
+            held_momentary_kills: [None; 4],
             recording: RecordingUi::Idle,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
@@ -1424,11 +1441,10 @@ impl State {
             auto_popover_anchor: [0.; 4],
             mix_popover_anchor: [0.; 4],
             auto_crossfade: AutoCrossfade::default(),
-            queue_panel_open: false,
+            queue_panel_open: true,
             sidebar_width: initial_sidebar_width,
             queue_width,
             fx_visible: true,
-            stop_pending: false,
             reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
@@ -1454,6 +1470,7 @@ impl State {
         if settings_normalized {
             let _ = preset::save_settings(&state.settings);
         }
+        state.sync_single_deck_audio();
         state.rebuild_library_cache();
         state
     }
@@ -1607,16 +1624,41 @@ impl State {
         };
     }
 
+    pub fn show_exit_confirm(&self) -> bool {
+        matches!(self.pending_modal, Some(PendingModal::Exit))
+    }
+
+    pub fn stop_pending(&self) -> bool {
+        matches!(self.pending_modal, Some(PendingModal::Stop))
+    }
+
+    pub fn pending_deck_drop(&self) -> Option<&PendingDeckDrop> {
+        match self.pending_modal.as_ref() {
+            Some(PendingModal::DeckDrop(pending)) => Some(pending),
+            _ => None,
+        }
+    }
+
+    pub fn pending_source_switch(&self) -> Option<&PendingSourceSwitch> {
+        match self.pending_modal.as_ref() {
+            Some(PendingModal::SourceSwitch(pending)) => Some(pending),
+            _ => None,
+        }
+    }
+
     /// Global Stop / Panic: pauses both decks, stops the sampler, silences active live inputs,
     /// releases FX holds and clears runaway echo/reverb tails. User settings, presets, gains,
     /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
     /// during MIDI learn (it writes parameters directly and never arms learn).
     fn request_stop(&mut self) {
-        self.stop_pending = true;
+        self.pending_modal = Some(PendingModal::Stop);
     }
     fn resolve_stop(&mut self, confirmed: bool) {
-        if std::mem::take(&mut self.stop_pending) && confirmed {
-            self.global_stop();
+        if matches!(self.pending_modal, Some(PendingModal::Stop)) {
+            self.pending_modal = None;
+            if confirmed {
+                self.global_stop();
+            }
         }
     }
     pub fn global_stop(&mut self) {
@@ -1682,18 +1724,22 @@ impl State {
     /// Opens the custom in-app exit modal unless the exit has already been confirmed.
     pub fn request_exit_confirmation(&mut self) {
         if !self.exit_confirmed {
-            self.show_exit_confirm = true;
+            self.pending_modal = Some(PendingModal::Exit);
         }
     }
 
     /// Cancels the exit confirmation modal and keeps the app running.
     pub fn cancel_exit_confirmation(&mut self) {
-        self.show_exit_confirm = false;
+        if matches!(self.pending_modal, Some(PendingModal::Exit)) {
+            self.pending_modal = None;
+        }
     }
 
     /// Confirms exiting: hides the modal and allows the pending close to proceed.
     pub fn confirm_exit_confirmation(&mut self) {
-        self.show_exit_confirm = false;
+        if matches!(self.pending_modal, Some(PendingModal::Exit)) {
+            self.pending_modal = None;
+        }
         self.exit_confirmed = true;
     }
 
@@ -1723,6 +1769,23 @@ impl State {
         self.params.set_bool(id, active);
     }
 
+    /// Synchronizes single-deck audio lock (`SINGLE_DECK_MODE` + `single_deck_side`) and hidden
+    /// crossfader parking with `settings.layout`, `visible_single_deck`, and `autodj.is_busy()`.
+    pub fn sync_single_deck_audio(&mut self) {
+        if self.settings.layout == LayoutMode::SingleDeck {
+            let busy = self.autodj.is_busy();
+            let side = self.visible_single_deck.min(1);
+            self.engine.set_single_deck_side(side);
+            if !busy {
+                let target_xf = if side == 0 { -1.0 } else { 1.0 };
+                self.params.set(ParamId::CROSSFADER, target_xf);
+            }
+            self.params.set_bool(ParamId::SINGLE_DECK_MODE, !busy);
+        } else {
+            self.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        }
+    }
+
     pub fn set_layout(&mut self, layout: LayoutMode) {
         self.close_dropdown();
         for deck in 0..2 {
@@ -1731,26 +1794,19 @@ impl State {
         self.settings.layout = layout;
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
         if layout == LayoutMode::SingleDeck {
+            let p0 = self.engine.is_playing_deck(0);
+            let p1 = self.engine.is_playing_deck(1);
             let active_deck = match self.autodj.phase {
                 autodj::AutoDjPhase::Transitioning { source_deck, .. } => source_deck.min(1),
-                _ if self.engine.is_playing_deck(1) && !self.engine.is_playing_deck(0) => 1,
-                _ => 0,
+                _ if p1 && !p0 => 1,
+                _ if p0 && !p1 => 0,
+                _ if p0 && p1 => usize::from(self.params.get(ParamId::CROSSFADER) >= 0.0),
+                _ => self.visible_single_deck.min(1),
             };
             self.visible_single_deck = active_deck;
             self.crate_deck = active_deck;
-            let transitioning_or_cleanup =
-                self.autodj.is_transitioning() || self.autodj.is_cleanup_pending();
-            if !transitioning_or_cleanup {
-                let side = if active_deck == 0 { -1.0 } else { 1.0 };
-                self.params.set(ParamId::CROSSFADER, side);
-            }
-            self.params.set_bool(
-                ParamId::SINGLE_DECK_MODE,
-                !transitioning_or_cleanup && active_deck == 0,
-            );
-        } else {
-            self.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
         }
+        self.sync_single_deck_audio();
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => format!("Console layout: {}.", layout.label()),
             Err(error) => format!("Could not save settings: {error}"),
@@ -1802,11 +1858,16 @@ impl State {
         self.library_visible = !self.library_visible;
         self.library_menu = None;
         self.library_cancel_create_crate();
-        self.status = if self.library_visible {
-            "Library view active.".to_owned()
+        if self.library_visible {
+            self.queue_panel_open = true;
+            self.status = "Library view active.".to_owned();
         } else {
-            "Isolators visible.".to_owned()
-        };
+            self.status = "Isolators visible.".to_owned();
+        }
+    }
+
+    pub fn toggle_fx_console(&mut self) {
+        self.fx_visible = !self.fx_visible;
     }
 
     pub fn deck_artist(&self, deck: usize) -> &str {
@@ -1966,8 +2027,21 @@ impl State {
         self.library.bpm_window_pct = self
             .library_bpm_window_active
             .then_some(DEFAULT_BPM_WINDOW_PCT);
-        let reference = self.crate_reference_for(0);
-        let deck_paths = [&self.deck_track_paths[0], &self.deck_track_paths[1]];
+        let ref_deck = if self.settings.layout == LayoutMode::SingleDeck {
+            self.visible_single_deck.min(1)
+        } else {
+            0
+        };
+        let reference = self.crate_reference_for(ref_deck);
+        let deck_paths = std::array::from_fn(|deck| {
+            if self.settings.layout == LayoutMode::SingleDeck
+                && deck != self.visible_single_deck.min(1)
+            {
+                &None
+            } else {
+                &self.deck_track_paths[deck]
+            }
+        });
         self.library.rebuild_view_cache(
             &self.analysis_cache,
             reference,
@@ -2327,9 +2401,15 @@ impl State {
 
     pub fn library_row_view(&self, index: usize) -> Option<crate::track_meta::LibraryRowView> {
         let row_id = self.library_view_cache.rows.get(index)?;
-        let reference = self.crate_reference_for(0);
+        let ref_deck = if self.settings.layout == LayoutMode::SingleDeck {
+            self.visible_single_deck.min(1)
+        } else {
+            0
+        };
+        let reference = self.crate_reference_for(ref_deck);
         let deck_paths = std::array::from_fn(|deck| {
-            if (deck == 1 && self.settings.layout == LayoutMode::SingleDeck)
+            if (self.settings.layout == LayoutMode::SingleDeck
+                && deck != self.visible_single_deck.min(1))
                 || self.deck_source_live(deck)
             {
                 &None
@@ -2357,19 +2437,89 @@ impl State {
         self.load_library_path(deck, row.path);
     }
 
-    fn load_library_path(&mut self, deck: usize, path: PathBuf) {
+    /// Unified user-initiated deck load entry point. Guards both playing decks and active
+    /// `LIVE` decks consistently across library clicks, queue loads, context menus, file dialogs,
+    /// in-app drag-and-drop, and OS file drops.
+    pub fn load_track_with_policy(
+        &mut self,
+        deck: usize,
+        path: PathBuf,
+        autoplay: bool,
+        confirm_if_playing: bool,
+    ) {
         let deck = deck.min(1);
         self.library_menu = None;
-        if self.autodj.is_transitioning() {
+        let was_live = self.deck_source_live(deck);
+        let live_on = self.deck_live_is_on(deck);
+        let playing = !was_live && (self.engine.is_playing_deck(deck) || self.deck_playing[deck]);
+        if confirm_if_playing && (playing || live_on) {
+            let title = self.library.title_for_path(&path);
+            self.pending_modal = Some(PendingModal::DeckDrop(PendingDeckDrop {
+                deck,
+                path,
+                title,
+                autoplay,
+                was_live,
+            }));
+            return;
+        }
+        self.execute_track_load(deck, path, autoplay, was_live);
+    }
+
+    /// Smart double-click load from the library table: loads paused (`autoplay = false`).
+    /// In 2-Deck mode, targets an empty non-LIVE deck first, then a paused non-LIVE deck;
+    /// falls back to Deck A (opening the confirmation modal) only when both decks are playing/LIVE.
+    /// In 1-Deck mode, targets `visible_single_deck`.
+    pub fn load_library_double_click(&mut self, path: PathBuf) {
+        let target = if self.settings.layout == LayoutMode::SingleDeck {
+            self.visible_single_deck.min(1)
+        } else {
+            let is_non_live_paused = |d: usize| {
+                !self.deck_source_live(d)
+                    && !(self.engine.is_playing_deck(d) || self.deck_playing[d])
+            };
+            let is_non_live_empty = |d: usize| {
+                is_non_live_paused(d)
+                    && !self.deck_loading[d]
+                    && !self.engine.deck_loading(d)
+                    && self.deck_track_paths[d].is_none()
+                    && self.engine.duration_deck_seconds(d) <= 0.0
+            };
+            if is_non_live_empty(0) {
+                0
+            } else if is_non_live_empty(1) {
+                1
+            } else if is_non_live_paused(0) {
+                0
+            } else if is_non_live_paused(1) {
+                1
+            } else {
+                0
+            }
+        };
+        self.load_track_with_policy(target, path, false, true);
+    }
+
+    fn execute_track_load(&mut self, deck: usize, path: PathBuf, autoplay: bool, was_live: bool) {
+        let deck = deck.min(1);
+        self.library_menu = None;
+        if was_live {
+            self.set_deck_source(deck, false);
+        }
+        if self.autodj.is_busy() {
             self.disengage_manual_override();
         } else {
             self.auto_crossfade.cancel();
             self.autodj.clear_preload_for_deck(deck);
         }
-        self.request_external_track(deck, path.clone(), true);
+        self.request_external_track(deck, path.clone(), autoplay);
         self.library.mark_played(&path);
         self.schedule_library_save();
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+    }
+
+    fn load_library_path(&mut self, deck: usize, path: PathBuf) {
+        self.load_track_with_policy(deck, path, true, true);
     }
 
     pub fn library_toggle_row_prepare(&mut self, index: usize) {
@@ -2471,43 +2621,30 @@ impl State {
             TrackDropTarget::DeckA | TrackDropTarget::DeckB => {
                 let deck = usize::from(target == TrackDropTarget::DeckB);
                 let path = payload.path().to_path_buf();
-                let title = payload.title().to_owned();
-                if self.engine.is_playing_deck(deck) || self.deck_playing[deck] {
-                    self.pending_deck_drop = Some(PendingDeckDrop { deck, path, title });
-                } else {
-                    self.load_dropped_track_paused(deck, path);
-                }
+                self.load_track_with_policy(deck, path, false, true);
             }
         }
     }
 
     pub fn confirm_pending_deck_drop(&mut self) {
-        if let Some(pending) = self.pending_deck_drop.take() {
-            self.load_dropped_track_paused(pending.deck, pending.path);
+        if let Some(PendingModal::DeckDrop(pending)) = self.pending_modal.take() {
+            self.execute_track_load(
+                pending.deck,
+                pending.path,
+                pending.autoplay,
+                pending.was_live,
+            );
         }
     }
 
     pub fn cancel_pending_deck_drop(&mut self) {
-        self.pending_deck_drop = None;
-    }
-
-    fn load_dropped_track_paused(&mut self, deck: usize, path: PathBuf) {
-        let deck = deck.min(1);
-        self.library_menu = None;
-        if self.autodj.is_transitioning() {
-            self.disengage_manual_override();
-        } else {
-            self.auto_crossfade.cancel();
-            self.autodj.clear_preload_for_deck(deck);
+        if matches!(self.pending_modal, Some(PendingModal::DeckDrop(_))) {
+            self.pending_modal = None;
         }
-        self.request_external_track(deck, path.clone(), false);
-        self.library.mark_played(&path);
-        self.schedule_library_save();
-        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
     }
 
     fn queue_item(&self, index: usize) -> Option<QueuePanelItem> {
-        let visual = self.autodj.visual_state(self);
+        let visual = self.cached_autodj_visual();
         let preloading_key = self
             .autodj
             .preloading_path()
@@ -2537,7 +2674,7 @@ impl State {
     }
 
     pub fn queue_rows_version(&self) -> u64 {
-        let badge_tag: u64 = match self.autodj.visual_state(self).queue_badge {
+        let badge_tag: u64 = match self.cached_autodj_visual().queue_badge {
             autodj::QueuePreloadBadge::Next => 0,
             autodj::QueuePreloadBadge::Loading => 1,
             autodj::QueuePreloadBadge::Ready(0) => 2,
@@ -2549,8 +2686,15 @@ impl State {
             .wrapping_add(badge_tag)
     }
 
+    pub fn cached_autodj_visual(&self) -> autodj::AutoDjVisualState {
+        self.autodj
+            .cached_visual_state()
+            .cloned()
+            .unwrap_or_else(|| self.autodj.visual_state(self))
+    }
+
     pub fn autodj_visual_state(&self) -> autodj::AutoDjVisualState {
-        self.autodj.visual_state(self)
+        self.cached_autodj_visual()
     }
 
     /// Advances the AutoDJ state machine by `audio_elapsed` seconds and applies post-cleanup
@@ -2559,7 +2703,7 @@ impl State {
         let mut dj = std::mem::take(&mut self.autodj);
         let mut changed = dj.tick_with_ended(self, audio_elapsed, ended);
         let completed_target = dj.take_completed_target_deck();
-        let transitioning_or_cleanup = dj.is_transitioning() || dj.is_cleanup_pending();
+        let _ = dj.refresh_visual_state(self);
         self.autodj = dj;
         if let Some(target_deck) = completed_target
             && self.settings.layout == LayoutMode::SingleDeck
@@ -2567,13 +2711,10 @@ impl State {
         {
             self.visible_single_deck = target_deck.min(1);
             self.crate_deck = self.visible_single_deck;
+            self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
             changed = true;
         }
-        if self.settings.layout == LayoutMode::SingleDeck {
-            let allow_single_lock = !transitioning_or_cleanup && self.visible_single_deck == 0;
-            self.params
-                .set_bool(ParamId::SINGLE_DECK_MODE, allow_single_lock);
-        }
+        self.sync_single_deck_audio();
         changed
     }
 
@@ -3153,6 +3294,9 @@ impl State {
 
     fn manual_control(id: ParamId) -> bool {
         id == ParamId::CROSSFADER
+            || id == ParamId::CROSSFADER_CURVE
+            || ParamId::DECK_GAINS.contains(&id)
+            || ParamId::DECK_ECHO_SENDS.contains(&id)
             || ParamId::DECK_PITCHES.contains(&id)
             || ParamId::DECK_NUDGES.contains(&id)
             || ParamId::DECK_CUE_POINTS.contains(&id)
@@ -3163,9 +3307,26 @@ impl State {
                 .any(|bands| bands.contains(&id))
     }
 
+    fn apply_completed_autodj_target(&mut self) {
+        if let Some(target_deck) = self.autodj.take_completed_target_deck()
+            && self.settings.layout == LayoutMode::SingleDeck
+            && self.visible_single_deck != target_deck
+        {
+            self.visible_single_deck = target_deck.min(1);
+            self.crate_deck = self.visible_single_deck;
+            self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+        }
+        self.sync_single_deck_audio();
+    }
+
     pub fn disengage_manual_override(&mut self) {
         self.auto_crossfade.cancel();
-        self.autodj.disengage_manual_override();
+        self.autodj.disengage_manual_override_with(
+            &self.params,
+            &self.engine,
+            &mut self.deck_playing,
+        );
+        self.apply_completed_autodj_target();
     }
 
     pub fn toggle_auto_dj(&mut self) {
@@ -3174,7 +3335,11 @@ impl State {
             self.status = "AutoDJ: OFF.".into();
         } else {
             self.auto_crossfade.cancel();
-            self.autodj.config.auto_enabled = true;
+            let mut dj = std::mem::take(&mut self.autodj);
+            self.autodj_clock = self.engine.rendered_seconds();
+            dj.on_auto_enabled(self);
+            self.autodj = dj;
+            self.apply_completed_autodj_target();
             if let Some(reason) = self.autodj.block_reason(self) {
                 self.status = reason.to_owned();
             } else {
@@ -3185,7 +3350,12 @@ impl State {
 
     pub fn handle_manual_crossfader_touch(&mut self) {
         self.auto_crossfade.cancel();
-        if self.autodj.handle_manual_crossfader_touch() {
+        if self.autodj.handle_manual_crossfader_touch_with(
+            &self.params,
+            &self.engine,
+            &mut self.deck_playing,
+        ) {
+            self.apply_completed_autodj_target();
             self.status = "AUTO: MANUAL TAKEOVER".into();
         }
     }
@@ -3244,8 +3414,16 @@ impl State {
         if self.arm_learn(ParamId::CROSSFADER) {
             return;
         }
-        let had_takeover = self.autodj.handle_manual_crossfader_touch();
+        let had_takeover = self.autodj.handle_manual_crossfader_touch_with(
+            &self.params,
+            &self.engine,
+            &mut self.deck_playing,
+        );
         self.auto_crossfade.cancel();
+        if self.settings.layout == LayoutMode::SingleDeck {
+            self.apply_completed_autodj_target();
+            return;
+        }
         self.params.set(ParamId::CROSSFADER, 0.0);
         self.status = if had_takeover {
             "AUTO: MANUAL TAKEOVER".into()
@@ -3295,6 +3473,9 @@ impl State {
         if self.arm_learn(ParamId::CROSSFADER_CURVE) {
             return;
         }
+        if self.autodj.is_busy() {
+            self.disengage_manual_override();
+        }
         let next = (self.params.get_choice(ParamId::CROSSFADER_CURVE) + 1) % 3;
         self.params.set(ParamId::CROSSFADER_CURVE, next as f32);
         self.status = match next {
@@ -3320,10 +3501,59 @@ impl State {
 
     pub fn mix_button_press(&mut self) {
         if self.settings.layout == LayoutMode::SingleDeck {
-            self.deck_next_press(self.visible_single_deck);
+            let deck = self.visible_single_deck.min(1);
+            self.auto_crossfade.cancel();
+            let mut dj = std::mem::take(&mut self.autodj);
+            self.autodj_clock = self.engine.rendered_seconds();
+            let fired = dj.trigger_handoff(self, deck);
+            let busy = dj.is_busy();
+            self.autodj = dj;
+            if !fired {
+                self.status = if busy {
+                    "MIX: transition already in progress.".into()
+                } else if self.deck_source_live(0) || self.deck_source_live(1) {
+                    "MIX unavailable while a deck is in LIVE mode.".into()
+                } else {
+                    "MIX unavailable: load or queue a next track first.".into()
+                };
+            }
         } else {
             self.toggle_mix_armed();
         }
+    }
+
+    pub fn set_automix_type(&mut self, kind: autodj::AutomixType) {
+        self.autodj.config.automix_type = kind;
+        self.autodj.invalidate_caches();
+        self.status = format!("AutoDJ type: {}.", kind.label());
+    }
+
+    pub fn set_trim_silence(&mut self, enabled: bool) {
+        self.autodj.config.trim_silence = enabled;
+        self.autodj.invalidate_caches();
+        self.status = if enabled {
+            "Trim silence (-48 dB): ON.".into()
+        } else {
+            "Trim silence (-48 dB): OFF.".into()
+        };
+    }
+
+    pub fn set_transition_style(&mut self, style: autodj::TransitionStyle) {
+        self.autodj.config.style = style;
+        self.autodj.invalidate_caches();
+        self.status = format!("Mix style: {}.", style.label());
+    }
+
+    pub fn set_transition_length(&mut self, length: autodj::TransitionLength) {
+        self.autodj.config.length = length;
+        self.autodj.invalidate_caches();
+        self.status = format!("Mix length: {}.", length.label());
+    }
+
+    pub fn set_bpm_match(&mut self, mode: autodj::BpmMatchWindow) {
+        self.autodj.config.bpm_window = mode;
+        self.autodj.invalidate_caches();
+        self.status = format!("BPM match: {}.", mode.label());
     }
 
     pub fn toggle_mix_armed(&mut self) {
@@ -3664,6 +3894,36 @@ impl State {
         self.engine.track_deck_overview(deck)
     }
 
+    /// Returns true when the deck is in LIVE mode and its LIVE ON/OFF power switch is ON.
+    pub fn deck_live_is_on(&self, deck: usize) -> bool {
+        let deck = deck.min(1);
+        self.deck_source_live(deck) && self.deck_live_enabled[deck]
+    }
+
+    /// Toggles a LIVE deck between active (`ON`) and standby (`OFF`). Distinct from `MUTE`,
+    /// which only silences an active `ON` stream.
+    pub fn toggle_live_enabled(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        if !self.deck_source_live(deck) {
+            return;
+        }
+        let next = !self.deck_live_enabled[deck];
+        self.deck_live_enabled[deck] = next;
+        if next {
+            self.engine
+                .set_deck_live_muted(deck, self.deck_input_muted[deck]);
+            self.status = format!("{} live input ON.", deck_label(deck));
+        } else {
+            self.engine.set_deck_live_muted(deck, true);
+            self.live_input_waveform[deck].fill(0.0);
+            if let Ok(mut shared) = self.live_input_waveform_shared[deck].lock() {
+                shared.fill(0.0);
+            }
+            self.live_input_wave_rev[deck].bump();
+            self.status = format!("{} live input OFF (standby).", deck_label(deck));
+        }
+    }
+
     pub fn request_deck_source(&mut self, deck: usize, live: bool) {
         let deck = deck.min(1);
         let current_live = self.deck_source_live(deck);
@@ -3673,26 +3933,28 @@ impl State {
         let guard_needed = if live {
             self.engine.is_playing_deck(deck) || self.deck_playing[deck]
         } else {
-            current_live
+            self.deck_live_is_on(deck)
         };
         if guard_needed {
-            self.pending_source_switch = Some(PendingSourceSwitch {
+            self.pending_modal = Some(PendingModal::SourceSwitch(PendingSourceSwitch {
                 deck,
                 target_live: live,
-            });
+            }));
         } else {
             self.set_deck_source(deck, live);
         }
     }
 
     pub fn confirm_pending_source_switch(&mut self) {
-        if let Some(pending) = self.pending_source_switch.take() {
+        if let Some(PendingModal::SourceSwitch(pending)) = self.pending_modal.take() {
             self.set_deck_source(pending.deck, pending.target_live);
         }
     }
 
     pub fn cancel_pending_source_switch(&mut self) {
-        self.pending_source_switch = None;
+        if matches!(self.pending_modal, Some(PendingModal::SourceSwitch(_))) {
+            self.pending_modal = None;
+        }
     }
 
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
@@ -3703,9 +3965,10 @@ impl State {
         self.close_dropdown();
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
         let result = self.engine.set_deck_source(deck, live);
-        // Switching source always starts from an unmuted runtime state: LIVE begins audible,
-        // and leaving LIVE clears any silence that belonged to the closed capture stream.
+        // Switching source always starts from an unmuted, powered-on runtime state: LIVE begins
+        // audible, and leaving LIVE clears any silence that belonged to the closed capture stream.
         if deck < 2 {
+            self.deck_live_enabled[deck] = true;
             self.deck_input_muted[deck] = false;
             self.engine.set_deck_live_muted(deck, false);
         }
@@ -3733,10 +3996,14 @@ impl State {
     }
 
     /// Silences or unmutes a LIVE deck's runtime input without closing its capture stream.
-    /// FILE decks keep their normal playback mute rules and are left untouched.
+    /// FILE decks and standby (OFF) LIVE decks are left untouched.
     pub fn toggle_live_mute(&mut self, deck: usize) {
         let deck = deck.min(1);
-        let is_live = self.deck_source_live(deck);
+        if self.deck_source_live(deck) && !self.deck_live_enabled[deck] {
+            self.status = format!("{} live input is OFF.", deck_label(deck));
+            return;
+        }
+        let is_live = self.deck_live_is_on(deck);
         let mut muted = self.deck_input_muted[deck];
         match toggle_live_mute_state(is_live, &mut muted) {
             Ok(now_muted) => {
@@ -4440,10 +4707,7 @@ impl State {
             Ok(()) => {
                 self.module_presets = [None; 4];
                 // The persisted layout owns the unseen-crossfader override.
-                self.params.set_bool(
-                    ParamId::SINGLE_DECK_MODE,
-                    self.settings.layout == LayoutMode::SingleDeck,
-                );
+                self.sync_single_deck_audio();
                 self.engine.sync_deck_sources();
                 self.sync_live_input_mutes();
                 for deck in 0..2 {
@@ -4465,10 +4729,7 @@ impl State {
             Ok(()) => {
                 self.module_presets = [None; 4];
                 // The persisted layout owns the unseen-crossfader override.
-                self.params.set_bool(
-                    ParamId::SINGLE_DECK_MODE,
-                    self.settings.layout == LayoutMode::SingleDeck,
-                );
+                self.sync_single_deck_audio();
                 self.engine.sync_deck_sources();
                 self.sync_live_input_mutes();
                 for deck in 0..2 {
@@ -5718,10 +5979,8 @@ impl State {
                         edits,
                     );
                     self.republish_analysis_for_path(&path);
-                    self.library.invalidate_indexes();
+                    self.library.invalidate_analysis();
                     self.analysis_cache_dirty = true;
-                    self.library_view_cache.version =
-                        self.library_view_cache.version.wrapping_add(1);
                     changed = true;
                 }
                 Err(error) => {
@@ -6401,10 +6660,8 @@ impl State {
                 .position(|entry| entry.path == first)
             {
                 self.crate_for_mut(deck).reveal_entry(index);
-                self.load_crate_index_for(deck, index);
-            } else {
-                self.load_external_track_to(deck, first);
             }
+            self.load_track_with_policy(deck, first, true, true);
             if batch.audio.len() > 1 {
                 notes.push(format!(
                     "ignored {} extra file(s) (one deck loads one track)",
@@ -6603,8 +6860,7 @@ impl State {
     }
 
     pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
-        self.disengage_manual_override();
-        self.request_external_track(deck, path, true);
+        self.load_track_with_policy(deck, path, true, true);
     }
 
     // Preloads must publish paused, even if the UI is delayed by a slow frame.
@@ -7239,11 +7495,18 @@ impl State {
                         .refresh_input_status(deck, &mut self.deck_input_status[deck]);
                 }
                 let live = self.deck_source_live(deck) && !lost;
-                if !live && self.deck_input_muted[deck] {
-                    // Leaving LIVE or losing the stream must not leave a stale runtime mute.
-                    self.deck_input_muted[deck] = false;
-                    self.engine.set_deck_live_muted(deck, false);
-                    changed = true;
+                let live_on = live && self.deck_live_enabled[deck];
+                if !live {
+                    if !self.deck_live_enabled[deck] {
+                        self.deck_live_enabled[deck] = true;
+                        changed = true;
+                    }
+                    if self.deck_input_muted[deck] {
+                        // Leaving LIVE or losing the stream must not leave a stale runtime mute.
+                        self.deck_input_muted[deck] = false;
+                        self.engine.set_deck_live_muted(deck, false);
+                        changed = true;
+                    }
                 }
                 let (underruns, overruns) = self.engine.deck_input_stats(deck);
                 if underruns != self.deck_input_underruns[deck]
@@ -7258,7 +7521,11 @@ impl State {
                     changed = true;
                 }
                 let (peak_l, peak_r, clipped) = self.engine.deck_input_meter(deck);
-                let (peak_l, peak_r) = if live { (peak_l, peak_r) } else { (0.0, 0.0) };
+                let (peak_l, peak_r) = if live_on {
+                    (peak_l, peak_r)
+                } else {
+                    (0.0, 0.0)
+                };
                 for (channel, peak) in [peak_l, peak_r].into_iter().enumerate() {
                     let held =
                         live_input_meter_decay(self.live_input_meter_hold[deck][channel], peak);
@@ -7275,15 +7542,18 @@ impl State {
                     self.live_input_peak_hold[deck][channel] = peak_held;
                     self.live_input_segments[deck][channel].update(held, peak_held);
                 }
-                let clipped = live && clipped;
+                let clipped = live_on && clipped;
                 if clipped != self.live_input_clip[deck] {
                     self.live_input_clip[deck] = clipped;
                     changed = true;
                 }
-                if live {
+                if live_on {
                     self.engine
                         .deck_input_waveform(deck, &mut self.live_input_waveform[deck]);
-                    changed = true;
+                    if let Ok(mut shared) = self.live_input_waveform_shared[deck].lock() {
+                        *shared = self.live_input_waveform[deck];
+                    }
+                    self.live_input_wave_rev[deck].bump();
                 } else {
                     if self.live_preset_save_armed[deck] {
                         self.live_preset_save_armed[deck] = false;
@@ -7294,7 +7564,10 @@ impl State {
                         .any(|&peak| peak != 0.0)
                     {
                         self.live_input_waveform[deck].fill(0.0);
-                        changed = true;
+                        if let Ok(mut shared) = self.live_input_waveform_shared[deck].lock() {
+                            shared.fill(0.0);
+                        }
+                        self.live_input_wave_rev[deck].bump();
                     }
                 }
                 let info_text = live_input_info_text(
@@ -8247,6 +8520,10 @@ fn apply_live_preview_env(state: &mut State) {
     state.live_input_segments[0][0].update(0.72, 0.88);
     state.live_input_segments[0][1].update(0.58, 0.74);
     state.live_input_waveform[0] = live_preview_waveform();
+    if let Ok(mut shared) = state.live_input_waveform_shared[0].lock() {
+        *shared = state.live_input_waveform[0];
+    }
+    state.live_input_wave_rev[0].bump();
     state.deck_input_underruns[0] = 0;
     state.deck_input_overruns[0] = 0;
     state.live_input_stats[0].set("UR 0 · OR 0");
@@ -9209,44 +9486,26 @@ fn meter_px(amplitude: f32) -> f32 {
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.pending_source_switch.is_some() && !state.show_exit_confirm {
-        match event.key {
+    if let Some(modal) = state.pending_modal.clone() {
+        // Confirmation modals own the entire keyboard (including F11 and Ctrl+F):
+        // Escape cancels; Tab, Enter, and Space pass through to Rune so whichever
+        // button currently has focus activates cleanly (CANCEL is autofocused).
+        match &event.key {
             Key::Escape => {
-                state.cancel_pending_source_switch();
+                match modal {
+                    PendingModal::Exit => state.cancel_exit_confirmation(),
+                    PendingModal::Stop => state.resolve_stop(false),
+                    PendingModal::DeckDrop(_) => state.cancel_pending_deck_drop(),
+                    PendingModal::SourceSwitch(_) => state.cancel_pending_source_switch(),
+                }
                 return true;
             }
-            Key::Enter if !tx.key_repeat() => {
-                state.confirm_pending_source_switch();
-                return true;
-            }
-            Key::Tab => return false,
+            Key::Tab | Key::Enter => return false,
+            Key::Text(t) if t == " " => return false,
             _ => return true,
         }
     }
-    if state.pending_deck_drop.is_some() && !state.show_exit_confirm {
-        match event.key {
-            Key::Escape => {
-                state.cancel_pending_deck_drop();
-                return true;
-            }
-            Key::Enter if !tx.key_repeat() => {
-                state.confirm_pending_deck_drop();
-                return true;
-            }
-            Key::Tab => return false,
-            _ => return true,
-        }
-    }
-    if state.stop_pending && !state.show_exit_confirm {
-        if matches!(event.key, Key::Escape) {
-            state.resolve_stop(false);
-        }
-        return !matches!(event.key, Key::Tab | Key::Enter);
-    }
-    if !state.show_exit_confirm
-        && state.header_popover != HeaderPopover::None
-        && matches!(event.key, Key::Escape)
-    {
+    if state.header_popover != HeaderPopover::None && matches!(event.key, Key::Escape) {
         state.close_header_popover();
         return true;
     }
@@ -9267,24 +9526,6 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         tx.focus("library-search-input", true);
         return true;
-    }
-    if state.show_exit_confirm {
-        // The custom exit modal owns the keyboard: Enter exits, Esc cancels, Tab still cycles
-        // the modal's two buttons; all other keys stay swallowed so background shortcuts never
-        // fire behind the modal.
-        match event.key {
-            Key::Escape => {
-                state.cancel_exit_confirmation();
-                return true;
-            }
-            Key::Enter if !tx.key_repeat() => {
-                state.confirm_exit_confirmation();
-                tx.close_window();
-                return true;
-            }
-            Key::Tab => return false,
-            _ => return true,
-        }
     }
     if event.mods.ctrl || event.mods.cmd || event.mods.alt {
         return false;
@@ -9316,7 +9557,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !event.mods.shift
     {
         match key {
-            1 => state.fx_visible = !state.fx_visible,
+            1 => state.toggle_fx_console(),
             2 => state.toggle_sampler_panel(),
             3 => {
                 let deck = if state.settings.layout == LayoutMode::SingleDeck {
@@ -9411,8 +9652,12 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(text) if matches!(text.as_str(), "5" | "6" | "7" | "8") => {
-            let index = text.parse::<usize>().unwrap_or(5) - 5;
-            state.toggle_band_kill(1, index);
+            if state.settings.layout == LayoutMode::SingleDeck {
+                state.status = "Deck B band kills are hidden in 1-Deck mode.".into();
+            } else {
+                let index = text.parse::<usize>().unwrap_or(5) - 5;
+                state.toggle_band_kill(1, index);
+            }
             true
         }
         Key::Text(text) if text == "\\" => {
@@ -9505,7 +9750,15 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.trigger_sample(slot + if event.mods.shift { PAD_COUNT / 2 } else { 0 });
                 true
             } else if let Some(index) = "zxcv".find(character) {
-                state.set_band_momentary_kill(if event.mods.shift { 1 } else { 0 }, index, true);
+                let deck = if state.settings.layout == LayoutMode::SingleDeck {
+                    state.visible_single_deck.min(1)
+                } else if event.mods.shift {
+                    1
+                } else {
+                    0
+                };
+                state.held_momentary_kills[index] = Some(deck);
+                state.set_band_momentary_kill(deck, index, true);
                 true
             } else {
                 false
@@ -9526,7 +9779,12 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.show_exit_confirm {
+    if state.pending_modal.is_some() {
+        for index in 0..4 {
+            if let Some(deck) = state.held_momentary_kills[index].take() {
+                state.set_band_momentary_kill(deck, index, false);
+            }
+        }
         return true;
     }
     if event.mods.ctrl || event.mods.cmd || event.mods.alt || tx.text_focused() {
@@ -9537,7 +9795,10 @@ fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         let character = text.chars().next().unwrap_or(' ').to_ascii_lowercase();
         if let Some(index) = "zxcv".find(character) {
-            state.set_band_momentary_kill(if event.mods.shift { 1 } else { 0 }, index, false);
+            let deck = state.held_momentary_kills[index]
+                .take()
+                .unwrap_or(if event.mods.shift { 1 } else { 0 });
+            state.set_band_momentary_kill(deck, index, false);
             return true;
         }
         if character == 's' {
@@ -9597,11 +9858,21 @@ fn quit_request_response(exit_confirmed: bool, show_exit_confirm: &mut bool) -> 
 }
 
 fn on_close_request(state: &mut State, _tx: &mut Tx) -> CloseResponse {
-    close_request_response(state.exit_confirmed, &mut state.show_exit_confirm)
+    let mut show = state.show_exit_confirm();
+    let response = close_request_response(state.exit_confirmed, &mut show);
+    if show {
+        state.pending_modal = Some(PendingModal::Exit);
+    }
+    response
 }
 
 fn on_quit_request(state: &mut State, _tx: &mut Tx) -> QuitResponse {
-    quit_request_response(state.exit_confirmed, &mut state.show_exit_confirm)
+    let mut show = state.show_exit_confirm();
+    let response = quit_request_response(state.exit_confirmed, &mut show);
+    if show {
+        state.pending_modal = Some(PendingModal::Exit);
+    }
+    response
 }
 
 const MIN_WINDOW_SIZE: (f32, f32) = (1360.0, 720.0);
@@ -9800,6 +10071,9 @@ mod tests {
                     round * 2
                 };
                 state.library_load_row_to_deck(first + deck, deck);
+                if state.pending_deck_drop().is_some() {
+                    state.confirm_pending_deck_drop();
+                }
             }
             while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
                 assert!(std::time::Instant::now() < deadline);
@@ -10858,7 +11132,7 @@ mod tests {
         state.request_stop();
         state.resolve_stop(true);
         assert_eq!(state.pad_loop_mask, 0);
-        assert!(!state.stop_pending);
+        assert!(!state.stop_pending());
         state.library.clear_prepare();
         state.library.toggle_prepare(&track_next);
         state.rebuild_library_cache();
@@ -11531,6 +11805,8 @@ mod tests {
         let q2 = make_wav("q2.wav", 0.5);
         let q3 = make_wav("q3.wav", 0.5);
         let queued = make_wav("queued.wav", 0.5);
+        let library_track = make_wav("library-track.wav", 0.5);
+        let live_track = make_wav("live-track.wav", 0.5);
 
         let mut state = State::new();
         state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
@@ -11567,12 +11843,11 @@ mod tests {
             TrackDropTarget::DeckA,
         );
         let pending = state
-            .pending_deck_drop
-            .as_ref()
+            .pending_deck_drop()
             .expect("playing deck drop must wait for confirmation");
         assert_eq!(pending.deck, 0);
         assert_eq!(pending.path, dropped);
-        assert_eq!(pending.title, "Dropped Track");
+        assert_eq!(pending.title, state.library.title_for_path(&dropped));
         assert_eq!(
             state.deck_track_paths[0].as_deref(),
             Some(track_a.as_path()),
@@ -11580,7 +11855,7 @@ mod tests {
         );
 
         state.confirm_pending_deck_drop();
-        assert!(state.pending_deck_drop.is_none());
+        assert!(state.pending_deck_drop().is_none());
         wait_loads(&mut state);
         assert_eq!(state.engine.take_deck_load_error(0), None);
         assert_eq!(
@@ -11592,6 +11867,97 @@ mod tests {
             !state.engine.is_playing_deck(0),
             "confirmed drop must load paused (autoplay = false)"
         );
+
+        // Library and file-dialog loads go through the same playing/LIVE guard as drag-and-drop.
+        state.engine.play_deck(0);
+        state.deck_playing[0] = true;
+        let generation_0 = state.engine.deck_load_generation(0);
+
+        state.load_library_path(0, library_track.clone());
+        let pending = state
+            .pending_deck_drop()
+            .expect("library load onto a playing deck must wait for confirmation");
+        assert_eq!(pending.deck, 0);
+        assert_eq!(pending.path, library_track);
+        assert!(pending.autoplay);
+        assert!(!pending.was_live);
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(dropped.as_path()),
+            "playing deck keeps its track while the library-load modal is open"
+        );
+        assert_eq!(state.engine.deck_load_generation(0), generation_0);
+        state.cancel_pending_deck_drop();
+        assert!(state.pending_deck_drop().is_none());
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(dropped.as_path())
+        );
+
+        state.load_external_track_to(0, library_track.clone());
+        let pending = state
+            .pending_deck_drop()
+            .expect("external load onto a playing deck must wait for confirmation");
+        assert_eq!(pending.deck, 0);
+        assert_eq!(pending.path, library_track);
+        assert!(pending.autoplay && !pending.was_live);
+        state.confirm_pending_deck_drop();
+        assert!(state.pending_deck_drop().is_none());
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(0), None);
+        assert!(state.engine.deck_load_generation(0) > generation_0);
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(library_track.as_path())
+        );
+        assert!(
+            state.engine.is_playing_deck(0),
+            "confirmed library/file load autoplays"
+        );
+
+        // An active LIVE deck is guarded even when its transport is not playing, and confirming
+        // switches it back to FILE before the new load starts.
+        state.deck_playing[1] = false;
+        state.params.set(ParamId::DECK_B_SOURCE, 1.0);
+        assert!(state.deck_source_live(1));
+        let generation_1 = state.engine.deck_load_generation(1);
+
+        state.load_external_track_to(1, live_track.clone());
+        let pending = state
+            .pending_deck_drop()
+            .expect("external load onto a LIVE deck must wait for confirmation");
+        assert_eq!(pending.deck, 1);
+        assert_eq!(pending.path, live_track);
+        assert!(pending.autoplay);
+        assert!(pending.was_live);
+        assert!(state.deck_source_live(1));
+        assert_eq!(state.engine.deck_load_generation(1), generation_1);
+        state.cancel_pending_deck_drop();
+        assert!(state.pending_deck_drop().is_none());
+        assert!(state.deck_source_live(1));
+
+        state.load_library_path(1, library_track.clone());
+        let pending = state
+            .pending_deck_drop()
+            .expect("library load onto a LIVE deck must wait for confirmation");
+        assert_eq!(pending.deck, 1);
+        assert_eq!(pending.path, library_track);
+        assert!(pending.autoplay);
+        assert!(pending.was_live);
+        state.confirm_pending_deck_drop();
+        assert!(state.pending_deck_drop().is_none());
+        assert!(
+            !state.deck_source_live(1) && !state.engine.deck_source_live(1),
+            "confirming a LIVE-deck load switches LIVE -> FILE before loading"
+        );
+        wait_loads(&mut state);
+        assert_eq!(state.engine.take_deck_load_error(1), None);
+        assert!(state.engine.deck_load_generation(1) > generation_1);
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(library_track.as_path())
+        );
+        assert!(!state.deck_source_live(1));
 
         // Queue drops reorder an existing QueueItem and insert a LibraryTrack at the index.
         state.library.toggle_prepare(&q1);
@@ -11775,8 +12141,18 @@ mod tests {
         assert!(state.autodj_visual_state().single_deck_mix.is_none());
         assert!(state.engine.is_playing_deck(1));
         assert!(
-            !state.params.get_bool(ParamId::SINGLE_DECK_MODE),
-            "incoming Deck B stays audible after the 1-Deck flip"
+            state.params.get_bool(ParamId::SINGLE_DECK_MODE),
+            "1-Deck locks the visible deck after the flip"
+        );
+        assert_eq!(
+            state.engine.single_deck_side(),
+            1,
+            "single-deck audio lock targets visible Deck B"
+        );
+        assert_eq!(
+            state.params.get(ParamId::CROSSFADER),
+            1.0,
+            "Deck B side stays parked after the 1-Deck flip"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12058,7 +12434,7 @@ mod tests {
         state.deck_playing[0] = true;
         state.request_deck_source(0, true);
         assert_eq!(
-            state.pending_source_switch,
+            state.pending_source_switch().copied(),
             Some(PendingSourceSwitch {
                 deck: 0,
                 target_live: true,
@@ -12066,20 +12442,20 @@ mod tests {
         );
         assert!(!state.deck_source_live(0));
         state.cancel_pending_source_switch();
-        assert!(state.pending_source_switch.is_none());
+        assert!(state.pending_source_switch().is_none());
         assert!(!state.deck_source_live(0));
 
         // Paused FILE deck -> LIVE switches immediately with no confirmation modal.
         state.deck_playing[0] = false;
         state.request_deck_source(0, true);
-        assert!(state.pending_source_switch.is_none());
+        assert!(state.pending_source_switch().is_none());
 
-        // Active LIVE deck -> FILE opens confirmation guard and confirms/cancels cleanly.
+        // Active LIVE deck (ON) -> FILE opens confirmation guard and confirms/cancels cleanly.
         state.params.set(ParamId::DECK_A_SOURCE, 1.0);
-        assert!(state.deck_source_live(0));
+        assert!(state.deck_live_is_on(0));
         state.request_deck_source(0, false);
         assert_eq!(
-            state.pending_source_switch,
+            state.pending_source_switch().copied(),
             Some(PendingSourceSwitch {
                 deck: 0,
                 target_live: false,
@@ -12087,7 +12463,261 @@ mod tests {
         );
         assert!(state.deck_source_live(0));
         state.confirm_pending_source_switch();
-        assert!(state.pending_source_switch.is_none());
+        assert!(state.pending_source_switch().is_none());
         assert!(!state.deck_source_live(0));
+
+        // Standby LIVE deck (OFF) -> FILE switches immediately with no confirmation modal.
+        state.params.set(ParamId::DECK_A_SOURCE, 1.0);
+        state.deck_live_enabled[0] = true;
+        state.toggle_live_enabled(0);
+        assert!(state.deck_source_live(0));
+        assert!(!state.deck_live_is_on(0));
+        state.request_deck_source(0, false);
+        assert!(state.pending_source_switch().is_none());
+        assert!(!state.deck_source_live(0));
+    }
+
+    #[test]
+    fn final_polish_auto_both_playing_and_double_click_load_paused() {
+        let dir = std::env::temp_dir().join(format!(
+            "slktr-final-polish-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_wav = |name: &str, secs: f32| {
+            let path = dir.join(name);
+            let sr = 44_100u32;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            let total = (sr as f32 * secs) as usize;
+            for i in 0..total {
+                let sample = (((i as f32 / sr as f32) * 220.0 * std::f32::consts::TAU).sin()
+                    * 12_000.0) as i16;
+                writer.write_sample(sample).unwrap();
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        let track_a = make_wav("track-a.wav", 2.0);
+        let track_b = make_wav("track-b.wav", 2.0);
+        let track_c = make_wav("track-c.wav", 2.0);
+
+        let mut state = State::new();
+        state.settings.layout = LayoutMode::DualDeck;
+        state.sync_single_deck_audio();
+        state.library.prepare = vec![track_c.clone()];
+        let wait_loads = |state: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state.deck_loading = [false, false];
+        };
+
+        // 1) Library double-click while Deck A is playing loads paused onto inactive Deck B.
+        state.load_track_with_policy(0, track_a.clone(), true, false);
+        wait_loads(&mut state);
+        state.engine.play_deck(0);
+        state.deck_playing = [true, false];
+        state.load_library_double_click(track_b.clone());
+        assert!(
+            state.pending_deck_drop().is_none(),
+            "double-click should target empty Deck B without opening a confirmation modal"
+        );
+        wait_loads(&mut state);
+        assert_eq!(
+            state.deck_track_paths[0].as_deref(),
+            Some(track_a.as_path())
+        );
+        assert_eq!(
+            state.deck_track_paths[1].as_deref(),
+            Some(track_b.as_path())
+        );
+        assert!(state.engine.is_playing_deck(0));
+        assert!(
+            !state.engine.is_playing_deck(1) && !state.deck_playing[1],
+            "double-click must load paused (autoplay = false) onto Deck B"
+        );
+
+        // When both decks are playing, double-click opens the confirmation modal instead of clobbering.
+        state.engine.play_deck(1);
+        state.deck_playing = [true, true];
+        state.load_library_double_click(track_c.clone());
+        let pending = state
+            .pending_deck_drop()
+            .expect("double-click with both decks playing must open confirmation modal");
+        assert_eq!(pending.deck, 0);
+        assert!(!pending.autoplay);
+        state.cancel_pending_deck_drop();
+
+        // 2) Enabling AUTO while both decks are playing picks up immediately via crossfader tie-break.
+        state.params.set(ParamId::CROSSFADER, 0.8);
+        state.toggle_auto_dj();
+        assert!(state.autodj.config.auto_enabled);
+        assert_eq!(state.status, "AutoDJ: ON.");
+        let visual = state.cached_autodj_visual();
+        assert!(visual.auto_owns_crossfader);
+        assert_eq!(
+            visual.sweep_direction,
+            Some(autodj::CrossfadeDirection::BToA)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn modal_keyboard_blocks_confirm_and_leaks_shortcuts() {
+        let mut state = State::new();
+        let event = |key: Key, mods: rune::Mods| KeyEvent { key, mods };
+        let modals = [
+            PendingModal::Exit,
+            PendingModal::Stop,
+            PendingModal::DeckDrop(PendingDeckDrop {
+                deck: 0,
+                path: PathBuf::from("replacement.wav"),
+                title: "Replacement".into(),
+                autoplay: true,
+                was_live: false,
+            }),
+            PendingModal::SourceSwitch(PendingSourceSwitch {
+                deck: 0,
+                target_live: false,
+            }),
+        ];
+        for modal in modals {
+            state.exit_confirmed = false;
+            state.pad_loop_mask = 1;
+            state.hamburger_open = true;
+            state.library_visible = true;
+            state.deck_track_paths[0] = Some(PathBuf::from("original.wav"));
+            state.params.set(ParamId::DECK_A_SOURCE, 1.0);
+            state.pending_modal = Some(modal.clone());
+            let original_deck = state.deck_track_paths[0].clone();
+
+            // Rune's focused button owns Enter/Space/Tab; never confirm behind it.
+            for key in [Key::Enter, Key::Text(" ".into()), Key::Tab] {
+                let mut tx = Tx::default();
+                assert!(
+                    !on_key_capture(&mut state, &event(key, rune::Mods::default()), &mut tx),
+                    "{modal:?} must delegate Enter/Space/Tab to the focused button"
+                );
+                assert_eq!(state.pending_modal.as_ref(), Some(&modal));
+            }
+            assert!(!state.exit_confirmed);
+            assert_eq!(state.pad_loop_mask, 1);
+            assert_eq!(state.deck_track_paths[0], original_deck);
+            assert!(state.deck_source_live(0));
+
+            // F11 and Ctrl+F stay swallowed instead of leaking to the UI behind the modal.
+            let mut tx = Tx::default();
+            assert!(on_key_capture(
+                &mut state,
+                &event(Key::Function(11), rune::Mods::default()),
+                &mut tx
+            ));
+            assert!(
+                state.hamburger_open,
+                "F11 must not reach the UI behind a modal"
+            );
+            assert_eq!(state.pending_modal.as_ref(), Some(&modal));
+            for key in [Key::Text("f".into()), Key::Command('f')] {
+                let mut tx = Tx::default();
+                let ctrl = rune::Mods {
+                    ctrl: true,
+                    ..Default::default()
+                };
+                assert!(
+                    on_key_capture(&mut state, &event(key, ctrl), &mut tx),
+                    "Ctrl+F must be swallowed by an open modal"
+                );
+                assert_eq!(state.pending_modal.as_ref(), Some(&modal));
+            }
+
+            // Escape cancels the active modal without confirming any destructive action.
+            let mut tx = Tx::default();
+            assert!(on_key_capture(
+                &mut state,
+                &event(Key::Escape, rune::Mods::default()),
+                &mut tx
+            ));
+            assert!(
+                state.pending_modal.is_none(),
+                "{modal:?} must cancel on Escape"
+            );
+            assert!(!state.exit_confirmed);
+            assert_eq!(state.pad_loop_mask, 1);
+            assert_eq!(state.deck_track_paths[0], original_deck);
+            assert!(state.deck_source_live(0));
+        }
+    }
+
+    #[test]
+    fn single_deck_preset_keeps_deck_b_lock_and_kills_guard_5_to_8() {
+        let mut state = State::new();
+        state.settings.layout = LayoutMode::SingleDeck;
+        state.visible_single_deck = 1;
+        state.crate_deck = 1;
+        state.sync_single_deck_audio();
+        assert!(state.params.get_bool(ParamId::SINGLE_DECK_MODE));
+        assert_eq!(state.engine.single_deck_side(), 1);
+        assert_eq!(state.params.get(ParamId::CROSSFADER), 1.0);
+
+        let preset_count = factory_presets().len();
+        for index in 0..preset_count {
+            state.apply_factory_preset(index);
+            assert_eq!(state.visible_single_deck, 1);
+            assert!(
+                state.params.get_bool(ParamId::SINGLE_DECK_MODE),
+                "factory preset {index} must keep the 1-Deck lock active"
+            );
+            assert_eq!(
+                state.engine.single_deck_side(),
+                1,
+                "factory preset {index} must lock visible Deck B"
+            );
+            assert_eq!(
+                state.params.get(ParamId::CROSSFADER),
+                1.0,
+                "factory preset {index} must keep Deck B's crossfader side"
+            );
+        }
+
+        for visible in [1, 0] {
+            state.visible_single_deck = visible;
+            state.crate_deck = visible;
+            state.sync_single_deck_audio();
+            for key in ["5", "6", "7", "8"] {
+                let mut tx = Tx::default();
+                assert!(on_key(
+                    &mut state,
+                    &KeyEvent {
+                        key: Key::Text(key.into()),
+                        mods: rune::Mods::default(),
+                    },
+                    &mut tx
+                ));
+            }
+            assert_eq!(
+                state.status, "Deck B band kills are hidden in 1-Deck mode.",
+                "keys 5-8 report the guard instead of touching deck kills"
+            );
+            for deck in 0..2 {
+                for index in 0..4 {
+                    assert!(
+                        !state.params.get_bool(ParamId::BAND_KILLS[deck][index]),
+                        "Deck {deck} band {index} kill must remain off"
+                    );
+                }
+            }
+        }
     }
 }
