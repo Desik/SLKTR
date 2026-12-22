@@ -25,13 +25,13 @@
 </p>
 </details>
 
-## What’s new in 0.1.6
+## What’s new in 0.1.7
 
-- **Mix in DJ Mode.** Zoom into waveforms, jump by beats and loop a phrase. Shape each deck with its own filter.
-- **Line up the next tune.** Queue tracks with **Add to Prepare**. Turn on **AUTO** to mix between two file decks, then move the crossfader to take over.
-- **Dig through your library.** Filter by key or tempo, edit crates in place and analyze a selection while the music plays.
+- **One-click deck handoff & 1-Deck AutoDJ.** Press the directional handoff button (`→◉` / `◉←`) or `F3`/`F4` for a quantized transition to the opposite deck even with **AUTO** off. **AUTO**, **MIX**, and handoff now work in **1 DECK** mode via the shadow deck, with **Smart**, **Trim Intro/Outro**, **Fade Out / Cut In**, and **Back-to-Back** modes plus **Trim Silence (-48 dB)**.
+- **Drag-and-drop & deck safety.** Drag tracks onto Deck A, Deck B, or **QUEUE**, reorder queue rows directly, and double-click to load paused onto an open deck. Playing and active **LIVE** decks confirm before replacing, and **LIVE** decks now include an explicit **ON / OFF** switch beside **MUTE**.
+- **Unified popovers & 1-Deck layout.** Split **AUTO** and **MIX** popovers share one elevated shell with **Settings**, the 5-column horizontal FX rack stays consistent in **1 DECK** and **2 DECK** layouts, and **QUEUE** opens by default with the library.
 
-Deck looping now defaults to off. [Read the full changelog](CHANGELOG.md).
+[Read the full changelog](CHANGELOG.md).
 
 ## Get started on Windows
 
