@@ -22,10 +22,14 @@ use crate::params::ParamId;
 use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis};
 use crate::{DropdownId, LayoutMode, State};
 use rune::{
-    Color, Cursor, Drag, El, Icon, LoopSpec, Phase, Shape, TextStyle, canvas_with, col, el, icon,
-    row, text,
+    Color, Cursor, Drag, El, Icon, LoopSpec, Phase, Shape, TextStyle, canvas_with,
+    canvas_with_live, col, el, icon, row, text,
 };
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Hardware waveform columns drawn from the 384-bucket engine overview (three buckets each).
 const WAVE_COLUMNS: usize = 128;
@@ -164,6 +168,80 @@ pub(super) struct ResolvedGrid {
     pub(super) bar_interval: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridCacheKey {
+    deck: usize,
+    duration_bits: u64,
+    analysis_fingerprint: u64,
+}
+
+struct GridCacheEntry {
+    key: GridCacheKey,
+    grid: Arc<ResolvedGrid>,
+}
+
+thread_local! {
+    static GRID_CACHE: RefCell<[Option<GridCacheEntry>; 2]> =
+        const { RefCell::new([None, None]) };
+}
+
+/// Hashes only the grid fields that affect resolved markers so manual downbeat nudges and grid
+/// edits invalidate the per-deck cache immediately without scanning every beat each frame.
+fn grid_analysis_fingerprint(analysis: &TrackAnalysis) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    analysis.downbeat_offset.to_bits().hash(&mut hasher);
+    if let Some(grid) = analysis.beat_grid.as_ref() {
+        1u8.hash(&mut hasher);
+        grid.bpm.to_bits().hash(&mut hasher);
+        grid.first_beat_seconds.to_bits().hash(&mut hasher);
+        grid.is_constant().hash(&mut hasher);
+        grid.beats.len().hash(&mut hasher);
+        grid.downbeats.len().hash(&mut hasher);
+        grid.bars.len().hash(&mut hasher);
+        for bound in [
+            grid.beats.first(),
+            grid.beats.last(),
+            grid.downbeats.first(),
+            grid.downbeats.get(1),
+            grid.downbeats.last(),
+            grid.bars.first(),
+            grid.bars.last(),
+        ] {
+            bound
+                .copied()
+                .map_or(u64::MAX, f64::to_bits)
+                .hash(&mut hasher);
+        }
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn cached_grid(deck: usize, duration: f64, analysis: &TrackAnalysis) -> Arc<ResolvedGrid> {
+    let deck = deck.min(1);
+    let key = GridCacheKey {
+        deck,
+        duration_bits: duration.to_bits(),
+        analysis_fingerprint: grid_analysis_fingerprint(analysis),
+    };
+    GRID_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let slot = &mut cache[deck];
+        if let Some(entry) = slot.as_ref()
+            && entry.key == key
+        {
+            return Arc::clone(&entry.grid);
+        }
+        let grid = Arc::new(resolve_grid_markers(analysis, duration));
+        *slot = Some(GridCacheEntry {
+            key,
+            grid: Arc::clone(&grid),
+        });
+        grid
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CueOverlay {
     pub(super) fraction: f32,
@@ -174,7 +252,7 @@ pub(super) struct CueOverlay {
 #[derive(Clone)]
 pub(super) struct WaveOverlay {
     pub(super) duration: f64,
-    pub(super) grid: ResolvedGrid,
+    pub(super) grid: Arc<ResolvedGrid>,
     pub(super) cues: Vec<CueOverlay>,
     pub(super) beat_color: Color,
     pub(super) bar_color: Color,
@@ -316,6 +394,7 @@ pub(super) fn resolve_grid_markers(analysis: &TrackAnalysis, duration: f64) -> R
     let match_epsilon = beat_interval
         .map(|interval| interval.max(0.001) * 1.0e-3)
         .unwrap_or(1.0e-4);
+    bars.sort_by(f64::total_cmp);
     for (sequence, time) in bars.into_iter().enumerate() {
         resolved.markers.push(GridMarker {
             seconds: time,
@@ -330,10 +409,17 @@ pub(super) fn resolve_grid_markers(analysis: &TrackAnalysis, duration: f64) -> R
         .collect::<Vec<_>>();
     let mut beat_sequence = 0;
     for time in beats {
-        if bar_times
-            .iter()
-            .any(|bar| (*bar - time).abs() <= match_epsilon)
-        {
+        // Bar times are sorted: binary-search the first bar at/after `time - epsilon` and
+        // check it and its predecessor instead of scanning every bar for each beat.
+        let next = bar_times.partition_point(|bar| *bar < time - match_epsilon);
+        let overlaps_bar = bar_times
+            .get(next)
+            .is_some_and(|bar| (*bar - time).abs() <= match_epsilon)
+            || next
+                .checked_sub(1)
+                .and_then(|previous| bar_times.get(previous))
+                .is_some_and(|bar| (*bar - time).abs() <= match_epsilon);
+        if overlaps_bar {
             continue;
         }
         resolved.markers.push(GridMarker {
@@ -491,7 +577,7 @@ pub(super) fn wave_overlay(state: &State, deck: usize, duration: f64) -> Option<
     }
     let analysis = state.deck_analysis(deck)?;
     let p = palette(state.settings.theme);
-    let grid = resolve_grid_markers(analysis, duration);
+    let grid = cached_grid(deck, duration, analysis);
     let cues = cue_overlays(analysis, duration, p);
     if grid.markers.is_empty() && cues.is_empty() {
         return None;
@@ -733,7 +819,7 @@ pub(super) fn auto_cue_overview_layer(
     if !duration.is_finite() || duration <= 0.0 {
         return None;
     }
-    let bounds = state.autodj_visual_state().cue_bounds[deck.min(1)]?;
+    let bounds = state.cached_autodj_visual().cue_bounds[deck.min(1)]?;
     let overlay_palette = palette(state.settings.theme);
     let canvas = canvas_with(move |[width, height], _scale| {
         draw_auto_cue_overview_overlay(width, height, duration, bounds, overlay_palette)
@@ -981,6 +1067,12 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let p = palette(state.settings.theme);
     let live = state.deck_source_live(deck);
+    // Narrow dual-deck strips keep every transport/loop control on the fixed 24 pt row: tighter
+    // gaps and padding plus no wrapping keep them clear of the overview waveform below.
+    let compact = state.settings.layout == LayoutMode::DualDeck && state.window_size()[0] < 1320.0;
+    let chip_px = if compact { 3.0 } else { 7.0 };
+    let button_px = if compact { 4.0 } else { 7.0 };
+    let control_gap = if compact { 1.0 } else { 2.0 };
     // File-only controls stay live in FILE mode and are only dimmed/disabled while the deck is
     // sourcing LIVE. Always write disabled(live) and opacity explicitly so a node that was
     // disabled in LIVE mode is re-enabled when the deck returns to FILE.
@@ -1002,7 +1094,8 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             playing,
             accent,
         )
-        .min_w(66.0)
+        .px(button_px)
+        .min_w(if compact { 56.0 } else { 66.0 })
         .border(1.0, if playing { accent } else { accent.alpha(0.55) })
         .on_press(move |state: &mut State| {
             if !state.deck_source_live(deck) {
@@ -1023,6 +1116,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             false,
             p.amber,
         )
+        .px(button_px)
         .on_press(move |state: &mut State| {
             if !state.deck_source_live(deck) {
                 if state.shift_held {
@@ -1046,6 +1140,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             accent,
             move |state| state.seek_fraction(deck, 0.0),
         )
+        .px(chip_px)
         .label("Return to track start"),
     );
     let previous = file_only(
@@ -1057,6 +1152,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             false,
             accent,
         )
+        .px(button_px)
         .label("Play previous crate track")
         .on_press(move |state: &mut State| {
             if !state.deck_source_live(deck) {
@@ -1074,6 +1170,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             false,
             accent,
         )
+        .px(button_px)
         .label("Play next crate track")
         .on_press(move |state: &mut State| {
             if !state.deck_source_live(deck) {
@@ -1083,7 +1180,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     );
 
     let playback = row()
-        .gap(2.0)
+        .gap(control_gap)
         .items_center()
         .shrink_by(0.0)
         .child(restart)
@@ -1101,6 +1198,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             looping || ab,
             accent,
         )
+        .px(button_px)
         .on_press(move |state: &mut State| {
             if !state.deck_source_live(deck) {
                 if state.shift_held {
@@ -1123,24 +1221,27 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         _ => "32",
     };
     let loop_controls = row()
-        .gap(2.0)
+        .gap(control_gap)
         .items_center()
         .shrink_by(0.0)
         .child(loop_button)
-        .child(file_only(dense_chip(
-            p,
-            format!("deck-{deck}-halve"),
-            "1/2",
-            false,
-            accent,
-            move |state| {
-                if state.shift_held {
-                    state.set_loop_a(deck);
-                } else {
-                    state.beat_loop(deck, -1);
-                }
-            },
-        )))
+        .child(file_only(
+            dense_chip(
+                p,
+                format!("deck-{deck}-halve"),
+                "1/2",
+                false,
+                accent,
+                move |state| {
+                    if state.shift_held {
+                        state.set_loop_a(deck);
+                    } else {
+                        state.beat_loop(deck, -1);
+                    }
+                },
+            )
+            .px(chip_px),
+        ))
         .child(file_only(
             dense_chip(
                 p,
@@ -1156,31 +1257,37 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
                     }
                 },
             )
+            .px(chip_px)
             .learn_press(state, ParamId::DECK_LOOP_ABS[deck]),
         ))
-        .child(file_only(dense_chip(
-            p,
-            format!("deck-{deck}-double"),
-            "2x",
-            false,
-            accent,
-            move |state| {
-                if state.shift_held {
-                    state.set_loop_b(deck);
-                } else {
-                    state.beat_loop(deck, 1);
-                }
-            },
-        )));
-    // Keep the loop switch and its markers together when the deck is narrow.
-    row()
+        .child(file_only(
+            dense_chip(
+                p,
+                format!("deck-{deck}-double"),
+                "2x",
+                false,
+                accent,
+                move |state| {
+                    if state.shift_held {
+                        state.set_loop_b(deck);
+                    } else {
+                        state.beat_loop(deck, 1);
+                    }
+                },
+            )
+            .px(chip_px),
+        ));
+    // Keep the loop switch and its markers together on one row when the deck is wide; narrow
+    // decks drop wrapping so the strip never grows past the fixed CONTROL_H_SMALL row.
+    let mut strip = row()
         .w_full()
-        .gap(5.0)
+        .gap(if compact { 3.0 } else { 5.0 })
         .items_center()
-        .justify_between()
-        .flex_wrap()
-        .child(playback)
-        .child(loop_controls)
+        .justify_between();
+    if !compact {
+        strip = strip.flex_wrap();
+    }
+    strip.child(playback).child(loop_controls)
 }
 
 pub(super) fn packed_cue_color(value: u32) -> Option<Color> {
@@ -1564,11 +1671,26 @@ fn live_clip_pill(state: &State, deck: usize) -> El {
 }
 
 /// Clickable live-input health badge: green OK, red DROPS. Activating it resets the raw underrun
-/// and overrun counters and the latched clip flag.
+/// and overrun counters and the latched clip flag. Shows a muted STANDBY pill while the LIVE
+/// input power switch is OFF.
 fn live_health_badge(state: &State, deck: usize) -> El {
     let p = palette(state.settings.theme);
     let underruns = state.deck_input_underruns[deck];
     let overruns = state.deck_input_overruns[deck];
+    if !state.deck_live_is_on(deck) {
+        return el()
+            .key(format!("deck-{deck}-input-health"))
+            .role("status")
+            .label("Live input standby")
+            .h(CONTROL_H_SMALL)
+            .px(6.0)
+            .shrink_by(0.0)
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, p.line)
+            .center()
+            .child(label("STANDBY", TYPE_META, 800.0, p.dim));
+    }
     if crate::live_input_identity_from_status(&state.deck_input_status[deck]).is_none() {
         return el().key(format!("deck-{deck}-input-health")).inert();
     }
@@ -1602,15 +1724,16 @@ fn live_health_badge(state: &State, deck: usize) -> El {
         .child(label(caption, TYPE_META, 800.0, color))
 }
 
-/// Draws the scrolling LIVE input waveform: thin mirrored bars centred vertically, oldest at
-/// the left and newest at the right so fresh peaks enter on the right and scroll left.
-fn draw_live_waveform(
+/// Appends the scrolling LIVE input waveform bars into a prepared canvas shape: thin mirrored
+/// bars centred vertically, oldest at the left and newest at the right so fresh peaks enter on
+/// the right and scroll left.
+fn draw_live_waveform_into(
+    mut shape: Shape,
     samples: &[f32; INPUT_WAVEFORM_BINS],
     width: f32,
     height: f32,
     color: Color,
 ) -> Shape {
-    let mut shape = Shape::new();
     if width <= 0.0 || height <= 0.0 {
         return shape;
     }
@@ -1649,16 +1772,27 @@ fn live_wave_bar_half(peak: f32, max_half: f32) -> f32 {
 /// Main LIVE visual slot: a full-width waveform well (same size as the FILE progress well) with
 /// the stereo L/R meters and CLIP pill docked along its bottom edge.
 fn live_canvas(state: &State, deck: usize, accent: Color) -> El {
+    let live_on = state.deck_live_is_on(deck);
     let muted = state.deck_input_muted[deck];
-    let wave_color = if muted {
+    let wave_color = if !live_on {
+        accent.alpha(0.18)
+    } else if muted {
         accent.alpha(0.35)
     } else {
         accent.alpha(0.92)
     };
-    let samples = state.live_input_waveform[deck];
-    canvas_with(move |[width, height], _scale| {
-        draw_live_waveform(&samples, width, height, wave_color)
-    })
+    // Paint-time reads come from the shared sample ring gated by the per-deck live revision, so
+    // incoming LIVE waveform updates repaint the canvas without rebuilding the view tree.
+    let samples_arc = Arc::clone(&state.live_input_waveform_shared[deck]);
+    canvas_with_live(
+        &state.live_input_wave_rev[deck],
+        move |[width, height], _scale, shape| {
+            let samples = samples_arc
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            draw_live_waveform_into(shape, &samples, width, height, wave_color)
+        },
+    )
     .key(format!("deck-{deck}-live-wave-canvas"))
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.))
     .inert()
@@ -1707,28 +1841,64 @@ pub(super) fn live_wave_slot(state: &State, deck: usize, accent: Color, wave_hei
         .child(live_meters(state, deck).h(LIVE_METER_DOCK_H))
 }
 
-/// Reclaimed LIVE transport row: IN label + capped device selector, stream readout, health badge
-/// and MUTE, all on one CONTROL_H_SMALL row.
+/// Reclaimed LIVE transport row: IN label + capped device selector, stream readout, health badge,
+/// ON / OFF power switch and MUTE, all on one CONTROL_H_SMALL row.
 pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
+    let live_on = state.deck_live_is_on(deck);
     let muted = state.deck_input_muted[deck];
+    let power = tiny_button(
+        p,
+        format!("deck-{deck}-live-power"),
+        if live_on { "ON" } else { "OFF" },
+        live_on,
+        p.green,
+        move |state| state.toggle_live_enabled(deck),
+    )
+    .role("switch")
+    .checked(live_on)
+    .h(CONTROL_H_SMALL)
+    .shrink_by(0.0)
+    .center()
+    .label(if live_on {
+        "Live input ON; activate to turn OFF (standby)"
+    } else {
+        "Live input OFF (standby); activate to turn ON"
+    })
+    .help(if live_on {
+        "Turn live input OFF (standby)"
+    } else {
+        "Turn live input ON"
+    });
     let mute = tiny_button(
         p,
         format!("deck-{deck}-live-mute"),
         "MUTE",
-        muted,
+        live_on && muted,
         p.amber,
-        move |state| state.toggle_live_mute(deck),
+        move |state| {
+            if state.deck_live_is_on(deck) {
+                state.toggle_live_mute(deck);
+            }
+        },
     )
     .h(CONTROL_H_SMALL)
     .shrink_by(0.0)
     .center()
-    .label(if muted {
+    .label(if !live_on {
+        "Live input OFF (standby); turn ON to enable MUTE"
+    } else if muted {
         "Live input muted; activate to unmute"
     } else {
         "Mute live input"
     })
-    .help("Silence this deck's live input while keeping the capture stream warm");
+    .help(if !live_on {
+        "MUTE is available when the live input is ON"
+    } else {
+        "Silence this deck's live input while keeping the capture stream warm"
+    })
+    .disabled(!live_on)
+    .opacity(if live_on { 1.0 } else { LIVE_DISABLED_OPACITY });
     let device = dropdown_trigger(state, p, DropdownId::DeckInput(deck), accent, 280.0)
         .h(CONTROL_H_SMALL)
         .min_h(CONTROL_H_SMALL)
@@ -1753,8 +1923,8 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
         .min_w(0.0)
         .shrink_by(0.0)
         .live_text(&state.live_input_info[deck]);
-    // Keep the stream readout, health badge and MUTE at full content width; the IN selector
-    // (capped at 50% via w_frac) gives up width first so the metadata never turns into an ellipsis.
+    // Keep the stream readout, health badge, ON/OFF switch and MUTE at full content width; the IN
+    // selector (capped at 50% via w_frac) gives up width first so metadata never turns into an ellipsis.
     let right = row()
         .grow(1.0)
         .min_w(0.0)
@@ -1764,6 +1934,7 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
         .gap(5.0)
         .child(info_text)
         .child(live_health_badge(state, deck))
+        .child(power)
         .child(mute);
     row()
         .key(format!("deck-{deck}-live-controls"))
@@ -2099,8 +2270,9 @@ fn single_live_control_panel(state: &State, deck: usize, accent: Color, height: 
 
 /// One quick Live Input Preset pad matching the FILE hot-cue pad anatomy: the square slot
 /// number badge is vertically centered on the left, with the preset title and compact
-/// `BUF · HPF · WIDTH` readout stacked to its right. All pads keep their slot-colored border
-/// and subtle tinted fill; active vs. inactive is carried by the badge (solid vs. hollow).
+/// `BUF · HPF · WIDTH` readout stacked to its right. Inactive pads stay dark neutral with a
+/// hollow slot-colored number outline; the active pad carries a subtle tinted fill, a
+/// full-perimeter slot-colored border and a solid filled number badge.
 fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
     let p = palette(state.settings.theme);
     let preset = state.live_presets[deck][slot];
@@ -2114,7 +2286,8 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
     let active = state.live_preset_active[deck] == Some(slot);
     let save_armed = state.live_preset_save_armed[deck];
     let subline = crate::live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct);
-    let badge_ink = p.well;
+    let badge_fill = if active { color } else { p.panel_hi };
+    let badge_ink = if active { p.well } else { color };
     let deck_tag = if deck == 0 { "A" } else { "B" };
     let accessible = format!(
         "Deck {deck_tag} live input preset {}: {} ({subline}).{}",
@@ -2135,18 +2308,14 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
         .h(HOT_CUE_STRIP_H)
         .px(4.0)
         .radius(HARDWARE_RADIUS)
-        .fill(if active {
-            color.alpha(0.28)
-        } else {
-            color.alpha(0.18)
-        })
-        .border(1.0, if active { color } else { color.alpha(0.85) })
+        .fill(if active { color.alpha(0.18) } else { p.well })
+        .border(1.0, if active { color } else { p.line })
         .hover_fill(if active {
-            color.alpha(0.34)
-        } else {
             color.alpha(0.28)
+        } else {
+            p.control_hover
         })
-        .hover_border(color)
+        .hover_border(if active { color } else { color.alpha(0.75) })
         .cursor(Cursor::Pointer)
         .help(if save_armed {
             format!(
@@ -2173,7 +2342,7 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
                         .h(16.0)
                         .shrink_by(0.0)
                         .radius(2.0)
-                        .fill(color)
+                        .fill(badge_fill)
                         .border(1.0, color)
                         .center()
                         .child(label(&format!("{}", slot + 1), TYPE_META, 800.0, badge_ink)),
@@ -2183,7 +2352,7 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
                         pad_label,
                         if compact_pad { 8. } else { TYPE_META },
                         700.,
-                        p.ink,
+                        if active { p.ink } else { p.muted },
                     )
                     .truncate()
                     .grow(1.)
