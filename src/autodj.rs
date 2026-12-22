@@ -7,11 +7,35 @@
 //! setters; manual State handlers call [`AutoDjEngine::disengage_manual_override`] instead.
 
 use crate::State;
-use crate::params::{ParamId, ParamStore};
-use crate::track_meta::{LibraryTrackStatus, TrackAnalysis, is_valid_bpm, path_cache_key};
+use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
+use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
+use crate::track_meta::{HotCue, LibraryTrackStatus, TrackAnalysis, is_valid_bpm, path_cache_key};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// Silence threshold in dBFS used by `trim_silence` to skip leading/trailing dead air.
+pub const TRIM_SILENCE_THRESHOLD_DB: f32 = -48.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutomixType {
+    #[default]
+    Smart,
+    TrimIntroOutro,
+    FadeOutCutIn,
+    BackToBack,
+}
+
+impl AutomixType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smart => "SMART",
+            Self::TrimIntroOutro => "TRIM INTRO/OUTRO",
+            Self::FadeOutCutIn => "FADE OUT / CUT IN",
+            Self::BackToBack => "BACK-TO-BACK",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionStyle {
@@ -73,6 +97,8 @@ impl TransitionLength {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct AutoDjConfig {
+    pub automix_type: AutomixType,
+    pub trim_silence: bool,
     pub style: TransitionStyle,
     pub length: TransitionLength,
     pub bpm_window: BpmMatchWindow,
@@ -82,6 +108,8 @@ pub struct AutoDjConfig {
 impl Default for AutoDjConfig {
     fn default() -> Self {
         Self {
+            automix_type: AutomixType::Smart,
+            trim_silence: true,
             style: TransitionStyle::BassSwap,
             length: TransitionLength::Beats(8),
             bpm_window: BpmMatchWindow::Percent8,
@@ -146,11 +174,85 @@ pub struct MixOutMarker {
     pub position: f32,
 }
 
-/// Read-only visual telemetry snapshot computed by [`AutoDjEngine`] for UI rendering.
+/// Directional arrow for a deck's handoff button (`→` on Deck A, `←` on Deck B).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandoffDirection {
+    #[default]
+    ToRight,
+    ToLeft,
+}
+
+/// View-model for one deck's directional handoff button (`→` on Deck A, `←` on Deck B).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeckHandoffState {
+    pub direction: HandoffDirection,
+    pub arm_state: NextArmState,
+    /// True when clicking the handoff button can fire or cancel a handoff.
+    /// False during active transitions/cleanup, with LIVE input, or when no
+    /// standby track / queue / library track is available.
+    pub enabled: bool,
+    /// True when this deck's button should appear lit/active (ready to hand off or armed).
+    pub active: bool,
+    /// Per-deck `4·3·2·1` beat countdown shown on the deck header while armed or in final bar.
+    pub countdown_beat: Option<u8>,
+    /// True when right-click standby track swap is valid on this deck (paused standby only).
+    pub can_swap_standby: bool,
+}
+
+impl DeckHandoffState {
+    /// Dynamic tooltip and accessibility label derived from the live handler state.
+    pub fn tooltip(&self, deck: DeckId) -> String {
+        let this_deck = if deck == 0 { "Deck A" } else { "Deck B" };
+        let other_deck = if deck == 0 { "Deck B" } else { "Deck A" };
+        match self.arm_state {
+            NextArmState::Mixing => "Transition in progress".to_owned(),
+            NextArmState::ArmedWaitingDownbeat | NextArmState::Decoding => {
+                "Cancel armed handoff".to_owned()
+            }
+            NextArmState::Idle if !self.enabled => {
+                "Handoff unavailable (transition active or no track ready)".to_owned()
+            }
+            NextArmState::Idle if self.can_swap_standby => {
+                format!("Mix in {this_deck} (Right-click: Swap standby track)")
+            }
+            NextArmState::Idle => format!("Handoff to {other_deck}"),
+        }
+    }
+}
+
+/// Reason why AutoDJ computed virtual trim/skip bounds on a deck.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrimReason {
+    #[default]
+    Silence,
+    IntroOutro,
+}
+
+/// Virtual cue-in and mix-out bounds computed by AutoDJ for waveform visualization.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AutoCueBounds {
+    /// Non-zero virtual entry point in track seconds (`0.0..cue_in_sec` skipped).
+    pub cue_in_sec: Option<f64>,
+    /// Early virtual exit point in track seconds (`mix_out_sec..duration` skipped).
+    pub mix_out_sec: Option<f64>,
+    pub reason: TrimReason,
+}
+
+/// Active transition status surfaced in 1-Deck mode while the hidden shadow deck mixes in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SingleDeckMixState {
+    pub incoming_title: Option<String>,
+    /// Normalized transition progress in `0.0..=1.0`.
+    pub progress: f32,
+}
+
+/// Read-only visual telemetry snapshot computed by [`AutoDjEngine`] for UI rendering.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoDjVisualState {
     /// Per-deck `NEXT` button state (`[Deck A, Deck B]`).
     pub deck_next: [NextArmState; 2],
+    /// Per-deck directional handoff button view-model (`[Deck A, Deck B]`).
+    pub handoff: [DeckHandoffState; 2],
     /// Pre-transition beat countdown (`Some(4)` down to `Some(1)`) during the final bar
     /// before a transition fires (when `NEXT` is armed or `AUTO` enters the final bar).
     pub countdown_beat: Option<u8>,
@@ -164,6 +266,10 @@ pub struct AutoDjVisualState {
     pub up_next_deck: Option<DeckId>,
     /// Top queue item's preload progression (`Next` -> `Loading` -> `Ready(deck)`).
     pub queue_badge: QueuePreloadBadge,
+    /// Active shadow-deck mix status while a transition is running (used by 1-Deck header).
+    pub single_deck_mix: Option<SingleDeckMixState>,
+    /// Per-deck virtual cue-in / mix-out trim bounds for waveform skip overlays and IN/OUT markers.
+    pub cue_bounds: [Option<AutoCueBounds>; 2],
 }
 
 /// Neutral fallback tempo used only when a `Beats` length has neither a valid BPM nor a grid.
@@ -194,6 +300,14 @@ const FALLBACK_BAR_SECONDS: f32 = 2.0;
 const DOWNBEAT_WINDOW_PHASE: f32 = 0.02;
 /// Footer takeover notice lifetime after a manual crossfader touch releases AUTO.
 const MANUAL_TAKEOVER_NOTICE_SECONDS: f32 = 3.0;
+/// Fraction of the reference windowed RMS below which an intro/outro counts as low energy.
+const INTRO_OUTRO_RMS_FRACTION: f64 = 0.5;
+/// Largest window used for intro/outro RMS analysis.
+const INTRO_OUTRO_MAX_WINDOW_SECONDS: f64 = 0.25;
+/// Number of windows to aim for when shrinking windows on very short tracks.
+const INTRO_OUTRO_TARGET_WINDOWS: usize = 16;
+/// Incoming target positions at or below this many seconds seek to the virtual cue-in.
+const CUE_IN_NEAR_ZERO_SECONDS: f64 = 0.05;
 
 // ── Shared geometry / timing helpers ───────────────────────────────────────────────────────
 
@@ -294,6 +408,33 @@ fn rendered_beat_bar_seconds(state: &State, deck: usize) -> Option<(f32, f32)> {
     (bar.is_finite() && bar > 0.0).then_some((beat, bar))
 }
 
+/// Resolves a configured length directly (without Quick Cut's one-beat override) in rendered
+/// seconds.
+fn transition_length_seconds(
+    length: TransitionLength,
+    analysis: Option<&TrackAnalysis>,
+    source_pitch_pct: f32,
+) -> f32 {
+    let seconds = match length {
+        TransitionLength::Beats(beats) => {
+            let count = beats.max(1) as f32;
+            count * deck_beat_seconds(analysis, source_pitch_pct).unwrap_or(FALLBACK_BEAT_SECONDS)
+        }
+        TransitionLength::Seconds(seconds) => {
+            if seconds.is_finite() && seconds > 0.0 {
+                seconds
+            } else {
+                DEFAULT_TRANSITION_SECONDS
+            }
+        }
+    };
+    if seconds.is_finite() {
+        seconds.max(MIN_TRANSITION_SECONDS)
+    } else {
+        DEFAULT_TRANSITION_SECONDS
+    }
+}
+
 /// Resolves a configured style/length into rendered seconds.
 ///
 /// Quick Cut ignores the length chips and uses one source beat, or half a second when no valid
@@ -305,29 +446,17 @@ fn transition_total_seconds(
     analysis: Option<&TrackAnalysis>,
     source_pitch_pct: f32,
 ) -> f32 {
-    let seconds = match style {
+    match style {
         TransitionStyle::QuickCut => {
-            deck_beat_seconds(analysis, source_pitch_pct).unwrap_or(FALLBACK_BEAT_SECONDS)
+            let seconds =
+                deck_beat_seconds(analysis, source_pitch_pct).unwrap_or(FALLBACK_BEAT_SECONDS);
+            if seconds.is_finite() {
+                seconds.max(MIN_TRANSITION_SECONDS)
+            } else {
+                DEFAULT_TRANSITION_SECONDS
+            }
         }
-        _ => match length {
-            TransitionLength::Beats(beats) => {
-                let count = beats.max(1) as f32;
-                count
-                    * deck_beat_seconds(analysis, source_pitch_pct).unwrap_or(FALLBACK_BEAT_SECONDS)
-            }
-            TransitionLength::Seconds(seconds) => {
-                if seconds.is_finite() && seconds > 0.0 {
-                    seconds
-                } else {
-                    DEFAULT_TRANSITION_SECONDS
-                }
-            }
-        },
-    };
-    if seconds.is_finite() {
-        seconds.max(MIN_TRANSITION_SECONDS)
-    } else {
-        DEFAULT_TRANSITION_SECONDS
+        _ => transition_length_seconds(length, analysis, source_pitch_pct),
     }
 }
 
@@ -391,6 +520,218 @@ fn bass_swap_swap_fraction(
         return 0.5;
     }
     (swap_elapsed as f32 / total_sec).clamp(BASS_SWAP_MIN_FRACTION, BASS_SWAP_MAX_FRACTION)
+}
+
+// ── Trim silence / intro-outro bounds ───────────────────────────────────────────────────────
+
+/// Bucket duration in track seconds for one zoom-peak bucket (128 frames at 48 kHz).
+#[inline]
+fn zoom_peak_bucket_seconds() -> f64 {
+    ZOOM_PEAK_STRIDE_FRAMES as f64 / f64::from(ENGINE_RATE)
+}
+
+fn valid_bounds(bounds: (f64, f64), duration: f64) -> bool {
+    bounds.0.is_finite()
+        && bounds.1.is_finite()
+        && bounds.0 >= 0.0
+        && bounds.1 <= duration + 1.0e-9
+        && bounds.0 < bounds.1
+}
+
+/// Finds the audible region after skipping leading/trailing peaks below `threshold_db`.
+///
+/// `peaks` is the deck's zoom-peak envelope (one absolute peak per `ZOOM_PEAK_STRIDE_FRAMES`).
+/// Returns `(cue_in, mix_out)` in track seconds and falls back to `(0.0, duration)` for invalid
+/// durations, empty peaks or an entirely silent track.
+pub(crate) fn compute_trim_silence_bounds(
+    peaks: &[f32],
+    duration_sec: f64,
+    threshold_db: f32,
+) -> (f64, f64) {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let fallback = (0.0, duration_sec);
+    if peaks.is_empty() || !threshold_db.is_finite() {
+        return fallback;
+    }
+    let threshold = 10_f32.powf(threshold_db / 20.0);
+    let Some(first) = peaks
+        .iter()
+        .position(|peak| peak.is_finite() && peak.abs() >= threshold)
+    else {
+        return fallback;
+    };
+    let Some(last) = peaks
+        .iter()
+        .rposition(|peak| peak.is_finite() && peak.abs() >= threshold)
+    else {
+        return fallback;
+    };
+    let bucket_secs = zoom_peak_bucket_seconds();
+    let cue_in = (first as f64 * bucket_secs).clamp(0.0, duration_sec);
+    let mix_out = ((last + 1) as f64 * bucket_secs).min(duration_sec);
+    if !cue_in.is_finite() || !mix_out.is_finite() || cue_in >= mix_out {
+        return fallback;
+    }
+    (cue_in, mix_out)
+}
+
+/// Resolves `(cue_in, mix_out)` for the Trim Intro/Outro automix type.
+///
+/// Hot cues take priority when present: the earliest cue sets the cue-in and a latest cue past
+/// the track midpoint sets the mix-out. Without usable hot cues, windowed RMS energy over the
+/// audible region finds where the intro rises above and the outro drops below half the reference
+/// windowed RMS. `trim_silence` bounds are always respected and the result never collapses to an
+/// empty span.
+pub(crate) fn compute_intro_outro_bounds(
+    peaks: &[f32],
+    duration_sec: f64,
+    hot_cues: &[HotCue],
+    trim_silence: bool,
+) -> (f64, f64) {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let fallback = (0.0, duration_sec);
+    let trim_bounds = if trim_silence {
+        compute_trim_silence_bounds(peaks, duration_sec, TRIM_SILENCE_THRESHOLD_DB)
+    } else {
+        fallback
+    };
+    let trim_bounds = if valid_bounds(trim_bounds, duration_sec) {
+        trim_bounds
+    } else {
+        fallback
+    };
+
+    let mut earliest: Option<f64> = None;
+    let mut latest: Option<f64> = None;
+    for cue in hot_cues {
+        let position = cue.position_seconds;
+        if !position.is_finite() || position < 0.0 || position > duration_sec {
+            continue;
+        }
+        earliest = Some(earliest.map_or(position, |current| current.min(position)));
+        latest = Some(latest.map_or(position, |current| current.max(position)));
+    }
+    if let (Some(earliest), Some(latest)) = (earliest, latest) {
+        let cue_in = trim_bounds.0.max(earliest);
+        let mix_out = if latest > duration_sec * 0.5 {
+            trim_bounds.1.min(latest)
+        } else {
+            trim_bounds.1
+        };
+        if valid_bounds((cue_in, mix_out), duration_sec) {
+            return (cue_in, mix_out);
+        }
+        return trim_bounds;
+    }
+
+    if peaks.is_empty() {
+        return trim_bounds;
+    }
+    let bucket_secs = zoom_peak_bucket_seconds();
+    let start_bucket = ((trim_bounds.0 / bucket_secs).floor().max(0.0) as usize).min(peaks.len());
+    let end_bucket =
+        ((trim_bounds.1 / bucket_secs).ceil().max(0.0) as usize).clamp(start_bucket, peaks.len());
+    let region = &peaks[start_bucket..end_bucket];
+    if region.len() < 2 {
+        return trim_bounds;
+    }
+    let max_window = (INTRO_OUTRO_MAX_WINDOW_SECONDS / bucket_secs)
+        .round()
+        .max(1.0) as usize;
+    let window = max_window
+        .min((region.len() / INTRO_OUTRO_TARGET_WINDOWS).max(1))
+        .max(1);
+    let energies: Vec<f64> = region
+        .chunks(window)
+        .map(|chunk| {
+            let sum_sq: f64 = chunk
+                .iter()
+                .map(|peak| {
+                    let value = if peak.is_finite() {
+                        f64::from(peak.abs())
+                    } else {
+                        0.0
+                    };
+                    value * value
+                })
+                .sum();
+            (sum_sq / chunk.len() as f64).sqrt()
+        })
+        .collect();
+    let max_energy = energies.iter().copied().fold(0.0_f64, f64::max);
+    let mut sorted = energies.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median = if sorted.len().is_multiple_of(2) {
+        (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) * 0.5
+    } else {
+        sorted[sorted.len() / 2]
+    };
+    let reference = median.max(max_energy * 0.5);
+    if !reference.is_finite() || reference <= 0.0 {
+        return trim_bounds;
+    }
+    let threshold = reference * INTRO_OUTRO_RMS_FRACTION;
+    let Some(first_audible) = energies.iter().position(|energy| *energy >= threshold) else {
+        return trim_bounds;
+    };
+    let last_audible = energies
+        .iter()
+        .rposition(|energy| *energy >= threshold)
+        .unwrap_or(first_audible);
+    let found_in = (start_bucket as f64 + (first_audible * window) as f64) * bucket_secs;
+    let region_end_buckets = ((last_audible + 1) * window).min(region.len());
+    let found_out = (start_bucket as f64 + region_end_buckets as f64) * bucket_secs;
+    let cue_in = found_in.clamp(trim_bounds.0, trim_bounds.1);
+    let mix_out = found_out.clamp(trim_bounds.0, trim_bounds.1);
+    if valid_bounds((cue_in, mix_out), duration_sec) {
+        (cue_in, mix_out)
+    } else {
+        trim_bounds
+    }
+}
+
+/// Computes the virtual trim/skip bounds shown on a FILE deck's waveforms.
+///
+/// `TrimIntroOutro` takes priority; otherwise `trim_silence` uses the silence threshold. Either
+/// boundary is only reported when it actually trims away at least 0.05 s, and `None` is returned
+/// when nothing would be trimmed or the track has no peak envelope.
+pub(crate) fn compute_auto_cue_bounds(
+    peaks: &[f32],
+    duration_sec: f64,
+    hot_cues: &[HotCue],
+    config: &AutoDjConfig,
+) -> Option<AutoCueBounds> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 || peaks.is_empty() {
+        return None;
+    }
+    let (bounds, reason) = if config.automix_type == AutomixType::TrimIntroOutro {
+        (
+            compute_intro_outro_bounds(peaks, duration_sec, hot_cues, config.trim_silence),
+            TrimReason::IntroOutro,
+        )
+    } else if config.trim_silence {
+        (
+            compute_trim_silence_bounds(peaks, duration_sec, TRIM_SILENCE_THRESHOLD_DB),
+            TrimReason::Silence,
+        )
+    } else {
+        return None;
+    };
+    let (cue_in, mix_out) = bounds;
+    let cue_in_sec = (cue_in > 0.05).then_some(cue_in);
+    let mix_out_sec = (mix_out + 0.05 < duration_sec).then_some(mix_out);
+    if cue_in_sec.is_none() && mix_out_sec.is_none() {
+        return None;
+    }
+    Some(AutoCueBounds {
+        cue_in_sec,
+        mix_out_sec,
+        reason,
+    })
 }
 
 // ── BPM matching ────────────────────────────────────────────────────────────────────────────
@@ -510,6 +851,147 @@ fn apply_pitch_match(
     );
 }
 
+// ── Automix mode resolution ────────────────────────────────────────────────────────────────
+
+/// Resolved runtime behavior for one transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectiveMode {
+    /// One of the selected transition styles (or the Smart fallback Blend crossfade).
+    Style(TransitionStyle),
+    /// Fade the outgoing deck to silence while cutting the incoming deck in at full gain.
+    FadeOutCutIn,
+    /// Instant zero-overlap cut at the outgoing track's effective end.
+    BackToBack,
+}
+
+/// Pure automix-type resolution for a pair of tracks.
+///
+/// `Smart` runs the selected `style` only when `bpm_window` is enabled and both BPMs are valid
+/// and match within the window after the source pitch. Otherwise it falls back to an equal-power
+/// `Blend` crossfade. `TrimIntroOutro` uses the selected style around the intro/outro bounds;
+/// `FadeOutCutIn` and `BackToBack` map to their dedicated runtime macros.
+pub(crate) fn resolve_effective_mode(
+    automix_type: AutomixType,
+    style: TransitionStyle,
+    bpm_window: BpmMatchWindow,
+    source_bpm: Option<f64>,
+    target_bpm: Option<f64>,
+    source_pitch_percent: f32,
+) -> EffectiveMode {
+    match automix_type {
+        AutomixType::FadeOutCutIn => EffectiveMode::FadeOutCutIn,
+        AutomixType::BackToBack => EffectiveMode::BackToBack,
+        AutomixType::TrimIntroOutro => EffectiveMode::Style(style),
+        AutomixType::Smart => {
+            let beatmatched = match (source_bpm, target_bpm) {
+                (Some(source), Some(target)) if is_valid_bpm(source) && is_valid_bpm(target) => {
+                    let rate = 1.0 + f64::from(source_pitch_percent) / 100.0;
+                    bpm_window != BpmMatchWindow::Off
+                        && rate.is_finite()
+                        && rate > 0.0
+                        && matched_pitch_percent(source * rate, target, bpm_window).is_some()
+                }
+                _ => false,
+            };
+            EffectiveMode::Style(if beatmatched {
+                style
+            } else {
+                TransitionStyle::Blend
+            })
+        }
+    }
+}
+
+fn resolved_mode_for_decks(
+    state: &State,
+    config: &AutoDjConfig,
+    source_deck: usize,
+    target_deck: usize,
+) -> EffectiveMode {
+    let source_bpm = state.deck_analysis(source_deck).and_then(analysis_bpm);
+    let target_bpm = state.deck_analysis(target_deck).and_then(analysis_bpm);
+    let source_pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
+    resolve_effective_mode(
+        config.automix_type,
+        config.style,
+        config.bpm_window,
+        source_bpm,
+        target_bpm,
+        source_pitch,
+    )
+}
+
+fn resolved_total_seconds(
+    mode: EffectiveMode,
+    length: TransitionLength,
+    analysis: Option<&TrackAnalysis>,
+    source_pitch_pct: f32,
+) -> f32 {
+    match mode {
+        EffectiveMode::Style(style) => {
+            transition_total_seconds(style, length, analysis, source_pitch_pct)
+        }
+        EffectiveMode::FadeOutCutIn => {
+            transition_length_seconds(length, analysis, source_pitch_pct)
+        }
+        EffectiveMode::BackToBack => MIN_TRANSITION_SECONDS,
+    }
+}
+
+fn transition_outro_buffer_seconds(mode: EffectiveMode) -> f32 {
+    match mode {
+        EffectiveMode::BackToBack => 0.0,
+        EffectiveMode::Style(_) | EffectiveMode::FadeOutCutIn => AUTO_OUTRO_BUFFER_SECONDS,
+    }
+}
+
+/// Effective track end used for AUTO scheduling and the overview mix-out marker.
+fn source_effective_end_seconds(state: &State, config: &AutoDjConfig, source_deck: usize) -> f64 {
+    let duration = state.engine.duration_deck_seconds(source_deck);
+    if !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    if config.automix_type == AutomixType::TrimIntroOutro {
+        let peaks = state.deck_zoom_peaks(source_deck);
+        let peak_slice = peaks.as_deref().unwrap_or(&[]);
+        let hot_cues: &[HotCue] = state
+            .deck_analysis(source_deck)
+            .map(|analysis| analysis.hot_cues.as_slice())
+            .unwrap_or(&[]);
+        return compute_intro_outro_bounds(peak_slice, duration, hot_cues, config.trim_silence).1;
+    }
+    if config.trim_silence
+        && let Some(peaks) = state.deck_zoom_peaks(source_deck)
+    {
+        return compute_trim_silence_bounds(peaks.as_ref(), duration, TRIM_SILENCE_THRESHOLD_DB).1;
+    }
+    duration
+}
+
+/// Virtual cue-in for the incoming target deck.
+fn target_cue_in_seconds(state: &State, config: &AutoDjConfig, target_deck: usize) -> f64 {
+    if !config.trim_silence && config.automix_type != AutomixType::TrimIntroOutro {
+        return 0.0;
+    }
+    let duration = state.engine.duration_deck_seconds(target_deck);
+    if !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    if config.automix_type == AutomixType::TrimIntroOutro {
+        let peaks = state.deck_zoom_peaks(target_deck);
+        let peak_slice = peaks.as_deref().unwrap_or(&[]);
+        let hot_cues: &[HotCue] = state
+            .deck_analysis(target_deck)
+            .map(|analysis| analysis.hot_cues.as_slice())
+            .unwrap_or(&[]);
+        return compute_intro_outro_bounds(peak_slice, duration, hot_cues, config.trim_silence).0;
+    }
+    let Some(peaks) = state.deck_zoom_peaks(target_deck) else {
+        return 0.0;
+    };
+    compute_trim_silence_bounds(peaks.as_ref(), duration, TRIM_SILENCE_THRESHOLD_DB).0
+}
+
 // ── Macro runtime ───────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -527,6 +1009,7 @@ struct SavedParams {
     crossfader_curve: Option<f32>,
     eq: Option<SavedEq>,
     echo_send: Option<(usize, f32)>,
+    source_gain: Option<(usize, f32)>,
 }
 
 impl SavedParams {
@@ -547,12 +1030,15 @@ impl SavedParams {
         if let Some((deck, send)) = self.echo_send {
             write_param_if_changed(params, ParamId::DECK_ECHO_SENDS[deck], send);
         }
+        if let Some((deck, gain)) = self.source_gain {
+            write_param_if_changed(params, ParamId::DECK_GAINS[deck], gain);
+        }
     }
 }
 
 struct MacroRuntime {
     origin: f32,
-    style: TransitionStyle,
+    mode: EffectiveMode,
     source_deck: usize,
     target_deck: usize,
     total_sec: f32,
@@ -563,11 +1049,31 @@ struct MacroRuntime {
 }
 
 impl MacroRuntime {
-    /// Captures temporary values and prepares the forced equal-power curve/incoming low dip.
-    /// Call `apply(params, 0.0)` for the initial frame.
+    /// Test/shared constructor for the classic style macros.
+    #[cfg(test)]
     fn start(
         params: &ParamStore,
         style: TransitionStyle,
+        source_deck: usize,
+        target_deck: usize,
+        total_sec: f32,
+        swap_fraction: f32,
+    ) -> Self {
+        Self::start_mode(
+            params,
+            EffectiveMode::Style(style),
+            source_deck,
+            target_deck,
+            total_sec,
+            swap_fraction,
+        )
+    }
+
+    /// Captures temporary values and prepares the forced curve/incoming low dip.
+    /// Call `apply(params, 0.0)` for the initial frame.
+    fn start_mode(
+        params: &ParamStore,
+        mode: EffectiveMode,
         source_deck: usize,
         target_deck: usize,
         total_sec: f32,
@@ -577,11 +1083,16 @@ impl MacroRuntime {
             crossfader_curve: Some(params.get(ParamId::CROSSFADER_CURVE)),
             ..SavedParams::default()
         };
-        // Every macro glides with the engine's equal-power Blend curve; the user's curve returns
-        // after the outgoing side is muted so the parked target edge is unchanged.
-        write_param_if_changed(params, ParamId::CROSSFADER_CURVE, 0.0);
-        match style {
-            TransitionStyle::BassSwap => {
+        // Style macros glide with the engine's equal-power Blend curve. Fade Out / Cut In forces
+        // the Cut curve at centre so both decks stay at full gain while only the outgoing deck
+        // gain fades. The user's curve returns in post-mute cleanup.
+        let forced_curve = match mode {
+            EffectiveMode::FadeOutCutIn => 1.0,
+            EffectiveMode::Style(_) | EffectiveMode::BackToBack => 0.0,
+        };
+        write_param_if_changed(params, ParamId::CROSSFADER_CURVE, forced_curve);
+        match mode {
+            EffectiveMode::Style(TransitionStyle::BassSwap) => {
                 let source_lows = [
                     params.get(ParamId::BAND_GAINS[source_deck][0]),
                     params.get(ParamId::BAND_GAINS[source_deck][1]),
@@ -599,17 +1110,24 @@ impl MacroRuntime {
                 write_param_if_changed(params, ParamId::BAND_GAINS[target_deck][0], BASS_DIP_DB);
                 write_param_if_changed(params, ParamId::BAND_GAINS[target_deck][1], BASS_DIP_DB);
             }
-            TransitionStyle::EchoOut => {
+            EffectiveMode::Style(TransitionStyle::EchoOut) => {
                 saved.echo_send = Some((
                     source_deck,
                     params.get(ParamId::DECK_ECHO_SENDS[source_deck]),
                 ));
             }
-            TransitionStyle::Blend | TransitionStyle::FilterWash | TransitionStyle::QuickCut => {}
+            EffectiveMode::FadeOutCutIn => {
+                saved.source_gain =
+                    Some((source_deck, params.get(ParamId::DECK_GAINS[source_deck])));
+            }
+            EffectiveMode::Style(
+                TransitionStyle::Blend | TransitionStyle::FilterWash | TransitionStyle::QuickCut,
+            )
+            | EffectiveMode::BackToBack => {}
         }
         Self {
             origin: params.get(ParamId::CROSSFADER),
-            style,
+            mode,
             source_deck,
             target_deck,
             total_sec: total_sec.max(MIN_TRANSITION_SECONDS),
@@ -621,7 +1139,7 @@ impl MacroRuntime {
     }
 
     fn wash_deck(&self) -> Option<usize> {
-        (self.style == TransitionStyle::FilterWash).then_some(self.source_deck)
+        (self.mode == EffectiveMode::Style(TransitionStyle::FilterWash)).then_some(self.source_deck)
     }
 
     /// Applies the macro at normalized `progress`. Returns the deck-local high-pass cutoff when
@@ -636,11 +1154,11 @@ impl MacroRuntime {
         let target_side = crossfader_side(self.target_deck);
         let mut wash_hz = None;
 
-        let position = match self.style {
-            TransitionStyle::Blend | TransitionStyle::QuickCut => {
+        let position = match self.mode {
+            EffectiveMode::Style(TransitionStyle::Blend | TransitionStyle::QuickCut) => {
                 blend_position(self.origin, self.target_deck, progress)
             }
-            TransitionStyle::BassSwap => {
+            EffectiveMode::Style(TransitionStyle::BassSwap) => {
                 if !self.bass_swapped && progress + 1.0e-6 >= self.swap_fraction {
                     if let Some(eq) = self.saved.eq.as_ref() {
                         write_param_if_changed(
@@ -668,7 +1186,7 @@ impl MacroRuntime {
                 }
                 bass_swap_position(self.origin, self.target_deck, self.swap_fraction, progress)
             }
-            TransitionStyle::EchoOut => {
+            EffectiveMode::Style(TransitionStyle::EchoOut) => {
                 let original = self.saved.echo_send.map_or(0.0, |(_, original)| original);
                 let echo_progress = progress / ECHO_LEAD_FRACTION;
                 let send = lerp(original, 1.0, smoothstep(echo_progress));
@@ -676,7 +1194,7 @@ impl MacroRuntime {
                 let fade_progress = (progress - ECHO_LEAD_FRACTION) / (1.0 - ECHO_LEAD_FRACTION);
                 lerp(source_side, target_side, smoothstep(fade_progress))
             }
-            TransitionStyle::FilterWash => {
+            EffectiveMode::Style(TransitionStyle::FilterWash) => {
                 let swept = smoothstep(progress);
                 let hz = FILTER_HP_START_HZ * (FILTER_HP_END_HZ / FILTER_HP_START_HZ).powf(swept);
                 if self
@@ -688,6 +1206,14 @@ impl MacroRuntime {
                 }
                 blend_position(self.origin, self.target_deck, progress)
             }
+            EffectiveMode::FadeOutCutIn => {
+                if let Some((deck, saved_db)) = self.saved.source_gain {
+                    let db = lerp(saved_db, GAIN_MIN_DB, smoothstep(progress));
+                    write_param_if_changed(params, ParamId::DECK_GAINS[deck], db);
+                }
+                if progress >= 1.0 { target_side } else { 0.0 }
+            }
+            EffectiveMode::BackToBack => target_side,
         };
         write_param_if_changed(params, ParamId::CROSSFADER, position);
         wash_hz
@@ -954,6 +1480,8 @@ struct ArmedDeckNext {
     target_deck: usize,
     /// Deck button that originated the arm; cancellation targets either deck while armed.
     button_deck: DeckId,
+    /// True for an AUTO continuous handoff; false for a one-shot manual handoff.
+    continuous: bool,
     /// Last observed source bar phase, used to detect the 1.0 -> 0.0 downbeat wrap.
     last_bar_phase: Option<f32>,
     /// Set once a downbeat arrived while the target was still decoding/loading.
@@ -1029,6 +1557,29 @@ fn same_phase_structure(before: AutoDjPhase, after: AutoDjPhase) -> bool {
     }
 }
 
+/// Structural visual diff used outside Single-Deck layout: shadow-mix progress is animated
+/// telemetry there, so only its incoming-title/visibility changes count as structural.
+fn visual_structure_changed(before: &AutoDjVisualState, after: &AutoDjVisualState) -> bool {
+    let before_mix = before
+        .single_deck_mix
+        .as_ref()
+        .map(|mix| &mix.incoming_title);
+    let after_mix = after
+        .single_deck_mix
+        .as_ref()
+        .map(|mix| &mix.incoming_title);
+    before.deck_next != after.deck_next
+        || before.handoff != after.handoff
+        || before.countdown_beat != after.countdown_beat
+        || before.mix_out != after.mix_out
+        || before.cue_bounds != after.cue_bounds
+        || before.auto_owns_crossfader != after.auto_owns_crossfader
+        || before.sweep_direction != after.sweep_direction
+        || before.up_next_deck != after.up_next_deck
+        || before.queue_badge != after.queue_badge
+        || before_mix != after_mix
+}
+
 #[derive(Default)]
 pub struct AutoDjEngine {
     pub config: AutoDjConfig,
@@ -1038,6 +1589,7 @@ pub struct AutoDjEngine {
     armed_next: Option<ArmedDeckNext>,
     pending_swap: Option<PendingSwap>,
     cleanup: Option<CleanupPending>,
+    last_completed_target: Option<DeckId>,
     failed_preloads: HashSet<String>,
     label_generation: u64,
     next_label_cache: RefCell<Option<NextLabelCache>>,
@@ -1080,6 +1632,7 @@ impl AutoDjEngine {
         self.pending_swap = None;
         self.failed_preloads.clear();
         self.cleanup = None;
+        self.last_completed_target = None;
         self.manual_takeover_released = true;
         self.auto_enabled_last = false;
         self.invalidate_label_cache();
@@ -1087,6 +1640,15 @@ impl AutoDjEngine {
 
     pub fn is_transitioning(&self) -> bool {
         self.active_transition.is_some() || matches!(self.phase, AutoDjPhase::Transitioning { .. })
+    }
+
+    pub fn is_cleanup_pending(&self) -> bool {
+        self.cleanup.is_some()
+    }
+
+    /// Returns and clears the target deck that went live after post-mute cleanup finished.
+    pub fn take_completed_target_deck(&mut self) -> Option<DeckId> {
+        self.last_completed_target.take()
     }
 
     pub fn clear_preload_for_deck(&mut self, deck: usize) {
@@ -1129,9 +1691,6 @@ impl AutoDjEngine {
             || self.cleanup.is_some()
         {
             return None;
-        }
-        if state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
-            return Some("AUTO: 1-DECK MODE");
         }
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
@@ -1219,10 +1778,6 @@ impl AutoDjEngine {
         None
     }
 
-    pub(crate) fn take_deck_path(&mut self, state: &mut State) -> Option<PathBuf> {
-        self.take_next_candidate(state)
-            .map(|candidate| candidate.path)
-    }
     fn take_next_candidate(&mut self, state: &mut State) -> Option<CandidateInfo> {
         let active_keys = self.active_deck_keys(state);
         let mut prepare = std::mem::take(&mut state.library.prepare);
@@ -1289,19 +1844,18 @@ impl AutoDjEngine {
         target_deck: usize,
         candidate: Option<CandidateInfo>,
     ) {
-        let style = self.config.style;
-        let length = self.config.length;
-        let source_pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
-        let source_position = state.engine.position_deck_seconds(source_deck);
-        let (total_sec, swap_fraction) = {
+        let (mode, total_sec, swap_fraction) = {
+            let source_pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
+            let source_position = state.engine.position_deck_seconds(source_deck);
+            let mode = resolved_mode_for_decks(state, &self.config, source_deck, target_deck);
             let analysis = state.deck_analysis(source_deck);
-            let total = transition_total_seconds(style, length, analysis, source_pitch);
-            let swap = if style == TransitionStyle::BassSwap {
+            let total = resolved_total_seconds(mode, self.config.length, analysis, source_pitch);
+            let swap = if mode == EffectiveMode::Style(TransitionStyle::BassSwap) {
                 bass_swap_swap_fraction(analysis, source_position, source_pitch, total)
             } else {
                 0.5
             };
-            (total, swap)
+            (mode, total, swap)
         };
 
         // Match the paused target's pitch before it is started/audible.
@@ -1316,9 +1870,22 @@ impl AutoDjEngine {
         state.engine.set_transition_highpass(0, 0.0);
         state.engine.set_transition_highpass(1, 0.0);
 
-        let mut runtime = MacroRuntime::start(
+        // A Single-Deck layout transition uses the hidden second deck as a shadow standby.
+        // Lift the single-deck hard mute and start the crossfader on the outgoing side before
+        // the macro captures its origin, so the sweep starts from the audible deck.
+        let was_single_deck = state.params.get_bool(ParamId::SINGLE_DECK_MODE);
+        if was_single_deck && state.settings.layout == crate::LayoutMode::SingleDeck {
+            write_param_if_changed(
+                &state.params,
+                ParamId::CROSSFADER,
+                crossfader_side(source_deck),
+            );
+        }
+        write_param_if_changed(&state.params, ParamId::SINGLE_DECK_MODE, 0.0);
+
+        let mut runtime = MacroRuntime::start_mode(
             &state.params,
-            style,
+            mode,
             source_deck,
             target_deck,
             total_sec,
@@ -1329,6 +1896,13 @@ impl AutoDjEngine {
             state.engine.set_transition_highpass(source_deck, hz);
         }
 
+        // Skip leading silence / low-energy intro on the incoming deck when it is cued at the start.
+        let target_cue_in = target_cue_in_seconds(state, &self.config, target_deck);
+        if target_cue_in > 0.0
+            && state.engine.position_deck_seconds(target_deck) <= CUE_IN_NEAR_ZERO_SECONDS
+        {
+            state.engine.seek_deck_seconds(target_deck, target_cue_in);
+        }
         state.engine.play_deck(target_deck);
         state.sound_preset_active = None;
         state.deck_playing[target_deck] = true;
@@ -1352,16 +1926,18 @@ impl AutoDjEngine {
     }
 
     /// MIX armed A/B trigger. Only valid while MIX is armed and for target Deck A (0) or B (1).
-    pub fn trigger(&mut self, state: &mut State, target: usize) {
-        if !self.config.mix_armed || target > 1 || state.params.get_bool(ParamId::SINGLE_DECK_MODE)
-        {
-            return;
+    pub fn trigger(&mut self, state: &mut State, target: usize) -> Result<(), &'static str> {
+        if !self.config.mix_armed {
+            return Err("MIX: Not armed");
+        }
+        if target > 1 {
+            return Err("MIX: Invalid target deck");
         }
         if self.active_transition.is_some()
             || matches!(self.phase, AutoDjPhase::Transitioning { .. })
             || self.cleanup.is_some()
         {
-            return;
+            return Err("MIX: Transition already in progress");
         }
         let target_deck = target;
         let source_deck = 1 - target_deck;
@@ -1370,14 +1946,16 @@ impl AutoDjEngine {
             || state.deck_loading[source_deck]
             || state.deck_loading[target_deck]
         {
-            return;
+            return Err("MIX: Decoder busy (deck loading)");
         }
-        if state.deck_source_live(source_deck)
-            || state.deck_source_live(target_deck)
-            || state.engine.duration_deck_seconds(source_deck) <= 0.0
-            || state.engine.duration_deck_seconds(target_deck) <= 0.0
-        {
-            return;
+        if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
+            return Err("MIX: Unavailable with LIVE input");
+        }
+        if state.engine.duration_deck_seconds(target_deck) <= 0.0 {
+            return Err("MIX: Target deck is empty");
+        }
+        if state.engine.duration_deck_seconds(source_deck) <= 0.0 {
+            return Err("MIX: Source deck is empty");
         }
         let candidate = self
             .preload
@@ -1385,6 +1963,7 @@ impl AutoDjEngine {
             .filter(|preload| preload.target_deck == target_deck)
             .map(|preload| preload.candidate);
         self.begin_transition(state, source_deck, target_deck, candidate);
+        Ok(())
     }
 
     fn advance_transition(&mut self, state: &mut State, elapsed: f32) -> bool {
@@ -1460,6 +2039,7 @@ impl AutoDjEngine {
             state.engine.set_transition_highpass(deck, 0.0);
         }
         cleanup.restore.saved.restore(&state.params);
+        self.last_completed_target = Some(1 - cleanup.source_deck);
         self.invalidate_label_cache();
         true
     }
@@ -1469,10 +2049,6 @@ impl AutoDjEngine {
     /// already preloaded on the opposite deck it fires immediately; otherwise it starts an async
     /// preload onto the opposite deck and fires the instant decode completes.
     pub fn trigger_next_now(&mut self, state: &mut State) -> bool {
-        if state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
-            state.status = "NEXT: 1-DECK MODE".into();
-            return false;
-        }
         if self.active_transition.is_some()
             || matches!(self.phase, AutoDjPhase::Transitioning { .. })
             || self.cleanup.is_some()
@@ -1592,27 +2168,24 @@ impl AutoDjEngine {
                 let ready_changed = !preload.ready_notified;
                 preload.ready_notified = true;
                 let source_deck = preload.source_deck;
+                let target_deck = preload.target_deck;
                 let source_pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
-                let total_sec = {
-                    let analysis = state.deck_analysis(source_deck);
-                    transition_total_seconds(
-                        self.config.style,
-                        self.config.length,
-                        analysis,
-                        source_pitch,
-                    )
-                };
+                let mode = resolved_mode_for_decks(state, &self.config, source_deck, target_deck);
+                let total_sec = resolved_total_seconds(
+                    mode,
+                    self.config.length,
+                    state.deck_analysis(source_deck),
+                    source_pitch,
+                );
+                let buffer = transition_outro_buffer_seconds(mode);
                 let duration = state.engine.duration_deck_seconds(source_deck);
+                let effective_end = source_effective_end_seconds(state, &self.config, source_deck);
                 let position = state.engine.position_deck_seconds(source_deck);
                 let rate = (1.0 + f64::from(source_pitch) / 100.0).max(0.25);
-                let remaining = (duration - position).max(0.0) / rate;
+                let remaining = (effective_end - position).max(0.0) / rate;
                 let trigger_now = preload.trigger_immediately
-                    || (duration > 0.0
-                        && remaining
-                            <= f64::from(total_sec) + f64::from(AUTO_OUTRO_BUFFER_SECONDS));
+                    || (duration > 0.0 && remaining <= f64::from(total_sec) + f64::from(buffer));
                 if trigger_now {
-                    let source_deck = preload.source_deck;
-                    let target_deck = preload.target_deck;
                     let candidate = preload.candidate;
                     self.begin_transition(state, source_deck, target_deck, Some(candidate));
                     return Some(true);
@@ -1647,13 +2220,16 @@ impl AutoDjEngine {
         let position = state.engine.position_deck_seconds(source_deck);
         let pitch = state.params.get(ParamId::DECK_PITCHES[source_deck]);
         let rate = (1.0 + f64::from(pitch) / 100.0).max(0.25);
-        let remaining = (duration - position).max(0.0) / rate;
-        let total = transition_total_seconds(
-            self.config.style,
+        let effective_end = source_effective_end_seconds(state, &self.config, source_deck);
+        let remaining = (effective_end - position).max(0.0) / rate;
+        let mode = resolved_mode_for_decks(state, &self.config, source_deck, target_deck);
+        let total = resolved_total_seconds(
+            mode,
             self.config.length,
             state.deck_analysis(source_deck),
             pitch,
         );
+        let buffer = transition_outro_buffer_seconds(mode);
         let source_ended = ended[source_deck];
         if (!state.engine.is_playing_deck(source_deck) && !source_ended)
             || state.engine.is_playing_deck(target_deck)
@@ -1661,8 +2237,7 @@ impl AutoDjEngine {
             || duration <= 0.0
             || state.params.get_bool(ParamId::DECK_LOOPS[source_deck])
             || state.params.get_bool(ParamId::DECK_LOOP_ABS[source_deck])
-            || (!source_ended
-                && remaining > f64::from(total + AUTO_OUTRO_BUFFER_SECONDS) + PRELOAD_LEAD_SECONDS)
+            || (!source_ended && remaining > f64::from(total + buffer) + PRELOAD_LEAD_SECONDS)
         {
             self.phase = self.resting_phase();
             return false;
@@ -1678,8 +2253,7 @@ impl AutoDjEngine {
             && state.engine.duration_deck_seconds(target_deck) > 0.0
             && state.deck_track_paths[target_deck].as_deref() == Some(candidate.path.as_path());
         if already_loaded {
-            if source_ended || remaining <= f64::from(total) + f64::from(AUTO_OUTRO_BUFFER_SECONDS)
-            {
+            if source_ended || remaining <= f64::from(total + buffer) {
                 self.begin_transition(state, source_deck, target_deck, Some(candidate));
                 return true;
             }
@@ -1716,8 +2290,8 @@ impl AutoDjEngine {
 
     /// Advances the unified AUTO/MIX executor. `elapsed` is rendered audio seconds from the
     /// State poll; invalid or negative values are treated as no time passing. Returns true only
-    /// for structural changes (phase, NEXT label, queue or auto/preload state), never for
-    /// transition motion alone.
+    /// for structural changes (phase, NEXT label, queue or auto/preload state) plus Single-Deck
+    /// shadow-mix progress, never for transition motion alone in 2-Deck layout.
     #[cfg(test)]
     pub fn tick(&mut self, state: &mut State, elapsed: f32) -> bool {
         self.tick_with_ended(state, elapsed, [false, false])
@@ -1759,24 +2333,23 @@ impl AutoDjEngine {
         if self.pending_swap.is_some() {
             changed |= self.process_pending_swap(state);
         }
-        if (!self.config.auto_enabled || state.params.get_bool(ParamId::SINGLE_DECK_MODE))
-            && self.armed_next.is_some()
-        {
+        let cancel_armed = self
+            .armed_next
+            .as_ref()
+            .is_some_and(|armed| armed.continuous && !self.config.auto_enabled);
+        if cancel_armed && self.armed_next.is_some() {
             changed |= self.cancel_armed_next();
         }
         if self.active_transition.is_some() {
             changed |= self.advance_transition(state, elapsed);
-        } else if self.config.auto_enabled && !state.params.get_bool(ParamId::SINGLE_DECK_MODE) {
-            if self.armed_next.is_some() {
-                changed |= self.advance_armed_next(state, elapsed);
-            } else {
-                changed |= self.run_auto(state, ended);
-            }
+        } else if self.armed_next.is_some() {
+            changed |= self.advance_armed_next(state, elapsed);
+        } else if self.config.auto_enabled {
+            changed |= self.run_auto(state, ended);
         } else if self
             .preload
             .as_ref()
             .is_some_and(|preload| preload.trigger_immediately)
-            && !state.params.get_bool(ParamId::SINGLE_DECK_MODE)
         {
             if let Some(preload_changed) = self.advance_preload(state) {
                 changed |= preload_changed;
@@ -1798,8 +2371,14 @@ impl AutoDjEngine {
         let current_label = self.next_label(state);
         changed |= current_label != previous_label;
         let visual_after = self.visual_state(state);
-        if let Some(previous_visual) = self.last_visual {
-            changed |= previous_visual != visual_after;
+        if let Some(previous_visual) = self.last_visual.as_ref() {
+            // Single-Deck layout renders shadow-mix progress directly, so its updates are
+            // structural there. In 2-Deck layout transition motion alone must not report change.
+            changed |= if state.settings.layout == crate::LayoutMode::SingleDeck {
+                previous_visual != &visual_after
+            } else {
+                visual_structure_changed(previous_visual, &visual_after)
+            };
         }
         self.last_visual = Some(visual_after);
         changed
@@ -2018,6 +2597,7 @@ impl AutoDjEngine {
             source_deck,
             target_deck,
             button_deck,
+            continuous: self.config.auto_enabled,
             last_bar_phase,
             downbeat_passed: false,
             waited_sec: 0.0,
@@ -2049,8 +2629,7 @@ impl AutoDjEngine {
         };
         let source_deck = armed.source_deck;
         let target_deck = armed.target_deck;
-        if state.params.get_bool(ParamId::SINGLE_DECK_MODE)
-            || state.deck_source_live(source_deck)
+        if state.deck_source_live(source_deck)
             || state.deck_source_live(target_deck)
             || self.active_transition.is_some()
             || matches!(self.phase, AutoDjPhase::Transitioning { .. })
@@ -2199,6 +2778,48 @@ impl AutoDjEngine {
                 || state.deck_loading[armed.target_deck]
         });
 
+        if let Some((_, target_deck)) = transition {
+            let (elapsed_sec, total_sec) = match self.phase {
+                AutoDjPhase::Transitioning {
+                    elapsed_sec,
+                    total_sec,
+                    ..
+                } => (elapsed_sec, total_sec),
+                _ => self
+                    .active_transition
+                    .as_ref()
+                    .map_or((0.0, 0.0), |active| (0.0, active.runtime.total_sec)),
+            };
+            let progress = if total_sec > 0.0 {
+                let ratio = elapsed_sec / total_sec;
+                if ratio.is_nan() {
+                    0.0
+                } else {
+                    ratio.clamp(0.0, 1.0)
+                }
+            } else {
+                1.0
+            };
+            let incoming_title = self
+                .active_transition
+                .as_ref()
+                .and_then(|active| active.candidate.as_ref())
+                .map(|candidate| normalize_title(&candidate.title, &candidate.path))
+                .or_else(|| {
+                    state.deck_track_paths[target_deck]
+                        .as_deref()
+                        .map(|path| normalize_title(&state.library.title_for_path(path), path))
+                })
+                .or_else(|| {
+                    let name = state.deck_names[target_deck].as_str();
+                    (!name.is_empty() && name != "No track loaded").then(|| name.to_owned())
+                });
+            visual.single_deck_mix = Some(SingleDeckMixState {
+                incoming_title,
+                progress,
+            });
+        }
+
         if let Some((source_deck, target_deck)) = transition {
             visual.deck_next[source_deck] = NextArmState::Mixing;
             visual.deck_next[target_deck] = NextArmState::Mixing;
@@ -2213,6 +2834,7 @@ impl AutoDjEngine {
             visual.deck_next[armed.target_deck] = arm_state;
         }
 
+        let mut armed_countdown_beat = None;
         let clock = state.clock_frame();
         if let Some(armed) = self.armed_next.as_ref()
             && !armed_decoding
@@ -2223,27 +2845,31 @@ impl AutoDjEngine {
                 .saturating_sub((bar_phase * 4.0).floor() as u8)
                 .clamp(1, 4);
             visual.countdown_beat = Some(beat);
+            armed_countdown_beat = Some(beat);
         }
 
-        let single_deck = state.params.get_bool(ParamId::SINGLE_DECK_MODE);
+        let any_live = state.deck_source_live(0) || state.deck_source_live(1);
         let duration = state.engine.duration_deck_seconds(live_source);
         let marker_allowed = self.config.auto_enabled
-            && !single_deck
             && transition.is_none()
             && duration > 0.0
             && !state.deck_source_live(live_source);
+        let mut auto_final_beat = None;
         if marker_allowed {
             let pitch = state.params.get(ParamId::DECK_PITCHES[live_source]);
-            let total_sec = transition_total_seconds(
-                self.config.style,
+            let target_deck = 1 - live_source;
+            let mode = resolved_mode_for_decks(state, &self.config, live_source, target_deck);
+            let total_sec = resolved_total_seconds(
+                mode,
                 self.config.length,
                 state.deck_analysis(live_source),
                 pitch,
             );
+            let buffer = transition_outro_buffer_seconds(mode);
+            let effective_end = source_effective_end_seconds(state, &self.config, live_source);
             let rate = (1.0 + f64::from(pitch) / 100.0).max(0.25);
-            let mix_out_track_sec = (duration
-                - f64::from(total_sec + AUTO_OUTRO_BUFFER_SECONDS) * rate)
-                .clamp(0.0, duration);
+            let mix_out_track_sec =
+                (effective_end - f64::from(total_sec + buffer) * rate).clamp(0.0, duration);
             let position = (mix_out_track_sec / duration).clamp(0.0, 1.0) as f32;
             visual.mix_out = Some(MixOutMarker {
                 deck: live_source,
@@ -2260,14 +2886,15 @@ impl AutoDjEngine {
                         .ceil()
                         .clamp(1.0, 4.0) as u8;
                     visual.countdown_beat = Some(beats_left);
+                    auto_final_beat = Some(beats_left);
                 }
             }
         }
 
         let reenabled_auto = self.config.auto_enabled && !self.auto_enabled_last;
         let manual_released = self.manual_takeover_released && !reenabled_auto;
-        let auto_owns = self.active_transition.is_some()
-            || (self.config.auto_enabled && !manual_released && !single_deck);
+        let auto_owns =
+            self.active_transition.is_some() || (self.config.auto_enabled && !manual_released);
         visual.auto_owns_crossfader = auto_owns;
         visual.sweep_direction = if let Some((_, target_deck)) = transition {
             Some(if target_deck == 1 {
@@ -2292,9 +2919,10 @@ impl AutoDjEngine {
             visual.up_next_deck = Some(preload.target_deck);
         }
 
+        let active_source_deck = self.active_auto_deck(state);
         let standby_deck = transition
             .map(|(_, target)| target)
-            .unwrap_or_else(|| 1 - self.active_auto_deck(state));
+            .unwrap_or(1 - active_source_deck);
         let mut badge = QueuePreloadBadge::Next;
         if let Some(preload) = self.preload.as_ref() {
             let matches_top = state.library.prepare.first().is_some_and(|path| {
@@ -2337,6 +2965,93 @@ impl AutoDjEngine {
             }
         }
         visual.queue_badge = badge;
+
+        let transition_active = transition.is_some() || self.cleanup.is_some();
+        let handoff_base = !transition_active && !any_live;
+        let opposite_loaded = |side: usize| {
+            let opposite = 1 - side;
+            state.engine.duration_deck_seconds(opposite) > 0.0
+                || state.engine.deck_loading(opposite)
+                || state.deck_loading[opposite]
+                || state.deck_track_paths[opposite].is_some()
+        };
+        let opp_loaded = [opposite_loaded(0), opposite_loaded(1)];
+        let needs_candidate = handoff_base && (!opp_loaded[0] || !opp_loaded[1]);
+        let has_next_candidate = needs_candidate && self.peek_next_candidate(state).is_some();
+        let deck_playing = [
+            state.engine.is_playing_deck(0) || state.deck_playing[0],
+            state.engine.is_playing_deck(1) || state.deck_playing[1],
+        ];
+        // A paused standby can be swapped whenever no transition/LIVE input is active and the
+        // decks are not both playing live audio. This keeps the Swap control available on the
+        // visible deck in 1-Deck mode and on either deck in 2-Deck mode.
+        let can_swap_standby = handoff_base && !(deck_playing[0] && deck_playing[1]);
+        for (deck, opp) in opp_loaded.into_iter().enumerate() {
+            let direction = if deck == 0 {
+                HandoffDirection::ToRight
+            } else {
+                HandoffDirection::ToLeft
+            };
+            let enabled = handoff_base && (opp || has_next_candidate);
+            let (arm_state, countdown_beat) = if transition_active {
+                (NextArmState::Mixing, None)
+            } else if self.armed_next.is_some() {
+                let arm_state = if armed_decoding {
+                    NextArmState::Decoding
+                } else {
+                    NextArmState::ArmedWaitingDownbeat
+                };
+                (arm_state, armed_countdown_beat)
+            } else {
+                (
+                    NextArmState::Idle,
+                    if deck == live_source {
+                        auto_final_beat
+                    } else {
+                        None
+                    },
+                )
+            };
+            let armed_now = !transition_active && self.armed_next.is_some();
+            let deck_loaded = state.engine.duration_deck_seconds(deck) > 0.0
+                && !state.engine.deck_loading(deck)
+                && !state.deck_loading[deck]
+                && !state.deck_source_live(deck);
+            let source_ready = deck == active_source_deck
+                && (state.engine.is_playing_deck(deck) || state.deck_playing[deck] || deck_loaded);
+            let standby_ready = deck == standby_deck && deck_loaded;
+            let active = enabled && (armed_now || source_ready || standby_ready);
+            visual.handoff[deck] = DeckHandoffState {
+                direction,
+                arm_state,
+                enabled,
+                active,
+                countdown_beat,
+                can_swap_standby,
+            };
+        }
+
+        // Virtual trim/skip bounds stay hidden while AUTO is off so manual waveforms stay clean.
+        if self.config.auto_enabled {
+            for deck in 0..2 {
+                let deck_duration = state.engine.duration_deck_seconds(deck);
+                if !deck_duration.is_finite()
+                    || deck_duration <= 0.0
+                    || state.deck_source_live(deck)
+                {
+                    continue;
+                }
+                let Some(peaks) = state.deck_zoom_peaks(deck) else {
+                    continue;
+                };
+                let hot_cues: &[HotCue] = state
+                    .deck_analysis(deck)
+                    .map(|analysis| analysis.hot_cues.as_slice())
+                    .unwrap_or(&[]);
+                visual.cue_bounds[deck] =
+                    compute_auto_cue_bounds(peaks.as_ref(), deck_duration, hot_cues, &self.config);
+            }
+        }
         visual
     }
 
@@ -2354,14 +3069,14 @@ impl AutoDjEngine {
         }
     }
 
-    /// Quantized per-deck `NEXT` transport action when `AUTO` is ON (left-click).
-    /// Arms a 1-bar quantized transition, or cancels if already armed on that deck.
-    pub fn trigger_deck_next(&mut self, state: &mut crate::State, deck: DeckId) -> bool {
-        if deck > 1 || !self.config.auto_enabled {
+    /// Quantized handoff from the active deck to the opposite deck. Works with AUTO ON
+    /// (continuous scheduling) and AUTO OFF (one-shot handoff that returns to manual control).
+    /// Arms a 1-bar quantized transition, or cancels if already armed.
+    pub fn trigger_handoff(&mut self, state: &mut State, deck: DeckId) -> bool {
+        if deck > 1 {
             return false;
         }
-        if state.params.get_bool(ParamId::SINGLE_DECK_MODE)
-            || self.active_transition.is_some()
+        if self.active_transition.is_some()
             || matches!(self.phase, AutoDjPhase::Transitioning { .. })
             || self.cleanup.is_some()
         {
@@ -2380,8 +3095,10 @@ impl AutoDjEngine {
         self.arm_deck_next(state, source_deck, target_deck, deck)
     }
 
-    /// Right-click on standby deck `NEXT`: swaps/skips the preloaded track on that deck
-    /// for the next eligible track in the queue without firing a transition.
+    /// Dedicated Swap / right-click on standby deck `NEXT`: swaps/skips the preloaded track on
+    /// that deck for the next eligible track in the queue without firing a transition. When one
+    /// deck is playing live, its paused standby is the only deck that may be swapped; when both
+    /// decks are paused, either deck can be swapped without interrupting live audio.
     pub fn swap_standby_preload(&mut self, state: &mut crate::State, deck: DeckId) -> bool {
         if deck > 1 {
             return false;
@@ -2389,18 +3106,28 @@ impl AutoDjEngine {
         if self.is_transitioning() || self.cleanup.is_some() {
             return false;
         }
+        if state.engine.is_playing_deck(deck) || state.deck_playing[deck] {
+            return false;
+        }
+        if state.deck_source_live(0) || state.deck_source_live(1) {
+            return false;
+        }
         let source_deck = self.active_auto_deck(state);
         let standby_deck = 1 - source_deck;
-        if deck != standby_deck {
+        let any_playing = state.engine.is_playing_deck(0)
+            || state.deck_playing[0]
+            || state.engine.is_playing_deck(1)
+            || state.deck_playing[1];
+        if deck != standby_deck && any_playing {
             return false;
         }
-        if state.params.get_bool(ParamId::SINGLE_DECK_MODE)
-            || state.engine.is_playing_deck(deck)
-            || state.deck_source_live(source_deck)
-            || state.deck_source_live(standby_deck)
-        {
-            return false;
-        }
+        // With both decks paused a swap may target the parked source deck itself; keep the
+        // preload's AUTO handoff source on the opposite deck so it can never self-transition.
+        let preload_source = if source_deck == deck {
+            standby_deck
+        } else {
+            source_deck
+        };
         if self.armed_next.is_some() {
             self.cancel_armed_next();
         }
@@ -2443,7 +3170,7 @@ impl AutoDjEngine {
         if loading {
             self.pending_swap = Some(PendingSwap {
                 deck,
-                source_deck,
+                source_deck: preload_source,
                 candidate,
             });
             self.phase = if self.config.auto_enabled {
@@ -2454,7 +3181,7 @@ impl AutoDjEngine {
             self.invalidate_label_cache();
             return true;
         }
-        self.start_preload(state, source_deck, deck, candidate, false);
+        self.start_preload(state, preload_source, deck, candidate, false);
         let loading_now = state.engine.deck_loading(deck) || state.deck_loading[deck];
         self.phase = if loading_now || self.config.auto_enabled {
             AutoDjPhase::Preloading
@@ -3214,6 +3941,7 @@ mod tests {
                 trigger_immediately: false,
             }),
             cleanup: None,
+            last_completed_target: None,
             failed_preloads: HashSet::from([path_cache_key(Path::new("queue/failed.wav"))]),
             label_generation: 0,
             next_label_cache: RefCell::new(None),
@@ -3547,5 +4275,345 @@ mod tests {
         engine.disengage_manual_override();
         assert_ne!(engine.label_generation, generation);
         assert!(engine.next_label_cache.borrow().is_none());
+    }
+
+    fn assert_bounds_close(actual: (f64, f64), expected: (f64, f64), label: &str) {
+        assert!(
+            (actual.0 - expected.0).abs() < 1.0e-9 && (actual.1 - expected.1).abs() < 1.0e-9,
+            "{label}: expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn trim_silence_and_automix_type_modes() {
+        // Trim Silence skips leading/trailing peaks below -48 dBFS at zoom-bucket resolution.
+        let bucket = zoom_peak_bucket_seconds();
+        let duration = 64.0 * bucket;
+        let mut peaks = vec![0.001_f32; 64];
+        peaks[5..=42].fill(0.5);
+        assert_bounds_close(
+            compute_trim_silence_bounds(&peaks, duration, TRIM_SILENCE_THRESHOLD_DB),
+            (5.0 * bucket, 43.0 * bucket),
+            "trim silence bounds",
+        );
+        assert_eq!(
+            compute_trim_silence_bounds(&[], 2.0, TRIM_SILENCE_THRESHOLD_DB),
+            (0.0, 2.0),
+            "empty peaks fall back to full duration"
+        );
+        let silent = vec![0.001_f32; 16];
+        assert_eq!(
+            compute_trim_silence_bounds(&silent, 2.0, TRIM_SILENCE_THRESHOLD_DB),
+            (0.0, 2.0),
+            "all-silent peaks fall back to full duration"
+        );
+        assert_eq!(
+            compute_trim_silence_bounds(&peaks, 0.0, TRIM_SILENCE_THRESHOLD_DB),
+            (0.0, 0.0),
+            "zero duration falls back empty"
+        );
+        assert_eq!(
+            compute_trim_silence_bounds(&peaks, f64::NAN, TRIM_SILENCE_THRESHOLD_DB),
+            (0.0, 0.0),
+            "NaN duration falls back empty"
+        );
+
+        // Smart automix uses the configured style only when both BPMs are valid and match.
+        let style = TransitionStyle::EchoOut;
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::Smart,
+                style,
+                BpmMatchWindow::Percent8,
+                Some(140.0),
+                Some(142.0),
+                0.0
+            ),
+            EffectiveMode::Style(style),
+            "in-range BPMs keep the configured style"
+        );
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::Smart,
+                style,
+                BpmMatchWindow::Percent8,
+                Some(140.0),
+                Some(175.0),
+                0.0
+            ),
+            EffectiveMode::Style(TransitionStyle::Blend),
+            "out-of-range BPMs fall back to Blend"
+        );
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::Smart,
+                style,
+                BpmMatchWindow::Percent8,
+                None,
+                Some(140.0),
+                0.0
+            ),
+            EffectiveMode::Style(TransitionStyle::Blend),
+            "unanalyzed BPMs fall back to Blend"
+        );
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::Smart,
+                style,
+                BpmMatchWindow::Off,
+                Some(140.0),
+                Some(140.0),
+                0.0
+            ),
+            EffectiveMode::Style(TransitionStyle::Blend),
+            "disabled BPM window falls back to Blend"
+        );
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::TrimIntroOutro,
+                style,
+                BpmMatchWindow::Off,
+                None,
+                None,
+                0.0
+            ),
+            EffectiveMode::Style(style),
+            "Trim Intro/Outro uses configured style"
+        );
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::FadeOutCutIn,
+                style,
+                BpmMatchWindow::Percent8,
+                Some(140.0),
+                Some(140.0),
+                0.0
+            ),
+            EffectiveMode::FadeOutCutIn
+        );
+        assert_eq!(
+            resolve_effective_mode(
+                AutomixType::BackToBack,
+                style,
+                BpmMatchWindow::Percent8,
+                Some(140.0),
+                Some(140.0),
+                0.0
+            ),
+            EffectiveMode::BackToBack
+        );
+
+        // Intro/Outro: valid hot cues take priority; invalid cues are ignored.
+        let cues = [
+            HotCue {
+                position_seconds: -1.0,
+                ..HotCue::default()
+            },
+            HotCue {
+                position_seconds: 10.0,
+                ..HotCue::default()
+            },
+            HotCue {
+                position_seconds: 80.0,
+                ..HotCue::default()
+            },
+            HotCue {
+                position_seconds: 150.0,
+                ..HotCue::default()
+            },
+        ];
+        assert_eq!(
+            compute_intro_outro_bounds(&[], 100.0, &cues, false),
+            (10.0, 80.0),
+            "valid hot cues define the intro/outro"
+        );
+        let early_cues = [
+            HotCue {
+                position_seconds: 10.0,
+                ..HotCue::default()
+            },
+            HotCue {
+                position_seconds: 20.0,
+                ..HotCue::default()
+            },
+        ];
+        assert_eq!(
+            compute_intro_outro_bounds(&[], 100.0, &early_cues, false),
+            (10.0, 100.0),
+            "a latest cue before the midpoint leaves the outro at track end"
+        );
+
+        // Without hot cues, windowed RMS finds quiet intro/outro sections above trim threshold.
+        // 256 buckets = 16 windows of 16; 2 quiet windows on each side against loud middle.
+        let rms_duration = 256.0 * bucket;
+        let mut rms_peaks = vec![0.5_f32; 256];
+        rms_peaks[..32].fill(0.02);
+        rms_peaks[224..].fill(0.02);
+        assert_bounds_close(
+            compute_intro_outro_bounds(&rms_peaks, rms_duration, &[], true),
+            (32.0 * bucket, 224.0 * bucket),
+            "RMS intro/outro bounds",
+        );
+
+        // Fade Out / Cut In: Cut curve at centre, outgoing gain ramps to silence while incoming
+        // gain is never touched, and cleanup restores the outgoing gain and user curve.
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 2.0);
+        params.set(ParamId::DECK_GAINS[0], 3.0);
+        params.set(ParamId::DECK_GAINS[1], -1.5);
+        let mut fade =
+            MacroRuntime::start_mode(&params, EffectiveMode::FadeOutCutIn, 0, 1, 4.0, 0.5);
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
+        fade.apply(&params, 0.0);
+        assert_close(params.get(ParamId::DECK_GAINS[0]), 3.0, "fade start gain");
+        assert_close(params.get(ParamId::CROSSFADER), 0.0, "fade start fader");
+        fade.apply(&params, 0.5);
+        assert_close(
+            params.get(ParamId::DECK_GAINS[0]),
+            lerp(3.0, GAIN_MIN_DB, smoothstep(0.5)),
+            "fade mid gain",
+        );
+        assert_close(params.get(ParamId::CROSSFADER), 0.0, "fade mid fader");
+        assert_eq!(
+            params.get(ParamId::DECK_GAINS[1]),
+            -1.5,
+            "incoming gain is never ramped"
+        );
+        let saved_fade = fade.saved.clone();
+        fade.apply(&params, 1.0);
+        assert_close(
+            params.get(ParamId::DECK_GAINS[0]),
+            GAIN_MIN_DB,
+            "fade end gain",
+        );
+        assert_close(params.get(ParamId::CROSSFADER), 1.0, "fade end fader");
+        assert_eq!(params.get(ParamId::DECK_GAINS[1]), -1.5);
+        saved_fade.restore(&params);
+        assert_close(
+            params.get(ParamId::DECK_GAINS[0]),
+            3.0,
+            "restored outgoing gain",
+        );
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 2.0, "restored curve");
+        assert_close(params.get(ParamId::CROSSFADER), 1.0, "parked fader stays");
+
+        // Back-to-back: immediate cut to the target side with zero overlap at every progress.
+        let params = ParamStore::new();
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::CROSSFADER_CURVE, 2.0);
+        params.set(ParamId::DECK_GAINS[0], 2.0);
+        let mut cut = MacroRuntime::start_mode(&params, EffectiveMode::BackToBack, 0, 1, 4.0, 0.5);
+        for progress in [0.0, 0.25, 1.0] {
+            cut.apply(&params, progress);
+            assert_close(
+                params.get(ParamId::CROSSFADER),
+                crossfader_side(1),
+                "back-to-back immediate target side",
+            );
+            assert_eq!(
+                params.get(ParamId::DECK_GAINS[0]),
+                2.0,
+                "back-to-back leaves gains untouched"
+            );
+        }
+        let saved_cut = cut.saved.clone();
+        saved_cut.restore(&params);
+        assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 2.0);
+        assert_close(
+            params.get(ParamId::CROSSFADER),
+            crossfader_side(1),
+            "cut stays parked",
+        );
+    }
+
+    #[test]
+    fn auto_cue_bounds_reports_silence_and_intro_outro_trims() {
+        let bucket = zoom_peak_bucket_seconds();
+        let duration = 64.0 * bucket;
+        let mut peaks = vec![0.001_f32; 64];
+        peaks[20..=43].fill(0.5);
+        let silence_cfg = AutoDjConfig {
+            automix_type: AutomixType::Smart,
+            trim_silence: true,
+            ..AutoDjConfig::default()
+        };
+        let silence_bounds = compute_auto_cue_bounds(&peaks, duration, &[], &silence_cfg)
+            .expect("leading/trailing silence below -48 dB is trimmed");
+        assert_eq!(silence_bounds.reason, TrimReason::Silence);
+        assert_bounds_close(
+            (
+                silence_bounds.cue_in_sec.expect("leading silence cue-in"),
+                silence_bounds
+                    .mix_out_sec
+                    .expect("trailing silence mix-out"),
+            ),
+            (20.0 * bucket, 44.0 * bucket),
+            "Smart trim_silence bounds",
+        );
+        assert_eq!(
+            compute_auto_cue_bounds(
+                &peaks,
+                duration,
+                &[],
+                &AutoDjConfig {
+                    trim_silence: false,
+                    ..silence_cfg
+                },
+            ),
+            None,
+            "trim_silence off reports no bounds"
+        );
+
+        // Trim Intro/Outro: hot cues take priority and report the IntroOutro reason.
+        let cues = [
+            HotCue {
+                position_seconds: 10.0,
+                ..HotCue::default()
+            },
+            HotCue {
+                position_seconds: 80.0,
+                ..HotCue::default()
+            },
+        ];
+        let intro_outro_cfg = AutoDjConfig {
+            automix_type: AutomixType::TrimIntroOutro,
+            trim_silence: false,
+            ..AutoDjConfig::default()
+        };
+        assert_eq!(
+            compute_auto_cue_bounds(&[0.5; 16], 100.0, &cues, &intro_outro_cfg),
+            Some(AutoCueBounds {
+                cue_in_sec: Some(10.0),
+                mix_out_sec: Some(80.0),
+                reason: TrimReason::IntroOutro,
+            }),
+            "hot cues trim intro/outro"
+        );
+
+        // Without hot cues, quiet RMS intro/outro windows define the bounds.
+        let rms_duration = 256.0 * bucket;
+        let mut rms_peaks = vec![0.5_f32; 256];
+        rms_peaks[..32].fill(0.02);
+        rms_peaks[224..].fill(0.02);
+        let rms_bounds = compute_auto_cue_bounds(
+            &rms_peaks,
+            rms_duration,
+            &[],
+            &AutoDjConfig {
+                trim_silence: true,
+                ..intro_outro_cfg
+            },
+        )
+        .expect("low-energy intro/outro windows are trimmed");
+        assert_eq!(rms_bounds.reason, TrimReason::IntroOutro);
+        assert_bounds_close(
+            (
+                rms_bounds.cue_in_sec.expect("RMS cue-in"),
+                rms_bounds.mix_out_sec.expect("RMS mix-out"),
+            ),
+            (32.0 * bucket, 224.0 * bucket),
+            "Intro/Outro RMS bounds",
+        );
     }
 }
