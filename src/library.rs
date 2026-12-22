@@ -445,6 +445,39 @@ impl LibraryState {
         true
     }
 
+    /// Moves the entry at `from` to `insert_index` (slot index before removal, in `0..=len`).
+    pub fn reorder_prepare(&mut self, from: usize, insert_index: usize) -> bool {
+        if from >= self.prepare.len() {
+            return false;
+        }
+        let clamped = insert_index.min(self.prepare.len());
+        if clamped == from || clamped == from + 1 {
+            return false;
+        }
+        let item = self.prepare.remove(from);
+        let dest = if clamped > from { clamped - 1 } else { clamped };
+        self.prepare.insert(dest, item);
+        self.invalidate_indexes();
+        true
+    }
+
+    /// Inserts `path` into the PREPARE FIFO queue at `insert_index` (moving it if already present).
+    pub fn insert_prepare_at(&mut self, path: &Path, insert_index: usize) -> bool {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let key = path_cache_key(path);
+        self.ensure_indexes();
+        let existing = { self.indexes.borrow().prepare_position.get(&key).copied() };
+        if let Some(from) = existing {
+            return self.reorder_prepare(from, insert_index);
+        }
+        let dest = insert_index.min(self.prepare.len());
+        self.prepare.insert(dest, path.to_path_buf());
+        self.invalidate_indexes();
+        true
+    }
+
     /// Removes the entry at `index` from the PREPARE FIFO queue.
     pub fn remove_prepare_at(&mut self, index: usize) -> bool {
         if index >= self.prepare.len() {

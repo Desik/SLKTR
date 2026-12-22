@@ -10,6 +10,49 @@ use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_AUDIO_LABEL: &str = "WAV, MP3, FLAC, M4A, AAC, OGG, OPUS, AIFF";
 
+/// Payload carried by an in-app track drag from the Unified Library or PREPARE queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackDragPayload {
+    /// Dragging a track row from the library table.
+    LibraryTrack { path: PathBuf, title: String },
+    /// Dragging an existing row inside the PREPARE queue to reorder or load onto a deck.
+    QueueItem {
+        source_index: usize,
+        path: PathBuf,
+        title: String,
+    },
+}
+
+impl TrackDragPayload {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::LibraryTrack { path, .. } | Self::QueueItem { path, .. } => path.as_path(),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::LibraryTrack { title, .. } | Self::QueueItem { title, .. } => title.as_str(),
+        }
+    }
+}
+
+/// Drop targets for an in-app track drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackDropTarget {
+    DeckA,
+    DeckB,
+    Queue { insert_index: usize },
+}
+
+/// Confirmation modal state when a dragged track is dropped onto a currently playing deck.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDeckDrop {
+    pub deck: usize,
+    pub path: PathBuf,
+    pub title: String,
+}
+
 /// A place a desktop drag can land. Indices are zero-based and normalized on construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropTarget {
