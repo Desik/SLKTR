@@ -15,6 +15,7 @@ use super::theme::{
 use crate::audio::input::{
     INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS, MAX_LIVE_HPF_HZ, MIN_LIVE_BUFFER_MS, MIN_LIVE_HPF_HZ,
 };
+use crate::autodj::AutoCueBounds;
 use crate::drop_files::{DropTarget, accepts_folder_or_audio};
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
@@ -505,6 +506,277 @@ pub(super) fn wave_overlay(state: &State, deck: usize, duration: f64) -> Option<
     })
 }
 
+/// Paints AutoDJ's virtual trim/skip overlay over the visible zoomed waveform window `[t0, t1]`.
+///
+/// Skipped leading silence / intro (`0.0..cue_in`) and trailing silence / outro
+/// (`mix_out..duration`) are dimmed; visible `IN` and `OUT` boundaries get crisp vertical marker
+/// lines with a small top flag tick. Zero allocations.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_auto_cue_zoom_overlay(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    t0: f64,
+    t1: f64,
+    duration: f64,
+    bounds: AutoCueBounds,
+    p: &Palette,
+) -> Shape {
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || !duration.is_finite()
+        || duration <= 0.0
+        || !t0.is_finite()
+        || !t1.is_finite()
+        || t1 <= t0
+    {
+        return shape;
+    }
+    let span = t1 - t0;
+    if !span.is_finite() || span <= 0.0 {
+        return shape;
+    }
+    let to_x = |seconds: f64| -> f32 { (((seconds - t0) / span) as f32) * width };
+    let skip_fill = p.bg.alpha(0.52);
+
+    if let Some(cue_in) = bounds.cue_in_sec
+        && cue_in.is_finite()
+    {
+        let start = t0.max(0.0);
+        let end = t1.min(cue_in).min(duration);
+        if end > start {
+            let x0 = to_x(start).clamp(0.0, width);
+            let x1 = to_x(end).clamp(0.0, width);
+            if x1 > x0 {
+                shape = shape.rect([x0, 0.0, x1 - x0, height], skip_fill);
+            }
+        }
+    }
+    if let Some(mix_out) = bounds.mix_out_sec
+        && mix_out.is_finite()
+    {
+        let start = t0.max(mix_out).max(0.0);
+        let end = t1.min(duration);
+        if end > start {
+            let x0 = to_x(start).clamp(0.0, width);
+            let x1 = to_x(end).clamp(0.0, width);
+            if x1 > x0 {
+                shape = shape.rect([x0, 0.0, x1 - x0, height], skip_fill);
+            }
+        }
+    }
+    if let Some(cue_in) = bounds.cue_in_sec
+        && cue_in.is_finite()
+        && cue_in > 0.0
+        && cue_in <= duration
+        && (t0..=t1).contains(&cue_in)
+    {
+        shape = draw_auto_cue_zoom_marker(shape, width, height, to_x(cue_in), p.green.alpha(0.9));
+    }
+    if let Some(mix_out) = bounds.mix_out_sec
+        && mix_out.is_finite()
+        && mix_out > 0.0
+        && mix_out < duration
+        && (t0..=t1).contains(&mix_out)
+    {
+        shape = draw_auto_cue_zoom_marker(shape, width, height, to_x(mix_out), p.amber.alpha(0.9));
+    }
+    shape
+}
+
+/// One crisp trim marker line with a small top flag tick pointing into the visible window.
+fn draw_auto_cue_zoom_marker(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    x: f32,
+    color: Color,
+) -> Shape {
+    if !x.is_finite() || x < 0.0 || x > width {
+        return shape;
+    }
+    let line_w = 2.0_f32.min(width);
+    if line_w <= 0.0 {
+        return shape;
+    }
+    let line_left = (x - line_w * 0.5).clamp(0.0, (width - line_w).max(0.0));
+    shape = shape.rect([line_left, 0.0, line_w, height], color);
+    let flag_w = 7.0_f32.min(width);
+    let flag_h = 6.0_f32.min(height * 0.5);
+    if flag_w > 0.0 && flag_h > 0.0 {
+        let x = x.clamp(0.0, width);
+        if x + flag_w <= width {
+            shape = shape.fill([[x, 0.0], [x + flag_w, 0.0], [x, flag_h]], color);
+        } else if x - flag_w >= 0.0 {
+            shape = shape.fill([[x, 0.0], [x - flag_w, 0.0], [x, flag_h]], color);
+        }
+    }
+    shape
+}
+
+/// Paints AutoDJ's virtual trim/skip shading and crisp `IN` / `OUT` markers over the full track
+/// overview. Zero allocations.
+pub(super) fn draw_auto_cue_overview_overlay(
+    width: f32,
+    height: f32,
+    duration: f64,
+    bounds: AutoCueBounds,
+    p: &Palette,
+) -> Shape {
+    let mut shape = Shape::new();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || !duration.is_finite()
+        || duration <= 0.0
+    {
+        return shape;
+    }
+    let skip_fill = p.bg.alpha(0.55);
+    if let Some(cue_in) = bounds.cue_in_sec
+        && cue_in.is_finite()
+        && cue_in > 0.0
+    {
+        let fraction = (cue_in / duration).clamp(0.0, 1.0) as f32;
+        let x = fraction * width;
+        if x > 0.0 {
+            shape = shape.rect([0.0, 0.0, x, height], skip_fill);
+        }
+    }
+    if let Some(mix_out) = bounds.mix_out_sec
+        && mix_out.is_finite()
+        && mix_out < duration
+    {
+        let fraction = (mix_out / duration).clamp(0.0, 1.0) as f32;
+        let x = fraction * width;
+        if x < width {
+            shape = shape.rect([x, 0.0, width - x, height], skip_fill);
+        }
+    }
+    for (marker, color) in [
+        (bounds.cue_in_sec, p.green.alpha(0.9)),
+        (bounds.mix_out_sec, p.amber.alpha(0.9)),
+    ] {
+        if let Some(seconds) = marker
+            && seconds.is_finite()
+            && seconds > 0.0
+            && seconds < duration
+        {
+            let fraction = (seconds / duration).clamp(0.0, 1.0) as f32;
+            let x = fraction * width;
+            let line_w = 2.0_f32.min(width);
+            let line_left = (x - line_w * 0.5).clamp(0.0, (width - line_w).max(0.0));
+            shape = shape.rect([line_left, 0.0, line_w, height], color);
+        }
+    }
+    shape
+}
+
+/// Positions one compact `IN` / `OUT` micro-tag at a fractional overview edge. With
+/// `place_right` the marker sits at the tag's left edge; otherwise at its right edge.
+fn auto_cue_tag_row(
+    key: String,
+    caption: &'static str,
+    fraction: f32,
+    place_right: bool,
+    color: Color,
+    p: &Palette,
+) -> El {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pill = el()
+        .h(13.0)
+        .px(3.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.bg.alpha(0.84))
+        .border(1.0, color.alpha(0.85))
+        .center()
+        .child(label(caption, 8.0, 850.0, color));
+    let mut tags = row()
+        .key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .items_start()
+        .pt(2.0);
+    if place_right {
+        if fraction > 0.0 {
+            tags = tags.child(el().w_frac(fraction).h(0.0).shrink_by(0.0));
+        }
+        tags.child(pill)
+    } else {
+        let tail = 1.0 - fraction;
+        tags = tags.justify_end().child(pill);
+        if tail > 0.0 {
+            tags = tags.child(el().w_frac(tail).h(0.0).shrink_by(0.0));
+        }
+        tags
+    }
+}
+
+/// Overview overlay layer for AutoDJ trim/skip bounds: dimmed skipped regions, crisp `IN` /
+/// `OUT` marker lines and compact `IN` / `OUT` micro-tag pills beside each visible marker.
+/// Returns `None` when AUTO is off or no trim bound is active for the deck.
+pub(super) fn auto_cue_overview_layer(
+    state: &State,
+    p: &Palette,
+    deck: usize,
+    duration: f64,
+) -> Option<El> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let bounds = state.autodj_visual_state().cue_bounds[deck.min(1)]?;
+    let overlay_palette = palette(state.settings.theme);
+    let canvas = canvas_with(move |[width, height], _scale| {
+        draw_auto_cue_overview_overlay(width, height, duration, bounds, overlay_palette)
+    })
+    .key(format!("deck-{deck}-auto-cue-overview"))
+    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    .inert();
+    let mut layer = el()
+        .key(format!("deck-{deck}-auto-cue-overview-layer"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .inert()
+        .child(canvas);
+    let in_color = p.green.alpha(0.9);
+    let out_color = p.amber.alpha(0.9);
+    if let Some(cue_in) = bounds.cue_in_sec
+        && cue_in.is_finite()
+    {
+        let fraction = (cue_in / duration).clamp(0.0, 1.0) as f32;
+        layer = layer.child(auto_cue_tag_row(
+            format!("deck-{deck}-auto-cue-in-tag"),
+            "IN",
+            fraction,
+            fraction <= 0.82,
+            in_color,
+            p,
+        ));
+    }
+    if let Some(mix_out) = bounds.mix_out_sec
+        && mix_out.is_finite()
+    {
+        let fraction = (mix_out / duration).clamp(0.0, 1.0) as f32;
+        layer = layer.child(auto_cue_tag_row(
+            format!("deck-{deck}-auto-cue-out-tag"),
+            "OUT",
+            fraction,
+            fraction < 0.18,
+            out_color,
+            p,
+        ));
+    }
+    Some(layer)
+}
+
 pub(super) fn progress_bar(state: &State, deck: usize, accent: Color, wave_height: f32) -> El {
     let p = palette(state.settings.theme);
     let duration = state.deck_durations[deck];
@@ -651,6 +923,9 @@ pub(super) fn progress_bar(state: &State, deck: usize, accent: Color, wave_heigh
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .inert(),
         );
+    }
+    if let Some(layer) = auto_cue_overview_layer(state, p, deck, duration) {
+        well = well.child(layer);
     }
     well
 }
@@ -1209,7 +1484,7 @@ fn deck_header_controls(p: &Palette, state: &State, deck: usize, accent: Color) 
                     "FILE",
                     !live,
                     accent,
-                    move |state| state.set_deck_source(deck, false),
+                    move |state| state.request_deck_source(deck, false),
                 ),
                 tiny_button(
                     p,
@@ -1217,7 +1492,7 @@ fn deck_header_controls(p: &Palette, state: &State, deck: usize, accent: Color) 
                     "LIVE",
                     live,
                     accent,
-                    move |state| state.set_deck_source(deck, true),
+                    move |state| state.request_deck_source(deck, true),
                 ),
                 tiny_button(
                     p,

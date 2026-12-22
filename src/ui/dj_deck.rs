@@ -6,11 +6,13 @@ use super::controls::{custom_stacked_compact_knob, stacked_compact_knob, tiny_bu
 use super::deck::{self, ResolvedGrid};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_META, TYPE_TRACK, label, palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
+    TYPE_TRACK, label, mono, palette, panel_col,
 };
 use crate::audio::clock::ClockFrame;
 use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
-use crate::autodj::NextArmState;
+use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
+use crate::drop_files::{TrackDragPayload, TrackDropTarget};
 use crate::{LayoutMode, State};
 
 use crate::params::ParamId;
@@ -33,10 +35,13 @@ const OVERVIEW_WAVE_H: f32 = 38.0;
 const OVERVIEW_BAND: f32 = 4.0;
 /// Overview hardware columns (three of the engine's 384 buckets each).
 const OVERVIEW_COLUMNS: usize = 128;
-/// Compact FILE / LIVE / NEXT source switches.
+/// Compact FILE / LIVE / handoff / swap source switches.
 const HEADER_BUTTON_W: f32 = 44.0;
 const HEADER_BUTTON_H: f32 = 20.0;
-const HEADER_BUTTON_GAP: f32 = 5.0;
+const HEADER_BUTTON_GAP: f32 = 4.0;
+/// Compact directional handoff (`→●` / `●←`) and standby-swap (`↻`) icon button widths.
+const HEADER_HANDOFF_W: f32 = 36.0;
+const HEADER_SWAP_W: f32 = 24.0;
 /// Shared right-hand vertical control column.
 const RIGHT_COLUMN_W: f32 = 60.0;
 const RIGHT_KNOB_SLOT_W: f32 = 56.0;
@@ -44,6 +49,10 @@ const RIGHT_DIAL_SIZE: f32 = 28.0;
 /// Slim beat-phase micro-meter track width.
 const PULSE_TRACK_W: f32 = 24.0;
 const DECK_GAP: f32 = 4.0;
+/// Playing-deck drop confirmation modal card and action button dimensions.
+const DECK_DROP_MODAL_WIDTH: f32 = 430.0;
+const DECK_DROP_BUTTON_W: f32 = 96.0;
+const DECK_DROP_BUTTON_H: f32 = 30.0;
 
 /// A pre-resolved hot-cue marker for the zoomed beatgrid waveform.
 #[derive(Clone, Copy)]
@@ -60,10 +69,12 @@ struct ZoomWave {
     peaks: Option<Arc<[f32]>>,
     grid: ResolvedGrid,
     cues: Vec<ZoomCue>,
+    cue_bounds: Option<crate::autodj::AutoCueBounds>,
     playhead: Arc<AtomicU64>,
     accent: Color,
     ink: Color,
     badge_text: Color,
+    palette: &'static Palette,
 }
 
 /// One deck's compact DJ Mode panel: header, metadata/sync row, waveform/transport body and
@@ -72,13 +83,39 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
     let deck = deck.min(1);
     let p = palette(state.settings.theme);
     let accent = deck::deck_accent(p, deck);
-    let panel = panel_col(p)
+    let hovered = state.is_deck_track_drag_hovered(deck);
+    let mut panel = panel_col(p)
         .key(format!("dj-deck-{deck}-panel"))
         .w_full()
         .h_full()
         .min_h(0.0)
         .padding(6.0)
         .gap(DECK_GAP)
+        .accepts_payload(|_: &State, payload: &rune::DragPayload| payload.is::<TrackDragPayload>())
+        .on_payload_hover(
+            move |state: &mut State, hover: &rune::PayloadHover, _: &mut rune::Tx| {
+                let target = if deck == 0 {
+                    TrackDropTarget::DeckA
+                } else {
+                    TrackDropTarget::DeckB
+                };
+                if hover.over() {
+                    state.set_track_drag_hover(Some(target));
+                } else if state.is_deck_track_drag_hovered(deck) {
+                    state.set_track_drag_hover(None);
+                }
+            },
+        )
+        .on_payload_drop_as(
+            move |state: &mut State, payload: &TrackDragPayload, _, _: &mut rune::Tx| {
+                let target = if deck == 0 {
+                    TrackDropTarget::DeckA
+                } else {
+                    TrackDropTarget::DeckB
+                };
+                state.handle_track_drop(payload.clone(), target);
+            },
+        )
         .child(
             row()
                 .w_full()
@@ -114,6 +151,9 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                 )
                 .child(dj_side_controls(state, p, deck, accent)),
         );
+    if hovered {
+        panel = panel.border(2.0, accent);
+    }
     super::probe(
         panel,
         if deck == 0 {
@@ -130,8 +170,13 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
     let live = state.deck_source_live(deck);
     let title_color = if !live && empty_name { p.dim } else { p.ink };
-    let up_next =
-        state.autodj_visual_state().up_next_deck == Some(deck.min(1)) && !state.deck_loading[deck];
+    let visual = state.autodj_visual_state();
+    let up_next = visual.up_next_deck == Some(deck.min(1)) && !state.deck_loading[deck];
+    let handoff = visual.handoff[deck.min(1)];
+    let single_mix = visual
+        .single_deck_mix
+        .as_ref()
+        .filter(|_| state.settings.layout == LayoutMode::SingleDeck);
     row()
         .key(format!("dj-deck-{deck}-header"))
         .w_full()
@@ -172,65 +217,173 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
                 .border(1.0, p.green.alpha(0.65))
                 .shrink_by(0.0)
         }))
+        .children(
+            handoff
+                .countdown_beat
+                .map(|active_beat| deck_countdown_pill(p, deck, active_beat)),
+        )
+        .children(single_mix.map(|mix| single_deck_mix_badge(p, deck, mix)))
         .child(dj_header_controls(state, p, deck, accent))
 }
 
-/// FILE, LIVE and deck handoff (`⇄`) header controls. DJ Mode drops the LOAD button completely.
+/// Compact per-deck `4 · 3 · 2 · 1` final-bar countdown pill beside the handoff control.
+fn deck_countdown_pill(p: &Palette, deck: usize, active_beat: u8) -> El {
+    let mut pill = row()
+        .key(format!("dj-deck-{deck}-countdown"))
+        .role("img")
+        .label(format!("Handoff countdown: {active_beat}"))
+        .h(HEADER_BUTTON_H)
+        .min_h(HEADER_BUTTON_H)
+        .items_center()
+        .justify_center()
+        .gap(1.5)
+        .px(3.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.green.alpha(0.65));
+    for (index, beat) in [4u8, 3, 2, 1].into_iter().enumerate() {
+        if index > 0 {
+            pill = pill.child(mono("·".to_owned(), 8.0, 800.0, p.dim).shrink_by(0.0));
+        }
+        let active = beat == active_beat;
+        pill = pill.child(
+            mono(
+                beat.to_string(),
+                if active { 8.5 } else { 8.0 },
+                if active { 800.0 } else { 600.0 },
+                if active { p.green } else { p.dim },
+            )
+            .shrink_by(0.0),
+        );
+    }
+    pill
+}
+
+/// Compact no-flip shadow-deck transition badge shown in the 1-Deck header beside the handoff
+/// controls: `Mixing to <Next Track>` plus a slim horizontal progress track.
+fn single_deck_mix_badge(p: &Palette, deck: usize, mix: &SingleDeckMixState) -> El {
+    let title = mix.incoming_title.as_deref().unwrap_or("Next Track");
+    let progress = if mix.progress.is_finite() {
+        mix.progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    row()
+        .key(format!("dj-deck-{deck}-single-mix-badge"))
+        .role("status")
+        .label(format!("Mixing to {title}"))
+        .h(HEADER_BUTTON_H)
+        .min_h(HEADER_BUTTON_H)
+        .items_center()
+        .gap(5.0)
+        .px(6.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.amber.alpha(0.14))
+        .border(1.0, p.amber.alpha(0.65))
+        .child(
+            mono(format!("Mixing to {title}"), 8.5, 750.0, p.amber)
+                .truncate()
+                .max_w(136.0),
+        )
+        .child(
+            el().w(44.0)
+                .min_w(44.0)
+                .h(5.0)
+                .shrink_by(0.0)
+                .radius(1.5)
+                .fill(p.well)
+                .border(1.0, p.amber.alpha(0.25))
+                .clip_x()
+                .child(el().h_full().w_frac(progress).fill(p.amber)),
+        )
+}
+
+/// FILE, LIVE, directional deck handoff (`→●` / `●←`) and standby-swap (`↻`) header controls.
+/// DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let live = state.deck_source_live(deck);
-    let playing = state.deck_playing[deck] || live;
-    let next_state = state.autodj_visual_state().deck_next[deck.min(1)];
+    let handoff = state.autodj_visual_state().handoff[deck.min(1)];
+    let disabled = !handoff.enabled || handoff.arm_state == NextArmState::Mixing;
+    let lit = !disabled && handoff.active;
+    let tooltip = if handoff.arm_state == NextArmState::Idle && handoff.enabled {
+        if state.settings.layout == LayoutMode::SingleDeck {
+            "Handoff to next track".to_owned()
+        } else {
+            match handoff.direction {
+                HandoffDirection::ToRight => "Handoff to Deck B".to_owned(),
+                HandoffDirection::ToLeft => "Handoff to Deck A".to_owned(),
+            }
+        }
+    } else {
+        handoff.tooltip(deck)
+    };
 
-    let (face_fill, border_color, icon_color) = match next_state {
-        NextArmState::Idle => (p.panel_hi, p.line, p.muted),
-        NextArmState::ArmedWaitingDownbeat => (p.panel_hi, p.green, p.ink),
-        NextArmState::Decoding => (p.panel_hi, p.amber, p.ink),
-        NextArmState::Mixing => (p.green, p.green, p.bg),
+    let target_accent = deck::deck_accent(p, 1 - deck.min(1));
+    let (face_fill, border_color, icon_color) = if disabled {
+        (p.panel_hi, p.line, p.dim)
+    } else if lit {
+        (target_accent, target_accent, p.bg)
+    } else {
+        (p.panel_hi, p.line, target_accent)
     };
-    let pulse_color = match next_state {
-        NextArmState::ArmedWaitingDownbeat => Some(p.green),
-        NextArmState::Decoding => Some(p.amber),
-        NextArmState::Idle | NextArmState::Mixing => None,
+    let pulse_color = if disabled {
+        None
+    } else {
+        match handoff.arm_state {
+            NextArmState::ArmedWaitingDownbeat => Some(if lit { p.bg } else { target_accent }),
+            NextArmState::Decoding => Some(p.amber),
+            NextArmState::Idle | NextArmState::Mixing => None,
+        }
     };
-    let this_deck = if deck == 0 { "Deck A" } else { "Deck B" };
-    let other_deck = if deck == 0 { "Deck B" } else { "Deck A" };
-    let tooltip = match next_state {
-        NextArmState::ArmedWaitingDownbeat | NextArmState::Decoding => {
-            "Cancel armed handoff".to_owned()
-        }
-        NextArmState::Idle | NextArmState::Mixing if playing => {
-            format!("Handoff to {other_deck}")
-        }
-        NextArmState::Idle | NextArmState::Mixing => {
-            format!("Mix in {this_deck} (Right-click: Swap track)")
-        }
+    let handoff_glyph = match handoff.direction {
+        HandoffDirection::ToRight => row()
+            .items_center()
+            .gap(1.5)
+            .shrink_by(0.0)
+            .child(rune::icon(&super::icons::ARROW_RIGHT_BOLD, 11.0).color(icon_color))
+            .child(rune::icon(&super::icons::ALBUM_DISC, 13.0).color(icon_color)),
+        HandoffDirection::ToLeft => row()
+            .items_center()
+            .gap(1.5)
+            .shrink_by(0.0)
+            .child(rune::icon(&super::icons::ALBUM_DISC, 13.0).color(icon_color))
+            .child(rune::icon(&super::icons::ARROW_LEFT_BOLD, 11.0).color(icon_color)),
     };
     let mut next_button = el()
         .key(format!("dj-deck-{deck}-next"))
         .role("button")
         .label(tooltip.clone())
+        .checked(lit)
         .focusable(true)
-        .size(HEADER_BUTTON_W, HEADER_BUTTON_H)
+        .size(HEADER_HANDOFF_W, HEADER_BUTTON_H)
         .px(0.0)
         .py(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(face_fill)
         .border(1.0, border_color)
-        .hover_fill(match next_state {
-            NextArmState::Mixing => p.green,
-            _ => p.control_hover,
+        .hover_fill(if disabled {
+            p.panel_hi
+        } else if lit {
+            target_accent
+        } else {
+            p.control_hover
         })
-        .hover_border(match next_state {
-            NextArmState::Idle => p.control_hover_line,
-            _ => border_color,
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State| s.deck_next_press(deck))
-        .on_secondary_press(
-            move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| s.deck_next_swap(deck),
-        )
-        .help(tooltip);
+        .hover_border(if disabled { p.line } else { target_accent })
+        .help(tooltip)
+        .disabled(disabled)
+        .opacity(if disabled { 0.45 } else { 1.0 });
+    if !disabled {
+        next_button = next_button
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| {
+                if handoff.enabled {
+                    s.handoff_press(deck);
+                }
+            });
+    }
     if let Some(pulse_color) = pulse_color {
         next_button = next_button.child(
             el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
@@ -240,8 +393,57 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 .inert(),
         );
     }
-    next_button = next_button
-        .child(rune::icon(&super::icons::SWAP_HORIZONTAL, super::theme::ICON_MD).color(icon_color));
+    next_button = next_button.child(handoff_glyph);
+
+    let swap_disabled = !handoff.can_swap_standby;
+    let swap_tooltip = if swap_disabled {
+        "Swap unavailable".to_owned()
+    } else if state.settings.layout == LayoutMode::SingleDeck {
+        "Swap UP NEXT shadow track".to_owned()
+    } else {
+        "Swap standby track for next candidate".to_owned()
+    };
+    let mut swap_button = el()
+        .key(format!("dj-deck-{deck}-swap"))
+        .role("button")
+        .label(swap_tooltip.clone())
+        .focusable(true)
+        .size(HEADER_SWAP_W, HEADER_BUTTON_H)
+        .px(0.0)
+        .py(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(if swap_disabled {
+            p.panel_hi
+        } else {
+            p.control_hover
+        })
+        .hover_border(if swap_disabled {
+            p.line
+        } else {
+            p.control_hover_line
+        })
+        .help(swap_tooltip)
+        .disabled(swap_disabled)
+        .opacity(if swap_disabled { 0.45 } else { 1.0 });
+    if !swap_disabled {
+        swap_button = swap_button
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| {
+                if handoff.can_swap_standby {
+                    s.swap_standby_press(deck);
+                }
+            });
+    }
+    swap_button = swap_button.child(
+        rune::icon(&super::icons::SWAP_DISC, 15.0).color(if swap_disabled {
+            p.dim
+        } else {
+            p.muted
+        }),
+    );
 
     let source_group = row()
         .gap(HEADER_BUTTON_GAP)
@@ -255,7 +457,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                     "FILE",
                     !live,
                     accent,
-                    move |state| state.set_deck_source(deck, false),
+                    move |state| state.request_deck_source(deck, false),
                 ),
                 tiny_button(
                     p,
@@ -263,7 +465,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                     "LIVE",
                     live,
                     accent,
-                    move |state| state.set_deck_source(deck, true),
+                    move |state| state.request_deck_source(deck, true),
                 ),
             ]
             .map(|button| {
@@ -276,11 +478,12 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         );
 
     row()
-        .gap(5.0)
+        .gap(HEADER_BUTTON_GAP)
         .items_center()
         .shrink_by(0.0)
         .child(source_group)
-        .children((state.settings.layout == LayoutMode::DualDeck).then_some(next_button))
+        .child(next_button)
+        .child(swap_button)
 }
 
 /// Artist and time, followed by phase, tempo, key and Q / KEY / SYNC / MASTER.
@@ -295,21 +498,27 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
             state.live_hpf_hz[deck],
             state.live_width_pct[deck],
         );
+        let summary = format!("{name} · {values}");
         return row()
             .w_full()
             .h(META_ROW_H)
             .items_center()
             .gap(5.)
             .child(
-                label(&format!("{name} · {values}"), TYPE_META, 650., p.muted)
-                    .truncate()
-                    .min_w(0.),
+                row().min_w(0.0).shrink_by(1.0).clip_x().child(
+                    label(&summary, TYPE_META, 650., p.muted)
+                        .truncate()
+                        .min_w(0.),
+                ),
             )
             .child(
                 text(state.live_input_stats[deck].get().to_string())
                     .font(TextStyle::new(9., 600.).mono())
                     .color(p.dim)
-                    .live_text(&state.live_input_stats[deck]),
+                    .live_text(&state.live_input_stats[deck])
+                    .min_w(60.0)
+                    .shrink_by(0.0)
+                    .clip_x(),
             );
     }
     let clock = state.clock_frame();
@@ -324,24 +533,28 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color) -> El
     } else {
         &state.live_time_pair[deck]
     };
+    let time_min_w = if narrow { 54.0 } else { 108.0 };
     let mut live_time = text(time.get().to_string())
         .font(TextStyle::new(9.0, 650.0).mono().features("'tnum' 1"))
         .color(if warning { p.red } else { p.muted })
         .live_text(time)
-        .shrink_by(0.0);
+        .min_w(time_min_w)
+        .shrink_by(0.0)
+        .clip_x();
     if warning {
         live_time = live_time.live_opacity(&state.live_time_warning[deck]);
     }
 
     let artist = state.deck_artist(deck);
-    let mut left = row().grow(1.0).min_w(0.0).clip_x().items_center().gap(2.0);
+    let mut left = row().grow(1.0).min_w(0.0).clip_x().items_center().gap(5.0);
     if !artist.is_empty() && !narrow {
         left = left
             .child(
-                label(artist, 9.0, 600.0, p.muted)
-                    .truncate()
+                row()
+                    .min_w(0.0)
                     .shrink_by(1.0)
-                    .min_w(0.0),
+                    .clip_x()
+                    .child(label(artist, 9.0, 600.0, p.muted).truncate().min_w(0.0)),
             )
             .child(label("|", TYPE_META, 700.0, p.dim).shrink_by(0.0));
     }
@@ -645,10 +858,12 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         peaks: state.deck_zoom_peaks(deck),
         grid,
         cues,
+        cue_bounds: state.autodj_visual_state().cue_bounds[deck.min(1)],
         playhead: state.live_playhead_seconds[deck].clone(),
         accent,
         ink: p.ink,
         badge_text: p.bg,
+        palette: palette(state.settings.theme),
     };
     let canvas = canvas_with_live(
         &state.live_zoom_wave_rev[deck],
@@ -846,6 +1061,19 @@ fn draw_zoom_wave(mut shape: Shape, width: f32, height: f32, data: &ZoomWave) ->
         }
     }
 
+    if let Some(bounds) = data.cue_bounds {
+        shape = deck::draw_auto_cue_zoom_overlay(
+            shape,
+            width,
+            height,
+            t0,
+            t1,
+            duration,
+            bounds,
+            data.palette,
+        );
+    }
+
     // Center playhead line: the zoomed window is always centered on the playhead.
     let line_w = 2.0_f32.min(width);
     let line_left = ((width - line_w) * 0.5).max(0.0);
@@ -999,6 +1227,9 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .inert(),
         );
+    }
+    if let Some(layer) = deck::auto_cue_overview_layer(state, p, deck, duration) {
+        well = well.child(layer);
     }
     if duration > 0.0
         && let Some(marker) = state.autodj_visual_state().mix_out
@@ -1269,4 +1500,212 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
                 ),
         )
         .learn_area(super::learn::selection(state, id))
+}
+
+fn deck_drop_button(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    accent: Color,
+    primary: bool,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .h(DECK_DROP_BUTTON_H)
+        .min_h(DECK_DROP_BUTTON_H)
+        .w(DECK_DROP_BUTTON_W)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if primary { accent } else { p.panel_hi })
+        .border(1.0, if primary { accent } else { p.line })
+        .hover_fill(if primary {
+            accent.alpha(0.86)
+        } else {
+            p.control_hover
+        })
+        .hover_border(if primary { accent } else { p.muted })
+        .press_fill(if primary { accent.alpha(0.82) } else { p.well })
+        .cursor(Cursor::Pointer)
+        .child(label(
+            caption,
+            TYPE_BUTTON,
+            800.0,
+            if primary { p.bg } else { p.ink },
+        ))
+}
+
+/// Confirmation dialog when a dragged track is dropped onto a deck that is currently playing.
+/// Styled like the shared Stop/Exit modal: dimmed backdrop, centered flat hardware card.
+pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
+    let pending = state.pending_deck_drop.as_ref()?;
+    let p = palette(state.settings.theme);
+    let deck = pending.deck.min(1);
+    let deck_letter = if deck == 0 { "A" } else { "B" };
+    let accent = deck::deck_accent(p, deck);
+    let title = "LOAD TRACK?";
+    let question = format!(
+        "Deck {deck_letter} is currently playing. Load '{}' anyway?",
+        pending.title
+    );
+
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).shrink_by(0.0).radius(1.0).fill(p.amber))
+                .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink)),
+        );
+    let body = col().w_full().gap(7.0).child(
+        label(&question, TYPE_BUTTON, 600.0, p.muted)
+            .wrap()
+            .w_full(),
+    );
+
+    let cancel = deck_drop_button(p, "deck-drop-cancel", "CANCEL", accent, false)
+        .label("Cancel loading track (Esc)")
+        .help("Keep the current track (Esc)")
+        .on_press(|state: &mut State| state.cancel_pending_deck_drop());
+    let load = deck_drop_button(p, "deck-drop-confirm", "LOAD", accent, true)
+        .label("Load track (Enter)")
+        .help("Replace the playing track (Enter)")
+        .autofocus()
+        .on_press(|state: &mut State| state.confirm_pending_deck_drop());
+    let actions = row()
+        .w_full()
+        .items_center()
+        .justify_end()
+        .gap(8.0)
+        .child(cancel)
+        .child(load);
+
+    let card = col()
+        .key("deck-drop-card")
+        .role("dialog")
+        .label(title)
+        .w(DECK_DROP_MODAL_WIDTH)
+        .px(20.0)
+        .py(18.0)
+        .gap(12.0)
+        .items_start()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel)
+        .border(1.0, p.line)
+        .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
+        // Keep the app behind the modal inert; Escape cancels, outside clicks do nothing.
+        .modal(false, |state: &mut State| state.cancel_pending_deck_drop())
+        .child(header)
+        .child(body)
+        .child(el().w_full().h(1.0).shrink_by(0.0).fill(p.line))
+        .child(actions);
+
+    Some(
+        el().key("deck-drop-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .center()
+            .px(24.0)
+            .py(24.0)
+            .fill(Color::BLACK.alpha(0.72))
+            .on_background_press(|_: &mut State| {})
+            .child(card),
+    )
+}
+
+/// Confirmation dialog when switching a playing FILE deck to LIVE, or an active LIVE deck to FILE.
+pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
+    let pending = state.pending_source_switch?;
+    let p = palette(state.settings.theme);
+    let deck = pending.deck.min(1);
+    let deck_letter = if deck == 0 { "A" } else { "B" };
+    let accent = deck::deck_accent(p, deck);
+    let (title, question, confirm_caption) = if pending.target_live {
+        (
+            "SWITCH TO LIVE?",
+            format!("Deck {deck_letter} is currently playing. Switch to LIVE input anyway?"),
+            "SWITCH",
+        )
+    } else {
+        (
+            "SWITCH TO FILE?",
+            format!("Deck {deck_letter} currently has a LIVE input active. Switch to FILE anyway?"),
+            "SWITCH",
+        )
+    };
+
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).shrink_by(0.0).radius(1.0).fill(p.amber))
+                .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink)),
+        );
+    let body = col().w_full().gap(7.0).child(
+        label(&question, TYPE_BUTTON, 600.0, p.muted)
+            .wrap()
+            .w_full(),
+    );
+
+    let cancel = deck_drop_button(p, "source-switch-cancel", "CANCEL", accent, false)
+        .label("Cancel source switch (Esc)")
+        .help("Keep the current deck source (Esc)")
+        .on_press(|state: &mut State| state.cancel_pending_source_switch());
+    let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
+        .label("Confirm source switch (Enter)")
+        .help("Switch the deck source (Enter)")
+        .autofocus()
+        .on_press(|state: &mut State| state.confirm_pending_source_switch());
+    let actions = row()
+        .w_full()
+        .items_center()
+        .justify_end()
+        .gap(8.0)
+        .child(cancel)
+        .child(confirm);
+
+    let card = col()
+        .key("source-switch-card")
+        .role("dialog")
+        .label(title)
+        .w(DECK_DROP_MODAL_WIDTH)
+        .px(20.0)
+        .py(18.0)
+        .gap(12.0)
+        .items_start()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel)
+        .border(1.0, p.line)
+        .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
+        .modal(false, |state: &mut State| {
+            state.cancel_pending_source_switch();
+        })
+        .child(header)
+        .child(body)
+        .child(el().w_full().h(1.0).shrink_by(0.0).fill(p.line))
+        .child(actions);
+
+    Some(
+        el().key("source-switch-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .center()
+            .px(24.0)
+            .py(24.0)
+            .fill(Color::BLACK.alpha(0.72))
+            .on_background_press(|_: &mut State| {})
+            .child(card),
+    )
 }

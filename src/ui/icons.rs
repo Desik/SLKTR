@@ -161,10 +161,32 @@ pub(super) static NEW_CRATE: Icon = Icon {
     body: r#"<path fill="currentColor" d="M1 2H8V4H1ZM1 6H8V8H1ZM1 10H6V12H1ZM10 6H12V8H14V10H12V12H10V10H8V8H10Z"/>"#,
 };
 
-pub(super) static SWAP_HORIZONTAL: Icon = Icon {
-    name: "slktr-swap-horizontal",
-    view: 14.0,
-    body: r#"<path fill="currentColor" d="M2 4H9V2L13 5L9 8V6H2ZM12 10H5V12L1 9L5 6V8H12Z"/>"#,
+/// OpenMono Nerd 1.001 / Pictogrammers MDI `nf-md-album` (`U+F0025`): vinyl disc with label ring and spindle.
+pub(super) static ALBUM_DISC: Icon = Icon {
+    name: "slktr-album-disc",
+    view: 24.0,
+    body: r#"<path fill="currentColor" d="M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,16.5A4.5,4.5 0 0,1 7.5,12A4.5,4.5 0 0,1 12,7.5A4.5,4.5 0 0,1 16.5,12A4.5,4.5 0 0,1 12,16.5M12,11A1,1 0 0,0 11,12A1,1 0 0,0 12,13A1,1 0 0,0 13,12A1,1 0 0,0 12,11Z"/>"#,
+};
+
+/// OpenMono Nerd 1.001 / Pictogrammers MDI `nf-md-arrow-right-bold` (`U+F0734`).
+pub(super) static ARROW_RIGHT_BOLD: Icon = Icon {
+    name: "slktr-arrow-right-bold",
+    view: 24.0,
+    body: r#"<path fill="currentColor" d="M4,15V9H12V4.16L19.84,12L12,19.84V15H4Z"/>"#,
+};
+
+/// OpenMono Nerd 1.001 / Pictogrammers MDI `nf-md-arrow-left-bold` (`U+F0731`).
+pub(super) static ARROW_LEFT_BOLD: Icon = Icon {
+    name: "slktr-arrow-left-bold",
+    view: 24.0,
+    body: r#"<path fill="currentColor" d="M20,9V15H12V19.84L4.16,12L12,4.16V9H20Z"/>"#,
+};
+
+/// Vinyl disc wrapped by a clockwise MDI-style refresh arrow (`nf-md-refresh` + `nf-md-disc`).
+pub(super) static SWAP_DISC: Icon = Icon {
+    name: "slktr-swap-disc",
+    view: 24.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M21.87,15.59 A10.5,10.5 0 1,1 19.42,4.58 L21.6,2.4 V9.2 H14.8 L17.80,6.20 A8.2,8.2 0 1,0 19.71,14.80 Z M12,6.8 A5.2,5.2 0 1,0 12,17.2 A5.2,5.2 0 1,0 12,6.8 Z M12,10.2 A1.8,1.8 0 1,1 12,13.8 A1.8,1.8 0 1,1 12,10.2 Z"/>"#,
 };
 
 // ── Prominent 16 pt integer-aligned glyphs (ICON_LG = 16) ───────────────────

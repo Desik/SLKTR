@@ -439,7 +439,14 @@ pub(crate) fn dj_master_panel(state: &State) -> El {
     } else {
         PANEL_WIDTH
     };
-    let right_col = if single_deck {
+    let left_col = if single_deck && state.visible_single_deck != 0 {
+        side_column(state, p, 0)
+            .disabled(true)
+            .opacity(INACTIVE_DECK_OPACITY)
+    } else {
+        side_column(state, p, 0)
+    };
+    let right_col = if single_deck && state.visible_single_deck != 1 {
         side_column(state, p, 1)
             .disabled(true)
             .opacity(INACTIVE_DECK_OPACITY)
@@ -464,7 +471,7 @@ pub(crate) fn dj_master_panel(state: &State) -> El {
                 .gap(if width < PANEL_WIDTH { 0. } else { 4. })
                 .items_stretch()
                 .justify_between()
-                .child(side_column(state, p, 0))
+                .child(left_col)
                 .child(master_channel_meter(state, 0, METER_WIDTH).pt(3.0))
                 .child(center_column(state, p))
                 .child(master_channel_meter(state, 1, METER_WIDTH).pt(3.0))

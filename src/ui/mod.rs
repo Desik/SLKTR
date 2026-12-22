@@ -175,7 +175,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             ),
         LayoutMode::SingleDeck => {
             let deck_height = top_h - header::HEADER_WING_H - 4.;
-            let deck = dj_deck::dj_deck_panel(state, 0)
+            let deck = dj_deck::dj_deck_panel(state, state.visible_single_deck)
                 .h(deck_height)
                 .shrink_by(0.);
             let mut left = col()
@@ -278,7 +278,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .gap(6.0)
                     .items_stretch()
                     .child(
-                        panels::deck_isolator(state, 0)
+                        panels::deck_isolator(state, state.visible_single_deck)
                             .grow(36.0)
                             .min_w(300.0)
                             .min_h(0.0),
@@ -386,6 +386,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             ]
             .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
         );
+    }
+    if let Some(modal) = dj_deck::pending_source_switch_modal(state) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = dj_deck::pending_deck_drop_modal(state) {
+        root = root.child(modal);
     }
     if let Some(modal) = exit_modal::exit_confirm_modal(state) {
         root = root.child(modal);
