@@ -346,8 +346,8 @@ where
         .size(CONTROL_H_SMALL, CONTROL_H_SMALL)
         .shrink_by(0.0)
         .center()
-        .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
         .on_drag(
             move |state: &mut State, drag: &mut Drag, _| match drag.phase {
                 Phase::Down => on_change(state, true),
@@ -1039,7 +1039,9 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         "Reset right master clip hold"
     };
     let caption = if ch == 0 { "L" } else { "R" };
-    let column_width = width.max(24.0);
+    let clip_pill_w = 22.0;
+    let ladder_width = width.max(super::dj_master::METER_WIDTH);
+    let column_width = ladder_width.max(clip_pill_w);
 
     let clip_pill = el()
         .key(if ch == 0 {
@@ -1050,8 +1052,8 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         .role("button")
         .label(clip_label)
         .focusable(true)
-        .size(24.0, 14.0)
-        .min_w(24.0)
+        .size(clip_pill_w, 14.0)
+        .min_w(clip_pill_w)
         .min_h(13.0)
         .shrink_by(0.0)
         .radius(HARDWARE_RADIUS)
@@ -1068,7 +1070,7 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
                 .color(if clip { p.bg } else { p.dim }),
         );
 
-    let meter = segmented_vertical(p, &state.live_master_segments[ch], width, 160.0)
+    let meter = segmented_vertical(p, &state.live_master_segments[ch], ladder_width, 160.0)
         .h_full()
         .grow(1.0)
         .min_h(80.0);
@@ -1288,7 +1290,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
     let p = super::theme::palette(state.settings.theme);
     state.publish_live_controls();
     let live = state.live_controls();
-    let visual = state.autodj_visual_state();
+    let visual = state.cached_autodj_visual();
     let auto_owns = visual.auto_owns_crossfader;
     let auto_dir = if auto_owns {
         visual.sweep_direction
@@ -1549,6 +1551,104 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
 /// A hardware selector face: current value on the left, vector chevron on the right. It shares
 /// the preset trigger's raised `panel_hi` surface, hairline, hover face and open accent. The root
 /// overlay anchors its menu to this control's window rect.
+/// Shared popover section header typography and segmented control height.
+pub(super) const POPOVER_SECTION_FONT: f32 = 10.0;
+pub(super) const POPOVER_SEGMENT_H: f32 = 24.0;
+pub(super) const POPOVER_DROPDOWN_H: f32 = 26.0;
+
+/// Unified elevated shell for header popovers (`AUTO`, `MIX`, `Settings`).
+/// Uses `p.panel`, a crisp visible outer border (`p.control_hover_line`), a soft drop shadow,
+/// uniform `12 px` outer padding, and `10 px` section spacing.
+pub(super) fn popover_shell(key: &'static str, p: &Palette, width: f32) -> El {
+    col()
+        .key(key)
+        .w(width)
+        .min_w(width)
+        .padding(12.0)
+        .gap(10.0)
+        .fill(p.panel.alpha(1.0))
+        .border(1.0, p.control_hover_line)
+        .radius(HARDWARE_RADIUS)
+        .shadow(6.0, 22.0, Color::BLACK.alpha(0.55))
+        .on_press(|_: &mut State| {})
+}
+
+/// Uniform uppercase muted section header (`10 px`, bold, `p.muted`) for header popovers.
+pub(super) fn popover_section_header(p: &Palette, caption: &str) -> El {
+    super::theme::label(caption, POPOVER_SECTION_FONT, 800.0, p.muted)
+}
+
+/// Uniform `1 px` full-width divider for header popovers.
+pub(super) fn popover_divider(p: &Palette) -> El {
+    super::theme::divider(p)
+}
+
+/// Unified segmented choice button (`24 px` tall) shared by `STYLE`, `LENGTH`, `BPM MATCH`,
+/// `CROSSFADER`, and popover toggle pills: recessed dark well when inactive, subtle tinted
+/// surface + crisp accent border + bright text when active.
+pub(super) fn popover_segmented_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .checked(active)
+        .focusable(true)
+        .h(POPOVER_SEGMENT_H)
+        .min_h(POPOVER_SEGMENT_H)
+        .px(7.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent.alpha(0.16) } else { p.well })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active {
+            accent.alpha(0.22)
+        } else {
+            p.control_hover
+        })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(super::theme::label(
+            caption,
+            10.0,
+            800.0,
+            if active { accent } else { p.muted },
+        ))
+}
+
+/// Uniform `26 px` recessed dropdown trigger for popover routing rows (`MAIN / MASTER OUT`,
+/// `PHONES OUT`, `MIC INPUT`), ensuring identical `p.well` surface, border, and typography.
+pub(super) fn popover_dropdown_trigger(
+    state: &State,
+    p: &Palette,
+    id: crate::DropdownId,
+    accent: Color,
+    width: f32,
+) -> El {
+    let open = state.dropdown_is_open(id);
+    dropdown_trigger_impl(state, p, id, accent, true)
+        .w(width)
+        .min_w(width)
+        .h(POPOVER_DROPDOWN_H)
+        .min_h(POPOVER_DROPDOWN_H)
+        .px(8.0)
+        .gap(6.0)
+        .fill(p.well)
+        .border(1.0, if open { accent } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if open { accent } else { p.control_hover_line })
+}
+
 pub(crate) fn dropdown_trigger(
     state: &State,
     p: &Palette,

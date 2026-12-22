@@ -5,7 +5,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::theme::{HARDWARE_RADIUS, Palette, divider, label, mono, palette};
+use super::controls::{
+    popover_divider, popover_section_header, popover_segmented_button, popover_shell,
+};
+use super::theme::{HARDWARE_RADIUS, Palette, label, mono, palette};
 use crate::HeaderPopover;
 use crate::State;
 use crate::autodj::{
@@ -13,74 +16,96 @@ use crate::autodj::{
 };
 use rune::{Color, Cursor, El, col, el, row};
 
-/// Popover card width; right-aligned to the trigger and clamped inside the window.
-const POPOVER_W: f32 = 304.0;
-/// Section caption and option-chip typography.
-const CAPTION_FONT: f32 = 9.5;
-const CHIP_FONT: f32 = 10.0;
-const CHIP_H: f32 = 21.0;
+/// Popover card width; right-aligned to the trigger and clamped inside the window. Wide enough
+/// for the AUTO type-list descriptions to read on one line while keeping the MIX rows balanced.
+const POPOVER_W: f32 = 340.0;
+/// AUTO automation-type list row: bold title over a single-line muted description.
+const TYPE_ROW_MIN_H: f32 = 34.0;
+const TYPE_TITLE_FONT: f32 = 10.0;
+const TYPE_DESC_FONT: f32 = 9.5;
+const TYPE_ROW_GAP: f32 = 6.0;
+/// Gap between a popover section header and its control row.
+const SECTION_GAP: f32 = 6.0;
 /// Gap between the trigger's bottom edge and the popover's top edge.
 const ANCHOR_GAP: f32 = 3.0;
 /// Window margin kept clear on every side of the card.
 const MARGIN: f32 = 6.0;
 
-fn option_chip<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .h(CHIP_H)
-        .min_h(CHIP_H)
-        .px(5.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            CHIP_FONT,
-            800.0,
-            if active { p.bg } else { p.muted },
-        ))
-}
-
-fn section(p: &Palette, caption: &str, chips: Vec<El>) -> El {
+fn section(p: &Palette, caption: &str, body: El) -> El {
     col()
         .w_full()
-        .gap(4.0)
-        .child(label(caption, CAPTION_FONT, 800.0, p.muted))
-        .child(row().w_full().items_center().gap(4.0).children(chips))
+        .gap(SECTION_GAP)
+        .child(popover_section_header(p, caption))
+        .child(body)
 }
 
-/// Shared with the general settings menu. The MIX popover no longer repeats the crossfader curve.
+/// One row of the AUTO popover's automation-type list. Selection is carried by a tinted fill,
+/// a crisp full-perimeter amber border and amber title — never a vertical side-accent strip.
+fn type_row(
+    p: &Palette,
+    key: &'static str,
+    option: AutomixType,
+    description: &'static str,
+    active: bool,
+) -> El {
+    col()
+        .key(key)
+        .role("button")
+        .label(option.label())
+        .checked(active)
+        .focusable(true)
+        .w_full()
+        .min_h(TYPE_ROW_MIN_H)
+        .gap(1.0)
+        .px(8.0)
+        .py(4.0)
+        .items_start()
+        .justify_center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { p.amber.alpha(0.16) } else { p.well })
+        .border(1.0, if active { p.amber } else { p.line })
+        .hover_fill(if active {
+            p.amber.alpha(0.22)
+        } else {
+            p.control_hover
+        })
+        .hover_border(if active {
+            p.amber
+        } else {
+            p.control_hover_line
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| state.set_automix_type(option))
+        .child(label(
+            option.label(),
+            TYPE_TITLE_FONT,
+            800.0,
+            if active { p.amber } else { p.ink },
+        ))
+        .child(
+            label(
+                description,
+                TYPE_DESC_FONT,
+                600.0,
+                if active { p.ink.alpha(0.8) } else { p.muted },
+            )
+            .truncate()
+            .w_full(),
+        )
+}
+
+/// Shared with the general settings popover: horizontal `CROSSFADER` label flush-left and the
+/// `BLEND | CUT | LIN` segmented group aligned flush-right.
 pub(super) fn curve_controls(state: &State) -> El {
     use crate::params::ParamId;
     let p = palette(state.settings.theme);
     let id = ParamId::CROSSFADER_CURVE;
-    section(
-        p,
-        "CROSSFADER",
+    let buttons = row().items_center().gap(3.0).children(
         ["BLEND", "CUT", "LIN"]
             .into_iter()
             .enumerate()
             .map(|(i, name)| {
-                option_chip(
+                popover_segmented_button(
                     p,
                     format!("curve-{i}"),
                     name,
@@ -92,70 +117,70 @@ pub(super) fn curve_controls(state: &State) -> El {
                         }
                     },
                 )
-            })
-            .collect(),
-    )
-}
-
-fn card_shell(key: &'static str, p: &Palette) -> El {
-    col()
-        .key(key)
-        .w(POPOVER_W)
-        .min_w(POPOVER_W)
-        .padding(8.0)
+                .min_w(46.0)
+            }),
+    );
+    row()
+        .w_full()
+        .items_center()
         .gap(8.0)
-        .fill(p.panel.alpha(1.0))
-        .border(1.0, p.line)
-        .radius(HARDWARE_RADIUS)
-        .on_press(|_: &mut State| {})
+        .child(popover_section_header(p, "CROSSFADER").grow(1.0))
+        .child(buttons)
 }
 
 /// AUTO popover: automation rules and silence trimming only.
 fn auto_card(state: &State, p: &Palette) -> El {
-    // The four automix labels do not fit on one 304 px row, so lay them out as a 2x2 grid.
     let automix = state.autodj.config.automix_type;
-    let type_chip = |option: AutomixType, key: &'static str| {
-        option_chip(
-            p,
-            key,
-            option.label(),
-            automix == option,
-            super::theme::AMBER,
-            move |state: &mut State| state.autodj.config.automix_type = option,
-        )
-        .grow(1.0)
-    };
-    let type_grid = col()
+    let type_list = col()
         .w_full()
-        .gap(4.0)
-        .child(label("TYPE", CAPTION_FONT, 800.0, p.muted))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(4.0)
-                .child(type_chip(AutomixType::Smart, "autodj-type-smart"))
-                .child(type_chip(AutomixType::TrimIntroOutro, "autodj-type-trim")),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(4.0)
-                .child(type_chip(AutomixType::FadeOutCutIn, "autodj-type-fade-cut"))
-                .child(type_chip(AutomixType::BackToBack, "autodj-type-b2b")),
+        .gap(TYPE_ROW_GAP)
+        .child(popover_section_header(p, "TYPE"))
+        .children(
+            [
+                (
+                    AutomixType::Smart,
+                    "autodj-type-smart",
+                    "Uses selected MIX style when BPMs match; clean blend otherwise.",
+                ),
+                (
+                    AutomixType::TrimIntroOutro,
+                    "autodj-type-trim",
+                    "Skips quiet intros/outros or jumps between outer hot cues.",
+                ),
+                (
+                    AutomixType::FadeOutCutIn,
+                    "autodj-type-fade-cut",
+                    "Fades outgoing deck out while dropping next track at full volume.",
+                ),
+                (
+                    AutomixType::BackToBack,
+                    "autodj-type-b2b",
+                    "Zero-overlap immediate cut at track end.",
+                ),
+            ]
+            .map(|(option, key, description)| {
+                type_row(p, key, option, description, automix == option)
+            }),
         );
 
     let trim_silence = state.autodj.config.trim_silence;
     let trim_caption = format!("TRIM SILENCE ({TRIM_SILENCE_THRESHOLD_DB:.0} dB)");
-    let trim_chips = vec![option_chip(
-        p,
-        "autodj-trim-silence",
-        if trim_silence { "ON" } else { "OFF" },
-        trim_silence,
-        super::theme::GREEN,
-        |state: &mut State| state.autodj.config.trim_silence = !state.autodj.config.trim_silence,
-    )];
+    let trim_row = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(popover_section_header(p, &trim_caption).grow(1.0))
+        .child(
+            popover_segmented_button(
+                p,
+                "autodj-trim-silence",
+                if trim_silence { "ON" } else { "OFF" },
+                trim_silence,
+                p.green,
+                |state: &mut State| state.set_trim_silence(!state.autodj.config.trim_silence),
+            )
+            .min_w(44.0),
+        );
 
     let next_label = state.autodj.next_label(state);
     let footer = row().w_full().items_center().gap(6.0).child(
@@ -165,85 +190,99 @@ fn auto_card(state: &State, p: &Palette) -> El {
             .min_w(0.0),
     );
 
-    card_shell("auto-popover", p)
-        .child(type_grid)
-        .child(section(p, &trim_caption, trim_chips))
-        .child(divider(p))
+    popover_shell("auto-popover", p, POPOVER_W)
+        .child(type_list)
+        .child(trim_row)
+        .child(popover_divider(p))
         .child(footer)
 }
 
 /// MIX popover: transition execution settings only.
 fn mix_card(state: &State, p: &Palette) -> El {
     let style = state.autodj.config.style;
-    let style_chips = [
-        TransitionStyle::Blend,
-        TransitionStyle::BassSwap,
-        TransitionStyle::EchoOut,
-        TransitionStyle::FilterWash,
-        TransitionStyle::QuickCut,
-    ]
-    .into_iter()
-    .map(|option| {
-        option_chip(
-            p,
-            format!("autodj-style-{}", option.label().to_lowercase()),
-            option.label(),
-            style == option,
-            super::theme::AMBER,
-            move |state: &mut State| state.autodj.config.style = option,
-        )
-    })
-    .collect();
+    let style_row = row().w_full().items_center().gap(4.0).children(
+        [
+            TransitionStyle::Blend,
+            TransitionStyle::BassSwap,
+            TransitionStyle::EchoOut,
+            TransitionStyle::FilterWash,
+            TransitionStyle::QuickCut,
+        ]
+        .into_iter()
+        .map(|option| {
+            popover_segmented_button(
+                p,
+                format!("autodj-style-{}", option.label().to_lowercase()),
+                option.label(),
+                style == option,
+                p.amber,
+                move |state: &mut State| state.set_transition_style(option),
+            )
+            .grow(1.0)
+            .min_w(0.0)
+        }),
+    );
 
     let length = state.autodj.config.length;
-    let mut length_chips = Vec::new();
+    let mut length_row = row().w_full().items_center().gap(3.0);
     for beats in [4u32, 8, 16] {
         let target = TransitionLength::Beats(beats);
-        length_chips.push(option_chip(
-            p,
-            format!("autodj-length-{beats}b"),
-            &target.label(),
-            length == target,
-            super::theme::AMBER,
-            move |state: &mut State| state.autodj.config.length = target,
-        ));
+        length_row = length_row.child(
+            popover_segmented_button(
+                p,
+                format!("autodj-length-{beats}b"),
+                &target.label(),
+                length == target,
+                p.amber,
+                move |state: &mut State| state.set_transition_length(target),
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        );
     }
-    length_chips.push(label("·", 10.0, 800.0, p.dim).shrink_by(0.0));
+    length_row = length_row.child(el().w(1.0).h(16.0).mx(2.0).fill(p.line).shrink_by(0.0));
     for seconds in [4u32, 8, 12, 16] {
         let target = TransitionLength::Seconds(seconds as f32);
-        length_chips.push(option_chip(
-            p,
-            format!("autodj-length-{seconds}s"),
-            &target.label(),
-            length == target,
-            super::theme::AMBER,
-            move |state: &mut State| state.autodj.config.length = target,
-        ));
+        length_row = length_row.child(
+            popover_segmented_button(
+                p,
+                format!("autodj-length-{seconds}s"),
+                &target.label(),
+                length == target,
+                p.amber,
+                move |state: &mut State| state.set_transition_length(target),
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        );
     }
 
     let bpm_window = state.autodj.config.bpm_window;
-    let bpm_chips = [
-        (BpmMatchWindow::Percent8, "autodj-bpm-8"),
-        (BpmMatchWindow::Percent12, "autodj-bpm-12"),
-        (BpmMatchWindow::Off, "autodj-bpm-off"),
-    ]
-    .into_iter()
-    .map(|(option, key)| {
-        option_chip(
-            p,
-            key,
-            option.label(),
-            bpm_window == option,
-            super::theme::GREEN,
-            move |state: &mut State| state.autodj.config.bpm_window = option,
-        )
-    })
-    .collect();
+    let bpm_row = row().w_full().items_center().gap(4.0).children(
+        [
+            (BpmMatchWindow::Percent8, "autodj-bpm-8"),
+            (BpmMatchWindow::Percent12, "autodj-bpm-12"),
+            (BpmMatchWindow::Off, "autodj-bpm-off"),
+        ]
+        .into_iter()
+        .map(|(option, key)| {
+            popover_segmented_button(
+                p,
+                key,
+                option.label(),
+                bpm_window == option,
+                p.green,
+                move |state: &mut State| state.set_bpm_match(option),
+            )
+            .grow(1.0)
+            .min_w(0.0)
+        }),
+    );
 
-    card_shell("mix-popover", p)
-        .child(section(p, "STYLE", style_chips))
-        .child(section(p, "LENGTH", length_chips))
-        .child(section(p, "BPM MATCH", bpm_chips))
+    popover_shell("mix-popover", p, POPOVER_W)
+        .child(section(p, "STYLE", style_row))
+        .child(section(p, "LENGTH", length_row))
+        .child(section(p, "BPM MATCH", bpm_row))
 }
 
 pub(crate) fn overlay(state: &State) -> Option<El> {
