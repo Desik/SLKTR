@@ -9,6 +9,7 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
     panel_col,
 };
+use crate::drop_files::TrackDragPayload;
 use crate::track_meta::{
     HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus, SortDirection,
 };
@@ -284,6 +285,7 @@ fn render_row(state: &State, index: usize) -> El {
     };
     let data_color = if selected { p.ink } else { p.muted };
     let title_text = view.title;
+    let drag_title = title_text.clone();
     let artist_text = view.artist;
     let bpm_text = view.bpm_text;
     let key_text = view.key_text;
@@ -334,7 +336,14 @@ fn render_row(state: &State, index: usize) -> El {
                     "Load track to Deck A",
                     p.deck_a,
                     false,
-                    move |state| state.load_library_path(0, load_a_path.clone()),
+                    move |state| {
+                        let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
+                            state.visible_single_deck
+                        } else {
+                            0
+                        };
+                        state.load_library_path(target, load_a_path.clone());
+                    },
                 )
                 .w(if single { 51. } else { 24. })
                 .min_w(24.),
@@ -374,7 +383,7 @@ fn render_row(state: &State, index: usize) -> El {
     let press_path = path.clone();
     let double_path = path.clone();
 
-    row()
+    let built = row()
         .role("button")
         .label(accessible)
         .focusable(true)
@@ -405,7 +414,12 @@ fn render_row(state: &State, index: usize) -> El {
         )
         .on_double_press(move |state: &mut State| {
             if !missing {
-                state.load_library_path(0, double_path.clone());
+                let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
+                    state.visible_single_deck
+                } else {
+                    0
+                };
+                state.load_library_path(target, double_path.clone());
             }
         })
         .child(status_cell)
@@ -414,7 +428,22 @@ fn render_row(state: &State, index: usize) -> El {
         .child(bpm)
         .child(key_cell)
         .child(time)
-        .child(load)
+        .child(load);
+    if missing {
+        built
+    } else {
+        built
+            .drag_payload(TrackDragPayload::LibraryTrack {
+                path,
+                title: drag_title.clone(),
+            })
+            .drag_preview_label(drag_title)
+            .on_payload_drag_end(
+                |state: &mut State, _: rune::PayloadDragOutcome, _: &mut Tx| {
+                    state.set_track_drag_hover(None)
+                },
+            )
+    }
 }
 
 fn menu_header(p: &Palette, caption: &str) -> El {

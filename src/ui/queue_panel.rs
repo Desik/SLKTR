@@ -9,6 +9,7 @@ use super::theme::{
 };
 use crate::State;
 use crate::autodj::QueuePreloadBadge;
+use crate::drop_files::{TrackDragPayload, TrackDropTarget};
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
 
 pub(super) fn splitter(state: &State) -> El {
@@ -160,6 +161,83 @@ fn queue_badge_pill(p: &Palette, badge: QueuePreloadBadge, pulse: &Live<f32>) ->
     }
 }
 
+/// Insertion slot for a pointer at `point` inside queue row `index`: the upper half inserts before
+/// the row, the lower half after it.
+fn queue_insert_index(index: usize, point: rune::PointerEvent) -> usize {
+    if point.y < point.h * 0.5 {
+        index
+    } else {
+        index + 1
+    }
+}
+
+/// Horizontal 2 px insertion line shown while dragging a track over the queue: top edge of a row
+/// (insert before it) or bottom edge of the last row (append after it).
+fn queue_insert_line(p: &Palette, at_top: bool) -> El {
+    let line = el()
+        .key("queue-insert-line")
+        .h(2.0)
+        .fill(p.amber)
+        .radius(1.0)
+        .inert();
+    if at_top {
+        line.pin(Some(0.0), Some(0.0), Some(0.0), None)
+    } else {
+        line.pin(Some(0.0), None, Some(0.0), Some(0.0))
+    }
+}
+
+/// Virtual row slot (28 px) around one queue row. Accepts in-app track drags as a reorder / insert
+/// target and draws the horizontal insertion line at the slot boundary the drop would use.
+fn queue_row_slot(
+    single: bool,
+    p: &Palette,
+    pulse: &Live<f32>,
+    index: usize,
+    count: usize,
+    insert_index: Option<usize>,
+    item: &crate::QueuePanelItem,
+) -> El {
+    let mut slot = col()
+        .w_full()
+        .h(28.0)
+        .accepts_payload(|_: &State, payload: &rune::DragPayload| payload.is::<TrackDragPayload>())
+        .on_payload_hover(
+            move |state: &mut State, hover: &rune::PayloadHover, _: &mut rune::Tx| {
+                if hover.over()
+                    && let Some(point) = hover.point()
+                {
+                    state.set_track_drag_hover(Some(TrackDropTarget::Queue {
+                        insert_index: queue_insert_index(index, point),
+                    }));
+                } else if hover.left()
+                    && matches!(
+                        state.queue_drop_insert_index(),
+                        Some(current) if current == index || current == index + 1
+                    )
+                {
+                    state.set_track_drag_hover(None);
+                }
+            },
+        )
+        .on_payload_drop_as(
+            move |state: &mut State,
+                  payload: &TrackDragPayload,
+                  point: rune::PointerEvent,
+                  _: &mut rune::Tx| {
+                let insert_index = queue_insert_index(index, point);
+                state.handle_track_drop(payload.clone(), TrackDropTarget::Queue { insert_index });
+            },
+        )
+        .child(queue_row(single, p, pulse, index, item));
+    if insert_index == Some(index) {
+        slot = slot.child(queue_insert_line(p, true));
+    } else if insert_index == Some(count) && index + 1 == count {
+        slot = slot.child(queue_insert_line(p, false));
+    }
+    slot
+}
+
 fn queue_row(
     single: bool,
     p: &Palette,
@@ -211,52 +289,74 @@ fn queue_row(
     if let Some(badge) = item.badge {
         row = row.child(queue_badge_pill(p, badge, pulse));
     }
-    row.child(
-        mono(meta_text, 8., 600., p.muted)
-            .max_w(54.)
-            .truncate()
-            .shrink_by(0.),
-    )
-    .child(row_action_button(
-        p,
-        format!("queue-row-{index}-load-a"),
-        "A",
-        format!("Load {} to Deck A", item.title),
-        p.deck_a,
-        move |state| state.queue_load_to_deck(index, 0),
-    ))
-    .children((!single).then(|| {
-        row_action_button(
-            p,
-            format!("queue-row-{index}-load-b"),
-            "B",
-            format!("Load {} to Deck B", item.title),
-            p.deck_b,
-            move |state| state.queue_load_to_deck(index, 1),
+    let built = row
+        .child(
+            mono(meta_text, 8., 600., p.muted)
+                .max_w(54.)
+                .truncate()
+                .shrink_by(0.),
         )
-    }))
-    .child(
-        el().key(format!("queue-row-{index}-remove"))
-            .role("button")
-            .label(format!("Remove {} from queue", item.title))
-            .focusable(true)
-            .size(16., 18.)
-            .shrink_by(0.)
-            .center()
-            .radius(HARDWARE_RADIUS)
-            .fill(p.panel_hi)
-            .border(1., p.line)
-            .hover_fill(p.red.alpha(0.18))
-            .hover_border(p.red)
-            .cursor(Cursor::Pointer)
-            .on_press(move |state: &mut State| state.queue_remove(index))
-            .child(rune::icon(&super::icons::CLOSE, super::theme::ICON_SM).color(p.red)),
-    )
+        .child(row_action_button(
+            p,
+            format!("queue-row-{index}-load-a"),
+            "A",
+            format!("Load {} to Deck A", item.title),
+            p.deck_a,
+            move |state| {
+                let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
+                    state.visible_single_deck
+                } else {
+                    0
+                };
+                state.queue_load_to_deck(index, target);
+            },
+        ))
+        .children((!single).then(|| {
+            row_action_button(
+                p,
+                format!("queue-row-{index}-load-b"),
+                "B",
+                format!("Load {} to Deck B", item.title),
+                p.deck_b,
+                move |state| state.queue_load_to_deck(index, 1),
+            )
+        }))
+        .child(
+            el().key(format!("queue-row-{index}-remove"))
+                .role("button")
+                .label(format!("Remove {} from queue", item.title))
+                .focusable(true)
+                .size(16., 18.)
+                .shrink_by(0.)
+                .center()
+                .radius(HARDWARE_RADIUS)
+                .fill(p.panel_hi)
+                .border(1., p.line)
+                .hover_fill(p.red.alpha(0.18))
+                .hover_border(p.red)
+                .cursor(Cursor::Pointer)
+                .on_press(move |state: &mut State| state.queue_remove(index))
+                .child(rune::icon(&super::icons::CLOSE, super::theme::ICON_SM).color(p.red)),
+        );
+    let drag_title = item.title.clone();
+    built
+        .drag_payload(TrackDragPayload::QueueItem {
+            source_index: index,
+            path: item.path.clone(),
+            title: drag_title.clone(),
+        })
+        .drag_preview_label(drag_title)
+        .on_payload_drag_end(
+            |state: &mut State, _: rune::PayloadDragOutcome, _: &mut rune::Tx| {
+                state.set_track_drag_hover(None)
+            },
+        )
 }
 
 pub(crate) fn queue_panel(state: &State) -> El {
     let p = palette(state.settings.theme);
     let count = state.library_prepare_count();
+    let drop_insert = state.queue_drop_insert_index();
 
     let header = row()
         .key("queue-panel-header")
@@ -325,27 +425,36 @@ pub(crate) fn queue_panel(state: &State) -> El {
                     count,
                     28.,
                     |_, i| std::borrow::Cow::Owned(format!("queue-row-{i}")),
-                    |s, i| {
+                    move |s, i| {
                         let Some(item) = s.queue_item(i) else {
                             return el().h(28.);
                         };
-                        col().w_full().h(28.).child(queue_row(
+                        queue_row_slot(
                             s.settings.layout == crate::LayoutMode::SingleDeck,
                             palette(s.settings.theme),
                             &s.live_autodj_pulse,
                             i,
+                            count,
+                            s.queue_drop_insert_index(),
                             &item,
-                        ))
+                        )
                     },
                 )
-                .virtual_rows_version(
-                    state.queue_rows_version()
-                        ^ (u64::from(state.settings.layout == crate::LayoutMode::SingleDeck) << 63),
-                ),
+                .virtual_rows_version({
+                    let mut version = state.queue_rows_version()
+                        ^ (u64::from(state.settings.layout == crate::LayoutMode::SingleDeck) << 63);
+                    if let Some(slot) = drop_insert {
+                        version ^= (slot as u64)
+                            .wrapping_add(1)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    }
+                    version
+                }),
         );
     }
 
-    panel_col(p)
+    let drop_active = drop_insert.is_some();
+    let mut panel = panel_col(p)
         .key("queue-panel")
         .w(state.effective_queue_width())
         .min_w(state.effective_queue_width())
@@ -353,7 +462,41 @@ pub(crate) fn queue_panel(state: &State) -> El {
         .h_full()
         .min_h(0.0)
         .gap(6.0)
-        .child(header)
-        .child(divider(p))
-        .child(list)
+        .border(1.0, if drop_active { p.amber } else { p.line })
+        .accepts_payload(|_: &State, payload: &rune::DragPayload| payload.is::<TrackDragPayload>())
+        .on_payload_hover(
+            move |state: &mut State, hover: &rune::PayloadHover, _: &mut rune::Tx| {
+                if hover.over() {
+                    state.set_track_drag_hover(Some(TrackDropTarget::Queue {
+                        insert_index: count,
+                    }));
+                } else if hover.left() && state.queue_drop_insert_index() == Some(count) {
+                    state.set_track_drag_hover(None);
+                }
+            },
+        )
+        .on_payload_drop_as(
+            move |state: &mut State,
+                  payload: &TrackDragPayload,
+                  _: rune::PointerEvent,
+                  _: &mut rune::Tx| {
+                state.handle_track_drop(
+                    payload.clone(),
+                    TrackDropTarget::Queue {
+                        insert_index: count,
+                    },
+                );
+            },
+        );
+    if drop_active {
+        panel = panel.child(
+            el().key("queue-drop-highlight")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(p.amber.alpha(0.07))
+                .border(2.0, p.amber)
+                .radius(HARDWARE_RADIUS)
+                .inert(),
+        );
+    }
+    panel.child(header).child(divider(p)).child(list)
 }
