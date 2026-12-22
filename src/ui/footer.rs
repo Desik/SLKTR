@@ -38,7 +38,11 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
                 .child(label(&progress, TYPE_META, 700.0, colour)),
         );
     }
-    if let Some((autodj_text, blocked)) = state.autodj.footer_status(state) {
+    let autodj_status = state.autodj.footer_status(state);
+    let duplicate_status = autodj_status.as_ref().is_some_and(|(autodj_text, _)| {
+        autodj_text.trim().eq_ignore_ascii_case(state.status.trim())
+    });
+    if let Some((autodj_text, blocked)) = autodj_status {
         let colour = if blocked { p.amber } else { p.green };
         bar = bar.child(
             el().key("autodj-footer-status")
@@ -89,8 +93,13 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
                 ),
         );
     }
+    let status_text = if duplicate_status {
+        ""
+    } else {
+        state.status.as_str()
+    };
     bar.child(
-        text(state.status.as_str())
+        text(status_text)
             .key("status")
             .font(TextStyle::new(TYPE_FOOTER, 500.0))
             .color(p.muted)
