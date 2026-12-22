@@ -2,15 +2,15 @@
 //! audio/routing & fullscreen popover menu. Leaving a 292 px gap in the center allows the
 //! Master module to extend flush to the top edge of the window.
 
+#![forbid(unsafe_code)]
+
 use super::controls::{dropdown_trigger, tiny_button, tiny_button_tx};
 use super::icons;
-use super::icons::{
-    CLOSE, MENU, RECORD, RESCAN, STOP, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE,
-};
+use super::icons::{CLOSE, MENU, RECORD, STOP, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
 use super::learn::LearnControl;
 use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
-    TYPE_BUTTON, TYPE_META, divider, label, mono, palette, panel_col,
+    TYPE_BUTTON, TYPE_META, label, mono, palette, panel_col,
 };
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
@@ -72,16 +72,20 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(if open { p.control_hover } else { p.panel_hi })
-        .border(1.0, if open { p.amber } else { p.line })
+        .border(1.0, if open { p.muted } else { p.line })
         .hover_fill(p.control_hover)
-        .hover_border(if open { p.amber } else { p.control_hover_line })
+        .hover_border(if open {
+            p.ink.alpha(0.75)
+        } else {
+            p.control_hover_line
+        })
         .cursor(Cursor::Pointer)
         .on_layout(|state: &mut State, rect: [f32; 4]| state.set_hamburger_anchor(rect))
         .on_press(|state: &mut State| {
             state.close_header_popover();
             state.toggle_hamburger();
         })
-        .child(icon(&MENU, ICON_MD).color(if open { p.amber } else { p.ink }))
+        .child(icon(&MENU, ICON_MD).color(p.ink))
 }
 
 pub(super) fn keycap(
@@ -124,6 +128,50 @@ pub(super) fn keycap(
     }
     button
 }
+
+/// Consistent hardware toggle keycap for layout, mode, and workspace controls.
+/// Active keys render a bright solid `accent` fill with dark `p.bg` text/icon;
+/// inactive keys stay recessed on `p.panel` with `p.muted` text and the glyph
+/// tinted in `accent` so each control's identity remains legible when OFF.
+fn accent_keycap(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: Option<&'static Icon>,
+    active: bool,
+    accent: Color,
+    width: f32,
+) -> El {
+    let text_color = if active { p.bg } else { p.muted };
+    let icon_color = if active { p.bg } else { accent };
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .help(caption)
+        .checked(active)
+        .focusable(true)
+        .size(width, HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .center()
+        .px(4.0)
+        .gap(3.0)
+        .radius(HARDWARE_RADIUS)
+        .cursor(Cursor::Pointer)
+        .fill(if active { accent } else { p.panel })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.panel_hi })
+        .hover_border(if active { accent } else { accent.alpha(0.75) });
+    if let Some(g) = glyph {
+        button = button.child(icon(g, ICON_LG).color(icon_color));
+    }
+    if glyph.is_none() || width > 30.0 {
+        button = button.child(label(caption, 9.0, 750.0, text_color));
+    }
+    button
+}
+
 fn auto_split_control(state: &State, p: &Palette) -> El {
     let open = state.is_header_popover_open(HeaderPopover::Auto);
     let auto = keycap(
@@ -276,19 +324,19 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                 .gap(2.0)
                 .shrink_by(0.0)
                 .child(
-                    keycap(
+                    accent_keycap(
                         p,
                         "layout-single",
                         if c { "1D" } else { "1 DECK" },
                         None,
                         single,
-                        p.deck_a,
+                        p.deck_b,
                         if c { 29. } else { 48. },
                     )
                     .on_press(|s: &mut State| s.set_layout(LayoutMode::SingleDeck)),
                 )
                 .child(
-                    keycap(
+                    accent_keycap(
                         p,
                         "layout-dual",
                         if c { "2D" } else { "2 DECK" },
@@ -306,19 +354,19 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                 .gap(2.0)
                 .shrink_by(0.0)
                 .child(
-                    keycap(
+                    accent_keycap(
                         p,
                         "mode-selector",
                         if c { "SEL" } else { "SELECTOR" },
                         None,
                         sel,
-                        p.violet,
+                        p.amber,
                         if c { 34. } else { 60. },
                     )
                     .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Selector)),
                 )
                 .child(
-                    keycap(
+                    accent_keycap(
                         p,
                         "mode-dj",
                         if c { "DJ" } else { "DJ MODE" },
@@ -331,18 +379,34 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                 ),
         )
         .children((!single).then(|| {
-            keycap(
-                p,
-                "header-crossfader-curve",
-                state.crossfader_curve_label(c),
-                None,
-                curve != 0,
-                if curve == 2 { p.blue } else { p.amber },
-                if c { 42. } else { 46. },
-            )
-            .help("Crossfader curve: Blend / Cut / Linear")
-            .on_press(State::toggle_crossfader_curve)
-            .learn_press(state, ParamId::CROSSFADER_CURVE)
+            let caption = state.crossfader_curve_label(c);
+            let width = if c { 42. } else { 46. };
+            let (fill, border, hover_fill, hover_border, text_color) = match curve {
+                1 => (p.red, p.red, p.red, p.red, p.bg),
+                2 => (p.blue, p.blue, p.blue, p.blue, p.bg),
+                _ => (p.panel, p.line, p.panel_hi, p.control_hover_line, p.ink),
+            };
+            row()
+                .key("header-crossfader-curve")
+                .role("button")
+                .label(caption)
+                .help("Crossfader curve: Blend / Cut / Linear")
+                .checked(curve != 0)
+                .focusable(true)
+                .size(width, HEADER_CONTROL_H)
+                .min_h(HEADER_CONTROL_H)
+                .shrink_by(0.0)
+                .center()
+                .px(4.0)
+                .radius(HARDWARE_RADIUS)
+                .cursor(Cursor::Pointer)
+                .fill(fill)
+                .border(1.0, border)
+                .hover_fill(hover_fill)
+                .hover_border(hover_border)
+                .on_press(State::toggle_crossfader_curve)
+                .learn_press(state, ParamId::CROSSFADER_CURVE)
+                .child(label(caption, 9.0, 750.0, text_color))
         }))
         .child(auto_mix)
 }
@@ -543,7 +607,7 @@ fn recording_controls(state: &State, p: &Palette, c: bool) -> El {
         p,
         "record",
         if active { "END" } else { "REC" },
-        Some(&RECORD),
+        Some(if active { &STOP } else { &RECORD }),
         active,
         p.red,
         rec_w,
@@ -563,15 +627,16 @@ fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
     } else {
         state.sampler_visible()
     };
-    let key = |id, name, glyph, active, color, w| {
-        keycap(
+    let wide = !c && state.window_size()[0] >= 1580.0;
+    let workspace_key = |id, name, glyph, active, accent, w| {
+        accent_keycap(
             p,
             id,
             name,
-            if c { Some(glyph) } else { None },
+            Some(glyph),
             active,
-            color,
-            if c { 26. } else { w },
+            accent,
+            if wide { w } else { 26.0 },
         )
     };
     let workspace = row()
@@ -579,50 +644,51 @@ fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
         .gap(2.0)
         .shrink_by(0.0)
         .child(
-            key(
+            workspace_key(
                 "dj-library-toggle",
                 "LIBRARY",
                 &icons::LIBRARY,
                 state.library_visible,
-                p.amber,
-                52.,
+                p.deck_b,
+                72.,
             )
             .help("Library (Tab)")
             .on_press(State::toggle_dj_library),
         )
         .child(
-            key(
+            workspace_key(
                 "console-toggle",
                 "CONSOLE",
                 &icons::CONSOLE,
                 state.fx_visible,
-                p.green,
-                58.,
+                p.amber,
+                78.,
             )
             .help("Console / Effects rack (F1)")
-            .on_press(|s: &mut State| s.fx_visible = !s.fx_visible),
+            .on_press(State::toggle_fx_console),
         )
         .child(
-            key(
+            workspace_key(
                 "sampler-toggle",
                 "SAMPLER",
                 &icons::SAMPLER,
                 sampler,
-                p.deck_a,
-                54.,
+                p.amber,
+                74.,
             )
             .help("Sampler (F2)")
             .on_press(State::toggle_sampler_panel),
         );
     let preset = super::presets::preset_strip(state, c);
     let skin = header_selector(state, p, DropdownId::Skin, p.violet, 56.);
-    let midi = key(
+    let midi = keycap(
+        p,
         "midi-learn",
         "MIDI",
-        &icons::MIDI,
+        c.then_some(&icons::MIDI),
         state.learn.active(),
         p.learn,
-        36.,
+        if c { 26. } else { 36. },
     )
     .help("MIDI learn (F6)")
     .on_press(State::toggle_midi_learn);
@@ -720,12 +786,21 @@ pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> E
             .child(right_group(state, p, c, controls)),
     )
 }
-fn menu_section_label(p: &Palette, caption: &'static str) -> El {
-    el().w_full()
-        .px(6.0)
-        .pt(4.0)
-        .pb(2.0)
-        .child(label(caption, 8.5, 800.0, p.dim))
+/// Popover card width matching the `AUTO` / `MIX` popovers (`336 px`) so device names have
+/// breathing room and every hamburger section shares the same flush-left / flush-right grid.
+const MENU_W: f32 = 336.0;
+/// Fixed routing label column and dropdown width: `124 + 12 gap + 176 = 312` content width.
+const MENU_ROUTING_LABEL_W: f32 = 124.0;
+const MENU_ROUTING_DROPDOWN_W: f32 = 176.0;
+
+fn menu_badge(tag: &str, color: Color) -> El {
+    el().px(5.0)
+        .py(1.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(color.alpha(0.16))
+        .border(1.0, color.alpha(0.6))
+        .shrink_by(0.0)
+        .child(label(tag, 8.0, 800.0, color))
 }
 
 fn menu_routing_row(
@@ -737,13 +812,21 @@ fn menu_routing_row(
 ) -> El {
     row()
         .w_full()
-        .px(6.0)
-        .py(3.0)
-        .gap(8.0)
+        .px(0.0)
         .items_center()
         .justify_between()
-        .child(label(caption, TYPE_META, 800.0, p.muted))
-        .child(header_selector(state, p, id, accent, 152.0))
+        .child(
+            label(caption, TYPE_META, 800.0, p.muted)
+                .w(MENU_ROUTING_LABEL_W)
+                .shrink_by(0.0),
+        )
+        .child(super::controls::popover_dropdown_trigger(
+            state,
+            p,
+            id,
+            accent,
+            MENU_ROUTING_DROPDOWN_W,
+        ))
 }
 
 fn menu_action_row<F>(
@@ -751,7 +834,6 @@ fn menu_action_row<F>(
     key: &'static str,
     caption: &'static str,
     badge: Option<(&str, Color)>,
-    icon_glyph: Option<&'static Icon>,
     on_press: F,
 ) -> El
 where
@@ -765,33 +847,67 @@ where
         .w_full()
         .h(26.0)
         .min_h(26.0)
-        .px(8.0)
+        .px(0.0)
         .gap(6.0)
         .items_center()
         .radius(HARDWARE_RADIUS)
         .fill(Color::TRANSPARENT)
         .hover_fill(p.control_hover)
         .cursor(Cursor::Pointer)
-        .on_press(on_press);
-    if let Some(glyph) = icon_glyph {
-        r = r.child(icon(glyph, ICON_SM).color(p.green));
-    }
-    r = r.child(
-        label(caption, TYPE_BUTTON, 700.0, p.ink)
-            .grow(1.0)
-            .min_w(0.0),
-    );
-    if let Some((tag, color)) = badge {
-        r = r.child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(HARDWARE_RADIUS)
-                .fill(color.alpha(0.16))
-                .border(1.0, color.alpha(0.6))
-                .child(label(tag, 8.0, 800.0, color)),
+        .on_press(on_press)
+        .child(
+            label(caption, TYPE_BUTTON, 700.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0),
         );
+    if let Some((tag, color)) = badge {
+        r = r.child(menu_badge(tag, color));
     }
     r
+}
+
+fn reset_library_confirm_row(p: &Palette) -> El {
+    row()
+        .key("hamburger-reset-library-confirm-row")
+        .w_full()
+        .h(26.0)
+        .min_h(26.0)
+        .px(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            label("RESET ALL LIBRARY DATA?", TYPE_META, 800.0, p.red)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            tiny_button(
+                p,
+                "hamburger-reset-library-confirm",
+                "CONFIRM",
+                true,
+                p.red,
+                |state| {
+                    state.reset_library();
+                    state.close_hamburger();
+                },
+            )
+            .px(6.0),
+        )
+        .child(
+            tiny_button(
+                p,
+                "hamburger-reset-library-cancel",
+                "CANCEL",
+                false,
+                p.muted,
+                |state| {
+                    state.reset_library_confirm = false;
+                },
+            )
+            .px(5.0),
+        )
 }
 
 /// Hamburger audio/routing & general settings popover anchored beneath `[ ☰ ]`.
@@ -802,9 +918,8 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
     let p = palette(state.settings.theme);
     let anchor = state.hamburger_anchor();
     let [window_w, _window_h] = state.window_size();
-    let menu_w = 304.0;
     let menu_x = if anchor[2] > 0.0 {
-        anchor[0].clamp(6.0, (window_w - menu_w - 6.0).max(6.0))
+        anchor[0].clamp(6.0, (window_w - MENU_W - 6.0).max(6.0))
     } else {
         118.0
     };
@@ -825,16 +940,10 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         "LIVE"
     };
 
-    let card = col()
-        .key("hamburger-menu-popover")
-        .w(menu_w)
-        .min_w(menu_w)
-        .padding(6.0)
-        .gap(2.0)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .radius(HARDWARE_RADIUS)
-        .child(menu_section_label(p, "AUDIO OUTPUTS"))
+    let audio_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(super::controls::popover_section_header(p, "AUDIO OUTPUTS"))
         .child(menu_routing_row(
             state,
             p,
@@ -855,16 +964,18 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             "MIC INPUT",
             DropdownId::DeckInput(0),
             p.violet,
-        ))
-        .child(el().w_full().py(3.0).child(divider(p)))
-        .child(menu_section_label(p, "GENERAL"))
+        ));
+
+    let general_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(super::controls::popover_section_header(p, "GENERAL"))
         .child(super::autodj_popover::curve_controls(state))
         .child(menu_action_row(
             p,
             "hamburger-toggle-fullscreen",
             "TOGGLE FULLSCREEN (F11)",
             Some(fs_badge),
-            None,
             |state, tx| {
                 tx.toggle_full_screen();
                 state.close_hamburger();
@@ -875,7 +986,6 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             "hamburger-audio-settings",
             "AUDIO ENGINE SETTINGS",
             Some((engine_summary, p.green)),
-            None,
             |state, _| {
                 state.status = format!(
                     "Audio engine: {} · Phones: {}",
@@ -889,71 +999,37 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             p,
             "hamburger-rescan-devices",
             "RESCAN DEVICES",
-            None,
-            Some(&RESCAN),
+            Some(("SCAN", p.muted)),
             |state, _| {
                 state.refresh_output_devices();
                 state.rescan_midi();
             },
-        ))
-        .child(el().w_full().py(3.0).child(divider(p)))
-        .child(menu_section_label(p, "LIBRARY"))
+        ));
+
+    let library_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(super::controls::popover_section_header(p, "LIBRARY"))
         .child(if state.reset_library_confirm {
-            row()
-                .key("hamburger-reset-library-confirm-row")
-                .w_full()
-                .h(28.0)
-                .px(8.0)
-                .gap(6.0)
-                .items_center()
-                .radius(HARDWARE_RADIUS)
-                .fill(p.red.alpha(0.14))
-                .border(1.0, p.red.alpha(0.55))
-                .child(
-                    label("RESET ALL LIBRARY DATA?", TYPE_META, 800.0, p.red)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    tiny_button(
-                        p,
-                        "hamburger-reset-library-confirm",
-                        "CONFIRM",
-                        true,
-                        p.red,
-                        |state| {
-                            state.reset_library();
-                            state.close_hamburger();
-                        },
-                    )
-                    .px(6.0),
-                )
-                .child(
-                    tiny_button(
-                        p,
-                        "hamburger-reset-library-cancel",
-                        "CANCEL",
-                        false,
-                        p.muted,
-                        |state| {
-                            state.reset_library_confirm = false;
-                        },
-                    )
-                    .px(5.0),
-                )
+            reset_library_confirm_row(p)
         } else {
             menu_action_row(
                 p,
                 "hamburger-reset-library",
                 "RESET LIBRARY",
                 Some(("CLEAR ALL", p.red)),
-                None,
                 |state, _| {
                     state.reset_library_confirm = true;
                 },
             )
         });
+
+    let card = super::controls::popover_shell("hamburger-menu-popover", p, MENU_W)
+        .child(audio_section)
+        .child(super::controls::popover_divider(p))
+        .child(general_section)
+        .child(super::controls::popover_divider(p))
+        .child(library_section);
 
     let scrim = el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

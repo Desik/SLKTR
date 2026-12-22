@@ -61,12 +61,6 @@ pub(super) static STOP: Icon = Icon {
     body: r#"<path fill="currentColor" d="M12 12H0V0H12Z"/>"#,
 };
 
-pub(super) static RESCAN: Icon = Icon {
-    name: "slktr-rescan",
-    view: 12.0,
-    body: r#"<path fill="currentColor" d="M10.24 1.76Q9.4 0.96 8.32 0.48Q7.24 0 6 0Q4.4 0 3.02 0.81Q1.64 1.62 0.82 3Q0 4.38 0 6Q0 7.62 0.82 9Q1.64 10.38 3.02 11.19Q4.4 12 6 12Q8.08 12 9.68 10.74Q11.28 9.48 11.8 7.52H10.24Q9.76 8.82 8.6 9.66Q7.44 10.5 6 10.5Q4.8 10.5 3.76 9.9Q2.72 9.3 2.12 8.26Q1.52 7.22 1.52 6Q1.52 4.78 2.12 3.74Q2.72 2.7 3.76 2.11Q4.8 1.52 6 1.52Q6.92 1.52 7.72 1.87Q8.52 2.22 9.16 2.84L6.72 5.26H12V0Z"/>"#,
-};
-
 // ── Navigation, sort & dismiss glyphs (12 pt integer grid for ICON_SM = 12) ─
 
 pub(super) static CHEVRON_LEFT: Icon = Icon {
