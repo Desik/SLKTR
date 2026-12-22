@@ -9,7 +9,6 @@ use super::learn::LearnControl;
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_META,
     TYPE_PANEL_TITLE, TYPE_SECTION_TITLE, TYPE_VALUE, divider, label, mono, palette, panel_col,
-    section_title,
 };
 use crate::audio::Band;
 use crate::audio::tape_echo::division_seconds;
@@ -37,9 +36,6 @@ const CARD_BOTTOM_PAD: f32 = 2.0;
 const CARD_KNOB: f32 = 26.0;
 /// Allow for rack gutters so the name alone spans at least 40% of the module.
 const CARD_PRESET_FRACTION: f32 = 0.425;
-/// Fixed height of the single-deck rack's full-width Dub Filter strip: one
-/// header plus a single 58 pt control row.
-const FILTER_STRIP_H: f32 = 90.0;
 /// The dual rack keeps one 58 pt control row per card at the minimum height.
 const RACK_H: f32 = 172.0;
 
@@ -178,6 +174,12 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .size(38.0, 20.0)
                     .padding(0.0)
                     .center()
+                    .help(format!(
+                        "Kill {} (Deck {}: {} in 2-Deck mode)",
+                        band.label(),
+                        if deck == 0 { "A" } else { "B" },
+                        if deck == 0 { "1-4" } else { "5-8" },
+                    ))
                     .learn_press(state, ParamId::BAND_KILLS[deck][index]),
                 )
                 .child(
@@ -914,69 +916,6 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
     .key("dub-filter-inserts")
 }
 
-/// AUX PUNCH's full-width strip under the single-deck rack rows: ECHO and VERB punch chains
-/// sit side-by-side across the full width so all six knobs and both PUNCH buttons have room.
-fn aux_strip(state: &State, p: &Palette, dial: f32, height: f32) -> El {
-    let header = module_heading(state, p, "AUX PUNCH", ParamId::AUX_PUNCH_ENABLED, p.green);
-    let divider_h = (44.0 + (dial - CARD_KNOB)).clamp(44.0, 76.0);
-    col()
-        .key("aux-punch")
-        .w_full()
-        .h(height)
-        .min_h(FILTER_STRIP_H)
-        .min_w(0.0)
-        .gap(CARD_GAP)
-        .pb(CARD_BOTTOM_PAD)
-        .child(card_header([header]))
-        .child(
-            col().w_full().grow(1.0).min_h(0.0).justify_center().child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        aux_send_row(
-                            state,
-                            p,
-                            "ECHO",
-                            p.green,
-                            ParamId::ECHO_SEND,
-                            ParamId::ECHO_PUNCH,
-                            ParamId::ECHO_SEND_BANDPASS_HZ,
-                            ParamId::ECHO_SEND_BANDPASS_Q,
-                            "aux-echo-send",
-                            "aux-echo-hz",
-                            "aux-echo-q",
-                            "aux-echo-punch",
-                            dial,
-                        )
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .child(el().w(1.0).h(divider_h).fill(p.line))
-                    .child(
-                        aux_send_row(
-                            state,
-                            p,
-                            "VERB",
-                            p.violet,
-                            ParamId::REVERB_SEND,
-                            ParamId::REVERB_PUNCH,
-                            ParamId::REVERB_SEND_BANDPASS_HZ,
-                            ParamId::REVERB_SEND_BANDPASS_Q,
-                            "aux-reverb-send",
-                            "aux-reverb-hz",
-                            "aux-reverb-q",
-                            "aux-reverb-punch",
-                            dial,
-                        )
-                        .grow(1.0)
-                        .min_w(0.0),
-                    ),
-            ),
-        )
-}
-
 /// One horizontal AUX send row: a quiet tag on the outer edge, SEND/BP/Q on three equal
 /// central cells, and PUNCH flush to the right edge and centred on the knob row.
 #[allow(clippy::too_many_arguments)]
@@ -1246,11 +1185,13 @@ fn rack_rule(p: &Palette) -> El {
 }
 
 /// One equal half of a single-deck rack row: the card fills its half's height.
+#[allow(dead_code)]
 fn rack_half(card: El) -> El {
     col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(card)
 }
 
 /// A single-deck rack row: two equal cards separated by a 1 px silkscreen rule.
+#[allow(dead_code)]
 fn rack_row(p: &Palette, left: El, right: El) -> El {
     row()
         .w_full()
@@ -1263,49 +1204,59 @@ fn rack_row(p: &Palette, left: El, right: El) -> El {
         .child(rack_half(right))
 }
 
-/// The single-deck rack: a full-height, no-scroll grid. Echo, Reverb, Dub Filter and Dub Siren
-/// share the two upper rows, and Aux Punch runs as a full-width strip along the bottom.
+/// The single-deck Console-only rack: TAPE ECHO + REVERB stacked directly above
+/// DUB FILTER + AUX PUNCH in a 2x2 grid with explicit minimum row height, flanked
+/// by DUB SIREN in its own full-height column so neither row squeezes or overlaps.
+#[allow(dead_code)]
 pub(crate) fn effects_rack_vertical(state: &State, extra_width: f32, extra_height: f32) -> El {
     let p = palette(state.settings.theme);
-    // Scale the 2x2 card dials and the lower Aux Punch strip together, letting width contribute
-    // on wide-short windows while keeping tall-narrow windows bounded by card width.
-    let max_for_w = 44.0 + extra_width * 0.055;
-    let dial = (32.0 + extra_height * 0.085 + (extra_width * 0.006).min(6.0))
-        .min(max_for_w)
-        .min(72.0);
-    let aux_max_for_w = 38.0 + extra_width * 0.045;
-    let aux_dial = (28.0 + extra_height * 0.065 + (extra_width * 0.005).min(6.0))
-        .min(aux_max_for_w)
-        .min(58.0);
-    let aux_height = FILTER_STRIP_H + (aux_dial - CARD_KNOB) + (extra_height * 0.04).min(24.0);
+    let dial = (CARD_KNOB + (extra_height * 0.04).min(6.0) + (extra_width * 0.004).min(2.0))
+        .clamp(CARD_KNOB, 32.0);
+    let row_min_h = 158.0 + (dial - CARD_KNOB) * 2.0;
+    let siren_w = (224.0 + extra_width * 0.05).clamp(212.0, 268.0);
+    let left_grid = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(6.0)
+        .child(
+            rack_row(
+                p,
+                echo_section(state, p, dial),
+                reverb_section(state, p, dial),
+            )
+            .min_h(row_min_h),
+        )
+        .child(divider(p))
+        .child(
+            rack_row(p, filter_card(state, p, dial), aux_section(state, p, dial)).min_h(row_min_h),
+        );
+    let siren_col = col()
+        .w(siren_w)
+        .min_w(208.0)
+        .shrink_by(0.0)
+        .h_full()
+        .min_h(0.0)
+        .px(3.0)
+        .child(siren_section(state, p, dial));
     let panel = panel_col(p)
         .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .padding(6.0)
-        .gap(4.0)
-        .child(section_title(p, "EFFECTS RACK", "POST-ISOLATOR"))
-        .child(divider(p))
         .child(
-            col()
+            row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(4.0)
-                .child(rack_row(
-                    p,
-                    echo_section(state, p, dial),
-                    reverb_section(state, p, dial),
-                ))
-                .child(divider(p))
-                .child(rack_row(
-                    p,
-                    filter_card(state, p, dial),
-                    siren_section(state, p, dial),
-                ))
-                .child(divider(p))
-                .child(aux_strip(state, p, aux_dial, aux_height)),
+                .gap(6.0)
+                .items_stretch()
+                .child(left_grid)
+                .child(rack_rule(p))
+                .child(siren_col),
         );
     super::probe(panel, "rack")
 }

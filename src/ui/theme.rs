@@ -3,7 +3,7 @@
 //! gradients and no shadows; corners stay at [`HARDWARE_RADIUS`].
 
 use crate::preset::Theme;
-use rune::{Color, El, TextStyle, col, el, row, text};
+use rune::{Color, El, TextStyle, col, el, text};
 
 /// Corner radius ceiling for every panel, well and control on the rack.
 pub(crate) const HARDWARE_RADIUS: f32 = 2.0;
@@ -356,16 +356,6 @@ pub(crate) fn panel_col(p: &Palette) -> El {
         .border(1.0, p.line)
         .radius(HARDWARE_RADIUS)
         .padding(14.0)
-}
-
-/// Silkscreen section header: title left, hint right.
-pub(crate) fn section_title(p: &Palette, title: &str, hint: &str) -> El {
-    row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .child(label(title, TYPE_SECTION_TITLE, 750.0, p.ink))
-        .child(label(hint, TYPE_META, 600.0, p.muted))
 }
 
 /// A single-pixel silkscreen rule.

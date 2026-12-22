@@ -106,7 +106,7 @@ pub(crate) fn probe(el: El, _name: &'static str) -> El {
 // The last of five equal FX columns starts at the Dub Siren divider.
 // Account for the outer margins, rack padding and four 1 px separators with 4 px gaps.
 pub(crate) fn single_master_width(width: f32) -> f32 {
-    ((width - 20. - 12. - 36.) / 5. + 11.).round()
+    ((width - 20. - 12. - 36.) / 5. + 11.).round().max(272.0)
 }
 
 const FULL_HEADER_WIDTH: f32 = 1580.;
@@ -128,7 +128,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let drawer = short && state.sampler_drawer;
     let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
     let gap = if short { 4. } else { 6. };
+    let footer_h = if short { 12. } else { theme::FOOTER_H };
     let sampler_extra = sampler::FIXED_HEIGHT - sampler::SAMPLER_HEIGHT;
+    let sampler_shown = show_sampler || drawer;
+    let sampler_h = if sampler_shown {
+        (sampler::SAMPLER_HEIGHT + sampler_extra).max(sampler::FIXED_HEIGHT)
+    } else {
+        0.0
+    };
+    let body_h =
+        (height - 20.0 - footer_h - gap - if sampler_shown { sampler_h + gap } else { 0.0 })
+            .max(0.0);
     let body_baseline = if show_sampler {
         INLINE_SAMPLER_HEIGHT
     } else {
@@ -175,19 +185,26 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             ),
         LayoutMode::SingleDeck => {
             let deck_height = top_h - header::HEADER_WING_H - 4.;
-            let deck = dj_deck::dj_deck_panel(state, state.visible_single_deck)
-                .h(deck_height)
-                .shrink_by(0.);
+            // Keep the top row at the exact same height whether LIBRARY is open or hidden so
+            // MASTER never compresses or clips CUE MIX / SPLIT at the bottom of the strip.
+            let height = deck_height + gap + toolbar_strip::TOOLBAR_H;
             let mut left = col()
                 .key("dj-single-wing-stack")
                 .grow(1.)
                 .min_w(0.)
-                .gap(gap)
-                .child(deck);
-            let mut height = deck_height;
+                .h_full()
+                .gap(gap);
             if library_active {
-                left = left.child(toolbar_strip::toolbar_strip(state));
-                height += gap + toolbar_strip::TOOLBAR_H;
+                let deck = dj_deck::dj_deck_panel(state, state.visible_single_deck)
+                    .h(deck_height)
+                    .shrink_by(0.);
+                left = left.child(deck).child(toolbar_strip::toolbar_strip(state));
+            } else {
+                left = left.child(
+                    dj_deck::dj_deck_panel(state, state.visible_single_deck)
+                        .grow(1.0)
+                        .min_h(deck_height),
+                );
             }
             col()
                 .w_full()
@@ -231,19 +248,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(queue_panel::queue_panel(state));
         }
         if layout == LayoutMode::SingleDeck {
-            main.child(
-                row()
-                    .w_full()
-                    .grow(1.)
-                    .min_h(0.)
-                    .gap(6.)
-                    .items_stretch()
-                    .child(unified_library.min_w(0.))
-                    .child(panels::center_insert_crossfader_bay(
-                        state,
-                        body_extra_height,
-                    )),
-            )
+            main.child(unified_library)
         } else {
             main.child(toolbar_strip::toolbar_strip(state))
                 .child(unified_library)
@@ -279,16 +284,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .items_stretch()
                     .child(
                         panels::deck_isolator(state, state.visible_single_deck)
-                            .grow(36.0)
-                            .min_w(300.0)
+                            .grow(1.0)
+                            .min_w(0.0)
                             .min_h(0.0),
                     )
-                    .children(state.fx_visible.then(|| {
-                        panels::effects_rack_vertical(state, extra_width, body_extra_height)
-                            .grow(64.0)
-                            .min_w(480.0)
-                            .min_h(0.0)
-                    }))
                     .child(panels::center_insert_crossfader_bay(
                         state,
                         body_extra_height,
@@ -297,7 +296,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         }
     };
-    let body = if state.fx_visible && (library_active || layout == LayoutMode::DualDeck) {
+    let body = if state.fx_visible {
         main.child(panels::effects_rack_horizontal(
             state,
             extra_width,
@@ -312,13 +311,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let body = if (drawer || show_sampler) && height < 940. {
         col()
             .key("console-scroll")
-            .grow(1.)
-            .min_h(0.)
             .w_full()
+            .h(body_h)
+            .max_h(body_h)
+            .min_h(0.0)
+            .grow(1.)
             .scroll(rune::ScrollSpec::default())
             .child(body.min_h(660.).shrink_by(0.))
     } else {
-        body
+        body.h(body_h).max_h(body_h).min_h(0.0).clip_y()
     };
     let mut content = col().w_full().h_full().padding(10.0).gap(gap).child(body);
     if show_sampler || drawer {
@@ -387,13 +388,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
         );
     }
-    if let Some(modal) = dj_deck::pending_source_switch_modal(state) {
+    if state.pending_source_switch().is_some()
+        && let Some(modal) = dj_deck::pending_source_switch_modal(state)
+    {
         root = root.child(modal);
     }
-    if let Some(modal) = dj_deck::pending_deck_drop_modal(state) {
+    if state.pending_deck_drop().is_some()
+        && let Some(modal) = dj_deck::pending_deck_drop_modal(state)
+    {
         root = root.child(modal);
     }
-    if let Some(modal) = exit_modal::exit_confirm_modal(state) {
+    if (state.show_exit_confirm() || state.stop_pending())
+        && let Some(modal) = exit_modal::exit_confirm_modal(state)
+    {
         root = root.child(modal);
     }
     root
