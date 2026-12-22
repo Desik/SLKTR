@@ -15,7 +15,7 @@ use super::theme::{
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
-use crate::{DropdownId, MasterSideMode, RecordingUi, State};
+use crate::{DropdownId, HeaderPopover, MasterSideMode, RecordingUi, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
 
 static SLKTR_MARK: Icon = Icon::svg(
@@ -78,7 +78,7 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
         .cursor(Cursor::Pointer)
         .on_layout(|state: &mut State, rect: [f32; 4]| state.set_hamburger_anchor(rect))
         .on_press(|state: &mut State| {
-            state.autodj_popover_open = false;
+            state.close_header_popover();
             state.toggle_hamburger();
         })
         .child(icon(&MENU, ICON_MD).color(if open { p.amber } else { p.ink }))
@@ -124,18 +124,77 @@ pub(super) fn keycap(
     }
     button
 }
+fn auto_split_control(state: &State, p: &Palette) -> El {
+    let open = state.is_header_popover_open(HeaderPopover::Auto);
+    let auto = keycap(
+        p,
+        "header-auto",
+        "AUTO",
+        None,
+        state.autodj.config.auto_enabled,
+        p.green,
+        40.,
+    )
+    .on_press(State::toggle_auto_dj);
+    let trigger = el()
+        .key("auto-settings-trigger")
+        .role("button")
+        .label("AutoDJ settings")
+        .help("AutoDJ settings")
+        .checked(open)
+        .focusable(true)
+        .size(18.0, HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if open { p.control_hover } else { p.panel_hi })
+        .border(1.0, if open { p.green } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if open { p.green } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Auto))
+        .child(super::controls::down_chevron(
+            ICON_XS,
+            if open { p.green } else { p.dim },
+        ));
+    row()
+        .key("auto-control")
+        .items_center()
+        .gap(0.0)
+        .h(HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .on_layout(|state: &mut State, rect: [f32; 4]| state.auto_popover_anchor = rect)
+        .child(auto)
+        .child(trigger)
+}
+
 fn mix_split_control(state: &State, p: &Palette) -> El {
     let config = state.autodj.config;
+    let single = state.settings.layout == LayoutMode::SingleDeck;
     let armed = config.mix_armed;
-    let open = state.autodj_popover_open;
-    let tooltip = format!(
-        "Mix ({}) · Left-click: toggle · Right-click: cycle style",
-        config.style.label()
-    );
-    let mix = keycap(p, "mix-toggle", "M I X", None, armed, p.amber, 40.)
+    let lit = if single {
+        armed || state.autodj.is_transitioning()
+    } else {
+        armed
+    };
+    let open = state.is_header_popover_open(HeaderPopover::Mix);
+    let tooltip = if single {
+        format!(
+            "Mix to next track ({}) · Right-click: cycle style",
+            config.style.label()
+        )
+    } else {
+        format!(
+            "Mix ({}) · Left-click: toggle · Right-click: cycle style",
+            config.style.label()
+        )
+    };
+    let mix = keycap(p, "mix-toggle", "M I X", None, lit, p.amber, 40.)
         .label("MIX")
         .help(tooltip)
-        .on_press(State::toggle_mix_armed)
+        .on_press(State::mix_button_press)
         .on_secondary_press(
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
         );
@@ -156,7 +215,7 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .hover_fill(p.control_hover)
         .hover_border(if open { p.amber } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
-        .on_press(State::toggle_autodj_popover)
+        .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Mix))
         .child(super::controls::down_chevron(
             ICON_XS,
             if open { p.amber } else { p.dim },
@@ -168,66 +227,21 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .h(HEADER_CONTROL_H)
         .min_h(HEADER_CONTROL_H)
         .shrink_by(0.0)
-        .on_layout(|state: &mut State, rect: [f32; 4]| state.autodj_anchor = rect)
+        .on_layout(|state: &mut State, rect: [f32; 4]| state.mix_popover_anchor = rect)
         .child(mix)
         .child(trigger)
-}
-
-/// Compact final-bar countdown `4 · 3 · 2 · 1` beside `AUTO` while a transition is armed or
-/// scheduled, highlighting the active beat.
-fn autodj_countdown_pill(p: &Palette, active_beat: u8, c: bool) -> El {
-    let font = if c { 8.0 } else { 8.5 };
-    let mut pill = row()
-        .key("header-autodj-countdown")
-        .h(HEADER_CONTROL_H)
-        .min_h(HEADER_CONTROL_H)
-        .items_center()
-        .justify_center()
-        .gap(if c { 1.5 } else { 2.0 })
-        .px(if c { 3.0 } else { 4.0 })
-        .shrink_by(0.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, p.green.alpha(0.65));
-    for (index, beat) in [4u8, 3, 2, 1].into_iter().enumerate() {
-        if index > 0 {
-            pill = pill.child(mono("·".to_owned(), font, 800.0, p.dim).shrink_by(0.0));
-        }
-        let active = beat == active_beat;
-        pill = pill.child(
-            mono(
-                beat.to_string(),
-                font,
-                if active { 800.0 } else { 600.0 },
-                if active { p.green } else { p.dim },
-            )
-            .shrink_by(0.0),
-        );
-    }
-    pill
 }
 
 fn left_group(p: &Palette, state: &State, c: bool) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let sel = state.console_mode() == ConsoleMode::Selector;
     let curve = state.params.get_choice(ParamId::CROSSFADER_CURVE);
-    let visual = state.autodj_visual_state();
-    let mut auto_mix = row().items_center().gap(1.5).shrink_by(0.0).child(
-        keycap(
-            p,
-            "header-auto",
-            "AUTO",
-            None,
-            state.autodj.config.auto_enabled,
-            p.green,
-            40.,
-        )
-        .on_press(State::toggle_auto_dj),
-    );
-    if let Some(active_beat) = visual.countdown_beat {
-        auto_mix = auto_mix.child(autodj_countdown_pill(p, active_beat, c));
-    }
-    auto_mix = auto_mix.child(mix_split_control(state, p));
+    let mut auto_mix = row()
+        .items_center()
+        .gap(1.5)
+        .shrink_by(0.0)
+        .child(auto_split_control(state, p))
+        .child(mix_split_control(state, p));
     if !c {
         auto_mix = auto_mix.child(
             mono(
@@ -330,7 +344,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
             .on_press(State::toggle_crossfader_curve)
             .learn_press(state, ParamId::CROSSFADER_CURVE)
         }))
-        .children((!single).then_some(auto_mix))
+        .child(auto_mix)
 }
 fn brand(p: &Palette) -> El {
     row()
@@ -431,7 +445,7 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
         .child(track)
         .child(iso_lbl);
 
-    if deck == 1 && state.settings.layout == LayoutMode::SingleDeck {
+    if state.settings.layout == LayoutMode::SingleDeck && deck != state.visible_single_deck {
         control.opacity(0.45)
     } else {
         control
@@ -702,7 +716,7 @@ pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> E
         line(8.0)
             .child(left_group(p, state, c))
             .child(el().grow(1.))
-            .child(recessed_side_toggle(p, state, 0))
+            .child(recessed_side_toggle(p, state, state.visible_single_deck))
             .child(right_group(state, p, c, controls)),
     )
 }

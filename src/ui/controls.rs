@@ -1614,7 +1614,7 @@ fn dropdown_trigger_impl(
         .hover_border(if open { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| {
-            state.autodj_popover_open = false;
+            state.close_header_popover();
             state.toggle_dropdown(id);
         })
         .on_layout(move |state: &mut State, rect: [f32; 4]| {
