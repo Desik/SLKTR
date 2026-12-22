@@ -552,6 +552,8 @@ pub struct Shared {
     fader_muted: [AtomicBool; DECK_COUNT],
     // Transient deck-local wash targets, independent of the shared music and master filters.
     wash_hz: [AtomicU32; DECK_COUNT],
+    // Which deck (0 = A, 1 = B) is locked audible when `ParamId::SINGLE_DECK_MODE` is true.
+    single_deck_side: AtomicU8,
     pub params: Arc<ParamStore>,
     decks: [DeckShared; DECK_COUNT],
     /// Runtime-only momentary FX paddles. Never serialized and never a `ParamId`.
@@ -628,6 +630,7 @@ impl Shared {
             rendered_frames: AtomicU64::new(0),
             fader_muted: Default::default(),
             wash_hz: Default::default(),
+            single_deck_side: AtomicU8::new(0),
             recorded_frames: AtomicU64::new(0),
         }
     }
@@ -2217,7 +2220,24 @@ impl Engine {
     }
 
     pub fn set_transition_highpass(&self, deck: usize, hz: f32) {
-        self.shared.wash_hz[deck].store(hz.to_bits(), ORDER);
+        let sanitized = if hz.is_finite() { hz.max(0.0) } else { 0.0 };
+        self.shared.wash_hz[deck].store(sanitized.to_bits(), ORDER);
+    }
+
+    pub fn set_single_deck_side(&self, deck: usize) {
+        self.shared
+            .single_deck_side
+            .store(deck.min(DECK_COUNT - 1) as u8, ORDER);
+    }
+
+    #[cfg(test)]
+    pub fn single_deck_side(&self) -> usize {
+        self.shared.single_deck_side.load(ORDER) as usize
+    }
+
+    #[cfg(test)]
+    pub fn transition_highpass_hz(&self, deck: usize) -> f32 {
+        f32::from_bits(self.shared.wash_hz[deck.min(DECK_COUNT - 1)].load(ORDER))
     }
 
     pub fn clock(&self) -> ClockFrame {
@@ -2851,13 +2871,17 @@ impl Dsp {
             }
         }
 
-        // A single-deck layout hides the crossfader and must never attenuate Deck A.
+        // A single-deck layout hides the crossfader and locks whichever deck is currently visible.
         let mut crossfade = crossfader_gains(
             params.get(ParamId::CROSSFADER),
             CrossfaderCurve::from_choice(params.get_choice(ParamId::CROSSFADER_CURVE)),
         );
         if params.get_bool(ParamId::SINGLE_DECK_MODE) {
-            crossfade = [1.0, 0.0];
+            crossfade = if shared.single_deck_side.load(ORDER) == 1 {
+                [0.0, 1.0]
+            } else {
+                [1.0, 0.0]
+            };
         }
         self.crossfade[0].set(crossfade[0]);
         self.crossfade[1].set(crossfade[1]);
