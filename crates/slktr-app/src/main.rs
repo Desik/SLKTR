@@ -6544,6 +6544,9 @@ impl State {
             let Some(outcome) = self.analysis_worker.try_recv() else {
                 break;
             };
+            for warning in &outcome.warnings {
+                eprintln!("slktr analysis: {}: {warning}", outcome.path.display());
+            }
             let key = path_cache_key(&outcome.path);
             if outcome.bulk {
                 let Some(job) = self.bulk_analysis.as_mut() else {

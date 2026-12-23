@@ -32,6 +32,9 @@ const BULK_DEFER_POLL_MS: u64 = 5;
 /// from the first ten minutes.
 const MAX_MONO_SAMPLES: usize = ENGINE_RATE as usize * 600;
 
+/// About -80 dBFS: a track that never gets louder is treated as silent.
+const SILENCE: f32 = 1.0e-4;
+
 /// A beat is treated as constant-grid-compatible when it lands within this fraction of a beat
 /// (or 15 ms, whichever is larger) of the BPM/anchor prediction.
 const CONSTANT_GRID_TOLERANCE: f64 = 0.05;
@@ -54,6 +57,8 @@ pub struct AnalysisOutcome {
     pub path: PathBuf,
     pub fingerprint: FileFingerprint,
     pub result: Result<TrackAnalysis, String>,
+    /// Problems that did not prevent a result, such as damaged tags.
+    pub warnings: Vec<String>,
 }
 
 pub struct AnalysisWorker {
@@ -385,8 +390,9 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                 shared.busy.fetch_add(1, Ordering::SeqCst);
                 // A DSP panic must not poison the queue: report it as a normal failure so pending
                 // and busy still settle.
+                let mut warnings = Vec::new();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    analyze_request(&request)
+                    analyze_request(&request, &mut warnings)
                 }))
                 .unwrap_or_else(|_| Err("audio analysis panicked".to_owned()));
                 shared.busy.fetch_sub(1, Ordering::SeqCst);
@@ -398,6 +404,7 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                     path: request.path,
                     fingerprint: request.fingerprint,
                     result,
+                    warnings,
                 };
                 if outcomes.send(WorkerOutcome::Regular(outcome)).is_err() {
                     break; // The receiver was dropped; nothing left to do.
@@ -408,12 +415,13 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                 shared.busy.fetch_add(1, Ordering::SeqCst);
                 let generation = bulk.generation;
                 let request = bulk.request;
+                let mut warnings = Vec::new();
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let control = BulkControl {
                         shared: shared.as_ref(),
                         generation,
                     };
-                    analyze_request_with_control(&request, Some(&control))
+                    analyze_request_with_control(&request, Some(&control), &mut warnings)
                 }))
                 .unwrap_or_else(|_| {
                     AnalysisRun::completed(Err("audio analysis panicked".to_owned()))
@@ -438,6 +446,7 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                                 path: request.path,
                                 fingerprint: request.fingerprint,
                                 result: *result,
+                                warnings,
                             };
                             if outcomes
                                 .send(WorkerOutcome::Bulk {
@@ -531,8 +540,11 @@ fn check_control(control: Option<&BulkControl<'_>>) -> Option<BulkStop> {
     control.and_then(|control| control.stop_reason())
 }
 
-fn analyze_request(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
-    match analyze_request_with_control(request, None) {
+fn analyze_request(
+    request: &AnalysisRequest,
+    warnings: &mut Vec<String>,
+) -> Result<TrackAnalysis, String> {
+    match analyze_request_with_control(request, None, warnings) {
         AnalysisRun::Completed(result) => *result,
         AnalysisRun::Deferred => Err("audio analysis deferred".to_owned()),
         AnalysisRun::Cancelled => Err("audio analysis cancelled".to_owned()),
@@ -542,6 +554,7 @@ fn analyze_request(request: &AnalysisRequest) -> Result<TrackAnalysis, String> {
 fn analyze_request_with_control(
     request: &AnalysisRequest,
     control: Option<&BulkControl<'_>>,
+    warnings: &mut Vec<String>,
 ) -> AnalysisRun {
     if let Some(stop) = check_control(control) {
         return AnalysisRun::stopped(stop);
@@ -549,16 +562,11 @@ fn analyze_request_with_control(
     // Tags come first: a fully tagged Rekordbox/Serato file skips decoding and DSP entirely.
     let mut tag_analysis = match tags::read_tags(&request.path) {
         Ok(metadata) => {
-            for warning in &metadata.warnings {
-                eprintln!("slktr analysis: {}: {warning}", request.path.display());
-            }
+            warnings.extend(metadata.warnings);
             metadata.analysis
         }
         Err(error) => {
-            eprintln!(
-                "slktr analysis: could not read tags for {}: {error}",
-                request.path.display()
-            );
+            warnings.push(format!("could not read tags: {error}"));
             TrackAnalysis::new(request.fingerprint)
         }
     };
@@ -591,10 +599,7 @@ fn analyze_request_with_control(
         Err(AudioAnalysisError::Failed(error)) => {
             // A failed decode/DSP must not throw away usable tag metadata.
             if analysis_has_music_data(&tag_analysis) {
-                eprintln!(
-                    "slktr analysis: audio analysis failed for {}: {error}; keeping tag metadata",
-                    request.path.display()
-                );
+                warnings.push(format!("{error}; keeping tag metadata"));
                 tag_analysis.source = AnalysisSource::Tags;
                 AnalysisRun::completed(Ok(tag_analysis))
             } else {
@@ -714,6 +719,11 @@ fn analyze_audio(
     }
     if let Some(stop) = check_control(control) {
         return Err(AudioAnalysisError::Stopped(stop));
+    }
+
+    // Silence has no tempo or key. That is a finished result, not a failure to retry.
+    if mono.iter().all(|sample| sample.abs() < SILENCE) {
+        return Ok(TrackAnalysis::new(request.fingerprint));
     }
 
     let result = stratum_dsp::analyze_audio(&mono, sample_rate, &AnalysisConfig::default())
