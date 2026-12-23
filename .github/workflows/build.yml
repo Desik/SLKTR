@@ -18,6 +18,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify source invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-cli/src/main.rs \
+                      crates/slktr-mcp/src/main.rs crates/slktr-app/src/main.rs; do
+            grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
+          done
+
       - name: Formatting
         run: cargo fmt --all -- --check
 
@@ -34,6 +43,15 @@ jobs:
         shell: pwsh
         run: |
           cargo build --workspace --locked
+          $expected = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          foreach ($tool in 'slktr-cli', 'slktr-mcp') {
+            # slktr-mcp prints its version to stderr, so read both streams.
+            $reported = (& "target/debug/$tool.exe" --version 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $reported -cne "$tool $expected") {
+              throw "Expected '$tool $expected', got '$reported'"
+            }
+            Write-Host "Verified $reported"
+          }
           $exe = 'target/debug/slktr.exe'
           $smoke = 'target/slktr-smoke.png'
           if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Force }
