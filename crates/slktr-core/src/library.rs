@@ -6,6 +6,7 @@
 //! played set) is skipped by serde and never leaks into `crate.json`.
 
 use crate::crate_list::{CrateEntry, CrateList, CrateReference, MediaKind, VirtualCrate};
+use crate::smart_crate::{SmartCrate, evaluate_smart_crate, make_smart_crate_id};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, HarmonicMatch, ImportedPlaylist, KeyNotation, LibraryRowId,
     LibraryRowView, LibrarySidebarItem, LibrarySidebarSelection, LibrarySortColumn,
@@ -48,6 +49,9 @@ pub struct LibraryState {
     /// User-created crates, persisted in creation order.
     #[serde(default)]
     pub custom_crates: Vec<CustomCrate>,
+    /// User-created rule-based Smart Crates, persisted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smart_crates: Vec<SmartCrate>,
     /// Runtime-only normalized `path_cache_key` set of tracks played this session.
     #[serde(skip)]
     pub played_tracks: HashSet<String>,
@@ -92,6 +96,7 @@ impl Clone for LibraryState {
             virtual_crates: self.virtual_crates.clone(),
             prepare: self.prepare.clone(),
             custom_crates: self.custom_crates.clone(),
+            smart_crates: self.smart_crates.clone(),
             played_tracks: self.played_tracks.clone(),
             expanded_nodes: self.expanded_nodes.clone(),
             selection: self.selection.clone(),
@@ -264,6 +269,110 @@ impl LibraryState {
         true
     }
 
+    /// Adds a rule-based Smart Crate and returns its stable ID. Blank IDs are generated from
+    /// the name; duplicate case-insensitive names and duplicate explicit IDs are rejected.
+    pub fn add_smart_crate(&mut self, mut smart_crate: SmartCrate) -> Result<String, String> {
+        let name = smart_crate.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("smart crate name cannot be empty".to_owned());
+        }
+        let name_lower = name.to_lowercase();
+        if self
+            .smart_crates
+            .iter()
+            .any(|existing| existing.name.trim().to_lowercase() == name_lower)
+        {
+            return Err(format!("a smart crate named \"{name}\" already exists"));
+        }
+        let provided_id = smart_crate.id.trim().to_owned();
+        let id = if provided_id.is_empty() {
+            let existing_ids = self
+                .smart_crates
+                .iter()
+                .map(|existing| existing.id.as_str())
+                .collect::<Vec<_>>();
+            make_smart_crate_id(&name, &existing_ids)
+        } else {
+            if self
+                .smart_crates
+                .iter()
+                .any(|existing| existing.id == provided_id)
+            {
+                return Err(format!("smart crate id \"{provided_id}\" already exists"));
+            }
+            provided_id
+        };
+        smart_crate.id = id.clone();
+        smart_crate.name = name;
+        self.smart_crates.push(smart_crate);
+        self.invalidate_indexes();
+        Ok(id)
+    }
+
+    /// Replaces the Smart Crate with the same ID, validating the trimmed name and rejecting
+    /// case-insensitive name collisions with other Smart Crates.
+    pub fn update_smart_crate(&mut self, mut smart_crate: SmartCrate) -> Result<(), String> {
+        let id = smart_crate.id.trim().to_owned();
+        let name = smart_crate.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("smart crate name cannot be empty".to_owned());
+        }
+        let Some(index) = self
+            .smart_crates
+            .iter()
+            .position(|existing| existing.id == id)
+        else {
+            return Err(format!("smart crate \"{id}\" not found"));
+        };
+        let name_lower = name.to_lowercase();
+        if self
+            .smart_crates
+            .iter()
+            .enumerate()
+            .any(|(other, existing)| {
+                other != index && existing.name.trim().to_lowercase() == name_lower
+            })
+        {
+            return Err(format!("a smart crate named \"{name}\" already exists"));
+        }
+        smart_crate.id = id;
+        smart_crate.name = name;
+        self.smart_crates[index] = smart_crate;
+        self.invalidate_indexes();
+        Ok(())
+    }
+
+    /// Removes the Smart Crate with `id`. Selecting it resets the sidebar selection to All Tracks.
+    pub fn remove_smart_crate(&mut self, id: &str) -> bool {
+        let id = id.trim();
+        let Some(index) = self
+            .smart_crates
+            .iter()
+            .position(|existing| existing.id == id)
+        else {
+            return false;
+        };
+        self.smart_crates.remove(index);
+        if matches!(&self.selection, LibrarySidebarSelection::SmartCrate(selected) if selected == id)
+        {
+            self.selection = LibrarySidebarSelection::AllTracks;
+        }
+        self.expanded_nodes.retain(|selection| {
+            !matches!(
+                selection,
+                LibrarySidebarSelection::SmartCrate(selected) if selected == id
+            )
+        });
+        self.invalidate_indexes();
+        true
+    }
+
+    pub fn smart_crate(&self, id: &str) -> Option<&SmartCrate> {
+        self.smart_crates
+            .iter()
+            .find(|smart_crate| smart_crate.id == id)
+    }
+
     /// Appends tracks to a user custom crate, skipping empty paths and duplicates already in the
     /// crate. Returns true when at least one track was added.
     pub fn add_tracks_to_crate(&mut self, crate_name: &str, paths: Vec<PathBuf>) -> bool {
@@ -376,6 +485,7 @@ impl LibraryState {
         self.folders.clear();
         self.excluded_folders.clear();
         self.custom_crates.clear();
+        self.smart_crates.clear();
         self.virtual_crates.clear();
         self.prepare.clear();
         self.played_tracks.clear();
@@ -810,6 +920,32 @@ impl LibraryState {
                 total_tracks = rows.len();
                 for (order, &row) in rows.iter().enumerate() {
                     if let Some(candidate) = filter.row_candidate(row, order) {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+            LibrarySidebarSelection::SmartCrate(id) => {
+                let matched_keys = self
+                    .smart_crates
+                    .iter()
+                    .find(|smart_crate| smart_crate.id == *id)
+                    .map(|smart_crate| evaluate_smart_crate(self, analysis_cache, smart_crate))
+                    .unwrap_or_default();
+                total_tracks = matched_keys.len();
+                for (order, key) in matched_keys.iter().enumerate() {
+                    let row = indexes
+                        .local_by_key
+                        .get(key)
+                        .map(|slots| RowRef::Local(slots.last))
+                        .or_else(|| {
+                            indexes
+                                .virtual_by_key
+                                .get(key)
+                                .map(|&virtual_index| RowRef::Virtual(virtual_index))
+                        });
+                    if let Some(row) = row
+                        && let Some(candidate) = filter.row_candidate(row, order)
+                    {
                         candidates.push(candidate);
                     }
                 }

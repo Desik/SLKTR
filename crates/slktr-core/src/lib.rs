@@ -12,4 +12,5 @@ pub mod midi;
 pub mod params;
 pub mod preset;
 pub mod sample_kit;
+pub mod smart_crate;
 pub mod track_meta;

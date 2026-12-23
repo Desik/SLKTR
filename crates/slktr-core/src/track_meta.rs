@@ -54,6 +54,35 @@ pub fn bpm_matches_window(track_bpm: f64, reference_bpm: f64, tolerance_pct: f64
     })
 }
 
+/// Trims a free-form tag value, collapses internal whitespace to single spaces and returns
+/// `None` when nothing remains.
+pub fn normalize_tag_text(raw: &str) -> Option<String> {
+    let mut normalized = String::new();
+    for word in raw.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Normalizes a tag list, dropping empty entries and deduplicating case-insensitively while
+/// preserving the first-seen casing and order.
+pub fn normalize_tags(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut tags = Vec::new();
+    for raw_tag in raw {
+        let Some(tag) = normalize_tag_text(&raw_tag) else {
+            continue;
+        };
+        if seen.insert(tag.to_lowercase()) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
 // ── Key notation ───────────────────────────────────────────────────────────────────────────
 
 const NOTE_NAMES: [&str; 12] = [
@@ -835,8 +864,46 @@ impl TrackAnalysisCache {
         if let Some(existing) = self.entries.get(&key) {
             analysis.fill_missing_from(&existing.analysis);
             analysis.bpm_multiplier = existing.analysis.bpm_multiplier;
+            // User-managed classification fields must survive background audio analysis.
+            if existing.analysis.genre.is_some() && analysis.genre.is_none() {
+                analysis.genre = existing.analysis.genre.clone();
+            }
+            if existing.analysis.riddim.is_some() {
+                analysis.riddim = existing.analysis.riddim.clone();
+            }
+            if !existing.analysis.tags.is_empty() {
+                analysis.tags = existing.analysis.tags.clone();
+            }
         }
         self.insert(path, fingerprint, analysis);
+    }
+
+    /// Stores user-managed genre, riddim and tags for `path`, creating a default analysis entry
+    /// when the track has not been analyzed yet. Values are normalized before saving.
+    pub fn set_track_tags(
+        &mut self,
+        path: &Path,
+        genre: Option<String>,
+        riddim: Option<String>,
+        tags: Vec<String>,
+    ) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let key = path_cache_key(path);
+        let genre = genre.and_then(|value| normalize_tag_text(&value));
+        let riddim = riddim.and_then(|value| normalize_tag_text(&value));
+        let tags = normalize_tags(tags);
+        let entry = Arc::make_mut(&mut self.entries)
+            .entry(key)
+            .or_insert_with(|| CachedTrackAnalysis {
+                path: path.to_path_buf(),
+                fingerprint: FileFingerprint::default(),
+                analysis: TrackAnalysis::default(),
+            });
+        entry.analysis.genre = genre;
+        entry.analysis.riddim = riddim;
+        entry.analysis.tags = tags;
     }
 
     pub fn remove(&mut self, path: &Path) -> Option<CachedTrackAnalysis> {
@@ -891,6 +958,12 @@ pub struct TrackAnalysis {
     pub source: AnalysisSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub riddim: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl TrackAnalysis {
@@ -1118,6 +1191,25 @@ impl TrackAnalysis {
         {
             self.artist = Some(artist.clone());
         }
+        if self.genre.is_none()
+            && let Some(genre) = other
+                .genre
+                .as_ref()
+                .filter(|value| !value.trim().is_empty())
+        {
+            self.genre = Some(genre.clone());
+        }
+        if self.riddim.is_none()
+            && let Some(riddim) = other
+                .riddim
+                .as_ref()
+                .filter(|value| !value.trim().is_empty())
+        {
+            self.riddim = Some(riddim.clone());
+        }
+        if self.tags.is_empty() && !other.tags.is_empty() {
+            self.tags = other.tags.clone();
+        }
     }
 }
 
@@ -1271,6 +1363,8 @@ pub enum LibrarySidebarSelection {
     AllTracks,
     Prepare,
     CustomCrate(String),
+    /// Rule-based Smart Crate, keyed by its stable `SmartCrate::id`.
+    SmartCrate(String),
     ImportedCrate {
         crate_id: String,
         playlist: Vec<usize>,
@@ -1913,6 +2007,9 @@ mod tests {
             label: Some("Drop".into()),
             color: Some(0xFF0000),
         });
+        imported.genre = Some("Dub".into());
+        imported.riddim = Some("Sleng Teng".into());
+        imported.tags = vec!["Roots".into()];
 
         let mut cache = TrackAnalysisCache::default();
         cache.insert(path.clone(), fingerprint, imported);
@@ -1932,6 +2029,34 @@ mod tests {
         assert_eq!(merged.key, Some(MusicalKey::minor(9)));
         assert_eq!(merged.hot_cues.len(), 1);
         assert!(merged.beat_grid.is_some());
+        assert_eq!(merged.genre.as_deref(), Some("Dub"));
+        assert_eq!(merged.riddim.as_deref(), Some("Sleng Teng"));
+        assert_eq!(merged.tags, vec!["Roots".to_owned()]);
+
+        let new_path = PathBuf::from("Z:/does/not/exist/tagged.wav");
+        cache.set_track_tags(
+            &new_path,
+            Some("  Dub   Roots ".into()),
+            Some("   ".into()),
+            vec![
+                " Roots ".into(),
+                "ROOTS".into(),
+                String::new(),
+                "Steppers   Dub".into(),
+            ],
+        );
+        let tagged = cache.get(&new_path).unwrap();
+        assert_eq!(tagged.genre.as_deref(), Some("Dub Roots"));
+        assert_eq!(tagged.riddim, None);
+        assert_eq!(
+            tagged.tags,
+            vec!["Roots".to_owned(), "Steppers Dub".to_owned()]
+        );
+        assert_eq!(
+            normalize_tag_text("  Heavy   Steppers "),
+            Some("Heavy Steppers".to_owned())
+        );
+        assert_eq!(normalize_tag_text("   "), None);
 
         let mut root = ImportedPlaylist::new("My Set");
         let mut missing = ImportedTrack::new(PathBuf::from("moved/track.mp3"));

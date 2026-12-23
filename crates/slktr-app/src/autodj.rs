@@ -2804,6 +2804,10 @@ impl AutoDjEngine {
         let scope = match &state.library_selection {
             AllTracks | Prepare => "ALL TRACKS".to_owned(),
             CustomCrate(name) => name.clone(),
+            SmartCrate(id) => state
+                .library
+                .smart_crate(id)
+                .map_or_else(|| id.clone(), |smart_crate| smart_crate.name.clone()),
             Folder(path) => path
                 .file_name()
                 .unwrap_or_default()

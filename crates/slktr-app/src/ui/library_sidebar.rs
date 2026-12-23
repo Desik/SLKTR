@@ -33,6 +33,9 @@ fn sidebar_key(selection: &LibrarySidebarSelection) -> String {
         LibrarySidebarSelection::AllTracks => "library-sidebar-all-tracks".to_owned(),
         LibrarySidebarSelection::Prepare => "library-sidebar-prepare".to_owned(),
         LibrarySidebarSelection::CustomCrate(name) => format!("library-sidebar-crate-{name}"),
+        LibrarySidebarSelection::SmartCrate(id) => {
+            format!("library-sidebar-smart-crate-{id}")
+        }
         LibrarySidebarSelection::ImportedCrate { crate_id, playlist } => {
             use std::fmt::Write as _;
             let mut key = format!("library-sidebar-imported-{crate_id}");
