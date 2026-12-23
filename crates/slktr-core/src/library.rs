@@ -39,7 +39,7 @@ pub struct LibraryState {
     pub folders: Vec<PathBuf>,
     /// Subtrees removed under retained roots. Tracks stay in All Tracks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    excluded_folders: Vec<PathBuf>,
+    pub(crate) excluded_folders: Vec<PathBuf>,
     /// Imported Rekordbox/Serato/M3U trees.
     #[serde(default)]
     pub virtual_crates: Vec<VirtualCrate>,

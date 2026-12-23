@@ -1,0 +1,1569 @@
+//! SQLite persistence for the Unified Library (`library.db`, WAL mode).
+//!
+//! The in-memory [`LibraryState`], deck [`CrateList`]s and [`TrackAnalysisCache`] stay the source
+//! of truth for the running app. This module loads them once and then writes only what changed:
+//! either through the targeted methods below (CLI / MCP callers) or through [`LibraryDb::sync`],
+//! which compares two snapshots and touches only the differing rows. Rows another process changed
+//! are therefore left alone unless this process changed the same rows.
+//!
+//! Every method blocks on disk. Never call them from the audio render thread.
+
+use crate::crate_list::{CrateEntry, CrateList, MediaKind, VirtualCrate};
+use crate::library::{CustomCrate, LibraryState};
+use crate::smart_crate::{MatchMode, SmartCrate};
+use crate::track_meta::{
+    AnalysisSource, BeatGrid, BpmMultiplier, CachedTrackAnalysis, FileFingerprint, HotCue,
+    ImportSource, MusicalKey, TrackAnalysis, TrackAnalysisCache, path_cache_key,
+};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// `PRAGMA user_version` written by this build. Newer files are rejected untouched.
+pub const SCHEMA_VERSION: i64 = 1;
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// `tracks` holds every referenced path. `in_library = 1` marks the collection itself; other rows
+/// exist only because a crate, deck or cached analysis (e.g. of an imported track) needs them.
+/// Collection order is `rowid` order. `bpm` is the measured tempo and `musical_key` is Camelot
+/// notation. `analysis_json` is NULL when no analysis is cached; it never repeats a value that has
+/// its own column. `album`, `last_played_at` and `play_count` have no writer yet, and upserts must
+/// leave them alone.
+///
+/// `scope` is `library`, `excluded`, `deck_a` or `deck_b`; imported crates never use `excluded`.
+const SCHEMA_V1: &str = "
+CREATE TABLE tracks (
+    path_key       TEXT PRIMARY KEY NOT NULL,
+    path           TEXT NOT NULL,
+    in_library     INTEGER NOT NULL DEFAULT 0,
+    title          TEXT NOT NULL,
+    artist         TEXT,
+    album          TEXT,
+    format         TEXT NOT NULL DEFAULT '',
+    media_kind     TEXT NOT NULL DEFAULT 'audio',
+    duration_secs  REAL,
+    bpm            REAL,
+    musical_key    TEXT,
+    genre          TEXT,
+    riddim         TEXT,
+    art_hash       TEXT,
+    file_mtime     INTEGER,
+    file_size      INTEGER,
+    added_at       INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_played_at INTEGER,
+    play_count     INTEGER NOT NULL DEFAULT 0,
+    analysis_json  TEXT
+) STRICT;
+CREATE INDEX tracks_bpm ON tracks(bpm);
+CREATE INDEX tracks_musical_key ON tracks(musical_key);
+CREATE INDEX tracks_genre ON tracks(genre);
+CREATE INDEX tracks_riddim ON tracks(riddim);
+
+CREATE TABLE track_tags (
+    path_key TEXT NOT NULL REFERENCES tracks(path_key) ON DELETE CASCADE,
+    tag      TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (path_key, tag)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX track_tags_tag ON track_tags(tag);
+
+CREATE TABLE crates (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    sort_order INTEGER NOT NULL
+) STRICT;
+CREATE TABLE crate_tracks (
+    crate_id INTEGER NOT NULL REFERENCES crates(id) ON DELETE CASCADE,
+    path_key TEXT NOT NULL REFERENCES tracks(path_key) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (crate_id, path_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX crate_tracks_path_key ON crate_tracks(path_key);
+
+CREATE TABLE prepare_tracks (
+    path_key TEXT PRIMARY KEY NOT NULL REFERENCES tracks(path_key) ON DELETE CASCADE,
+    position INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE smart_crates (
+    id         TEXT PRIMARY KEY NOT NULL,
+    name       TEXT NOT NULL,
+    match_mode TEXT NOT NULL,
+    rules_json TEXT NOT NULL,
+    sort_order INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE library_roots (
+    scope      TEXT NOT NULL,
+    path_key   TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (scope, path_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE imported_crates (
+    scope          TEXT NOT NULL,
+    id             TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    source         TEXT NOT NULL,
+    origin         TEXT,
+    playlists_json TEXT NOT NULL,
+    sort_order     INTEGER NOT NULL,
+    PRIMARY KEY (scope, id)
+) STRICT;
+
+CREATE TABLE decks (
+    deck         INTEGER PRIMARY KEY CHECK (deck IN (0, 1)),
+    selected_key TEXT,
+    loaded_key   TEXT,
+    auto_next    INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE deck_tracks (
+    deck     INTEGER NOT NULL,
+    path_key TEXT NOT NULL REFERENCES tracks(path_key) ON DELETE CASCADE,
+    PRIMARY KEY (deck, path_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX deck_tracks_path_key ON deck_tracks(path_key);
+";
+
+/// Everything that survives a restart. Runtime-only fields inside are ignored when writing and
+/// start fresh after a load.
+#[derive(Clone, Debug, Default)]
+pub struct LibrarySnapshot {
+    pub library: LibraryState,
+    pub decks: [CrateList; 2],
+    pub analysis: TrackAnalysisCache,
+}
+
+pub struct LibraryDb {
+    conn: Connection,
+}
+
+type R<T> = Result<T, String>;
+
+trait Ctx<T> {
+    fn ctx(self, what: &str) -> R<T>;
+}
+
+impl<T, E: Display> Ctx<T> for Result<T, E> {
+    fn ctx(self, what: &str) -> R<T> {
+        self.map_err(|error| format!("library.db: {what}: {error}"))
+    }
+}
+
+impl LibraryDb {
+    /// `library.db` in the user's config directory.
+    pub fn default_path() -> PathBuf {
+        crate::preset::config_dir().join("library.db")
+    }
+
+    /// Opens or creates a database file, creating its parent directory when needed.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).ctx(&format!("create {}", parent.display()))?;
+        }
+        let conn = Connection::open(path).ctx(&format!("open {}", path.display()))?;
+        Self::init(conn, true)
+    }
+
+    /// Private database that disappears on drop. Used by tests and headless runs.
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::init(Connection::open_in_memory().ctx("open in-memory")?, false)
+    }
+
+    fn init(mut conn: Connection, file: bool) -> R<Self> {
+        // Order matters: wait for other writers first, and reject newer files before the first
+        // write (even the journal mode switch) so an old build never touches a newer database.
+        conn.busy_timeout(BUSY_TIMEOUT).ctx("busy_timeout")?;
+        let version = user_version(&conn)?;
+        check_version(version)?;
+        let mode = enable_wal(&conn)?;
+        if file && !mode.eq_ignore_ascii_case("wal") {
+            return Err(format!(
+                "library.db: WAL unavailable (journal_mode is {mode})"
+            ));
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .ctx("synchronous")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .ctx("foreign_keys")?;
+        conn.set_prepared_statement_cache_capacity(64);
+        if version < SCHEMA_VERSION {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .ctx("begin schema")?;
+            // Another process may have created the schema while we waited for the lock.
+            let current = user_version(&tx)?;
+            check_version(current)?;
+            if current < SCHEMA_VERSION {
+                tx.execute_batch(SCHEMA_V1).ctx("create schema")?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .ctx("user_version")?;
+            }
+            tx.commit().ctx("commit schema")?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Reads the whole library in one consistent read transaction.
+    pub fn load(&self) -> Result<LibrarySnapshot, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .ctx("begin read transaction")?;
+
+        let mut members: [HashSet<String>; 2] = Default::default();
+        for (deck, key) in query(&tx, "SELECT deck, path_key FROM deck_tracks", |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            if let Some(set) = usize::try_from(deck).ok().and_then(|d| members.get_mut(d)) {
+                set.insert(key);
+            }
+        }
+        let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+        for (key, tag) in query(
+            &tx,
+            "SELECT path_key, tag FROM track_tags ORDER BY path_key, position",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            tags.entry(key).or_default().push(tag);
+        }
+
+        let mut library = LibraryState::new();
+        let mut deck_entries: [Vec<CrateEntry>; 2] = Default::default();
+        let mut analysis = TrackAnalysisCache::new();
+        let tracks = query(
+            &tx,
+            "SELECT path_key, path, in_library, title, artist, format, media_kind, duration_secs,
+                    art_hash, bpm, musical_key, genre, riddim, file_mtime, file_size, analysis_json
+             FROM tracks ORDER BY rowid",
+            |r| {
+                Ok(RawTrack {
+                    key: r.get(0)?,
+                    path: r.get(1)?,
+                    in_library: r.get::<_, i64>(2)? != 0,
+                    title: r.get(3)?,
+                    artist: r.get(4)?,
+                    format: r.get(5)?,
+                    kind: r.get(6)?,
+                    duration: r.get(7)?,
+                    art: r.get(8)?,
+                    analysis: raw_analysis(r, 9)?,
+                })
+            },
+        )?;
+        for track in tracks {
+            let path = PathBuf::from(&track.path);
+            if let Some(raw) = track.analysis {
+                let tags = tags.remove(&track.key).unwrap_or_default();
+                let cached = build_cached(path.clone(), raw, tags);
+                analysis.insert(cached.path, cached.fingerprint, cached.analysis);
+            }
+            let entry = CrateEntry {
+                path,
+                title: track.title,
+                artist: track.artist,
+                format: track.format,
+                duration: track.duration,
+                media_kind: enum_parse(&track.kind).unwrap_or_default(),
+                thumb_hash: track.art,
+            };
+            for (deck, set) in members.iter().enumerate() {
+                if set.contains(&track.key) {
+                    deck_entries[deck].push(entry.clone());
+                }
+            }
+            if track.in_library {
+                library.entries.push(entry);
+            }
+        }
+
+        let mut crate_ids = HashMap::new();
+        for (id, name) in query(
+            &tx,
+            "SELECT id, name FROM crates ORDER BY sort_order, id",
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            crate_ids.insert(id, library.custom_crates.len());
+            library.custom_crates.push(CustomCrate {
+                name,
+                tracks: Vec::new(),
+            });
+        }
+        for (id, path) in query(
+            &tx,
+            "SELECT ct.crate_id, t.path FROM crate_tracks ct JOIN tracks t USING (path_key)
+             ORDER BY ct.crate_id, ct.position",
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            if let Some(&index) = crate_ids.get(&id) {
+                library.custom_crates[index]
+                    .tracks
+                    .push(PathBuf::from(path));
+            }
+        }
+        library.prepare = query(
+            &tx,
+            "SELECT t.path FROM prepare_tracks p JOIN tracks t USING (path_key) ORDER BY p.position",
+            |r| r.get::<_, String>(0),
+        )?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        for (id, name, mode, rules) in query(
+            &tx,
+            "SELECT id, name, match_mode, rules_json FROM smart_crates ORDER BY sort_order, id",
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )? {
+            let rules = serde_json::from_str(&rules)
+                .ctx(&format!("smart crate {id:?} rules_json is corrupt"))?;
+            library.smart_crates.push(SmartCrate {
+                id,
+                name,
+                match_mode: enum_parse::<MatchMode>(&mode).unwrap_or_default(),
+                rules,
+            });
+        }
+
+        let mut folders: [Vec<PathBuf>; 2] = Default::default();
+        for (scope, path) in query(
+            &tx,
+            "SELECT scope, path FROM library_roots ORDER BY scope, sort_order",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            let path = PathBuf::from(path);
+            match scope.as_str() {
+                "library" => library.folders.push(path),
+                "excluded" => library.excluded_folders.push(path),
+                "deck_a" => folders[0].push(path),
+                "deck_b" => folders[1].push(path),
+                _ => {}
+            }
+        }
+        let mut virtual_crates: [Vec<VirtualCrate>; 2] = Default::default();
+        for (scope, id, name, source, origin, playlists) in query(
+            &tx,
+            "SELECT scope, id, name, source, origin, playlists_json FROM imported_crates
+             ORDER BY sort_order, rowid",
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )? {
+            let playlists = serde_json::from_str(&playlists)
+                .ctx(&format!("imported crate {id:?} playlists_json is corrupt"))?;
+            let imported = VirtualCrate {
+                id,
+                name,
+                source: enum_parse::<ImportSource>(&source).unwrap_or_default(),
+                origin: origin.map(PathBuf::from),
+                playlists,
+            };
+            match scope.as_str() {
+                "library" => library.virtual_crates.push(imported),
+                "deck_a" => virtual_crates[0].push(imported),
+                "deck_b" => virtual_crates[1].push(imported),
+                _ => {}
+            }
+        }
+
+        let mut deck_rows: [(Option<String>, Option<String>, bool); 2] = Default::default();
+        for (deck, selected, loaded, auto_next) in query(
+            &tx,
+            "SELECT deck, selected_key, loaded_key, auto_next FROM decks",
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )? {
+            if let Some(slot) = usize::try_from(deck)
+                .ok()
+                .and_then(|d| deck_rows.get_mut(d))
+            {
+                *slot = (selected, loaded, auto_next);
+            }
+        }
+        let mut decks: [CrateList; 2] = Default::default();
+        for (index, deck) in decks.iter_mut().enumerate() {
+            let (selected, loaded, auto_next) = std::mem::take(&mut deck_rows[index]);
+            let mut list = CrateList::from_parts_with_virtual_crates(
+                std::mem::take(&mut deck_entries[index]),
+                std::mem::take(&mut folders[index]),
+                0,
+                None,
+                auto_next,
+                std::mem::take(&mut virtual_crates[index]),
+            );
+            // Indices are only meaningful after from_parts sorted and filtered the entries.
+            let find = |key: &Option<String>| {
+                let key = key.as_deref()?;
+                list.entries
+                    .iter()
+                    .position(|entry| path_cache_key(&entry.path) == key)
+            };
+            let (selected, loaded) = (find(&selected), find(&loaded));
+            list.selected = selected.unwrap_or(0);
+            list.loaded = loaded;
+            list.sync_selection();
+            *deck = list;
+        }
+
+        drop(tx);
+        Ok(LibrarySnapshot {
+            library,
+            decks,
+            analysis,
+        })
+    }
+
+    /// Writes the difference between `previous` (what this process last loaded or saved) and
+    /// `next` in one transaction. On error nothing is written, so retrying with the same
+    /// `previous` is safe. Returns the number of changed rows; identical snapshots return 0.
+    pub fn sync(
+        &mut self,
+        previous: &LibrarySnapshot,
+        next: &LibrarySnapshot,
+    ) -> Result<usize, String> {
+        let (p, n) = (Flat::new(previous), Flat::new(next));
+        if p == n {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            Ok(sync_tracks(tx, &p, &n)?
+                + sync_crates(tx, &p, &n)?
+                + sync_prepare(tx, &p, &n)?
+                + sync_roots(tx, &p, &n)?
+                + sync_smart(tx, &p, &n)?
+                + sync_imported(tx, &p, &n)?
+                + sync_decks(tx, &p, &n)?)
+        })
+    }
+
+    fn write<T>(&mut self, body: impl FnOnce(&Connection) -> R<T>) -> R<T> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .ctx("begin write transaction")?;
+        let out = body(&tx)?;
+        tx.commit().ctx("commit")?;
+        Ok(out)
+    }
+
+    // ── Tracks ────────────────────────────────────────────────────────────────────────────
+
+    /// Adds one track to the collection or refreshes its entry columns. A missing artist, duration
+    /// or art hash keeps the stored value, so re-importing a bare file scan loses nothing.
+    /// Analysis, tags and play history are untouched.
+    pub fn upsert_track(&mut self, entry: &CrateEntry) -> Result<(), String> {
+        self.write(|tx| put_entry(tx, entry).map(drop))
+    }
+
+    /// Single-transaction bulk [`Self::upsert_track`]. Returns how many tracks are new to the
+    /// collection.
+    pub fn import_tracks(&mut self, entries: &[CrateEntry]) -> Result<usize, String> {
+        self.write(|tx| {
+            let mut added = 0;
+            for entry in entries {
+                added += usize::from(put_entry(tx, entry)?);
+            }
+            Ok(added)
+        })
+    }
+
+    /// Deletes the track everywhere: tags, crates, PREPARE and decks cascade.
+    pub fn remove_track(&mut self, path: &Path) -> Result<bool, String> {
+        let Some(key) = key_of(path) else {
+            return Ok(false);
+        };
+        self.write(|tx| Ok(exec(tx, "DELETE FROM tracks WHERE path_key = ?1", [key])? > 0))
+    }
+
+    /// Stores a new analysis with the semantics of [`TrackAnalysisCache::merge_analysis`]:
+    /// existing user-authored riddim and tags always win.
+    pub fn merge_analysis(
+        &mut self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+        analysis: &TrackAnalysis,
+    ) -> Result<(), String> {
+        let key = key_of(path).ok_or("library.db: merge_analysis needs a path")?;
+        self.write(|tx| {
+            let mut cache = cache_with(tx, &key)?;
+            cache.merge_analysis(path.to_path_buf(), fingerprint, analysis.clone());
+            store_cached(tx, &key, cache.get_entry(path))
+        })
+    }
+
+    /// Replaces genre, riddim and tags, normalized like [`TrackAnalysisCache::set_track_tags`].
+    /// Touches only the track row and its `track_tags` rows.
+    pub fn set_track_tags(
+        &mut self,
+        path: &Path,
+        genre: Option<&str>,
+        riddim: Option<&str>,
+        tags: &[String],
+    ) -> Result<(), String> {
+        let key = key_of(path).ok_or("library.db: set_track_tags needs a path")?;
+        self.write(|tx| {
+            let mut cache = cache_with(tx, &key)?;
+            cache.set_track_tags(
+                path,
+                genre.map(str::to_owned),
+                riddim.map(str::to_owned),
+                tags.to_vec(),
+            );
+            store_cached(tx, &key, cache.get_entry(path))
+        })
+    }
+
+    // ── Crates, PREPARE and roots ─────────────────────────────────────────────────────────
+
+    /// Creates or replaces a static crate's ordered tracks. New crates are appended last.
+    pub fn set_crate_tracks(&mut self, name: &str, tracks: &[PathBuf]) -> Result<(), String> {
+        self.write(|tx| {
+            let members = dedupe(tracks);
+            for (key, path) in &members {
+                ensure_row(tx, key, path)?;
+            }
+            exec(
+                tx,
+                "INSERT INTO crates (name, sort_order)
+                 VALUES (?1, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM crates))
+                 ON CONFLICT (name) DO NOTHING",
+                [name],
+            )?;
+            let id = find_crate(tx, name)?.ok_or("library.db: crate vanished")?;
+            replace_crate_members(tx, id, members.iter().map(|(key, _)| key.as_str()))
+        })
+    }
+
+    pub fn rename_crate(&mut self, old_name: &str, new_name: &str) -> Result<bool, String> {
+        self.write(|tx| {
+            let Some(id) = find_crate(tx, old_name)? else {
+                return Ok(false);
+            };
+            // A case-only rename finds itself; any other hit is a different crate.
+            if find_crate(tx, new_name)?.is_some_and(|other| other != id) {
+                return Ok(false);
+            }
+            exec(
+                tx,
+                "UPDATE crates SET name = ?1 WHERE id = ?2",
+                params![new_name, id],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn remove_crate(&mut self, name: &str) -> Result<bool, String> {
+        self.write(|tx| Ok(exec(tx, "DELETE FROM crates WHERE name = ?1", [name])? > 0))
+    }
+
+    pub fn set_prepare(&mut self, tracks: &[PathBuf]) -> Result<(), String> {
+        self.write(|tx| {
+            let members = dedupe(tracks);
+            for (key, path) in &members {
+                ensure_row(tx, key, path)?;
+            }
+            replace_prepare(tx, members.iter().map(|(key, _)| key.as_str()))
+        })
+    }
+
+    /// Replaces the scanned roots and the subfolders excluded beneath them.
+    pub fn set_library_roots(
+        &mut self,
+        folders: &[PathBuf],
+        excluded: &[PathBuf],
+    ) -> Result<(), String> {
+        self.write(|tx| {
+            exec(
+                tx,
+                "DELETE FROM library_roots WHERE scope IN ('library', 'excluded')",
+                [],
+            )?;
+            for (scope, paths) in [("library", folders), ("excluded", excluded)] {
+                for (order, (key, path)) in dedupe(paths).into_iter().enumerate() {
+                    exec(
+                        tx,
+                        UPSERT_ROOT,
+                        params![scope, key, lossy(path), order as i64],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Creates or replaces a Smart Crate by ID. New Smart Crates are appended last.
+    pub fn upsert_smart_crate(&mut self, smart_crate: &SmartCrate) -> Result<(), String> {
+        let (mode, rules) = (
+            enum_name(&smart_crate.match_mode)?,
+            serde_json::to_string(&smart_crate.rules).ctx("encode rules")?,
+        );
+        self.write(|tx| {
+            exec(
+                tx,
+                "INSERT INTO smart_crates (id, name, match_mode, rules_json, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM smart_crates))
+                 ON CONFLICT (id) DO UPDATE SET
+                    name = excluded.name, match_mode = excluded.match_mode,
+                    rules_json = excluded.rules_json",
+                params![smart_crate.id, smart_crate.name, mode, rules],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn remove_smart_crate(&mut self, id: &str) -> Result<bool, String> {
+        self.write(|tx| Ok(exec(tx, "DELETE FROM smart_crates WHERE id = ?1", [id])? > 0))
+    }
+}
+
+// ── Plumbing ──────────────────────────────────────────────────────────────────────────────
+
+fn user_version(conn: &Connection) -> R<i64> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .ctx("user_version")
+}
+
+/// Switches to WAL and returns the resulting mode. SQLite skips the busy handler for this switch,
+/// so two processes creating the same file would otherwise fail one of them immediately.
+fn enable_wal(conn: &Connection) -> R<String> {
+    let started = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && started.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result.ctx("journal_mode"),
+        }
+    }
+}
+
+fn check_version(version: i64) -> R<()> {
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "library.db has schema version {version}, newer than this build supports ({SCHEMA_VERSION}); update SLKTR"
+        ));
+    }
+    Ok(())
+}
+
+fn sql_error(sql: &str, error: impl Display) -> String {
+    let label = sql.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    format!("library.db: `{label}`: {error}")
+}
+
+fn exec(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> R<usize> {
+    conn.prepare_cached(sql)
+        .and_then(|mut statement| statement.execute(params))
+        .map_err(|error| sql_error(sql, error))
+}
+
+fn query<T>(
+    conn: &Connection,
+    sql: &str,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> R<Vec<T>> {
+    conn.prepare_cached(sql)
+        .and_then(|mut statement| statement.query_map([], map)?.collect())
+        .map_err(|error| sql_error(sql, error))
+}
+
+fn enum_name<T: Serialize>(value: &T) -> R<String> {
+    match serde_json::to_value(value).ctx("encode enum")? {
+        serde_json::Value::String(name) => Ok(name),
+        other => Err(format!("library.db: unexpected enum encoding {other}")),
+    }
+}
+
+fn enum_parse<T: DeserializeOwned>(name: &str) -> R<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned()))
+        .ctx(&format!("unknown value {name:?}"))
+}
+
+fn lossy(path: &Path) -> Cow<'_, str> {
+    path.to_string_lossy()
+}
+
+fn key_of(path: &Path) -> Option<String> {
+    (!path.as_os_str().is_empty()).then(|| path_cache_key(path))
+}
+
+/// Non-empty paths with their keys, first occurrence wins.
+fn dedupe(paths: &[PathBuf]) -> Vec<(String, &Path)> {
+    let mut seen = HashSet::new();
+    paths
+        .iter()
+        .filter_map(|path| Some((key_of(path)?, path.as_path())))
+        .filter(|(key, _)| seen.insert(key.clone()))
+        .collect()
+}
+
+fn stub_title(path: &Path) -> Cow<'_, str> {
+    path.file_stem()
+        .map_or_else(|| lossy(path), |stem| stem.to_string_lossy())
+}
+
+// ── Track rows ────────────────────────────────────────────────────────────────────────────
+
+/// Entry columns of a `tracks` row.
+#[derive(Clone, Copy, PartialEq)]
+struct Cols<'a> {
+    title: &'a str,
+    artist: Option<&'a str>,
+    format: &'a str,
+    kind: MediaKind,
+    duration: Option<f64>,
+    art: Option<&'a str>,
+}
+
+impl<'a> Cols<'a> {
+    fn of(entry: &'a CrateEntry) -> Self {
+        Self {
+            title: &entry.title,
+            artist: entry.artist.as_deref(),
+            format: &entry.format,
+            kind: entry.media_kind,
+            duration: entry.duration,
+            art: entry.thumb_hash.as_deref(),
+        }
+    }
+
+    fn fill_missing(&mut self, entry: &'a CrateEntry) {
+        self.artist = self.artist.or(entry.artist.as_deref());
+        self.duration = self.duration.or(entry.duration);
+        self.art = self.art.or(entry.thumb_hash.as_deref());
+    }
+}
+
+/// The analysis-derived columns plus the JSON blob for everything else.
+struct AnaRow<'a> {
+    cached: &'a CachedTrackAnalysis,
+    key: Option<String>,
+    json: String,
+}
+
+/// Fields that live in their own columns (or in `tracks.path_key`) are not repeated here.
+#[derive(Serialize)]
+struct BlobRef<'a> {
+    bpm_confidence: f32,
+    beat_grid: &'a Option<BeatGrid>,
+    hot_cues: &'a [HotCue],
+    key_confidence: f32,
+    bpm_multiplier: BpmMultiplier,
+    downbeat_offset: f64,
+    source: AnalysisSource,
+    artist: &'a Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Blob {
+    bpm_confidence: f32,
+    beat_grid: Option<BeatGrid>,
+    hot_cues: Vec<HotCue>,
+    key_confidence: f32,
+    bpm_multiplier: BpmMultiplier,
+    downbeat_offset: f64,
+    source: AnalysisSource,
+    artist: Option<String>,
+}
+
+impl<'a> AnaRow<'a> {
+    fn new(cached: &'a CachedTrackAnalysis) -> R<Self> {
+        let a = &cached.analysis;
+        let json = serde_json::to_string(&BlobRef {
+            bpm_confidence: a.bpm_confidence,
+            beat_grid: &a.beat_grid,
+            hot_cues: &a.hot_cues,
+            key_confidence: a.key_confidence,
+            bpm_multiplier: a.bpm_multiplier,
+            downbeat_offset: a.downbeat_offset,
+            source: a.source,
+            artist: &a.artist,
+        })
+        .ctx("encode analysis")?;
+        Ok(Self {
+            cached,
+            key: a.key.map(|key| key.camelot()),
+            json,
+        })
+    }
+}
+
+/// Bound values for the analysis columns; all `None` clears them.
+struct AnaVals<'a> {
+    bpm: Option<f64>,
+    key: Option<&'a str>,
+    genre: Option<&'a str>,
+    riddim: Option<&'a str>,
+    mtime: Option<i64>,
+    size: Option<i64>,
+    json: Option<&'a str>,
+}
+
+impl<'a> AnaVals<'a> {
+    fn of(ana: Option<&'a AnaRow<'_>>) -> Self {
+        let analysis = ana.map(|a| &a.cached.analysis);
+        let fingerprint = ana.map(|a| a.cached.fingerprint);
+        Self {
+            bpm: analysis.and_then(|a| a.bpm),
+            key: ana.and_then(|a| a.key.as_deref()),
+            genre: analysis.and_then(|a| a.genre.as_deref()),
+            riddim: analysis.and_then(|a| a.riddim.as_deref()),
+            mtime: fingerprint
+                .and_then(|f| f.modified_unix_ms)
+                .map(|ms| ms as i64),
+            size: fingerprint.map(|f| f.size as i64),
+            json: ana.map(|a| a.json.as_str()),
+        }
+    }
+}
+
+/// Inserts a row unless it exists; returns whether it was inserted. Without `cols` it is a stub
+/// (`in_library = 0`, title from the file stem).
+fn insert_row(
+    conn: &Connection,
+    key: &str,
+    path: &Path,
+    in_library: bool,
+    cols: Option<&Cols<'_>>,
+    ana: Option<&AnaRow<'_>>,
+) -> R<bool> {
+    let (title, artist, format, kind, duration, art) = match cols {
+        Some(c) => (
+            Cow::Borrowed(c.title),
+            c.artist,
+            c.format,
+            c.kind,
+            c.duration,
+            c.art,
+        ),
+        None => (stub_title(path), None, "", MediaKind::Audio, None, None),
+    };
+    let v = AnaVals::of(ana);
+    exec(
+        conn,
+        "INSERT OR IGNORE INTO tracks (path_key, path, in_library, title, artist, format,
+            media_kind, duration_secs, bpm, musical_key, genre, riddim, art_hash,
+            file_mtime, file_size, analysis_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            key,
+            lossy(path),
+            in_library,
+            title,
+            artist,
+            format,
+            enum_name(&kind)?,
+            duration,
+            v.bpm,
+            v.key,
+            v.genre,
+            v.riddim,
+            art,
+            v.mtime,
+            v.size,
+            v.json,
+        ],
+    )
+    .map(|changed| changed > 0)
+}
+
+fn ensure_row(conn: &Connection, key: &str, path: &Path) -> R<()> {
+    insert_row(conn, key, path, false, None, None).map(drop)
+}
+
+fn update_entry(
+    conn: &Connection,
+    key: &str,
+    path: &Path,
+    in_library: bool,
+    cols: &Cols<'_>,
+) -> R<()> {
+    exec(
+        conn,
+        "UPDATE tracks SET path = ?2, in_library = ?3, title = ?4, artist = ?5, format = ?6,
+            media_kind = ?7, duration_secs = ?8, art_hash = ?9
+         WHERE path_key = ?1",
+        params![
+            key,
+            lossy(path),
+            in_library,
+            cols.title,
+            cols.artist,
+            cols.format,
+            enum_name(&cols.kind)?,
+            cols.duration,
+            cols.art,
+        ],
+    )
+    .map(drop)
+}
+
+fn update_analysis(conn: &Connection, key: &str, ana: Option<&AnaRow<'_>>) -> R<()> {
+    let v = AnaVals::of(ana);
+    exec(
+        conn,
+        "UPDATE tracks SET bpm = ?2, musical_key = ?3, genre = ?4, riddim = ?5,
+            file_mtime = ?6, file_size = ?7, analysis_json = ?8
+         WHERE path_key = ?1",
+        params![
+            key, v.bpm, v.key, v.genre, v.riddim, v.mtime, v.size, v.json
+        ],
+    )
+    .map(drop)
+}
+
+/// Writes the ordered tags of a row. `replace` clears the old tags first and then also guards
+/// against the track having been deleted by another process, which would fail the foreign key;
+/// without it the caller has just inserted the row.
+fn write_tags(conn: &Connection, key: &str, tags: &[String], replace: bool) -> R<()> {
+    if replace {
+        exec(conn, "DELETE FROM track_tags WHERE path_key = ?1", [key])?;
+    }
+    if tags.is_empty() {
+        return Ok(());
+    }
+    // One statement per track; json_each numbers the array elements for `position`.
+    let guard = if replace {
+        "WHERE EXISTS (SELECT 1 FROM tracks WHERE path_key = ?1)"
+    } else {
+        ""
+    };
+    exec(
+        conn,
+        &format!(
+            "INSERT OR REPLACE INTO track_tags (path_key, tag, position)
+             SELECT ?1, value, key FROM json_each(?2) {guard}"
+        ),
+        params![key, serde_json::to_string(tags).ctx("encode tags")?],
+    )
+    .map(drop)
+}
+
+/// Adds or refreshes a collection entry. Returns true when the track was not in the collection.
+fn put_entry(conn: &Connection, entry: &CrateEntry) -> R<bool> {
+    let key = key_of(&entry.path).ok_or("library.db: track path is empty")?;
+    let stored = conn
+        .prepare_cached(
+            "SELECT in_library, artist, duration_secs, art_hash FROM tracks WHERE path_key = ?1",
+        )
+        .and_then(|mut s| {
+            s.query_row([&key], |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .optional()
+        })
+        .ctx("read track")?;
+    let mut cols = Cols::of(entry);
+    let Some((in_library, artist, duration, art)) = &stored else {
+        return insert_row(conn, &key, &entry.path, true, Some(&cols), None);
+    };
+    cols.artist = cols.artist.or(artist.as_deref());
+    cols.duration = cols.duration.or(*duration);
+    cols.art = cols.art.or(art.as_deref());
+    update_entry(conn, &key, &entry.path, true, &cols)?;
+    Ok(!in_library)
+}
+
+struct RawAna {
+    bpm: Option<f64>,
+    key: Option<String>,
+    genre: Option<String>,
+    riddim: Option<String>,
+    mtime: Option<i64>,
+    size: Option<i64>,
+    json: String,
+}
+
+struct RawTrack {
+    key: String,
+    path: String,
+    in_library: bool,
+    title: String,
+    artist: Option<String>,
+    format: String,
+    kind: String,
+    duration: Option<f64>,
+    art: Option<String>,
+    analysis: Option<RawAna>,
+}
+
+/// Reads the seven analysis columns starting at `offset`: bpm, musical_key, genre, riddim,
+/// file_mtime, file_size, analysis_json. A cache entry exists iff `analysis_json` is set.
+fn raw_analysis(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Option<RawAna>> {
+    let Some(json) = row.get::<_, Option<String>>(offset + 6)? else {
+        return Ok(None);
+    };
+    Ok(Some(RawAna {
+        bpm: row.get(offset)?,
+        key: row.get(offset + 1)?,
+        genre: row.get(offset + 2)?,
+        riddim: row.get(offset + 3)?,
+        mtime: row.get(offset + 4)?,
+        size: row.get(offset + 5)?,
+        json,
+    }))
+}
+
+fn build_cached(path: PathBuf, raw: RawAna, tags: Vec<String>) -> CachedTrackAnalysis {
+    // A damaged blob only loses what it holds; the column values still load.
+    let blob: Blob = serde_json::from_str(&raw.json).unwrap_or_default();
+    let fingerprint = FileFingerprint {
+        size: raw.size.unwrap_or(0) as u64,
+        modified_unix_ms: raw.mtime.map(|ms| ms as u64),
+    };
+    CachedTrackAnalysis {
+        path,
+        fingerprint,
+        analysis: TrackAnalysis {
+            bpm: raw.bpm,
+            bpm_confidence: blob.bpm_confidence,
+            beat_grid: blob.beat_grid,
+            hot_cues: blob.hot_cues,
+            key: raw.key.as_deref().and_then(MusicalKey::parse),
+            key_confidence: blob.key_confidence,
+            bpm_multiplier: blob.bpm_multiplier,
+            downbeat_offset: blob.downbeat_offset,
+            fingerprint,
+            source: blob.source,
+            artist: blob.artist,
+            genre: raw.genre,
+            riddim: raw.riddim,
+            tags,
+        },
+    }
+}
+
+/// A one-entry cache holding the stored analysis of `key`, so the cache's own merge and tag
+/// rules can run on it.
+fn cache_with(conn: &Connection, key: &str) -> R<TrackAnalysisCache> {
+    let mut cache = TrackAnalysisCache::new();
+    let found = conn
+        .prepare_cached(
+            "SELECT bpm, musical_key, genre, riddim, file_mtime, file_size, analysis_json, path
+             FROM tracks WHERE path_key = ?1 AND analysis_json IS NOT NULL",
+        )
+        .and_then(|mut s| {
+            s.query_row([key], |row| {
+                Ok((raw_analysis(row, 0)?, row.get::<_, String>(7)?))
+            })
+            .optional()
+        })
+        .ctx("read analysis")?;
+    if let Some((Some(raw), path)) = found {
+        let tags = query_tags(conn, key)?;
+        let cached = build_cached(PathBuf::from(path), raw, tags);
+        cache.insert(cached.path, cached.fingerprint, cached.analysis);
+    }
+    Ok(cache)
+}
+
+fn query_tags(conn: &Connection, key: &str) -> R<Vec<String>> {
+    conn.prepare_cached("SELECT tag FROM track_tags WHERE path_key = ?1 ORDER BY position")
+        .and_then(|mut s| s.query_map([key], |row| row.get(0))?.collect())
+        .ctx("read tags")
+}
+
+/// Writes a merged analysis back onto its row, creating a stub row when needed.
+fn store_cached(conn: &Connection, key: &str, cached: Option<&CachedTrackAnalysis>) -> R<()> {
+    let Some(cached) = cached else {
+        return Ok(());
+    };
+    let ana = AnaRow::new(cached)?;
+    let inserted = insert_row(conn, key, &cached.path, false, None, Some(&ana))?;
+    if !inserted {
+        update_analysis(conn, key, Some(&ana))?;
+    }
+    write_tags(conn, key, &cached.analysis.tags, !inserted)
+}
+
+// ── Crates and PREPARE writers ────────────────────────────────────────────────────────────
+
+fn find_crate(conn: &Connection, name: &str) -> R<Option<i64>> {
+    conn.prepare_cached("SELECT id FROM crates WHERE name = ?1")
+        .and_then(|mut s| s.query_row([name], |row| row.get(0)).optional())
+        .ctx("find crate")
+}
+
+/// Members whose track row vanished meanwhile are skipped instead of failing the foreign key.
+fn replace_crate_members<'a>(
+    conn: &Connection,
+    id: i64,
+    keys: impl Iterator<Item = &'a str>,
+) -> R<()> {
+    exec(conn, "DELETE FROM crate_tracks WHERE crate_id = ?1", [id])?;
+    for (position, key) in keys.enumerate() {
+        exec(
+            conn,
+            "INSERT OR REPLACE INTO crate_tracks (crate_id, path_key, position)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM tracks WHERE path_key = ?2)",
+            params![id, key, position as i64],
+        )?;
+    }
+    Ok(())
+}
+
+fn replace_prepare<'a>(conn: &Connection, keys: impl Iterator<Item = &'a str>) -> R<()> {
+    exec(conn, "DELETE FROM prepare_tracks", [])?;
+    for (position, key) in keys.enumerate() {
+        exec(
+            conn,
+            "INSERT OR REPLACE INTO prepare_tracks (path_key, position)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM tracks WHERE path_key = ?1)",
+            params![key, position as i64],
+        )?;
+    }
+    Ok(())
+}
+
+const UPSERT_ROOT: &str = "INSERT INTO library_roots (scope, path_key, path, sort_order)
+    VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT (scope, path_key) DO UPDATE SET path = excluded.path, sort_order = excluded.sort_order";
+
+// ── Snapshot flattening ───────────────────────────────────────────────────────────────────
+
+const NOT_IN_LIBRARY: usize = usize::MAX;
+
+/// One `tracks` row as the snapshot implies it. `lib_pos` is the collection position (the
+/// insertion order of new rows) and is not part of equality.
+struct Row<'a> {
+    path: &'a Path,
+    lib_pos: usize,
+    cols: Option<Cols<'a>>,
+    analysis: Option<&'a CachedTrackAnalysis>,
+}
+
+impl Row<'_> {
+    fn in_library(&self) -> bool {
+        self.lib_pos != NOT_IN_LIBRARY
+    }
+}
+
+/// Entries share their `Arc`ed storage across snapshot clones, so identity usually settles it.
+fn same_analysis(a: Option<&CachedTrackAnalysis>, b: Option<&CachedTrackAnalysis>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b,
+        _ => false,
+    }
+}
+
+impl PartialEq for Row<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.in_library() == other.in_library()
+            && self.cols == other.cols
+            && same_analysis(self.analysis, other.analysis)
+    }
+}
+
+#[derive(Default, PartialEq)]
+struct FlatDeck {
+    selected: Option<String>,
+    loaded: Option<String>,
+    auto_next: bool,
+    members: HashSet<String>,
+}
+
+/// A snapshot reduced to what the tables store, keyed for diffing. Positions are stored beside
+/// values so a pure reorder shows up as a change of that item only.
+#[derive(Default, PartialEq)]
+struct Flat<'a> {
+    rows: HashMap<String, Row<'a>>,
+    crates: HashMap<&'a str, (usize, Vec<String>)>,
+    prepare: Vec<String>,
+    smart: HashMap<&'a str, (usize, &'a SmartCrate)>,
+    roots: HashMap<(&'static str, String), (usize, &'a Path)>,
+    imported: HashMap<(&'static str, &'a str), (usize, &'a VirtualCrate)>,
+    decks: [FlatDeck; 2],
+}
+
+impl<'a> Flat<'a> {
+    fn new(snapshot: &'a LibrarySnapshot) -> Self {
+        let library = &snapshot.library;
+        let mut flat = Self::default();
+
+        for (pos, entry) in library.entries.iter().enumerate() {
+            if let Some(key) = key_of(&entry.path) {
+                flat.rows.entry(key).or_insert(Row {
+                    path: &entry.path,
+                    lib_pos: pos,
+                    cols: Some(Cols::of(entry)),
+                    analysis: None,
+                });
+            }
+        }
+        for (index, deck) in snapshot.decks.iter().enumerate() {
+            for entry in &deck.entries {
+                let Some(key) = key_of(&entry.path) else {
+                    continue;
+                };
+                flat.decks[index].members.insert(key.clone());
+                let row = flat.touch(key, &entry.path);
+                match &mut row.cols {
+                    Some(cols) => cols.fill_missing(entry),
+                    None => row.cols = Some(Cols::of(entry)),
+                }
+            }
+            let key_at = |i: Option<usize>| key_of(&deck.entries.get(i?)?.path);
+            flat.decks[index].selected = key_at(Some(deck.selected));
+            flat.decks[index].loaded = key_at(deck.loaded);
+            flat.decks[index].auto_next = deck.auto_next;
+        }
+        for cached in snapshot.analysis.entries() {
+            if let Some(key) = key_of(&cached.path) {
+                flat.touch(key, &cached.path).analysis = Some(cached);
+            }
+        }
+
+        let mut names = HashSet::new();
+        for (order, custom) in library.custom_crates.iter().enumerate() {
+            // The table's names are unique ignoring ASCII case; the first one wins.
+            if !names.insert(custom.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let keys = flat.touch_all(&custom.tracks);
+            flat.crates.insert(&custom.name, (order, keys));
+        }
+        flat.prepare = flat.touch_all(&library.prepare);
+
+        for (order, smart) in library.smart_crates.iter().enumerate() {
+            flat.smart.entry(&smart.id).or_insert((order, smart));
+        }
+        let scopes = [
+            ("library", &library.folders),
+            ("excluded", &library.excluded_folders),
+            ("deck_a", &snapshot.decks[0].folders),
+            ("deck_b", &snapshot.decks[1].folders),
+        ];
+        for (scope, folders) in scopes {
+            for (order, folder) in folders.iter().enumerate() {
+                if let Some(key) = key_of(folder) {
+                    flat.roots.entry((scope, key)).or_insert((order, folder));
+                }
+            }
+        }
+        let imports = [
+            ("library", &library.virtual_crates),
+            ("deck_a", &snapshot.decks[0].virtual_crates),
+            ("deck_b", &snapshot.decks[1].virtual_crates),
+        ];
+        for (scope, crates) in imports {
+            for (order, imported) in crates.iter().enumerate() {
+                flat.imported
+                    .entry((scope, imported.id.as_str()))
+                    .or_insert((order, imported));
+            }
+        }
+        flat
+    }
+
+    /// The row for `key`, created as a stub when only a crate, deck or analysis refers to it.
+    fn touch(&mut self, key: String, path: &'a Path) -> &mut Row<'a> {
+        self.rows.entry(key).or_insert(Row {
+            path,
+            lib_pos: NOT_IN_LIBRARY,
+            cols: None,
+            analysis: None,
+        })
+    }
+
+    fn touch_all(&mut self, paths: &'a [PathBuf]) -> Vec<String> {
+        dedupe(paths)
+            .into_iter()
+            .map(|(key, path)| {
+                self.touch(key.clone(), path);
+                key
+            })
+            .collect()
+    }
+}
+
+// ── Diff writers ──────────────────────────────────────────────────────────────────────────
+
+type Gone<'m, K> = Vec<&'m K>;
+type Changed<'m, K, V> = Vec<(&'m K, &'m V)>;
+
+fn diff<'m, K: std::hash::Hash + Eq, V: PartialEq>(
+    previous: &'m HashMap<K, V>,
+    next: &'m HashMap<K, V>,
+) -> (Gone<'m, K>, Changed<'m, K, V>) {
+    let gone = previous
+        .keys()
+        .filter(|key| !next.contains_key(*key))
+        .collect();
+    let changed = next
+        .iter()
+        .filter(|(key, value)| previous.get(*key) != Some(*value))
+        .collect();
+    (gone, changed)
+}
+
+fn sync_tracks(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    let mut count = 0;
+    for key in p.rows.keys().filter(|key| !n.rows.contains_key(*key)) {
+        exec(conn, "DELETE FROM tracks WHERE path_key = ?1", [key])?;
+        count += 1;
+    }
+    let mut todo: Vec<_> = n
+        .rows
+        .iter()
+        .filter(|(key, row)| p.rows.get(*key) != Some(*row))
+        .collect();
+    // New collection rows must get ascending rowids in collection order.
+    todo.sort_unstable_by_key(|(key, row)| (row.lib_pos, *key));
+    for (key, row) in todo {
+        write_track(conn, key, row, p.rows.get(key))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn write_track(conn: &Connection, key: &str, next: &Row<'_>, prev: Option<&Row<'_>>) -> R<()> {
+    let ana_changed = prev.is_none_or(|p| !same_analysis(p.analysis, next.analysis));
+    let cols_changed = prev.is_none_or(|p| {
+        p.path != next.path || p.cols != next.cols || p.in_library() != next.in_library()
+    });
+    let mut ana = match next.analysis {
+        Some(cached) if ana_changed => Some(AnaRow::new(cached)?),
+        _ => None,
+    };
+    let inserted = insert_row(
+        conn,
+        key,
+        next.path,
+        next.in_library(),
+        next.cols.as_ref(),
+        ana.as_ref(),
+    )?;
+    if inserted {
+        // A row another process deleted comes back whole, analysis included.
+        if ana.is_none()
+            && let Some(cached) = next.analysis
+        {
+            let rebuilt = AnaRow::new(cached)?;
+            update_analysis(conn, key, Some(&rebuilt))?;
+            ana = Some(rebuilt);
+        }
+        if let Some(ana) = ana {
+            write_tags(conn, key, &ana.cached.analysis.tags, false)?;
+        }
+        return Ok(());
+    }
+    if cols_changed {
+        match &next.cols {
+            Some(cols) => update_entry(conn, key, next.path, next.in_library(), cols)?,
+            None if prev.is_some_and(Row::in_library) => {
+                exec(
+                    conn,
+                    "UPDATE tracks SET in_library = 0 WHERE path_key = ?1",
+                    [key],
+                )?;
+            }
+            None => {}
+        }
+    }
+    if ana_changed {
+        update_analysis(conn, key, ana.as_ref())?;
+        let (old, new) = (tags_of(prev), tags_of(Some(next)));
+        if old != new {
+            write_tags(conn, key, new.map_or(&[][..], Vec::as_slice), true)?;
+        }
+    }
+    Ok(())
+}
+
+fn tags_of<'a>(row: Option<&Row<'a>>) -> Option<&'a Vec<String>> {
+    Some(&row?.analysis?.analysis.tags)
+}
+
+fn sync_crates(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    let (gone, changed) = diff(&p.crates, &n.crates);
+    // Deletes first: a case-only rename removes one name and adds another that collides
+    // with it under the table's NOCASE uniqueness.
+    for name in &gone {
+        exec(conn, "DELETE FROM crates WHERE name = ?1", [**name])?;
+    }
+    for (name, (order, keys)) in &changed {
+        exec(
+            conn,
+            "INSERT INTO crates (name, sort_order) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET sort_order = excluded.sort_order",
+            params![name, *order as i64],
+        )?;
+        if p.crates.get(*name).is_none_or(|(_, old)| old != keys) {
+            let id = find_crate(conn, name)?.ok_or("library.db: crate vanished")?;
+            replace_crate_members(conn, id, keys.iter().map(String::as_str))?;
+        }
+    }
+    Ok(gone.len() + changed.len())
+}
+
+fn sync_prepare(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    if p.prepare == n.prepare {
+        return Ok(0);
+    }
+    replace_prepare(conn, n.prepare.iter().map(String::as_str))?;
+    Ok(1)
+}
+
+fn sync_roots(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    let (gone, changed) = diff(&p.roots, &n.roots);
+    for (scope, key) in &gone {
+        exec(
+            conn,
+            "DELETE FROM library_roots WHERE scope = ?1 AND path_key = ?2",
+            params![scope, key],
+        )?;
+    }
+    for ((scope, key), (order, path)) in &changed {
+        exec(
+            conn,
+            UPSERT_ROOT,
+            params![scope, key, lossy(path), *order as i64],
+        )?;
+    }
+    Ok(gone.len() + changed.len())
+}
+
+fn sync_smart(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    let (gone, changed) = diff(&p.smart, &n.smart);
+    for id in &gone {
+        exec(conn, "DELETE FROM smart_crates WHERE id = ?1", [**id])?;
+    }
+    for (id, (order, smart)) in &changed {
+        exec(
+            conn,
+            "INSERT INTO smart_crates (id, name, match_mode, rules_json, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+                match_mode = excluded.match_mode, rules_json = excluded.rules_json,
+                sort_order = excluded.sort_order",
+            params![
+                id,
+                smart.name,
+                enum_name(&smart.match_mode)?,
+                serde_json::to_string(&smart.rules).ctx("encode rules")?,
+                *order as i64
+            ],
+        )?;
+    }
+    Ok(gone.len() + changed.len())
+}
+
+fn sync_imported(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    let (gone, changed) = diff(&p.imported, &n.imported);
+    for (scope, id) in &gone {
+        exec(
+            conn,
+            "DELETE FROM imported_crates WHERE scope = ?1 AND id = ?2",
+            params![scope, id],
+        )?;
+    }
+    for ((scope, id), (order, imported)) in &changed {
+        exec(
+            conn,
+            "INSERT INTO imported_crates (scope, id, name, source, origin, playlists_json, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (scope, id) DO UPDATE SET name = excluded.name,
+                source = excluded.source, origin = excluded.origin,
+                playlists_json = excluded.playlists_json, sort_order = excluded.sort_order",
+            params![
+                scope,
+                id,
+                imported.name,
+                enum_name(&imported.source)?,
+                imported.origin.as_deref().map(lossy),
+                serde_json::to_string(&imported.playlists).ctx("encode playlists")?,
+                *order as i64
+            ],
+        )?;
+    }
+    Ok(gone.len() + changed.len())
+}
+
+fn sync_decks(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
+    let mut count = 0;
+    for (deck, (old, new)) in p.decks.iter().zip(&n.decks).enumerate() {
+        let deck = deck as i64;
+        if (&old.selected, &old.loaded, old.auto_next)
+            != (&new.selected, &new.loaded, new.auto_next)
+        {
+            exec(
+                conn,
+                "INSERT INTO decks (deck, selected_key, loaded_key, auto_next) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (deck) DO UPDATE SET selected_key = excluded.selected_key,
+                    loaded_key = excluded.loaded_key, auto_next = excluded.auto_next",
+                params![deck, new.selected, new.loaded, new.auto_next],
+            )?;
+            count += 1;
+        }
+        for key in old.members.difference(&new.members) {
+            exec(
+                conn,
+                "DELETE FROM deck_tracks WHERE deck = ?1 AND path_key = ?2",
+                params![deck, key],
+            )?;
+            count += 1;
+        }
+        for key in new.members.difference(&old.members) {
+            exec(
+                conn,
+                "INSERT OR IGNORE INTO deck_tracks (deck, path_key)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM tracks WHERE path_key = ?2)",
+                params![deck, key],
+            )?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod contract {
+    /// The app hands an open database from the session loader to the library worker.
+    #[test]
+    fn library_db_is_send() {
+        fn is_send<T: Send>() {}
+        is_send::<super::LibraryDb>();
+        is_send::<super::LibrarySnapshot>();
+        rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(super::SCHEMA_V1)
+            .unwrap();
+    }
+}

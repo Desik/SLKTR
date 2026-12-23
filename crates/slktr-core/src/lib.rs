@@ -5,6 +5,7 @@ pub mod analysis;
 pub mod art_cache;
 pub mod audio;
 pub mod crate_list;
+pub mod db;
 pub mod drop_files;
 pub mod importers;
 pub mod library;

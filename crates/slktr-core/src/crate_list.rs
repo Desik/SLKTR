@@ -615,7 +615,7 @@ impl CrateList {
         )
     }
 
-    fn from_parts_with_virtual_crates(
+    pub(crate) fn from_parts_with_virtual_crates(
         entries: Vec<CrateEntry>,
         folders: Vec<PathBuf>,
         selected: usize,
