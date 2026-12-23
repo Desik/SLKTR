@@ -141,6 +141,14 @@ pub struct LibrarySnapshot {
     pub analysis: TrackAnalysisCache,
 }
 
+/// The user-editable classification of one track.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackTags {
+    pub genre: Option<String>,
+    pub riddim: Option<String>,
+    pub tags: Vec<String>,
+}
+
 pub struct LibraryDb {
     conn: Connection,
 }
@@ -493,6 +501,47 @@ impl LibraryDb {
         })
     }
 
+    /// Imports a folder scan in one transaction: adds `roots` to the scanned folders, lifts
+    /// exclusions covering them, and imports `entries` like [`Self::import_tracks`]. Existing
+    /// roots keep their place. Returns how many tracks are new to the collection.
+    pub fn import_scan(
+        &mut self,
+        roots: &[PathBuf],
+        entries: &[CrateEntry],
+    ) -> Result<usize, String> {
+        self.write(|tx| {
+            let excluded = query(
+                tx,
+                "SELECT path_key, path FROM library_roots WHERE scope = 'excluded'",
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            for (key, path) in excluded {
+                if roots.iter().any(|root| root.starts_with(&path)) {
+                    exec(
+                        tx,
+                        "DELETE FROM library_roots WHERE scope = 'excluded' AND path_key = ?1",
+                        [key],
+                    )?;
+                }
+            }
+            for (key, path) in dedupe(roots) {
+                exec(
+                    tx,
+                    "INSERT INTO library_roots (scope, path_key, path, sort_order)
+                     VALUES ('library', ?1, ?2, (SELECT COALESCE(MAX(sort_order), -1) + 1
+                                                 FROM library_roots WHERE scope = 'library'))
+                     ON CONFLICT (scope, path_key) DO NOTHING",
+                    params![key, lossy(path)],
+                )?;
+            }
+            let mut added = 0;
+            for entry in entries {
+                added += usize::from(put_entry(tx, entry)?);
+            }
+            Ok(added)
+        })
+    }
+
     /// Deletes the track everywhere: tags, crates, PREPARE and decks cascade.
     pub fn remove_track(&mut self, path: &Path) -> Result<bool, String> {
         let Some(key) = key_of(path) else {
@@ -536,6 +585,41 @@ impl LibraryDb {
                 tags.to_vec(),
             );
             store_cached(tx, &key, cache.get_entry(path))
+        })
+    }
+
+    /// Reads, edits and stores a track's genre, riddim and tags in one transaction, so a change
+    /// another process makes at the same time is never overwritten with stale values. Returns the
+    /// normalized result, or `None` without calling `edit` when the database has no such track.
+    pub fn edit_track_tags(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(&mut TrackTags),
+    ) -> Result<Option<TrackTags>, String> {
+        let key = key_of(path).ok_or("library.db: edit_track_tags needs a path")?;
+        self.write(|tx| {
+            let stored: Option<String> = tx
+                .prepare_cached("SELECT path FROM tracks WHERE path_key = ?1")
+                .and_then(|mut s| s.query_row([&key], |row| row.get(0)).optional())
+                .ctx("read track")?;
+            let Some(stored) = stored.map(PathBuf::from) else {
+                return Ok(None);
+            };
+            let mut cache = cache_with(tx, &key)?;
+            let tags_of = |cache: &TrackAnalysisCache| {
+                cache
+                    .get(&stored)
+                    .map_or_else(TrackTags::default, |a| TrackTags {
+                        genre: a.genre.clone(),
+                        riddim: a.riddim.clone(),
+                        tags: a.tags.clone(),
+                    })
+            };
+            let mut edited = tags_of(&cache);
+            edit(&mut edited);
+            cache.set_track_tags(&stored, edited.genre, edited.riddim, edited.tags);
+            store_cached(tx, &key, cache.get_entry(&stored))?;
+            Ok(Some(tags_of(&cache)))
         })
     }
 

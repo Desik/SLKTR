@@ -1202,3 +1202,44 @@ fn schema_is_versioned_indexed_and_newer_files_are_left_untouched() {
     );
     assert_eq!(dir.listing(), listing, "no -wal or -shm files appeared");
 }
+
+#[test]
+fn scans_add_roots_and_tag_edits_never_lose_concurrent_changes() {
+    let dir = TempDir::new("scan-edit");
+    let mut db = open(&dir);
+    let (music, dub, track) = (p("/music"), p("/music/dub"), "/music/dub/one.wav");
+    db.set_library_roots(&[p("/old")], &[dub.clone(), p("/old/skip")])
+        .unwrap();
+    let scan = [entry(track, "One")];
+    assert_eq!(db.import_scan(&[dub.clone(), music.clone()], &scan), Ok(1));
+    assert_eq!(db.import_scan(std::slice::from_ref(&music), &scan), Ok(0));
+    let library = db.load().unwrap().library;
+    assert_eq!(library.folders, [p("/old"), dub.clone(), music]);
+    assert!(library.folder_includes(&dub, &p(track)), "exclusion lifted");
+    assert!(!library.folder_includes(&p("/old"), &p("/old/skip/x.wav")));
+
+    // Two processes each add tags to the same track: every edit must survive.
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for writer in 0..2 {
+            let (dir, start) = (&dir, &start);
+            scope.spawn(move || {
+                let mut db = open(dir);
+                start.wait();
+                for n in 0..25 {
+                    let tag = format!("w{writer}-{n}");
+                    db.edit_track_tags(&p(track), |tags| tags.tags.push(tag))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let edited = db
+        .edit_track_tags(&p(track), |tags| tags.riddim = Some("  Stalag ".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited.tags.len(), 50);
+    assert_eq!(edited.riddim.as_deref(), Some("Stalag"), "normalized");
+    let unknown = db.edit_track_tags(&p("/music/none.wav"), |_| panic!("no such track"));
+    assert_eq!(unknown, Ok(None));
+}
