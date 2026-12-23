@@ -37,6 +37,16 @@ pub enum MediaKind {
     Video,
 }
 
+/// Lengths closer than this are the same: a file's header and its decode rarely agree exactly.
+pub const DURATION_TOLERANCE: f64 = 0.05;
+
+/// Whether `seconds` is a usable length that differs from the stored one.
+pub fn duration_changed(stored: Option<f64>, seconds: f64) -> bool {
+    seconds.is_finite()
+        && seconds > 0.0
+        && stored.is_none_or(|stored| (stored - seconds).abs() >= DURATION_TOLERANCE)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CrateEntry {
     pub path: PathBuf,
@@ -682,6 +692,19 @@ impl CrateList {
             self.loaded = Some(index);
             self.loaded_virtual = None;
         }
+    }
+
+    /// Stores the length of every local entry matching `path`. Returns true when one changed.
+    pub fn set_duration(&mut self, path: &Path, seconds: f64) -> bool {
+        let key = path_cache_key(path);
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if path_cache_key(&entry.path) == key && duration_changed(entry.duration, seconds) {
+                entry.duration = Some(seconds);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Sets the cached thumbnail hash for the local entry matching `path` (normalized with

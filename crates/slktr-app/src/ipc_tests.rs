@@ -219,6 +219,27 @@ fn riddim(snapshot: &LibrarySnapshot, path: &Path) -> Option<String> {
 }
 
 #[test]
+fn a_loaded_library_track_keeps_its_length_across_restarts() {
+    let dir = TempDir::new();
+    let database = dir.0.join("library.db");
+    let path = silent_wav(&dir.0);
+    let mut entry = track(&dir.0, "tone");
+    entry.duration = None;
+    LibraryDb::open(&database)
+        .unwrap()
+        .upsert_track(&entry)
+        .unwrap();
+
+    let (mut state, mut client, _) = serve(Some(database.clone()));
+    load_tone(&mut state, &mut client, &path);
+    assert_eq!(state.library.entries[0].duration, Some(10.0));
+    drop(state);
+
+    let reopened = LibraryDb::open(&database).unwrap().load().unwrap();
+    assert_eq!(reopened.library.entries[0].duration, Some(10.0));
+}
+
+#[test]
 fn reload_keeps_external_writes_and_local_edits_through_later_saves() {
     let dir = TempDir::new();
     let db = dir.0.join("library.db");

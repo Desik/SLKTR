@@ -8,7 +8,9 @@
 //!
 //! Every method blocks on disk. Never call them from the audio render thread.
 
-use crate::crate_list::{CrateEntry, CrateList, MediaKind, VirtualCrate};
+use crate::crate_list::{
+    CrateEntry, CrateList, DURATION_TOLERANCE, MediaKind, VirtualCrate, duration_changed,
+};
 use crate::library::{CustomCrate, LibraryState};
 use crate::smart_crate::{MatchMode, SmartCrate};
 use crate::track_meta::{
@@ -550,6 +552,25 @@ impl LibraryDb {
         self.write(|tx| Ok(exec(tx, "DELETE FROM tracks WHERE path_key = ?1", [key])? > 0))
     }
 
+    /// Stores the length of an existing row and changes nothing else. Returns whether it changed.
+    pub fn set_duration(&mut self, path: &Path, seconds: f64) -> Result<bool, String> {
+        let Some(key) = key_of(path) else {
+            return Ok(false);
+        };
+        if !duration_changed(None, seconds) {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            let changed = exec(
+                tx,
+                "UPDATE tracks SET duration_secs = ?2 WHERE path_key = ?1
+                    AND (duration_secs IS NULL OR abs(duration_secs - ?2) >= ?3)",
+                params![key, seconds, DURATION_TOLERANCE],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// Stores a new analysis with the semantics of [`TrackAnalysisCache::merge_analysis`]:
     /// existing user-authored riddim and tags always win.
     pub fn merge_analysis(
@@ -995,7 +1016,7 @@ fn update_entry(
     exec(
         conn,
         "UPDATE tracks SET path = ?2, in_library = ?3, title = ?4, artist = ?5, format = ?6,
-            media_kind = ?7, duration_secs = ?8, art_hash = ?9
+            media_kind = ?7, duration_secs = COALESCE(?8, duration_secs), art_hash = ?9
          WHERE path_key = ?1",
         params![
             key,
@@ -1470,7 +1491,17 @@ fn write_track(conn: &Connection, key: &str, next: &Row<'_>, prev: Option<&Row<'
     }
     if cols_changed {
         match &next.cols {
-            Some(cols) => update_entry(conn, key, next.path, next.in_library(), cols)?,
+            Some(cols) => {
+                let mut cols = *cols;
+                // An unchanged length is not written back over one another process stored.
+                if prev
+                    .and_then(|p| p.cols.as_ref())
+                    .is_some_and(|p| p.duration == cols.duration)
+                {
+                    cols.duration = None;
+                }
+                update_entry(conn, key, next.path, next.in_library(), &cols)?;
+            }
             None if prev.is_some_and(Row::in_library) => {
                 exec(
                     conn,

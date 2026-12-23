@@ -5,7 +5,7 @@
 //! [`TrackAnalysisCache`]. Runtime-only UI state (selection, sort, search, expansion and the
 //! played set) is skipped by serde and is never persisted to `library.db`.
 
-use crate::crate_list::{CrateEntry, CrateReference, MediaKind, VirtualCrate};
+use crate::crate_list::{CrateEntry, CrateReference, MediaKind, VirtualCrate, duration_changed};
 use crate::smart_crate::{SmartCrate, evaluate_smart_crate, make_smart_crate_id};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, HarmonicMatch, ImportedPlaylist, KeyNotation, LibraryRowId,
@@ -729,6 +729,50 @@ impl LibraryState {
             return false;
         }
         entry.thumb_hash = thumb_hash;
+        true
+    }
+
+    /// Stores a track's length. A collection entry takes any real change; an imported track only
+    /// has a missing length filled in, so what the DJ software exported stays. Returns true when
+    /// something changed.
+    pub fn set_duration(&mut self, path: &Path, seconds: f64) -> bool {
+        let key = path_cache_key(path);
+        self.ensure_indexes();
+        let (local, imported) = {
+            let indexes = self.indexes.borrow();
+            (
+                indexes.local_by_key.get(&key).map(|slots| slots.first),
+                indexes
+                    .virtual_by_key
+                    .get(&key)
+                    .is_some_and(|&index| indexes.virtual_entries[index].duration.is_none()),
+            )
+        };
+        if let Some(entry) = local.and_then(|index| self.entries.get_mut(index)) {
+            if !duration_changed(entry.duration, seconds) {
+                return false;
+            }
+            entry.duration = Some(seconds);
+        } else {
+            if !imported || !duration_changed(None, seconds) {
+                return false;
+            }
+            for playlist in self
+                .virtual_crates
+                .iter_mut()
+                .flat_map(|source| &mut source.playlists)
+            {
+                fill_duration(playlist, &key, seconds);
+            }
+            for entry in &mut self.indexes.get_mut().virtual_entries {
+                if entry.path_key == key {
+                    entry.duration = entry.duration.or(Some(seconds));
+                }
+            }
+        }
+        // Sorting and the TIME column read the entry itself; only the memoized view is stale.
+        self.data_revision = self.data_revision.wrapping_add(1);
+        *self.view_memo.get_mut() = None;
         true
     }
 
@@ -2147,6 +2191,17 @@ fn analysis_texts(
             analysis.key_text(key_notation),
         ),
         None => (None, "—".to_owned(), "—".to_owned()),
+    }
+}
+
+fn fill_duration(playlist: &mut ImportedPlaylist, key: &str, seconds: f64) {
+    for track in &mut playlist.tracks {
+        if track.duration.is_none() && path_cache_key(&track.path) == key {
+            track.duration = Some(seconds);
+        }
+    }
+    for child in &mut playlist.children {
+        fill_duration(child, key, seconds);
     }
 }
 

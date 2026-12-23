@@ -6562,6 +6562,13 @@ impl State {
                 }
                 self.analysis_seen.remove(&key);
             }
+            // A loaded deck's decoded length beats the file header's.
+            if let Some(seconds) = self.loaded_duration(&outcome.path).or(outcome.duration)
+                && self.store_duration(&outcome.path, seconds)
+            {
+                self.analysis_cache_dirty = true;
+            }
+            // Both arms below redraw.
             match outcome.result {
                 Ok(analysis) => {
                     let path = outcome.path.clone();
@@ -6598,6 +6605,28 @@ impl State {
             self.last_analysis_save = time;
         }
         changed
+    }
+
+    /// The decoded length of `path`, when a deck has finished loading it.
+    fn loaded_duration(&self, path: &Path) -> Option<f64> {
+        (0..2)
+            .find(|&deck| {
+                self.deck_track_paths[deck].as_deref() == Some(path)
+                    && !self.deck_loading[deck]
+                    && !self.engine.deck_loading(deck)
+                    && self.deck_generations[deck] == self.engine.deck_load_generation(deck)
+            })
+            .map(|deck| self.deck_durations[deck])
+            .filter(|&seconds| seconds > 0.0)
+    }
+
+    /// Stores a track's length wherever it is listed. Returns true when something changed; the
+    /// caller persists and redraws.
+    fn store_duration(&mut self, path: &Path, seconds: f64) -> bool {
+        // `|`, not `||`: every list takes the length.
+        self.library.set_duration(path, seconds)
+            | self.crate_a.set_duration(path, seconds)
+            | self.crate_b.set_duration(path, seconds)
     }
 
     /// Queues lazy embedded-art extraction for one track path. Runs on the UI thread only as a
@@ -7995,6 +8024,14 @@ impl State {
                 if let Some(id) = self.pending_virtual_load[deck].take() {
                     self.crate_for_mut(deck).mark_loaded_virtual(id);
                     self.save_crate();
+                }
+                // Not while a newer load is under way: the path would be that track's.
+                if !self.engine.deck_loading(deck)
+                    && let Some(path) = self.deck_track_paths[deck].clone()
+                    && self.store_duration(&path, self.deck_durations[deck])
+                {
+                    self.schedule_library_save();
+                    self.rebuild_library_cache();
                 }
                 if let Some(path) = self.pending_analysis_path[deck].take() {
                     let id = self.deck_load_request_id[deck];

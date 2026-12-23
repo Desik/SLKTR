@@ -57,6 +57,9 @@ pub struct AnalysisOutcome {
     pub path: PathBuf,
     pub fingerprint: FileFingerprint,
     pub result: Result<TrackAnalysis, String>,
+    /// Track length in seconds when known, even for a failed analysis. From the file's audio
+    /// properties, otherwise from a complete decode.
+    pub duration: Option<f64>,
     /// Problems that did not prevent a result, such as damaged tags.
     pub warnings: Vec<String>,
 }
@@ -391,8 +394,9 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                 // A DSP panic must not poison the queue: report it as a normal failure so pending
                 // and busy still settle.
                 let mut warnings = Vec::new();
+                let mut duration = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    analyze_request(&request, &mut warnings)
+                    analyze_request(&request, &mut duration, &mut warnings)
                 }))
                 .unwrap_or_else(|_| Err("audio analysis panicked".to_owned()));
                 shared.busy.fetch_sub(1, Ordering::SeqCst);
@@ -404,6 +408,7 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                     path: request.path,
                     fingerprint: request.fingerprint,
                     result,
+                    duration,
                     warnings,
                 };
                 if outcomes.send(WorkerOutcome::Regular(outcome)).is_err() {
@@ -416,12 +421,18 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                 let generation = bulk.generation;
                 let request = bulk.request;
                 let mut warnings = Vec::new();
+                let mut duration = None;
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let control = BulkControl {
                         shared: shared.as_ref(),
                         generation,
                     };
-                    analyze_request_with_control(&request, Some(&control), &mut warnings)
+                    analyze_request_with_control(
+                        &request,
+                        Some(&control),
+                        &mut duration,
+                        &mut warnings,
+                    )
                 }))
                 .unwrap_or_else(|_| {
                     AnalysisRun::completed(Err("audio analysis panicked".to_owned()))
@@ -446,6 +457,7 @@ fn worker_loop(shared: Arc<WorkerShared>, outcomes: Sender<WorkerOutcome>) {
                                 path: request.path,
                                 fingerprint: request.fingerprint,
                                 result: *result,
+                                duration,
                                 warnings,
                             };
                             if outcomes
@@ -542,9 +554,10 @@ fn check_control(control: Option<&BulkControl<'_>>) -> Option<BulkStop> {
 
 fn analyze_request(
     request: &AnalysisRequest,
+    duration: &mut Option<f64>,
     warnings: &mut Vec<String>,
 ) -> Result<TrackAnalysis, String> {
-    match analyze_request_with_control(request, None, warnings) {
+    match analyze_request_with_control(request, None, duration, warnings) {
         AnalysisRun::Completed(result) => *result,
         AnalysisRun::Deferred => Err("audio analysis deferred".to_owned()),
         AnalysisRun::Cancelled => Err("audio analysis cancelled".to_owned()),
@@ -554,6 +567,7 @@ fn analyze_request(
 fn analyze_request_with_control(
     request: &AnalysisRequest,
     control: Option<&BulkControl<'_>>,
+    duration: &mut Option<f64>,
     warnings: &mut Vec<String>,
 ) -> AnalysisRun {
     if let Some(stop) = check_control(control) {
@@ -562,6 +576,7 @@ fn analyze_request_with_control(
     // Tags come first: a fully tagged Rekordbox/Serato file skips decoding and DSP entirely.
     let mut tag_analysis = match tags::read_tags(&request.path) {
         Ok(metadata) => {
+            *duration = metadata.duration;
             warnings.extend(metadata.warnings);
             metadata.analysis
         }
@@ -573,6 +588,12 @@ fn analyze_request_with_control(
     if let Some(stop) = check_control(control) {
         return AnalysisRun::stopped(stop);
     }
+    // Deck PCM is always the whole track, at the engine rate.
+    if duration.is_none()
+        && let Some(pcm) = &request.pcm
+    {
+        *duration = decoded_seconds((pcm.len() / 2) as u64, ENGINE_RATE, false);
+    }
     // The caller's fingerprint is authoritative for cache validity.
     tag_analysis.fingerprint = request.fingerprint;
 
@@ -581,7 +602,7 @@ fn analyze_request_with_control(
         return AnalysisRun::completed(Ok(tag_analysis));
     }
 
-    match analyze_audio(request, control) {
+    match analyze_audio(request, control, duration) {
         Ok(audio) => {
             let audio_contributed = analysis_has_audio_fields(&audio);
             let mut merged = merge_tag_and_audio(&tag_analysis, audio);
@@ -645,6 +666,7 @@ fn merge_tag_and_audio(tags: &TrackAnalysis, mut audio: TrackAnalysis) -> TrackA
 fn analyze_audio(
     request: &AnalysisRequest,
     control: Option<&BulkControl<'_>>,
+    duration: &mut Option<f64>,
 ) -> Result<TrackAnalysis, AudioAnalysisError> {
     if let Some(stop) = check_control(control) {
         return Err(AudioAnalysisError::Stopped(stop));
@@ -665,6 +687,7 @@ fn analyze_audio(
             let mut count = 0u32;
             let mut step = 1u32;
             let mut reached_limit = false;
+            let mut frames = 0u64;
             let decoded = crate::audio::packets::read_packets(
                 &request.path,
                 &|| check_control(control).is_some(),
@@ -677,6 +700,7 @@ fn analyze_audio(
                         step = (f64::from(hz) / 22_050.0).round().max(1.0) as u32;
                     }
                     let max_samples = (hz / step) as usize * 600;
+                    frames += (data.len() / usize::from(channels)) as u64;
                     let inv_channels = 1.0 / f32::from(channels);
                     let inv_step = 1.0 / step as f32;
                     for frame in data.chunks_exact(usize::from(channels)) {
@@ -709,6 +733,9 @@ fn analyze_audio(
                 ));
             }
             sample_rate = rate / step;
+            if duration.is_none() {
+                *duration = decoded_seconds(frames, rate, reached_limit);
+            }
             samples
         }
     };
@@ -732,6 +759,11 @@ fn analyze_audio(
         return Err(AudioAnalysisError::Stopped(stop));
     }
     Ok(analysis_from_result(&result, request.fingerprint))
+}
+
+/// Length of a decode, unknown when it stopped at the analysis limit.
+fn decoded_seconds(frames: u64, rate: u32, reached_limit: bool) -> Option<f64> {
+    (!reached_limit && frames > 0 && rate > 0).then(|| frames as f64 / f64::from(rate))
 }
 
 /// Downmix interleaved stereo to mono, averaging each pair and clamping non-finite or
@@ -1237,6 +1269,11 @@ mod tests {
             false,
         );
         let outcome = recv_outcome(&worker, Duration::from_secs(30));
+        assert!(
+            outcome.duration.is_some_and(|seconds| seconds < 1.0),
+            "the file's own length, without decoding or the 4 s of PCM: {:?}",
+            outcome.duration
+        );
         let analysis = outcome
             .result
             .expect("complete tags should skip audio analysis");
@@ -1304,6 +1341,10 @@ mod tests {
         assert_eq!(downmix_stereo(&long).len(), MAX_MONO_SAMPLES);
         assert!(downmix_stereo(&[]).is_empty());
         assert_eq!(downmix_stereo(&[1.0]), Vec::<f32>::new());
+
+        // A length is only known from a decode that reached the end.
+        assert_eq!(decoded_seconds(96_000, 48_000, false), Some(2.0));
+        assert_eq!(decoded_seconds(28_800_000, 48_000, true), None);
     }
 
     #[test]
