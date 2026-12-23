@@ -1,13 +1,14 @@
 //! The only place that writes to stdout and stderr.
 
 use crate::error::{CliError, CliResult};
-use crate::report::{
-    AnalyzeReport, CrateList, CrateReport, Reload, ScanReport, SearchReport, SmartCrateList,
+use serde::Serialize;
+use slktr_core::ops::report::{
+    AnalyzeReport, CrateList, CrateReport, ScanReport, SearchReport, SmartCrateList,
     SmartCrateReport, TagReport, TrackInfo,
 };
-use serde::Serialize;
 use slktr_core::smart_crate::{MatchMode, SmartCrateRule, TextMatchOp};
 use slktr_core::track_meta::MusicalKey;
+use slktr_ipc::Redactor;
 use slktr_ipc::protocol::{
     AppStatusResult, ConsoleKind, DeckId, DeckSource, DeckStatusResult, LayoutKind, PingResult,
     ReloadResult,
@@ -15,6 +16,36 @@ use slktr_ipc::protocol::{
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::OnceLock;
+
+/// Whether the running app picked up a library change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Reload {
+    /// False when SLKTR is not running, `--no-reload` was given, nothing changed or it failed.
+    pub reloaded: bool,
+    /// Only for failures other than SLKTR not running. The library change itself is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<String>,
+}
+
+/// The report of a command that writes to the library.
+#[derive(Debug, Serialize)]
+pub struct Written<T> {
+    #[serde(flatten)]
+    pub report: T,
+    #[serde(flatten)]
+    pub reload: Reload,
+}
+
+impl<T: Render> Render for Written<T> {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        self.report.render(out)?;
+        // Failures are already on stderr, so only success is worth a line.
+        if self.reload.reloaded {
+            writeln!(out, "SLKTR reloaded its library")?;
+        }
+        Ok(())
+    }
+}
 
 const TITLE_WIDTH: usize = 40;
 const NAME_WIDTH: usize = 24;
@@ -123,60 +154,17 @@ fn write_stderr(line: &str) {
 
 // ── Secrets and hostile text ──────────────────────────────────────────────────────────────
 
-static SECRETS: OnceLock<Vec<String>> = OnceLock::new();
+static SECRETS: OnceLock<Redactor> = OnceLock::new();
 
-/// Registers the values that must never be printed. Call once, before anything is written.
-pub fn protect(secrets: Vec<String>) {
-    let _ = SECRETS.set(needles(secrets));
+/// Registers what must never be printed. Call once, before anything is written.
+pub fn protect(secrets: Redactor) {
+    let _ = SECRETS.set(secrets);
 }
 
 pub fn redact(text: &str) -> String {
-    redact_all(text, SECRETS.get().map_or(&[], Vec::as_slice))
-}
-
-/// Every form a secret can take in a message, longest first.
-fn needles(secrets: Vec<String>) -> Vec<String> {
-    let mut needles = Vec::new();
-    for secret in secrets {
-        for form in [secret.as_str(), secret.trim()] {
-            if form.trim().is_empty() {
-                continue;
-            }
-            // Errors that quote with `{:?}` escape the value.
-            let quoted = format!("{form:?}");
-            needles.push(quoted[1..quoted.len() - 1].to_owned());
-            needles.push(form.to_owned());
-            // clap quotes only the part before `=` of something that looks like a flag.
-            if let Some((name, _)) = form.split_once('=')
-                && name.starts_with('-')
-                && name.len() > 2
-            {
-                needles.push(name.to_owned());
-            }
-        }
-    }
-    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    needles.dedup();
-    needles
-}
-
-/// One pass, so a short secret cannot match inside the replacement.
-fn redact_all(text: &str, needles: &[String]) -> String {
-    let mut redacted = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(next) = rest.chars().next() {
-        match needles.iter().find(|n| rest.starts_with(n.as_str())) {
-            Some(needle) => {
-                redacted.push_str("<redacted>");
-                rest = &rest[needle.len()..];
-            }
-            None => {
-                redacted.push(next);
-                rest = &rest[next.len_utf8()..];
-            }
-        }
-    }
-    redacted
+    SECRETS
+        .get()
+        .map_or_else(|| text.to_owned(), |secrets| secrets.apply(text))
 }
 
 /// Characters that drive a terminal or reorder the text around them.
@@ -473,14 +461,6 @@ fn tracks(out: &mut dyn Write, tracks: &[TrackInfo]) -> io::Result<()> {
     table(out, &columns, rows)
 }
 
-/// Failures are already on stderr, so only success is worth a line.
-fn reload_line(out: &mut dyn Write, reload: &Reload) -> io::Result<()> {
-    if reload.reloaded {
-        writeln!(out, "SLKTR reloaded its library")?;
-    }
-    Ok(())
-}
-
 impl Render for ScanReport {
     fn render(&self, out: &mut dyn Write) -> io::Result<()> {
         record(
@@ -498,7 +478,7 @@ impl Render for ScanReport {
                 "incomplete: a folder was too large or deep to scan fully"
             )?;
         }
-        reload_line(out, &self.reload)
+        Ok(())
     }
 }
 
@@ -519,7 +499,7 @@ impl Render for AnalyzeReport {
             write!(out, ", {} left out by --limit", self.remaining)?;
         }
         writeln!(out)?;
-        reload_line(out, &self.reload)
+        Ok(())
     }
 }
 
@@ -549,7 +529,7 @@ impl Render for TagReport {
                 ("changed", if self.changed { "yes" } else { "no" }.into()),
             ],
         )?;
-        reload_line(out, &self.reload)
+        Ok(())
     }
 }
 
@@ -807,15 +787,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secrets_and_control_characters_are_removed() {
-        let secrets = needles(vec![r" se\cret ".into(), "--a=b".into()]);
-        let message = r#"'se\cret' "se\\cret" unexpected '--a' --a=b"#;
-        assert_eq!(
-            redact_all(message, &secrets),
-            r#"'<redacted>' "<redacted>" unexpected '<redacted>' <redacted>"#
-        );
-        assert_eq!(redact_all("a b", &needles(vec![" ".into()])), "a b");
-
+    fn control_characters_are_removed() {
         assert_eq!(
             clean("a\u{1b}[2J\u{9b}\u{202e}\r\nb"),
             "a\u{fffd}[2J\u{fffd}\u{fffd}  b"

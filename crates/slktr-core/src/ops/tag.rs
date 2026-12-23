@@ -1,13 +1,24 @@
 //! `library tag`.
 
+use super::OpResult;
 use super::catalog::Catalog;
-use super::{Context, load, reload_if};
-use crate::cli::TagArgs;
-use crate::error::CliResult;
-use crate::report::TagReport;
-use slktr_core::db::{LibraryDb, TrackTags};
-use slktr_core::track_meta::TrackAnalysisCache;
+use super::report::TagReport;
+use crate::db::{LibraryDb, LibrarySnapshot, TrackTags};
+use crate::track_meta::TrackAnalysisCache;
 use std::path::Path;
+
+/// Edits to one track. `None` leaves a field alone and a blank value clears it.
+#[derive(Clone, Debug, Default)]
+pub struct TagArgs {
+    /// Path key, or relative or absolute file path.
+    pub track: String,
+    pub genre: Option<String>,
+    pub riddim: Option<String>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+    /// Replaces all tags before the other edits.
+    pub set_tags: Option<Vec<String>>,
+}
 
 /// Removal happens before addition, so one call can replace a tag.
 fn apply(edit: &mut TrackTags, args: &TagArgs) {
@@ -18,7 +29,7 @@ fn apply(edit: &mut TrackTags, args: &TagArgs) {
         edit.riddim = Some(riddim.clone());
     }
     if let Some(tags) = &args.set_tags {
-        edit.tags = tags.split(',').map(str::to_owned).collect();
+        edit.tags.clone_from(tags);
     }
     let fold = |tag: &str| tag.trim().to_lowercase();
     edit.tags
@@ -43,22 +54,20 @@ fn normalized(path: &Path, tags: TrackTags) -> TrackTags {
         })
 }
 
-pub(super) fn run(ctx: &Context, args: &TagArgs) -> CliResult<TagReport> {
-    let (mut db, snapshot) = load(ctx)?;
-    let catalog = Catalog::new(&snapshot);
+/// Applies `args` in one transaction, so concurrent edits by other processes are kept.
+pub fn run(db: &mut LibraryDb, snapshot: &LibrarySnapshot, args: &TagArgs) -> OpResult<TagReport> {
+    let catalog = Catalog::new(snapshot);
     let key = catalog.resolve(&args.track)?;
-    let changed = edit(&mut db, &catalog, &key, args)?;
-    let reload = reload_if(ctx, changed);
+    let changed = edit(db, &catalog, &key, args)?;
     let after = db.load()?;
     Ok(TagReport {
         track: Catalog::new(&after).info(&key),
         changed,
-        reload,
     })
 }
 
 /// Returns whether genre, riddim or tags changed.
-fn edit(db: &mut LibraryDb, catalog: &Catalog<'_>, key: &str, args: &TagArgs) -> CliResult<bool> {
+fn edit(db: &mut LibraryDb, catalog: &Catalog<'_>, key: &str, args: &TagArgs) -> OpResult<bool> {
     let path = catalog.path(key);
     let current = normalized(&path, catalog.tags(key));
     let mut preview = current.clone();

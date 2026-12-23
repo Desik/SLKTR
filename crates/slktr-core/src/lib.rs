@@ -10,6 +10,7 @@ pub mod drop_files;
 pub mod importers;
 pub mod library;
 pub mod midi;
+pub mod ops;
 pub mod params;
 pub mod preset;
 pub mod sample_kit;

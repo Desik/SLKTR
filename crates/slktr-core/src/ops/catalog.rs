@@ -1,10 +1,10 @@
 //! One view of every track a snapshot knows, keyed by path key.
 
-use crate::error::{CliError, CliResult};
-use crate::report::TrackInfo;
-use slktr_core::crate_list::{CrateEntry, VirtualCrate};
-use slktr_core::db::{LibrarySnapshot, TrackTags};
-use slktr_core::track_meta::{ImportedPlaylist, ImportedTrack, TrackAnalysis, path_cache_key};
+use super::report::TrackInfo;
+use super::{OpError, OpResult};
+use crate::crate_list::{CrateEntry, VirtualCrate};
+use crate::db::{LibrarySnapshot, TrackTags};
+use crate::track_meta::{ImportedPlaylist, ImportedTrack, TrackAnalysis, path_cache_key};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ struct Known<'a> {
     imported: Option<&'a ImportedTrack>,
 }
 
-pub(super) struct Catalog<'a> {
+pub struct Catalog<'a> {
     snapshot: &'a LibrarySnapshot,
     known: HashMap<String, Known<'a>>,
     /// Library entries, then tracks of imported crates: the set Smart Crates evaluate.
@@ -87,7 +87,7 @@ impl<'a> Catalog<'a> {
     }
 
     /// Finds the track named by a path key or a file path.
-    pub fn resolve(&self, text: &str) -> CliResult<String> {
+    pub fn resolve(&self, text: &str) -> OpResult<String> {
         if !text.trim().is_empty() {
             let as_given = path_cache_key(Path::new(text));
             if self.known.contains_key(&as_given) {
@@ -100,9 +100,9 @@ impl<'a> Catalog<'a> {
                 }
             }
         }
-        Err(CliError::Failed(format!(
+        Err(OpError::Failed(format!(
             "unknown track \"{text}\"; give a file in the library or its path key \
-             (`library search --json` lists them), or add it with `library scan`"
+             (a library search lists them), or scan it first"
         )))
     }
 
@@ -205,7 +205,7 @@ fn imported_tracks(crates: &[VirtualCrate]) -> Vec<&ImportedTrack> {
 }
 
 /// Absolute form of a user's path, without `.`, `..`, trailing separators or a `\\?\` prefix.
-pub(super) fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+pub fn absolute(path: &Path) -> std::io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     // Windows resolves `..` lexically itself. Elsewhere it has to follow symlinks to be right.
     #[cfg(not(windows))]
@@ -245,7 +245,7 @@ fn resolve_parents(path: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slktr_core::track_meta::ImportSource;
+    use crate::track_meta::ImportSource;
 
     #[test]
     fn imported_analysis_fills_in_until_the_cache_has_the_track() {

@@ -1,16 +1,16 @@
 //! `crates` and `smart-crates`.
 
 use super::catalog::Catalog;
-use crate::error::{CliError, CliResult};
-use crate::report::{
+use super::report::{
     CrateList, CrateReport, CrateSummary, SmartCrateList, SmartCrateReport, SmartCrateSummary,
 };
-use slktr_core::db::LibrarySnapshot;
-use slktr_core::smart_crate::{evaluate_smart_crate, evaluate_smart_crate_counts};
-use slktr_core::track_meta::path_cache_key;
+use super::{OpError, OpResult};
+use crate::db::LibrarySnapshot;
+use crate::smart_crate::{evaluate_smart_crate, evaluate_smart_crate_counts};
+use crate::track_meta::path_cache_key;
 
 /// Exact name, then a unique name ignoring case.
-fn find_name(names: &[&str], wanted: &str, what: &str) -> CliResult<Option<usize>> {
+fn find_name(names: &[&str], wanted: &str, what: &str) -> OpResult<Option<usize>> {
     let lower = wanted.to_lowercase();
     let exact = |name: &str| name == wanted;
     let folded = |name: &str| name.to_lowercase() == lower;
@@ -18,7 +18,7 @@ fn find_name(names: &[&str], wanted: &str, what: &str) -> CliResult<Option<usize
         let mut found = (0..names.len()).filter(|&index| matches(names[index]));
         if let Some(index) = found.next() {
             if found.next().is_some() {
-                return Err(CliError::Failed(format!(
+                return Err(OpError::Failed(format!(
                     "\"{wanted}\" matches more than one {what}"
                 )));
             }
@@ -28,7 +28,7 @@ fn find_name(names: &[&str], wanted: &str, what: &str) -> CliResult<Option<usize
     Ok(None)
 }
 
-pub(super) fn list(snapshot: &LibrarySnapshot) -> CrateList {
+pub fn list(snapshot: &LibrarySnapshot) -> CrateList {
     CrateList {
         crates: snapshot
             .library
@@ -44,7 +44,7 @@ pub(super) fn list(snapshot: &LibrarySnapshot) -> CrateList {
     }
 }
 
-pub(super) fn show(snapshot: &LibrarySnapshot, wanted: &str) -> CliResult<CrateReport> {
+pub fn show(snapshot: &LibrarySnapshot, wanted: &str) -> OpResult<CrateReport> {
     let crates = &snapshot.library.custom_crates;
     let names: Vec<&str> = crates.iter().map(|c| c.name.as_str()).collect();
     let index = find_name(&names, wanted, "crate")?.or_else(|| {
@@ -54,9 +54,7 @@ pub(super) fn show(snapshot: &LibrarySnapshot, wanted: &str) -> CliResult<CrateR
             .and_then(|number| number.checked_sub(1))
     });
     let Some(custom) = index.and_then(|index| crates.get(index)) else {
-        return Err(CliError::Failed(format!(
-            "no crate \"{wanted}\"; see `slktr-cli crates list`"
-        )));
+        return Err(OpError::Failed(format!("no crate \"{wanted}\"")));
     };
     let catalog = Catalog::new(snapshot);
     Ok(CrateReport {
@@ -69,7 +67,7 @@ pub(super) fn show(snapshot: &LibrarySnapshot, wanted: &str) -> CliResult<CrateR
     })
 }
 
-pub(super) fn smart_list(snapshot: &LibrarySnapshot) -> SmartCrateList {
+pub fn smart_list(snapshot: &LibrarySnapshot) -> SmartCrateList {
     let counts = evaluate_smart_crate_counts(&snapshot.library, &snapshot.analysis);
     SmartCrateList {
         smart_crates: snapshot
@@ -88,11 +86,11 @@ pub(super) fn smart_list(snapshot: &LibrarySnapshot) -> SmartCrateList {
     }
 }
 
-pub(super) fn smart_eval(
+pub fn smart_eval(
     snapshot: &LibrarySnapshot,
     wanted: &str,
     limit: Option<u32>,
-) -> CliResult<SmartCrateReport> {
+) -> OpResult<SmartCrateReport> {
     let crates = &snapshot.library.smart_crates;
     let index = match crates.iter().position(|smart| smart.id == wanted) {
         Some(index) => Some(index),
@@ -102,9 +100,7 @@ pub(super) fn smart_eval(
         }
     };
     let Some(smart) = index.and_then(|index| crates.get(index)) else {
-        return Err(CliError::Failed(format!(
-            "no Smart Crate \"{wanted}\"; see `slktr-cli smart-crates list`"
-        )));
+        return Err(OpError::Failed(format!("no Smart Crate \"{wanted}\"")));
     };
     let keys = evaluate_smart_crate(&snapshot.library, &snapshot.analysis, smart);
     let catalog = Catalog::new(snapshot);

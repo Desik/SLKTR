@@ -1,14 +1,40 @@
 //! `library search`.
 
 use super::catalog::Catalog;
-use super::{Context, load};
-use crate::cli::SearchArgs;
-use crate::error::{CliError, CliResult};
-use crate::report::{SearchReport, TrackInfo};
-use slktr_core::db::LibrarySnapshot;
-use slktr_core::smart_crate::{SmartCrateRule, TextMatchOp, evaluate_rule};
-use slktr_core::track_meta::{MusicalKey, TrackAnalysis};
+use super::report::{SearchReport, TrackInfo};
+use super::{OpError, OpResult};
+use crate::db::LibrarySnapshot;
+use crate::smart_crate::{SmartCrateRule, TextMatchOp, evaluate_rule};
+use crate::track_meta::{MusicalKey, TrackAnalysis};
 use std::path::Path;
+
+/// Search conditions; all must match.
+#[derive(Clone, Debug, Default)]
+pub struct SearchArgs {
+    /// Words to find in title, artist, genre, riddim, tags or file name.
+    pub query: Option<String>,
+    /// Inclusive bounds on the corrected tempo.
+    pub bpm_min: Option<f64>,
+    pub bpm_max: Option<f64>,
+    /// `Am`, `8A` or `1m`.
+    pub key: Option<String>,
+    /// Also accept keys that mix with `key`.
+    pub harmonic: bool,
+    /// Part of the genre.
+    pub genre: Option<String>,
+    /// Part of the riddim name.
+    pub riddim: Option<String>,
+    /// Exact tags, all required.
+    pub tags: Vec<String>,
+    pub limit: Option<u32>,
+}
+
+impl SearchArgs {
+    /// Reports impossible conditions without needing a library.
+    pub fn check(&self) -> OpResult<()> {
+        Filter::new(self).map(drop)
+    }
+}
 
 /// The conditions, checked once.
 struct Filter {
@@ -22,22 +48,24 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(args: &SearchArgs) -> CliResult<Self> {
+    fn new(args: &SearchArgs) -> OpResult<Self> {
         let bpm = |value: Option<f64>, name: &str| match value {
-            Some(value) if value.is_nan() || value < 0.0 => {
-                Err(CliError::Usage(format!("{name} must be a positive number")))
-            }
+            Some(value) if value.is_nan() || value < 0.0 => Err(OpError::Invalid(format!(
+                "{name} must be a positive number"
+            ))),
             value => Ok(value),
         };
-        let bpm_min = bpm(args.bpm_min, "--bpm-min")?;
-        let bpm_max = bpm(args.bpm_max, "--bpm-max")?;
+        let bpm_min = bpm(args.bpm_min, "the minimum BPM")?;
+        let bpm_max = bpm(args.bpm_max, "the maximum BPM")?;
         if bpm_min.zip(bpm_max).is_some_and(|(min, max)| min > max) {
-            return Err(CliError::Usage("--bpm-min is above --bpm-max".into()));
+            return Err(OpError::Invalid(
+                "the minimum BPM is above the maximum".into(),
+            ));
         }
         let mut rules = Vec::new();
         if let Some(key) = &args.key {
             if MusicalKey::parse(key).is_none() {
-                return Err(CliError::Usage(format!(
+                return Err(OpError::Invalid(format!(
                     "unknown key \"{key}\"; use Am, 8A or 1m notation"
                 )));
             }
@@ -119,13 +147,9 @@ impl Filter {
     }
 }
 
-pub(super) fn run(ctx: &Context, args: &SearchArgs) -> CliResult<SearchReport> {
+/// Matching tracks ordered by title, then path key.
+pub fn run(snapshot: &LibrarySnapshot, args: &SearchArgs) -> OpResult<SearchReport> {
     let filter = Filter::new(args)?;
-    let (_, snapshot) = load(ctx)?;
-    Ok(search(&snapshot, &filter, args.limit))
-}
-
-fn search(snapshot: &LibrarySnapshot, filter: &Filter, limit: Option<u32>) -> SearchReport {
     let catalog = Catalog::new(snapshot);
     let mut tracks: Vec<(String, TrackInfo)> = catalog
         .members()
@@ -139,13 +163,13 @@ fn search(snapshot: &LibrarySnapshot, filter: &Filter, limit: Option<u32>) -> Se
         .collect();
     tracks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path_key.cmp(&b.1.path_key)));
     let total = tracks.len();
-    let limit = limit.map_or(total, |limit| limit as usize);
-    SearchReport {
+    let limit = args.limit.map_or(total, |limit| limit as usize);
+    Ok(SearchReport {
         total,
         tracks: tracks
             .into_iter()
             .take(limit)
             .map(|(_, track)| track)
             .collect(),
-    }
+    })
 }

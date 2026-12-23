@@ -1,13 +1,11 @@
 //! `library analyze`.
 
+use super::OpResult;
 use super::catalog::Catalog;
-use super::{Context, load, reload_if};
-use crate::cli::AnalyzeArgs;
-use crate::error::{CliError, CliResult};
-use crate::report::{AnalyzeFailure, AnalyzeReport};
-use slktr_core::analysis::{AnalysisRequest, AnalysisWorker};
-use slktr_core::db::{LibraryDb, LibrarySnapshot};
-use slktr_core::track_meta::{
+use super::report::{AnalyzeFailure, AnalyzeReport};
+use crate::analysis::{AnalysisRequest, AnalysisWorker};
+use crate::db::{LibraryDb, LibrarySnapshot};
+use crate::track_meta::{
     AnalysisSource, CachedTrackAnalysis, FileFingerprint, TrackAnalysis, path_cache_key,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,6 +15,8 @@ const POLL: Duration = Duration::from_millis(10);
 /// An idle worker pool that owes results for this long has lost its threads.
 const STALL: Duration = Duration::from_secs(10);
 
+const BUDGET_IN_FLIGHT: usize = 4;
+
 /// One selected track.
 struct Job {
     key: String,
@@ -24,17 +24,19 @@ struct Job {
     fingerprint: Option<FileFingerprint>,
 }
 
-pub(super) fn run(ctx: &Context, args: &AnalyzeArgs) -> CliResult {
-    let report = build(ctx, args)?;
-    let failed = report.failed.len();
-    let total = failed + report.analyzed.len();
-    ctx.out.emit(&report)?;
-    if failed > 0 {
-        return Err(CliError::Failed(format!(
-            "{failed} of {total} tracks could not be analyzed"
-        )));
-    }
-    Ok(())
+/// What to analyze. Without tracks: those never analyzed, incomplete or whose file changed.
+#[derive(Clone, Debug, Default)]
+pub struct AnalyzeArgs {
+    /// Analyze every track again; replaces beat grids corrected by hand.
+    pub all: bool,
+    /// Skip named tracks that already have a current analysis.
+    pub missing_only: bool,
+    /// Stop after this many stored results; failures do not count.
+    pub limit: Option<u32>,
+    /// Start no further tracks after this long. Tracks already started still finish.
+    pub budget: Option<Duration>,
+    /// Path keys or file paths.
+    pub tracks: Vec<String>,
 }
 
 /// Whether a track needs (re)analysis.
@@ -54,13 +56,13 @@ fn is_due(cached: Option<&CachedTrackAnalysis>, current: FileFingerprint) -> boo
             )
 }
 
-/// The work list in report order, without applying `--limit`.
+/// The work list in report order, without applying the limit.
 fn select(
-    ctx: &Context,
     args: &AnalyzeArgs,
     snapshot: &LibrarySnapshot,
     catalog: &Catalog<'_>,
-) -> CliResult<Vec<Job>> {
+    note: &mut dyn FnMut(&str),
+) -> OpResult<Vec<Job>> {
     let explicit = !args.tracks.is_empty();
     let keys = if explicit {
         let mut seen = HashSet::new();
@@ -103,20 +105,23 @@ fn select(
         }
     }
     if missing > 0 {
-        ctx.out.note(&format!("skipped {missing} missing file(s)"));
+        note(&format!("skipped {missing} missing file(s)"));
     }
     Ok(jobs)
 }
 
-fn build(ctx: &Context, args: &AnalyzeArgs) -> CliResult<AnalyzeReport> {
-    let (mut db, snapshot) = load(ctx)?;
-    let catalog = Catalog::new(&snapshot);
-    let jobs = select(ctx, args, &snapshot, &catalog)?;
-    let limit = args.limit.map_or(usize::MAX, |limit| limit as usize);
-    let results = analyze(ctx, &mut db, &snapshot, &catalog, &jobs, limit);
+/// Analyzes the selected tracks and stores each result as it arrives. Anything in
+/// [`AnalyzeReport::analyzed`] was stored.
+pub fn run(
+    db: &mut LibraryDb,
+    snapshot: &LibrarySnapshot,
+    args: &AnalyzeArgs,
+    note: &mut dyn FnMut(&str),
+) -> OpResult<AnalyzeReport> {
+    let catalog = Catalog::new(snapshot);
+    let jobs = select(args, snapshot, &catalog, note)?;
+    let results = analyze(db, snapshot, &catalog, &jobs, args, note);
 
-    let stored = results.iter().any(|result| matches!(result, Some(Ok(()))));
-    let reload = reload_if(ctx, stored);
     let after = db.load()?;
     let after = Catalog::new(&after);
     let mut analyzed = Vec::new();
@@ -143,7 +148,6 @@ fn build(ctx: &Context, args: &AnalyzeArgs) -> CliResult<AnalyzeReport> {
         analyzed,
         failed,
         remaining,
-        reload,
     })
 }
 
@@ -152,23 +156,31 @@ fn build(ctx: &Context, args: &AnalyzeArgs) -> CliResult<AnalyzeReport> {
 /// always fail cannot keep repeated runs from progressing. One outcome per job; `None` when it was
 /// left out.
 fn analyze(
-    ctx: &Context,
     db: &mut LibraryDb,
     snapshot: &LibrarySnapshot,
     catalog: &Catalog<'_>,
     jobs: &[Job],
-    limit: usize,
+    args: &AnalyzeArgs,
+    note: &mut dyn FnMut(&str),
 ) -> Vec<Option<Result<(), String>>> {
+    let limit = args.limit.map_or(usize::MAX, |limit| limit as usize);
+    let started = Instant::now();
+    // What was started still finishes, so a time budget only holds with little in the queue.
+    let in_flight = if args.budget.is_some() {
+        BUDGET_IN_FLIGHT
+    } else {
+        usize::MAX
+    };
     let mut results: Vec<Option<Result<(), String>>> = jobs.iter().map(|_| None).collect();
     let mut queue = VecDeque::new();
     let mut waiting = HashSet::new();
     let (mut stored, mut failed) = (0, 0);
-    let progress = |done: usize, failed: usize, key: &str, summary: &str| {
-        let total = jobs.len().min(limit.saturating_add(failed));
-        let title = catalog.info(key).title;
-        ctx.out
-            .note(&format!("[{done}/{total}] {title}  {summary}"));
-    };
+    let progress =
+        |note: &mut dyn FnMut(&str), done: usize, failed: usize, key: &str, summary: &str| {
+            let total = jobs.len().min(limit.saturating_add(failed));
+            let title = catalog.info(key).title;
+            note(&format!("[{done}/{total}] {title}  {summary}"));
+        };
     for (job, result) in jobs.iter().zip(&mut results) {
         let path = catalog.path(&job.key);
         if let Some(fingerprint) = job.fingerprint {
@@ -179,7 +191,7 @@ fn analyze(
             });
         } else {
             failed += 1;
-            progress(failed, failed, &job.key, "failed: file not found");
+            progress(note, failed, failed, &job.key, "failed: file not found");
             *result = Some(Err("file not found".to_owned()));
         }
     }
@@ -197,8 +209,15 @@ fn analyze(
     let mut worker = AnalysisWorker::new();
     let mut progressed = Instant::now();
     loop {
+        if args
+            .budget
+            .is_some_and(|budget| started.elapsed() >= budget)
+        {
+            queue.clear();
+        }
         // Every track in flight may succeed, so never have more than the limit still allows.
         while stored + waiting.len() < limit
+            && waiting.len() < in_flight
             && let Some(request) = queue.pop_front()
         {
             let key = path_cache_key(&request.path);
@@ -231,6 +250,7 @@ fn analyze(
         };
         let job = &jobs[index];
         let path = outcome.path;
+        let duration = outcome.duration;
         let result = outcome.result.and_then(|analysis| {
             if let Some(seed) = catalog.seed(&job.key) {
                 db.merge_analysis(&path, seed.fingerprint, seed)?;
@@ -240,6 +260,12 @@ fn analyze(
             cache.merge_analysis(path.clone(), outcome.fingerprint, analysis);
             Ok(())
         });
+        // Known even when the analysis failed; a track without a row is left alone.
+        if let Some(seconds) = duration
+            && let Err(error) = db.set_duration(&path, seconds)
+        {
+            note(&format!("  warning: {error}"));
+        }
         let line = match &result {
             Ok(()) => {
                 stored += 1;
@@ -250,9 +276,9 @@ fn analyze(
                 format!("failed: {error}")
             }
         };
-        progress(stored + failed, failed, &job.key, &line);
+        progress(note, stored + failed, failed, &job.key, &line);
         for warning in &outcome.warnings {
-            ctx.out.note(&format!("  warning: {warning}"));
+            note(&format!("  warning: {warning}"));
         }
         results[index] = Some(result);
     }
@@ -272,6 +298,53 @@ fn summary(analysis: Option<&TrackAnalysis>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crate_list::{CrateEntry, MediaKind};
+
+    #[test]
+    fn analysis_stores_the_length_and_a_later_save_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("slktr-ops-duration-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two seconds of silence: mono 16-bit at 8 kHz.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&32_036u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for field in [16u32, 0x0001_0001, 8_000, 16_000, 0x0010_0002] {
+            wav.extend_from_slice(&field.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.resize(wav.len() + 32_000, 0);
+        let path = dir.join("silence.wav");
+        std::fs::write(&path, wav).unwrap();
+
+        let mut db = LibraryDb::open(&dir.join("library.db")).unwrap();
+        db.upsert_track(&CrateEntry {
+            path: path.clone(),
+            title: "Silence".into(),
+            artist: None,
+            format: "WAV".into(),
+            duration: None,
+            media_kind: MediaKind::Audio,
+            thumb_hash: None,
+        })
+        .unwrap();
+        // What a running app last loaded, without the length.
+        let before = db.load().unwrap();
+        let report = run(&mut db, &before, &AnalyzeArgs::default(), &mut |_| {}).unwrap();
+        assert_eq!(report.analyzed[0].duration_seconds, Some(2.0));
+
+        let mut renamed = before.clone();
+        renamed.library.entries[0].title = "Renamed".into();
+        db.sync(&before, &renamed).unwrap();
+        let after = db.load().unwrap().library.entries.remove(0);
+        assert_eq!(
+            (after.title.as_str(), after.duration),
+            ("Renamed", Some(2.0))
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn finished_audio_results_are_not_redone_until_the_file_changes() {

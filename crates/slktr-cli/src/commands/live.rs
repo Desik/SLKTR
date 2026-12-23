@@ -3,8 +3,7 @@
 use super::Context;
 use crate::cli::{Deck, DeckCommand};
 use crate::error::{CliError, CliResult};
-use crate::output::{Accepted, redact};
-use crate::report::Reload;
+use crate::output::{Accepted, Reload, redact};
 use slktr_ipc::protocol::{
     AppPing, AppStatus, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad,
     DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus, DeckTogglePlay,

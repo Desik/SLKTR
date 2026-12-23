@@ -12,7 +12,7 @@ use crate::crate_list::{
     CrateEntry, CrateList, DURATION_TOLERANCE, MediaKind, VirtualCrate, duration_changed,
 };
 use crate::library::{CustomCrate, LibraryState};
-use crate::smart_crate::{MatchMode, SmartCrate};
+use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, BpmMultiplier, CachedTrackAnalysis, FileFingerprint, HotCue,
     ImportSource, MusicalKey, TrackAnalysis, TrackAnalysisCache, path_cache_key,
@@ -724,21 +724,63 @@ impl LibraryDb {
 
     /// Creates or replaces a Smart Crate by ID. New Smart Crates are appended last.
     pub fn upsert_smart_crate(&mut self, smart_crate: &SmartCrate) -> Result<(), String> {
-        let (mode, rules) = (
-            enum_name(&smart_crate.match_mode)?,
-            serde_json::to_string(&smart_crate.rules).ctx("encode rules")?,
-        );
+        self.write(|tx| put_smart_crate(tx, smart_crate))
+    }
+
+    /// Creates or updates a Smart Crate in one transaction and returns it with whether it is new.
+    /// With `id` that crate is updated and may be renamed; otherwise an existing crate with the
+    /// same name (ignoring case) is updated, or a new one is created with a generated ID.
+    pub fn save_smart_crate(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        match_mode: MatchMode,
+        rules: Vec<SmartCrateRule>,
+    ) -> Result<(SmartCrate, bool), String> {
         self.write(|tx| {
-            exec(
+            // The in-memory library owns the naming and ID rules.
+            let mut library = LibraryState::new();
+            for (id, name) in query(
                 tx,
-                "INSERT INTO smart_crates (id, name, match_mode, rules_json, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM smart_crates))
-                 ON CONFLICT (id) DO UPDATE SET
-                    name = excluded.name, match_mode = excluded.match_mode,
-                    rules_json = excluded.rules_json",
-                params![smart_crate.id, smart_crate.name, mode, rules],
-            )
-            .map(drop)
+                "SELECT id, name FROM smart_crates ORDER BY sort_order, id",
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )? {
+                library.smart_crates.push(SmartCrate {
+                    id,
+                    name,
+                    match_mode: MatchMode::default(),
+                    rules: Vec::new(),
+                });
+            }
+            let folded = name.trim().to_lowercase();
+            let existing = match id {
+                Some(id) => Some(id.trim().to_owned()),
+                None => library
+                    .smart_crates
+                    .iter()
+                    .find(|stored| stored.name.trim().to_lowercase() == folded)
+                    .map(|stored| stored.id.clone()),
+            };
+            let created = existing.is_none();
+            let draft = SmartCrate {
+                id: existing.unwrap_or_default(),
+                name: name.to_owned(),
+                match_mode,
+                rules,
+            };
+            let id = if created {
+                library.add_smart_crate(draft)?
+            } else {
+                let id = draft.id.clone();
+                library.update_smart_crate(draft)?;
+                id
+            };
+            let saved = library
+                .smart_crate(&id)
+                .cloned()
+                .ok_or("library.db: smart crate vanished")?;
+            put_smart_crate(tx, &saved)?;
+            Ok((saved, created))
         })
     }
 
@@ -1240,6 +1282,24 @@ fn replace_crate_members<'a>(
         )?;
     }
     Ok(())
+}
+
+fn put_smart_crate(conn: &Connection, smart_crate: &SmartCrate) -> R<()> {
+    exec(
+        conn,
+        "INSERT INTO smart_crates (id, name, match_mode, rules_json, sort_order)
+         VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM smart_crates))
+         ON CONFLICT (id) DO UPDATE SET
+            name = excluded.name, match_mode = excluded.match_mode,
+            rules_json = excluded.rules_json",
+        params![
+            smart_crate.id,
+            smart_crate.name,
+            enum_name(&smart_crate.match_mode)?,
+            serde_json::to_string(&smart_crate.rules).ctx("encode rules")?
+        ],
+    )
+    .map(drop)
 }
 
 fn replace_prepare<'a>(conn: &Connection, keys: impl Iterator<Item = &'a str>) -> R<()> {

@@ -1243,3 +1243,41 @@ fn scans_add_roots_and_tag_edits_never_lose_concurrent_changes() {
     let unknown = db.edit_track_tags(&p("/music/none.wav"), |_| panic!("no such track"));
     assert_eq!(unknown, Ok(None));
 }
+
+#[test]
+fn saving_a_smart_crate_creates_updates_and_renames() {
+    let dir = TempDir::new("save-smart");
+    let mut db = open(&dir);
+    let bpm = |min| SmartCrateRule::Bpm {
+        min: Some(min),
+        max: None,
+        half_double: false,
+    };
+    let any = MatchMode::Any;
+    let (first, created) = db
+        .save_smart_crate(None, " Fast ", MatchMode::All, vec![bpm(160.0)])
+        .unwrap();
+    assert!(created && first.name == "Fast" && !first.id.is_empty());
+    let (other, _) = db.save_smart_crate(None, "Slow", any, vec![]).unwrap();
+    // The same name updates in place; an ID also allows renaming.
+    let (updated, created) = db
+        .save_smart_crate(None, "FAST", any, vec![bpm(170.0)])
+        .unwrap();
+    assert!(!created && updated.id == first.id);
+    let (renamed, created) = db
+        .save_smart_crate(Some(&first.id), "Jungle", any, vec![bpm(170.0)])
+        .unwrap();
+    assert!(!created);
+    assert_eq!(db.load().unwrap().library.smart_crates, [renamed, other]);
+    // Neither a taken name nor an unknown ID changes anything.
+    let before = db.load().unwrap().library.smart_crates;
+    assert!(
+        db.save_smart_crate(Some(&first.id), "slow", any, vec![])
+            .is_err()
+    );
+    assert!(
+        db.save_smart_crate(Some("nope"), "New", any, vec![])
+            .is_err()
+    );
+    assert_eq!(db.load().unwrap().library.smart_crates, before);
+}

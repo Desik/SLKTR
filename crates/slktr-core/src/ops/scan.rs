@@ -1,14 +1,13 @@
 //! `library scan`.
 
 use super::catalog::absolute;
-use super::{Context, db_path, reload_if};
-use crate::error::{CliError, CliResult};
-use crate::report::ScanReport;
-use slktr_core::crate_list::{CrateEntry, is_supported_audio, scan_folder};
-use slktr_core::db::{LibraryDb, LibrarySnapshot};
-use slktr_core::track_meta::path_cache_key;
+use super::report::ScanReport;
+use super::{OpError, OpResult};
+use crate::crate_list::{CrateEntry, is_supported_audio, scan_folder};
+use crate::db::{LibraryDb, LibrarySnapshot};
+use crate::track_meta::path_cache_key;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 struct Found {
@@ -19,9 +18,10 @@ struct Found {
     truncated: bool,
 }
 
-pub(super) fn run(ctx: &Context, paths: &[PathBuf]) -> CliResult<ScanReport> {
-    let found = collect(ctx, paths)?;
-    let mut db = LibraryDb::open(&db_path(ctx))?;
+/// Adds folders and audio files to the database at `db_path`, creating it when needed.
+pub fn run(db_path: &Path, paths: &[PathBuf], note: &mut dyn FnMut(&str)) -> OpResult<ScanReport> {
+    let found = collect(paths, note)?;
+    let mut db = LibraryDb::open(db_path)?;
     let before = db.load()?;
     let changed = changes(&before, &found);
     let added = db.import_scan(&found.roots, &found.entries)?;
@@ -30,21 +30,21 @@ pub(super) fn run(ctx: &Context, paths: &[PathBuf]) -> CliResult<ScanReport> {
         added,
         skipped: found.skipped,
         truncated: found.truncated,
-        reload: reload_if(ctx, changed || added > 0),
+        changed: changed || added > 0,
     })
 }
 
 /// Reads every argument before anything is written.
-fn collect(ctx: &Context, paths: &[PathBuf]) -> CliResult<Found> {
+fn collect(paths: &[PathBuf], note: &mut dyn FnMut(&str)) -> OpResult<Found> {
     let mut targets = Vec::with_capacity(paths.len());
     for path in paths {
         let fail = |error: std::io::Error| {
-            CliError::Failed(format!("cannot read {}: {error}", path.display()))
+            OpError::Failed(format!("cannot read {}: {error}", path.display()))
         };
         let full = absolute(path).map_err(fail)?;
         let is_dir = std::fs::metadata(&full).map_err(fail)?.is_dir();
         if !is_dir && !is_supported_audio(&full) {
-            return Err(CliError::Failed(format!(
+            return Err(OpError::Failed(format!(
                 "not a supported audio file: {}",
                 path.display()
             )));
@@ -58,7 +58,7 @@ fn collect(ctx: &Context, paths: &[PathBuf]) -> CliResult<Found> {
         let entries = if is_dir {
             let scan = scan_folder(&path);
             if let Some(error) = scan.root_error {
-                return Err(CliError::Failed(format!(
+                return Err(OpError::Failed(format!(
                     "cannot read {}: {error}",
                     path.display()
                 )));
@@ -66,8 +66,7 @@ fn collect(ctx: &Context, paths: &[PathBuf]) -> CliResult<Found> {
             found.skipped += scan.skipped;
             found.truncated |= scan.truncated;
             if scan.entries.is_empty() {
-                ctx.out
-                    .note(&format!("no supported audio in {}", path.display()));
+                note(&format!("no supported audio in {}", path.display()));
             } else {
                 found.roots.push(path);
             }

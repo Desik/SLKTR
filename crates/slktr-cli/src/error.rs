@@ -1,6 +1,7 @@
 //! Failures and their exit codes.
 
-use slktr_ipc::protocol::{APP_TIMEOUT, REJECTED, SERVER_BUSY, UNAUTHORIZED};
+use slktr_core::ops::OpError;
+use slktr_ipc::protocol::UNAUTHORIZED;
 use slktr_ipc::{IpcError, TOKEN_ENV};
 
 pub const EXIT_ERROR: u8 = 1;
@@ -35,6 +36,15 @@ impl From<String> for CliError {
     }
 }
 
+impl From<OpError> for CliError {
+    fn from(error: OpError) -> Self {
+        match error {
+            OpError::Invalid(message) => Self::Usage(message),
+            OpError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
 impl CliError {
     pub fn exit_code(&self) -> u8 {
         match self.kind() {
@@ -51,16 +61,7 @@ impl CliError {
         match self {
             Self::Usage(_) | Self::Ipc(IpcError::InvalidEndpoint(_)) => "usage",
             Self::Failed(_) => "failed",
-            Self::Ipc(IpcError::NotRunning) => "not_running",
-            Self::Ipc(IpcError::Timeout(_)) => "timeout",
-            Self::Ipc(IpcError::Rpc(error)) => match error.code {
-                REJECTED => "refused",
-                APP_TIMEOUT => "timeout",
-                SERVER_BUSY => "busy",
-                UNAUTHORIZED => "unauthorized",
-                _ => "ipc",
-            },
-            Self::Ipc(_) => "ipc",
+            Self::Ipc(error) => error.kind(),
         }
     }
 
@@ -93,7 +94,7 @@ impl CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slktr_ipc::protocol::{INTERNAL_ERROR, RpcError};
+    use slktr_ipc::protocol::{APP_TIMEOUT, INTERNAL_ERROR, REJECTED, RpcError, SERVER_BUSY};
     use std::time::Duration;
 
     #[test]

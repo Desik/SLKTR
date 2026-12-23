@@ -13,13 +13,17 @@
 mod client;
 mod endpoint;
 pub mod protocol;
+mod redact;
 mod server;
+mod target;
 mod tcp;
 mod transport;
 
 pub use client::IpcClient;
 pub use endpoint::{ENDPOINT_ENV, Endpoint};
+pub use redact::Redactor;
 pub use server::{IpcServer, MAX_CONNECTIONS, RequestHandler};
+pub use target::{TargetError, TargetSettings};
 pub use tcp::{IpcTarget, TCP_ENV, TOKEN_ENV, TcpConfig};
 
 use protocol::RpcError;
@@ -52,6 +56,26 @@ pub enum IpcError {
     /// Something already listens on the TCP address.
     AddressInUse(SocketAddr),
     Io(io::Error),
+}
+
+impl IpcError {
+    /// Stable identifier companion tools report: `not_running`, `refused`, `timeout`, `busy`,
+    /// `unauthorized`, `config` or `ipc`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotRunning => "not_running",
+            Self::Timeout(_) => "timeout",
+            Self::InvalidEndpoint(_) => "config",
+            Self::Rpc(error) => match error.code {
+                protocol::REJECTED => "refused",
+                protocol::APP_TIMEOUT => "timeout",
+                protocol::SERVER_BUSY => "busy",
+                protocol::UNAUTHORIZED => "unauthorized",
+                _ => "ipc",
+            },
+            _ => "ipc",
+        }
+    }
 }
 
 impl fmt::Display for IpcError {

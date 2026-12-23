@@ -1,4 +1,5 @@
-//! What library commands report. The field names are the `--json` format.
+//! What library operations report. The serialized field names are a public format: the CLI prints
+//! them with `--json` and the MCP server returns them.
 
 use serde::Serialize;
 
@@ -21,16 +22,6 @@ pub struct TrackInfo {
     pub tags: Vec<String>,
 }
 
-/// Whether the running app picked up a library change.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct Reload {
-    /// False when SLKTR is not running, `--no-reload` was given, nothing changed or it failed.
-    pub reloaded: bool,
-    /// Only for failures other than SLKTR not running. The library change itself is saved.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reload_error: Option<String>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct ScanReport {
     /// Supported audio files found.
@@ -41,8 +32,9 @@ pub struct ScanReport {
     pub skipped: usize,
     /// A folder was too large or too deep to scan completely.
     pub truncated: bool,
-    #[serde(flatten)]
-    pub reload: Reload,
+    /// Tracks or folders were added or updated.
+    #[serde(skip)]
+    pub changed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,15 +48,13 @@ pub struct AnalyzeReport {
     /// In the order they were selected.
     pub analyzed: Vec<TrackInfo>,
     pub failed: Vec<AnalyzeFailure>,
-    /// Selected tracks left out by `--limit`.
+    /// Selected tracks left out by the limit or the time budget.
     pub remaining: usize,
-    #[serde(flatten)]
-    pub reload: Reload,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SearchReport {
-    /// All matches, before `--limit`.
+    /// All matches, before the limit.
     pub total: usize,
     pub tracks: Vec<TrackInfo>,
 }
@@ -73,8 +63,6 @@ pub struct SearchReport {
 pub struct TagReport {
     pub track: TrackInfo,
     pub changed: bool,
-    #[serde(flatten)]
-    pub reload: Reload,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,8 +88,8 @@ pub struct CrateReport {
 pub struct SmartCrateSummary {
     pub id: String,
     pub name: String,
-    pub match_mode: slktr_core::smart_crate::MatchMode,
-    pub rules: Vec<slktr_core::smart_crate::SmartCrateRule>,
+    pub match_mode: crate::smart_crate::MatchMode,
+    pub rules: Vec<crate::smart_crate::SmartCrateRule>,
     /// Matching tracks.
     pub tracks: usize,
 }
@@ -115,7 +103,7 @@ pub struct SmartCrateList {
 pub struct SmartCrateReport {
     pub id: String,
     pub name: String,
-    /// All matches, before `--limit`.
+    /// All matches, before the limit.
     pub total: usize,
     pub tracks: Vec<TrackInfo>,
 }
