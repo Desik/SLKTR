@@ -1,0 +1,15 @@
+//! Pure-Rust domain logic, library persistence, analysis, importers, MIDI and audio DSP for SLKTR.
+#![forbid(unsafe_code)]
+
+pub mod analysis;
+pub mod art_cache;
+pub mod audio;
+pub mod crate_list;
+pub mod drop_files;
+pub mod importers;
+pub mod library;
+pub mod midi;
+pub mod params;
+pub mod preset;
+pub mod sample_kit;
+pub mod track_meta;

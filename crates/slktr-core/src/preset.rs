@@ -1,0 +1,2655 @@
+//! Versioned sound presets and mapping-profile files.
+//!
+//! Presets use stable string parameter keys, never numeric `ParamId` indices. Sound presets are
+//! FX-scoped: `SoundPreset::apply` writes only FX modules and Master Inserts, leaving deck,
+//! transport, isolator and master-state parameters untouched. Unknown and non-FX keys are ignored
+//! on load, and missing FX keys take their parameter defaults. `SoundPreset::apply_full` remains
+//! for full-console debug snapshots (`dev_state` hot-reload).
+
+use crate::midi::mapping::{MappingProfile, MappingTable};
+use crate::params::{ParamId, ParamStore};
+use crate::track_meta::KeyNotation;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const PRESET_SCHEMA_VERSION: u32 = 1;
+/// v2 resets a legacy saved output device once; future output choices persist again.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SoundPreset {
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, f32>,
+}
+
+impl SoundPreset {
+    pub fn from_store(store: &ParamStore, name: &str) -> Self {
+        Self {
+            schema_version: PRESET_SCHEMA_VERSION,
+            name: name.to_owned(),
+            parameters: ParamId::all().map(|id| (id.key(), store.get(id))).collect(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version == 0 || self.schema_version > PRESET_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported preset schema version {}",
+                self.schema_version
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies the preset as one FX-scoped batch.
+    ///
+    /// Only FX modules and Master Inserts are written (see `is_fx_scoped`). Missing FX keys take
+    /// their parameter defaults; unknown keys and non-FX keys in the JSON are ignored, and every
+    /// non-FX parameter keeps its current value bit-for-bit.
+    pub fn apply(&self, store: &ParamStore) -> Result<(), String> {
+        self.validate()?;
+        let mut values = store
+            .snapshot()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+        for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+            values[id.index()] = id.spec().default;
+        }
+        for (key, value) in &self.parameters {
+            if let Some(id) = ParamId::from_key(key)
+                && is_fx_scoped(id)
+            {
+                values[id.index()] = id.spec().clamp(*value);
+            }
+        }
+        store.apply_values(&values);
+        Ok(())
+    }
+
+    /// Applies every parameter in the preset as one full-console batch.
+    ///
+    /// This is the legacy pre-0.1.5 behavior, retained strictly for debug `dev_state`
+    /// hot-reload. Missing keys use defaults, unknown keys are ignored, and non-FX parameters are
+    /// written too. User-facing sound presets must use `apply`.
+    pub fn apply_full(&self, store: &ParamStore) -> Result<(), String> {
+        self.validate()?;
+        let mut values = ParamStore::default_values();
+        for (key, value) in &self.parameters {
+            if let Some(id) = ParamId::from_key(key) {
+                values[id.index()] = id.spec().clamp(*value);
+            }
+        }
+        store.apply_values(&values);
+        Ok(())
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|error| format!("{error}"))
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let preset: Self =
+            serde_json::from_str(json).map_err(|error| format!("invalid preset JSON: {error}"))?;
+        preset.validate()?;
+        Ok(preset)
+    }
+}
+
+/// Whether `id` is an FX-module or Master Insert parameter that sound presets may write.
+///
+/// The allowlist covers Tape Echo, Reverb, Dub Filter, Dub Siren, Color Filter, Bus Glue, the
+/// legacy Dub Drive / Tremolo insert slots, FX path switches and the per-deck / per-pad FX sends
+/// belonging to those modules. Deck, transport, isolator, headphone, sampler pad state and master
+/// gain / limiter parameters are intentionally excluded.
+pub fn is_fx_scoped(id: ParamId) -> bool {
+    if matches!(
+        id,
+        // Tape Echo
+        ParamId::ECHO_SYNC
+            | ParamId::ECHO_DIVISION
+            | ParamId::ECHO_CLOCK_SYNC
+            | ParamId::ECHO_ENABLED
+            | ParamId::ECHO_TIME_MS
+            | ParamId::ECHO_FEEDBACK
+            | ParamId::ECHO_TONE
+            | ParamId::ECHO_MODULATION
+            | ParamId::ECHO_RETURN
+            | ParamId::ECHO_SEND
+            | ParamId::ECHO_SEND_BANDPASS_HZ
+            | ParamId::ECHO_SEND_BANDPASS_Q
+            | ParamId::ECHO_PUNCH
+            | ParamId::DECK_A_ECHO_SEND
+            | ParamId::DECK_B_ECHO_SEND
+            // Reverb
+            | ParamId::REVERB_TYPE
+            | ParamId::REVERB_ENABLED
+            | ParamId::REVERB_DECAY
+            | ParamId::REVERB_DAMPING
+            | ParamId::REVERB_TONE
+            | ParamId::REVERB_RETURN
+            | ParamId::REVERB_SEND
+            | ParamId::REVERB_SEND_BANDPASS_HZ
+            | ParamId::REVERB_SEND_BANDPASS_Q
+            | ParamId::REVERB_PUNCH
+            | ParamId::DECK_A_REVERB_SEND
+            | ParamId::DECK_B_REVERB_SEND
+            // Dub Filter
+            | ParamId::FILTER_CUTOFF_HZ
+            | ParamId::FILTER_RESONANCE
+            | ParamId::FILTER_MODE
+            | ParamId::FILTER_ENABLED
+            | ParamId::DUB_FILTER_ROUTING
+            // Dub Siren
+            | ParamId::SIREN_WAVEFORM
+            | ParamId::SIREN_PITCH_HZ
+            | ParamId::SIREN_RATE_HZ
+            | ParamId::SIREN_DEPTH
+            | ParamId::SIREN_TRIGGER
+            | ParamId::SIREN_ECHO_SEND
+            | ParamId::SIREN_REVERB_SEND
+            | ParamId::SIREN_DRY
+            | ParamId::SIREN_LATCH
+            | ParamId::SIREN_ENABLED
+            | ParamId::SIREN_LFO_SHAPE
+            // Master Inserts (Color Filter, Bus Glue and legacy Dub Drive / Tremolo slots)
+            | ParamId::COLOR_FILTER_ENABLED
+            | ParamId::COLOR_FILTER_SWEEP
+            | ParamId::COLOR_FILTER_RESONANCE
+            | ParamId::BUS_GLUE_ENABLED
+            | ParamId::BUS_GLUE_THRESHOLD_DB
+            | ParamId::BUS_GLUE_MIX
+            | ParamId::DUB_DRIVE_ENABLED
+            | ParamId::DUB_DRIVE_AMOUNT
+            | ParamId::DUB_DRIVE_MIX
+            | ParamId::TREMOLO_ENABLED
+            | ParamId::TREMOLO_RATE_HZ
+            | ParamId::TREMOLO_DEPTH
+            // FX path switches
+            | ParamId::AUX_PUNCH_ENABLED
+            | ParamId::DECK_A_FX_ENABLED
+            | ParamId::DECK_B_FX_ENABLED
+    ) {
+        return true;
+    }
+    ParamId::SAMPLE_ECHO_SEND.contains(&id) || ParamId::SAMPLE_REVERB_SEND.contains(&id)
+}
+
+/// The rack's colour vocabulary. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Matte,
+    Rasta,
+    Preamp,
+    VintageRasta,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] = [
+        Theme::Matte,
+        Theme::Rasta,
+        Theme::Preamp,
+        Theme::VintageRasta,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Matte => "matte",
+            Self::Rasta => "rasta",
+            Self::Preamp => "preamp",
+            Self::VintageRasta => "vintage_rasta",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Matte => "MATTE",
+            Self::Rasta => "RASTA",
+            Self::Preamp => "PREAMP",
+            Self::VintageRasta => "ROOTS",
+        }
+    }
+}
+
+/// How many decks the rack shows at once. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    SingleDeck,
+    #[default]
+    DualDeck,
+}
+
+impl LayoutMode {
+    pub const ALL: [LayoutMode; 2] = [LayoutMode::SingleDeck, LayoutMode::DualDeck];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::SingleDeck => "single_deck",
+            Self::DualDeck => "dual_deck",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleDeck => "1 DECK",
+            Self::DualDeck => "2 DECK",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::SingleDeck => Self::DualDeck,
+            Self::DualDeck => Self::SingleDeck,
+        }
+    }
+}
+
+/// Top-level console UI presentation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleMode {
+    /// Classic SLKTR dub-plate / selector layout (default on launch).
+    #[default]
+    Selector,
+    /// Compact v0.1.6 DJ top row with zoomed waveforms and compact 3x4 Master.
+    Dj,
+}
+
+impl ConsoleMode {
+    pub const ALL: [Self; 2] = [Self::Selector, Self::Dj];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Selector => "SELECTOR",
+            Self::Dj => "DJ MODE",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Selector => "selector",
+            Self::Dj => "dj",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Selector => Self::Dj,
+            Self::Dj => Self::Selector,
+        }
+    }
+}
+
+/// Where the headphone cue mix is sent. Persisted in `settings.json`.
+///
+/// `Off` keeps the historical single-stream routing: the main output carries the stereo
+/// master, or split-mono master/cue when `CUE SPLIT` is enabled. `MainCh34` uses the main
+/// interface's channels 3/4 on one hardware clock. `Device` feeds a second output endpoint
+/// through a drift-compensated ring buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhonesOutput {
+    #[default]
+    #[serde(alias = "Off")]
+    Off,
+    #[serde(alias = "MainCh34", alias = "Main Ch 3/4")]
+    MainCh34,
+    #[serde(alias = "Device")]
+    Device(String),
+}
+
+impl PhonesOutput {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Off => "OFF / SPLIT".to_owned(),
+            Self::MainCh34 => "MAIN CH 3/4".to_owned(),
+            Self::Device(name) => name.clone(),
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        match self {
+            Self::Device(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+pub const SIDEBAR_WIDTH_DEFAULT: u16 = 212;
+pub const SIDEBAR_WIDTH_MIN: u16 = 180;
+pub const SIDEBAR_WIDTH_MAX: u16 = 420;
+
+pub const fn default_queue_width() -> u16 {
+    250
+}
+pub fn clamp_queue_width(width: f32, window: f32, sidebar: f32) -> f32 {
+    let max = if window > 0.0 {
+        (window - sidebar - 572.0).clamp(200.0, 420.0)
+    } else {
+        420.0
+    };
+    width.clamp(200.0, max)
+}
+fn default_sidebar_width() -> u16 {
+    SIDEBAR_WIDTH_DEFAULT
+}
+
+pub fn clamp_sidebar_width(width: f32, window_w: f32, queue_open: bool) -> f32 {
+    const MIN_TABLE_W: f32 = 540.0;
+    const QUEUE_W: f32 = 256.0;
+    const CHROME_W: f32 = 26.0;
+    let min_w = f32::from(SIDEBAR_WIDTH_MIN);
+    let max_setting = f32::from(SIDEBAR_WIDTH_MAX);
+    let max_for_window = if window_w > 0.0 {
+        let reserved = CHROME_W + MIN_TABLE_W + if queue_open { QUEUE_W } else { 0.0 };
+        (window_w - reserved).clamp(min_w, max_setting)
+    } else {
+        max_setting
+    };
+    let value = if width.is_finite() {
+        width
+    } else {
+        f32::from(SIDEBAR_WIDTH_DEFAULT)
+    };
+    value.clamp(min_w, max_for_window)
+}
+
+/// Persisted UI preferences, stored beside the preset and mapping profiles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub schema_version: u32,
+    pub theme: Theme,
+    pub layout: LayoutMode,
+    /// Console presentation mode. Older settings without this field load as Selector.
+    #[serde(default)]
+    pub console_mode: ConsoleMode,
+    #[serde(default)]
+    pub sampler_hidden: bool,
+    /// `None` selects the system default output.
+    #[serde(default)]
+    pub output_device: Option<String>,
+    #[serde(default)]
+    pub deck_a_input_device: Option<String>,
+    #[serde(default)]
+    pub deck_b_input_device: Option<String>,
+    /// Dedicated headphone cue routing. Older files without this field load as `Off`.
+    #[serde(default)]
+    pub phones_output: PhonesOutput,
+    /// Phase 2 key readout preference. Older settings without this field load as Standard.
+    #[serde(default)]
+    pub key_notation: KeyNotation,
+    /// Resizable left library sidebar width in logical pixels.
+    #[serde(default = "default_sidebar_width")]
+    pub library_sidebar_width: u16,
+    #[serde(default = "default_queue_width")]
+    pub queue_panel_width: u16,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            theme: Theme::default(),
+            layout: LayoutMode::default(),
+            console_mode: ConsoleMode::default(),
+            sampler_hidden: false,
+            output_device: None,
+            deck_a_input_device: None,
+            deck_b_input_device: None,
+            phones_output: PhonesOutput::Off,
+            key_notation: KeyNotation::Standard,
+            library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
+            queue_panel_width: default_queue_width(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// Brings an older settings file forward. v1 stored an output-device choice; the next launch
+    /// deliberately starts on System Default once. Theme, layout and input choices are kept.
+    fn migrate(&mut self) -> Result<bool, String> {
+        match self.schema_version {
+            1 => {
+                self.output_device = None;
+                self.schema_version = SETTINGS_SCHEMA_VERSION;
+                Ok(true)
+            }
+            SETTINGS_SCHEMA_VERSION => Ok(false),
+            other => Err(format!("unsupported settings schema version {other}")),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SETTINGS_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported settings schema version {}",
+                self.schema_version
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The four independently recallable effect modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    Siren = 0,
+    Echo = 1,
+    Reverb = 2,
+    Filter = 3,
+}
+
+impl ModuleKind {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Siren => "siren",
+            Self::Echo => "echo",
+            Self::Reverb => "reverb",
+            Self::Filter => "filter",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Siren => "Dub siren",
+            Self::Echo => "Tape echo",
+            Self::Reverb => "Reverb",
+            Self::Filter => "Dub filter",
+        }
+    }
+
+    pub fn presets(self) -> &'static [ModulePreset] {
+        match self {
+            Self::Siren => &SIREN_PRESETS,
+            Self::Echo => &ECHO_PRESETS,
+            Self::Reverb => &REVERB_PRESETS,
+            Self::Filter => &FILTER_PRESETS,
+        }
+    }
+}
+
+/// A code-defined preset for one effect module. Applying it never writes another module.
+#[derive(Clone, Copy, Debug)]
+pub struct ModulePreset {
+    pub name: &'static str,
+    pub values: &'static [(ParamId, f32)],
+}
+
+impl ModulePreset {
+    /// Applies this registry entry as one batch, leaving every unrelated parameter untouched.
+    pub fn apply(&self, store: &ParamStore) {
+        let mut values = store
+            .snapshot()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+        for &(id, value) in self.values {
+            values[id.index()] = id.spec().clamp(value);
+        }
+        store.apply_values(&values);
+    }
+}
+
+// LFO shape indices: 0 Sine, 1 Square, 2 Ramp Down, 3 Ramp Up, 4 Chopper, 5 Clash.
+const SIREN_PRESETS: [ModulePreset; 20] = [
+    ModulePreset {
+        name: "Lickshot (Classic Yard)",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_LFO_SHAPE, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 700.0),
+            (ParamId::SIREN_RATE_HZ, 6.5),
+            (ParamId::SIREN_DEPTH, 0.85),
+            (ParamId::SIREN_DRY, 0.85),
+            (ParamId::SIREN_ECHO_SEND, 0.55),
+            (ParamId::SIREN_REVERB_SEND, 0.22),
+        ],
+    },
+    ModulePreset {
+        name: "Roots Whoop",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 3.0),
+            (ParamId::SIREN_PITCH_HZ, 300.0),
+            (ParamId::SIREN_RATE_HZ, 1.6),
+            (ParamId::SIREN_DEPTH, 0.90),
+            (ParamId::SIREN_DRY, 0.82),
+            (ParamId::SIREN_ECHO_SEND, 0.60),
+            (ParamId::SIREN_REVERB_SEND, 0.18),
+        ],
+    },
+    ModulePreset {
+        name: "Slow Wail",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 520.0),
+            (ParamId::SIREN_RATE_HZ, 0.5),
+            (ParamId::SIREN_DEPTH, 0.95),
+            (ParamId::SIREN_DRY, 0.78),
+            (ParamId::SIREN_ECHO_SEND, 0.62),
+            (ParamId::SIREN_REVERB_SEND, 0.26),
+        ],
+    },
+    ModulePreset {
+        name: "Laser Zap",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_LFO_SHAPE, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 1_050.0),
+            (ParamId::SIREN_RATE_HZ, 9.0),
+            (ParamId::SIREN_DEPTH, 0.80),
+            (ParamId::SIREN_DRY, 0.72),
+            (ParamId::SIREN_ECHO_SEND, 0.52),
+            (ParamId::SIREN_REVERB_SEND, 0.12),
+        ],
+    },
+    ModulePreset {
+        name: "Two-Tone Claxon",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_LFO_SHAPE, 1.0),
+            (ParamId::SIREN_PITCH_HZ, 560.0),
+            (ParamId::SIREN_RATE_HZ, 3.2),
+            (ParamId::SIREN_DEPTH, 0.85),
+            (ParamId::SIREN_DRY, 0.85),
+            (ParamId::SIREN_ECHO_SEND, 0.18),
+            (ParamId::SIREN_REVERB_SEND, 0.30),
+        ],
+    },
+    ModulePreset {
+        name: "Chopper",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_LFO_SHAPE, 4.0),
+            (ParamId::SIREN_PITCH_HZ, 440.0),
+            (ParamId::SIREN_RATE_HZ, 7.5),
+            (ParamId::SIREN_DEPTH, 0.95),
+            (ParamId::SIREN_DRY, 0.82),
+            (ParamId::SIREN_ECHO_SEND, 0.32),
+            (ParamId::SIREN_REVERB_SEND, 0.12),
+        ],
+    },
+    ModulePreset {
+        name: "Machine Gun",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_LFO_SHAPE, 4.0),
+            (ParamId::SIREN_PITCH_HZ, 520.0),
+            (ParamId::SIREN_RATE_HZ, 14.0),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 0.88),
+            (ParamId::SIREN_ECHO_SEND, 0.18),
+            (ParamId::SIREN_REVERB_SEND, 0.05),
+        ],
+    },
+    ModulePreset {
+        name: "Sub Foghorn",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 90.0),
+            (ParamId::SIREN_RATE_HZ, 0.30),
+            (ParamId::SIREN_DEPTH, 0.45),
+            (ParamId::SIREN_DRY, 0.70),
+            (ParamId::SIREN_ECHO_SEND, 0.30),
+            (ParamId::SIREN_REVERB_SEND, 0.55),
+        ],
+    },
+    ModulePreset {
+        name: "Space UFO",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 480.0),
+            (ParamId::SIREN_RATE_HZ, 5.5),
+            (ParamId::SIREN_DEPTH, 0.95),
+            (ParamId::SIREN_DRY, 0.65),
+            (ParamId::SIREN_ECHO_SEND, 0.60),
+            (ParamId::SIREN_REVERB_SEND, 0.25),
+        ],
+    },
+    ModulePreset {
+        name: "Dub Chirp",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 3.0),
+            (ParamId::SIREN_PITCH_HZ, 900.0),
+            (ParamId::SIREN_RATE_HZ, 8.0),
+            (ParamId::SIREN_DEPTH, 0.60),
+            (ParamId::SIREN_DRY, 0.45),
+            (ParamId::SIREN_ECHO_SEND, 0.70),
+            (ParamId::SIREN_REVERB_SEND, 0.18),
+        ],
+    },
+    ModulePreset {
+        name: "Yard Beacon",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 3.0),
+            (ParamId::SIREN_LFO_SHAPE, 1.0),
+            (ParamId::SIREN_PITCH_HZ, 460.0),
+            (ParamId::SIREN_RATE_HZ, 2.4),
+            (ParamId::SIREN_DEPTH, 0.75),
+            (ParamId::SIREN_DRY, 0.80),
+            (ParamId::SIREN_ECHO_SEND, 0.32),
+            (ParamId::SIREN_REVERB_SEND, 0.28),
+        ],
+    },
+    ModulePreset {
+        name: "Submarine Ping",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 105.0),
+            (ParamId::SIREN_RATE_HZ, 0.18),
+            (ParamId::SIREN_DEPTH, 0.55),
+            (ParamId::SIREN_DRY, 0.62),
+            (ParamId::SIREN_ECHO_SEND, 0.35),
+            (ParamId::SIREN_REVERB_SEND, 0.60),
+        ],
+    },
+    ModulePreset {
+        name: "Riser Siren",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_LFO_SHAPE, 3.0),
+            (ParamId::SIREN_PITCH_HZ, 260.0),
+            (ParamId::SIREN_RATE_HZ, 0.35),
+            (ParamId::SIREN_DEPTH, 0.90),
+            (ParamId::SIREN_DRY, 0.72),
+            (ParamId::SIREN_ECHO_SEND, 0.55),
+            (ParamId::SIREN_REVERB_SEND, 0.35),
+        ],
+    },
+    ModulePreset {
+        name: "Ghost Signal",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 3.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 400.0),
+            (ParamId::SIREN_RATE_HZ, 0.40),
+            (ParamId::SIREN_DEPTH, 0.40),
+            (ParamId::SIREN_DRY, 0.22),
+            (ParamId::SIREN_ECHO_SEND, 0.62),
+            (ParamId::SIREN_REVERB_SEND, 0.55),
+        ],
+    },
+    ModulePreset {
+        name: "FX 16",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 655.0),
+            (ParamId::SIREN_RATE_HZ, 2.8),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 1.0),
+            (ParamId::SIREN_ECHO_SEND, 0.05),
+            (ParamId::SIREN_REVERB_SEND, 0.04),
+        ],
+    },
+    ModulePreset {
+        name: "Soundboy",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 825.0),
+            (ParamId::SIREN_RATE_HZ, 5.6),
+            (ParamId::SIREN_DEPTH, 0.96),
+            (ParamId::SIREN_DRY, 0.55),
+            (ParamId::SIREN_ECHO_SEND, 0.10),
+            (ParamId::SIREN_REVERB_SEND, 0.05),
+        ],
+    },
+    ModulePreset {
+        name: "Bristol",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 275.0),
+            (ParamId::SIREN_RATE_HZ, 1.4),
+            (ParamId::SIREN_DEPTH, 0.87),
+            (ParamId::SIREN_DRY, 0.98),
+            (ParamId::SIREN_ECHO_SEND, 0.18),
+            (ParamId::SIREN_REVERB_SEND, 0.12),
+        ],
+    },
+    ModulePreset {
+        name: "Jungle Call",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 5.0),
+            (ParamId::SIREN_PITCH_HZ, 1_150.0),
+            (ParamId::SIREN_RATE_HZ, 7.0),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 0.90),
+            (ParamId::SIREN_ECHO_SEND, 0.12),
+            (ParamId::SIREN_REVERB_SEND, 0.06),
+        ],
+    },
+    ModulePreset {
+        name: "Voltage",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 815.0),
+            (ParamId::SIREN_RATE_HZ, 4.2),
+            (ParamId::SIREN_DEPTH, 0.89),
+            (ParamId::SIREN_DRY, 0.80),
+            (ParamId::SIREN_ECHO_SEND, 0.14),
+            (ParamId::SIREN_REVERB_SEND, 0.04),
+        ],
+    },
+    ModulePreset {
+        name: "War Cry",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 4.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 445.0),
+            (ParamId::SIREN_RATE_HZ, 0.42),
+            (ParamId::SIREN_DEPTH, 0.91),
+            (ParamId::SIREN_DRY, 0.80),
+            (ParamId::SIREN_ECHO_SEND, 0.18),
+            (ParamId::SIREN_REVERB_SEND, 0.16),
+        ],
+    },
+];
+
+const ECHO_PRESETS: [ModulePreset; 6] = [
+    ModulePreset {
+        name: "Classic Dub",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 1.0),
+            (ParamId::ECHO_TIME_MS, 360.0),
+            (ParamId::ECHO_FEEDBACK, 0.66),
+            (ParamId::ECHO_TONE, 0.45),
+            (ParamId::ECHO_MODULATION, 0.25),
+            (ParamId::ECHO_RETURN, 0.70),
+        ],
+    },
+    ModulePreset {
+        name: "Space Slap",
+        values: &[
+            (ParamId::ECHO_SYNC, 0.0),
+            (ParamId::ECHO_DIVISION, 0.0),
+            (ParamId::ECHO_TIME_MS, 115.0),
+            (ParamId::ECHO_FEEDBACK, 0.35),
+            (ParamId::ECHO_TONE, 0.78),
+            (ParamId::ECHO_MODULATION, 0.05),
+            (ParamId::ECHO_RETURN, 0.45),
+        ],
+    },
+    ModulePreset {
+        name: "Feedback Wash",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 0.0),
+            (ParamId::ECHO_TIME_MS, 480.0),
+            (ParamId::ECHO_FEEDBACK, 0.84),
+            (ParamId::ECHO_TONE, 0.22),
+            (ParamId::ECHO_MODULATION, 0.65),
+            (ParamId::ECHO_RETURN, 0.85),
+        ],
+    },
+    ModulePreset {
+        name: "Fast Skank",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 2.0),
+            (ParamId::ECHO_TIME_MS, 160.0),
+            (ParamId::ECHO_FEEDBACK, 0.55),
+            (ParamId::ECHO_TONE, 0.82),
+            (ParamId::ECHO_MODULATION, 0.10),
+            (ParamId::ECHO_RETURN, 0.58),
+        ],
+    },
+    ModulePreset {
+        name: "Dark Tape",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 1.0),
+            (ParamId::ECHO_TIME_MS, 320.0),
+            (ParamId::ECHO_FEEDBACK, 0.62),
+            (ParamId::ECHO_TONE, 0.25),
+            (ParamId::ECHO_MODULATION, 0.45),
+            (ParamId::ECHO_RETURN, 0.68),
+        ],
+    },
+    ModulePreset {
+        name: "Long Dub Throw",
+        values: &[
+            (ParamId::ECHO_SYNC, 0.0),
+            (ParamId::ECHO_DIVISION, 0.0),
+            (ParamId::ECHO_TIME_MS, 650.0),
+            (ParamId::ECHO_FEEDBACK, 0.70),
+            (ParamId::ECHO_TONE, 0.55),
+            (ParamId::ECHO_MODULATION, 0.40),
+            (ParamId::ECHO_RETURN, 0.78),
+        ],
+    },
+];
+
+const REVERB_PRESETS: [ModulePreset; 6] = [
+    ModulePreset {
+        name: "Tubby Spring",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.88),
+            (ParamId::REVERB_TONE, 0.85),
+            (ParamId::REVERB_DAMPING, 0.25),
+            (ParamId::REVERB_RETURN, 0.85),
+        ],
+    },
+    ModulePreset {
+        name: "Dark Tank",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.78),
+            (ParamId::REVERB_TONE, 0.28),
+            (ParamId::REVERB_DAMPING, 0.65),
+            (ParamId::REVERB_RETURN, 0.60),
+        ],
+    },
+    ModulePreset {
+        name: "Yard Room",
+        values: &[
+            (ParamId::REVERB_TYPE, 1.0),
+            (ParamId::REVERB_DECAY, 0.35),
+            (ParamId::REVERB_TONE, 0.55),
+            (ParamId::REVERB_DAMPING, 0.80),
+            (ParamId::REVERB_RETURN, 0.35),
+        ],
+    },
+    ModulePreset {
+        name: "Cavern Wash",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.92),
+            (ParamId::REVERB_TONE, 0.75),
+            (ParamId::REVERB_DAMPING, 0.18),
+            (ParamId::REVERB_RETURN, 0.88),
+        ],
+    },
+    ModulePreset {
+        name: "Dub Hall",
+        values: &[
+            (ParamId::REVERB_TYPE, 1.0),
+            (ParamId::REVERB_DECAY, 0.78),
+            (ParamId::REVERB_TONE, 0.45),
+            (ParamId::REVERB_DAMPING, 0.45),
+            (ParamId::REVERB_RETURN, 0.65),
+        ],
+    },
+    ModulePreset {
+        name: "Tight Splash",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.42),
+            (ParamId::REVERB_TONE, 0.85),
+            (ParamId::REVERB_DAMPING, 0.20),
+            (ParamId::REVERB_RETURN, 0.50),
+        ],
+    },
+];
+
+const FILTER_PRESETS: [ModulePreset; 6] = [
+    ModulePreset {
+        name: "Sub Sweep",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 320.0),
+            (ParamId::FILTER_RESONANCE, 3.2),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Radio Skank",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 2.0),
+            (ParamId::FILTER_CUTOFF_HZ, 1_250.0),
+            (ParamId::FILTER_RESONANCE, 6.5),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "High-Pass Build",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 1.0),
+            (ParamId::FILTER_CUTOFF_HZ, 650.0),
+            (ParamId::FILTER_RESONANCE, 2.2),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Master Tail LP",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 600.0),
+            (ParamId::FILTER_RESONANCE, 2.4),
+            (ParamId::DUB_FILTER_ROUTING, 1.0),
+        ],
+    },
+    ModulePreset {
+        name: "Master Wash HP",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 1.0),
+            (ParamId::FILTER_CUTOFF_HZ, 480.0),
+            (ParamId::FILTER_RESONANCE, 1.8),
+            (ParamId::DUB_FILTER_ROUTING, 1.0),
+        ],
+    },
+    ModulePreset {
+        name: "Bypass",
+        values: &[
+            (ParamId::FILTER_ENABLED, 0.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 18_000.0),
+            (ParamId::FILTER_RESONANCE, 0.7),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
+];
+
+pub fn factory_presets() -> Vec<SoundPreset> {
+    // Every global preset pins the colour filter neutral and both deck FX paths live; only the
+    // module-specific voicings below are allowed to vary.
+    let default = ParamStore::new();
+    default.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
+    default.set_bool(ParamId::DECK_A_FX_ENABLED, true);
+    default.set_bool(ParamId::DECK_B_FX_ENABLED, true);
+
+    let heavy = ParamStore::new();
+    for (index, gain) in [1.5, 0.0, -1.0, -4.0].into_iter().enumerate() {
+        heavy.set(ParamId::BAND_GAIN[index], gain);
+    }
+    heavy.set(ParamId::BAND_ECHO_SEND[0], 0.08);
+    heavy.set(ParamId::BAND_ECHO_SEND[1], 0.20);
+    heavy.set(ParamId::BAND_ECHO_SEND[2], 0.32);
+    heavy.set(ParamId::BAND_ECHO_SEND[3], 0.40);
+    heavy.set(ParamId::BAND_REVERB_SEND[0], 0.02);
+    heavy.set(ParamId::BAND_REVERB_SEND[1], 0.05);
+    heavy.set(ParamId::BAND_REVERB_SEND[2], 0.12);
+    heavy.set(ParamId::BAND_REVERB_SEND[3], 0.18);
+    heavy.set(ParamId::ECHO_TIME_MS, 360.0);
+    heavy.set(ParamId::ECHO_FEEDBACK, 0.68);
+    heavy.set(ParamId::ECHO_TONE, 0.50);
+    heavy.set(ParamId::ECHO_RETURN, 0.78);
+    heavy.set(ParamId::REVERB_TYPE, 0.0);
+    heavy.set(ParamId::REVERB_DECAY, 0.78);
+    heavy.set(ParamId::REVERB_DAMPING, 0.50);
+    heavy.set(ParamId::REVERB_RETURN, 0.62);
+    heavy.set_bool(ParamId::FILTER_ENABLED, true);
+    heavy.set(ParamId::FILTER_MODE, 0.0);
+    heavy.set(ParamId::FILTER_CUTOFF_HZ, 1_100.0);
+    heavy.set(ParamId::FILTER_RESONANCE, 1.0);
+    heavy.set(ParamId::SIREN_ECHO_SEND, 0.45);
+    heavy.set(ParamId::SIREN_REVERB_SEND, 0.18);
+    heavy.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
+    heavy.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
+    heavy.set_bool(ParamId::DECK_A_FX_ENABLED, true);
+    heavy.set_bool(ParamId::DECK_B_FX_ENABLED, true);
+
+    let fx = ParamStore::new();
+    fx.set_bool(ParamId::FILTER_ENABLED, true);
+    fx.set(ParamId::FILTER_MODE, 0.0);
+    fx.set(ParamId::FILTER_CUTOFF_HZ, 6_000.0);
+    fx.set(ParamId::FILTER_RESONANCE, 0.8);
+    fx.set_bool(ParamId::ECHO_SYNC, true);
+    fx.set(ParamId::ECHO_DIVISION, 1.0);
+    fx.set(ParamId::ECHO_FEEDBACK, 0.55);
+    fx.set(ParamId::ECHO_TONE, 0.55);
+    fx.set(ParamId::ECHO_RETURN, 0.62);
+    fx.set(ParamId::REVERB_TYPE, 0.0);
+    fx.set(ParamId::REVERB_DECAY, 0.72);
+    fx.set(ParamId::REVERB_TONE, 0.60);
+    fx.set(ParamId::REVERB_RETURN, 0.55);
+    fx.set(ParamId::SIREN_WAVEFORM, 1.0);
+    fx.set(ParamId::SIREN_LFO_SHAPE, 2.0);
+    fx.set(ParamId::SIREN_PITCH_HZ, 780.0);
+    fx.set(ParamId::SIREN_RATE_HZ, 6.0);
+    fx.set(ParamId::SIREN_DEPTH, 0.80);
+    fx.set(ParamId::SIREN_DRY, 0.85);
+    fx.set(ParamId::SIREN_ECHO_SEND, 0.55);
+    fx.set(ParamId::SIREN_REVERB_SEND, 0.22);
+    for index in 0..crate::audio::sampler::PAD_COUNT {
+        fx.set(ParamId::SAMPLE_ECHO_SEND[index], 0.22);
+        fx.set(ParamId::SAMPLE_REVERB_SEND[index], 0.10);
+    }
+    fx.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
+    fx.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
+    fx.set_bool(ParamId::DECK_A_FX_ENABLED, true);
+    fx.set_bool(ParamId::DECK_B_FX_ENABLED, true);
+
+    let sound_system = ParamStore::new();
+    sound_system.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+    sound_system.set(ParamId::BUS_GLUE_THRESHOLD_DB, -16.0);
+    sound_system.set(ParamId::BUS_GLUE_MIX, 0.35);
+    sound_system.set_bool(ParamId::ECHO_SYNC, true);
+    sound_system.set(ParamId::ECHO_DIVISION, 1.0);
+    sound_system.set(ParamId::ECHO_TIME_MS, 360.0);
+    sound_system.set(ParamId::ECHO_FEEDBACK, 0.62);
+    sound_system.set(ParamId::ECHO_TONE, 0.48);
+    sound_system.set(ParamId::ECHO_MODULATION, 0.28);
+    sound_system.set(ParamId::ECHO_RETURN, 0.66);
+    sound_system.set(ParamId::REVERB_TYPE, 0.0);
+    sound_system.set(ParamId::REVERB_DECAY, 0.78);
+    sound_system.set(ParamId::REVERB_TONE, 0.72);
+    sound_system.set(ParamId::REVERB_DAMPING, 0.30);
+    sound_system.set(ParamId::REVERB_RETURN, 0.62);
+    sound_system.set_bool(ParamId::FILTER_ENABLED, true);
+    sound_system.set(ParamId::FILTER_MODE, 0.0);
+    sound_system.set(ParamId::FILTER_CUTOFF_HZ, 8_000.0);
+    sound_system.set(ParamId::FILTER_RESONANCE, 0.8);
+    sound_system.set(ParamId::SIREN_ECHO_SEND, 0.35);
+    sound_system.set(ParamId::SIREN_REVERB_SEND, 0.15);
+    sound_system.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
+    sound_system.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
+    sound_system.set_bool(ParamId::DECK_A_FX_ENABLED, true);
+    sound_system.set_bool(ParamId::DECK_B_FX_ENABLED, true);
+
+    let steppers = ParamStore::new();
+    steppers.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+    steppers.set(ParamId::BUS_GLUE_THRESHOLD_DB, -14.0);
+    steppers.set(ParamId::BUS_GLUE_MIX, 0.30);
+    steppers.set_bool(ParamId::ECHO_SYNC, true);
+    steppers.set(ParamId::ECHO_DIVISION, 2.0);
+    steppers.set(ParamId::ECHO_TIME_MS, 160.0);
+    steppers.set(ParamId::ECHO_FEEDBACK, 0.56);
+    steppers.set(ParamId::ECHO_TONE, 0.66);
+    steppers.set(ParamId::ECHO_MODULATION, 0.12);
+    steppers.set(ParamId::ECHO_RETURN, 0.58);
+    steppers.set(ParamId::REVERB_TYPE, 1.0);
+    steppers.set(ParamId::REVERB_DECAY, 0.48);
+    steppers.set(ParamId::REVERB_TONE, 0.55);
+    steppers.set(ParamId::REVERB_DAMPING, 0.62);
+    steppers.set(ParamId::REVERB_RETURN, 0.45);
+    steppers.set(ParamId::SIREN_ECHO_SEND, 0.40);
+    steppers.set(ParamId::SIREN_REVERB_SEND, 0.15);
+    steppers.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
+    steppers.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
+    steppers.set_bool(ParamId::DECK_A_FX_ENABLED, true);
+    steppers.set_bool(ParamId::DECK_B_FX_ENABLED, true);
+
+    vec![
+        SoundPreset::from_store(&default, "Default"),
+        SoundPreset::from_store(&heavy, "Heavy Dub"),
+        SoundPreset::from_store(&fx, "Siren / FX Ready"),
+        SoundPreset::from_store(&sound_system, "Sound System"),
+        SoundPreset::from_store(&steppers, "Steppers / Club"),
+    ]
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("SLKTR");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("slktr");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        #[cfg(target_os = "macos")]
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("SLKTR");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return PathBuf::from(home).join(".config").join("slktr");
+        }
+    }
+    std::env::temp_dir().join("slktr")
+}
+
+pub fn preset_path() -> PathBuf {
+    config_dir().join("preset.json")
+}
+
+pub fn mapping_path() -> PathBuf {
+    config_dir().join("mapping.json")
+}
+
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    save_settings_file(&settings_path(), settings)
+}
+
+pub fn load_settings() -> Result<Option<AppSettings>, String> {
+    load_settings_file(&settings_path())
+}
+
+fn save_settings_file(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    save_json(path, settings)
+}
+
+fn load_settings_file(path: &Path) -> Result<Option<AppSettings>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut settings: AppSettings = load_json(path)?;
+    let migrated = settings.migrate()?;
+    settings.validate()?;
+    if migrated {
+        // Best effort: a read-only config still gets the in-memory migration for this run.
+        let _ = save_settings_file(path, &settings);
+    }
+    Ok(Some(settings))
+}
+
+pub fn save_default_preset(preset: &SoundPreset) -> Result<(), String> {
+    save_json(&preset_path(), preset)
+}
+
+pub fn load_default_preset() -> Result<Option<SoundPreset>, String> {
+    if !preset_path().exists() {
+        return Ok(None);
+    }
+    load_json(&preset_path()).map(Some)
+}
+
+pub fn export_preset(path: &Path, preset: &SoundPreset) -> Result<(), String> {
+    save_json(path, preset)
+}
+
+pub fn import_preset(path: &Path) -> Result<SoundPreset, String> {
+    load_json(path)
+}
+
+pub fn save_default_mapping(table: &MappingTable) -> Result<(), String> {
+    save_json(&mapping_path(), &table.to_profile("SLKTR"))
+}
+
+pub fn load_default_mapping() -> Result<Option<MappingTable>, String> {
+    if !mapping_path().exists() {
+        return Ok(None);
+    }
+    let profile: MappingProfile = load_json(&mapping_path())?;
+    MappingTable::from_profile(&profile).map(Some)
+}
+
+pub fn export_mapping(path: &Path, table: &MappingTable) -> Result<(), String> {
+    save_json(path, &table.to_profile("SLKTR"))
+}
+
+pub fn import_mapping(path: &Path) -> Result<MappingTable, String> {
+    let profile: MappingProfile = load_json(path)?;
+    MappingTable::from_profile(&profile)
+}
+
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    let file = std::fs::File::create(&tmp_path)
+        .map_err(|error| format!("could not create {}: {error}", tmp_path.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut out = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, value).map_err(std::io::Error::other)?;
+        out.flush()?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("could not write {}: {error}", tmp_path.display()));
+    }
+    std::fs::rename(&tmp_path, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("could not replace {}: {error}", path.display())
+    })
+}
+
+fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    serde_json::from_str(&json)
+        .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::mapping::{BindingKind, BindingMode, BindingSpec};
+    use serde_json::json;
+
+    fn apply_module_preset_to_store(
+        store: &ParamStore,
+        module: ModuleKind,
+        index: usize,
+    ) -> Option<&'static str> {
+        let preset = module.presets().get(index)?;
+        preset.apply(store);
+        Some(preset.name)
+    }
+
+    fn expected_module_params(module: ModuleKind) -> Vec<ParamId> {
+        match module {
+            ModuleKind::Siren => vec![
+                ParamId::SIREN_WAVEFORM,
+                ParamId::SIREN_LFO_SHAPE,
+                ParamId::SIREN_PITCH_HZ,
+                ParamId::SIREN_RATE_HZ,
+                ParamId::SIREN_DEPTH,
+                ParamId::SIREN_DRY,
+                ParamId::SIREN_ECHO_SEND,
+                ParamId::SIREN_REVERB_SEND,
+            ],
+            ModuleKind::Echo => vec![
+                ParamId::ECHO_SYNC,
+                ParamId::ECHO_DIVISION,
+                ParamId::ECHO_TIME_MS,
+                ParamId::ECHO_FEEDBACK,
+                ParamId::ECHO_TONE,
+                ParamId::ECHO_MODULATION,
+                ParamId::ECHO_RETURN,
+            ],
+            ModuleKind::Reverb => vec![
+                ParamId::REVERB_TYPE,
+                ParamId::REVERB_DECAY,
+                ParamId::REVERB_TONE,
+                ParamId::REVERB_DAMPING,
+                ParamId::REVERB_RETURN,
+            ],
+            ModuleKind::Filter => vec![
+                ParamId::FILTER_ENABLED,
+                ParamId::FILTER_MODE,
+                ParamId::FILTER_CUTOFF_HZ,
+                ParamId::FILTER_RESONANCE,
+                ParamId::DUB_FILTER_ROUTING,
+            ],
+        }
+    }
+
+    #[test]
+    fn module_presets_cover_modules_stay_in_spec_and_isolate_writes() {
+        const MODULES: [ModuleKind; 4] = [
+            ModuleKind::Siren,
+            ModuleKind::Echo,
+            ModuleKind::Reverb,
+            ModuleKind::Filter,
+        ];
+        const EXPECTED_COUNTS: [usize; 4] = [20, 6, 6, 6];
+        for (module, expected_count) in MODULES.into_iter().zip(EXPECTED_COUNTS) {
+            assert_eq!(
+                module.presets().len(),
+                expected_count,
+                "{} has the wrong number of presets",
+                module.key()
+            );
+            let mut expected = expected_module_params(module);
+            expected.sort_by_key(|id| id.index());
+            let allowed = expected
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+
+            let mut names = std::collections::HashSet::new();
+            for preset in module.presets() {
+                assert!(
+                    names.insert(preset.name),
+                    "{} has a duplicate preset name {:?}",
+                    module.key(),
+                    preset.name
+                );
+                let mut ids = preset.values.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+                ids.sort_by_key(|id| id.index());
+                ids.dedup();
+                assert_eq!(
+                    ids,
+                    expected,
+                    "{} preset {:?} does not cover the module",
+                    module.key(),
+                    preset.name
+                );
+
+                for &(id, value) in preset.values {
+                    let spec = id.spec();
+                    assert!(
+                        value.is_finite(),
+                        "{} is not finite in {:?}",
+                        id.name(),
+                        preset.name
+                    );
+                    assert!(
+                        value >= spec.min && value <= spec.max,
+                        "{} = {value} is outside {}..={}",
+                        id.name(),
+                        spec.min,
+                        spec.max
+                    );
+                    assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
+                }
+
+                let store = ParamStore::new();
+                for id in ParamId::all() {
+                    let spec = id.spec();
+                    let value = spec.min + (spec.max - spec.min) * 0.37;
+                    store.set(id, value);
+                }
+                let before = store.snapshot();
+                preset.apply(&store);
+
+                for (id, before_value) in before {
+                    if allowed.contains(&id) {
+                        continue;
+                    }
+                    assert!(
+                        (store.get(id) - before_value).abs() < 1.0e-6,
+                        "{} preset {:?} wrote {}",
+                        module.key(),
+                        preset.name,
+                        id.name()
+                    );
+                }
+                for &(id, value) in preset.values {
+                    assert_eq!(
+                        store.get(id),
+                        id.spec().clamp(value),
+                        "{} preset {:?} did not apply {}",
+                        module.key(),
+                        preset.name,
+                        id.name()
+                    );
+                }
+            }
+        }
+
+        // Out-of-range values clamp to bounds; NaN falls back to the parameter default.
+        const EXTREME_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, 999.0)];
+        const NAN_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, f32::NAN)];
+        let store = ParamStore::new();
+        let extreme = ModulePreset {
+            name: "Extreme",
+            values: EXTREME_VALUES,
+        };
+        extreme.apply(&store);
+        assert_eq!(
+            store.get(ParamId::SIREN_RATE_HZ),
+            ParamId::SIREN_RATE_HZ.spec().max
+        );
+
+        let nan_preset = ModulePreset {
+            name: "Not finite",
+            values: NAN_VALUES,
+        };
+        nan_preset.apply(&store);
+        assert_eq!(
+            store.get(ParamId::SIREN_RATE_HZ),
+            ParamId::SIREN_RATE_HZ.spec().default
+        );
+
+        // The main-shell dropdown wrapper resolves the named preset and leaves other modules alone.
+        let store = ParamStore::new();
+        for id in ParamId::all() {
+            let spec = id.spec();
+            store.set(id, spec.min + (spec.max - spec.min) * 0.37);
+        }
+        let filter_before = store.get(ParamId::FILTER_CUTOFF_HZ);
+        let echo_before = store.get(ParamId::ECHO_TIME_MS);
+        let name = apply_module_preset_to_store(&store, ModuleKind::Echo, 0).unwrap();
+        assert_eq!(name, ModuleKind::Echo.presets()[0].name);
+        assert_eq!(
+            store.get(ParamId::FILTER_CUTOFF_HZ),
+            filter_before,
+            "Echo preset wrote the Filter module"
+        );
+        assert_ne!(store.get(ParamId::ECHO_TIME_MS), echo_before);
+        for &(id, value) in ModuleKind::Echo.presets()[0].values {
+            assert_eq!(store.get(id), id.spec().clamp(value));
+        }
+    }
+
+    #[test]
+    fn legacy_eight_pad_preset_only_applies_pad_fx_sends() {
+        // A pre-16-pad sound: only the first row's gain/send keys exist.
+        let mut parameters = serde_json::Map::new();
+        let mut legacy = Vec::new();
+        for slot in 0..8 {
+            let gain = 0.25 + slot as f32 * 0.08;
+            let echo = 0.9 - slot as f32 * 0.07;
+            let reverb = slot as f32 * 0.1;
+            legacy.push((slot, gain, echo, reverb));
+            parameters.insert(format!("pad_{}_gain", slot + 1), json!(gain));
+            parameters.insert(format!("pad_{}_echo_send", slot + 1), json!(echo));
+            parameters.insert(format!("pad_{}_reverb_send", slot + 1), json!(reverb));
+        }
+        let json = json!({
+            "schema_version": 1,
+            "name": "Eight pads",
+            "parameters": serde_json::Value::Object(parameters),
+        })
+        .to_string();
+        let preset = SoundPreset::from_json(&json).unwrap();
+        let store = ParamStore::new();
+        // Dirty every pad so the assertions prove gains/start/mode stay untouched while the
+        // missing second-row FX sends fall back to defaults.
+        for slot in 0..crate::audio::sampler::PAD_COUNT {
+            store.set(ParamId::SAMPLE_GAIN[slot], 0.0);
+            store.set(ParamId::SAMPLE_ECHO_SEND[slot], 1.0);
+            store.set(ParamId::SAMPLE_REVERB_SEND[slot], 1.0);
+            store.set(ParamId::SAMPLE_START[slot], 1.0);
+            store.set(ParamId::SAMPLE_PLAY_MODE[slot], 1.0);
+        }
+
+        preset.apply(&store).unwrap();
+        for (slot, _gain, echo, reverb) in legacy {
+            assert_eq!(
+                store.get(ParamId::SAMPLE_ECHO_SEND[slot]),
+                echo,
+                "pad {slot}"
+            );
+            assert_eq!(
+                store.get(ParamId::SAMPLE_REVERB_SEND[slot]),
+                reverb,
+                "pad {slot}"
+            );
+        }
+        for slot in 0..crate::audio::sampler::PAD_COUNT {
+            assert_eq!(store.get(ParamId::SAMPLE_GAIN[slot]), 0.0);
+            assert_eq!(store.get(ParamId::SAMPLE_START[slot]), 1.0);
+            assert_eq!(store.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]), 1);
+        }
+        for slot in 8..crate::audio::sampler::PAD_COUNT {
+            assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[slot]), 0.25);
+            assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[slot]), 0.0);
+        }
+    }
+
+    #[test]
+    fn sound_preset_json_round_trips_fx_apply_and_apply_full_restores_snapshot() {
+        let store = ParamStore::new();
+        store.set(ParamId::BAND_GAIN[1], -3.0);
+        store.set(ParamId::ECHO_FEEDBACK, 0.71);
+        let preset = SoundPreset::from_store(&store, "Test");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        let json = preset.to_json_pretty().unwrap();
+        let parsed = SoundPreset::from_json(&json).unwrap();
+        let target = ParamStore::new();
+        target.set(ParamId::BAND_GAIN[1], 2.5);
+        parsed.apply(&target).unwrap();
+        // FX params apply; the BAND_GAIN key in the JSON is ignored.
+        assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
+        assert_eq!(target.get(ParamId::BAND_GAIN[1]), 2.5);
+        // apply_full is the full-console debug path and restores snapshot keys including non-FX.
+        parsed.apply_full(&target).unwrap();
+        assert_eq!(target.get(ParamId::BAND_GAIN[1]), -3.0);
+        assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
+
+        // Phase 2 parameters serialize under their stable keys and round-trip through both paths.
+        let store = ParamStore::new();
+        store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+        store.set(ParamId::COLOR_FILTER_SWEEP, -0.65);
+        store.set(ParamId::COLOR_FILTER_RESONANCE, 5.5);
+        store.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+        store.set(ParamId::BUS_GLUE_THRESHOLD_DB, -24.0);
+        store.set(ParamId::BUS_GLUE_MIX, 0.75);
+        store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+        store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+        store.set(ParamId::PHONES_LEVEL, 0.35);
+
+        let preset = SoundPreset::from_store(&store, "Phase 2");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        let json = preset.to_json_pretty().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parameters = value["parameters"].as_object().unwrap();
+        for key in [
+            "color_filter_enabled",
+            "color_filter_sweep",
+            "color_filter_resonance",
+            "bus_glue_enabled",
+            "bus_glue_threshold",
+            "bus_glue_mix",
+            "deck_a_fx_enabled",
+            "deck_b_fx_enabled",
+            "phones_level",
+            // Legacy insert slots still serialize for older builds and mapping profiles.
+            "dub_drive_enabled",
+            "tremolo_enabled",
+        ] {
+            assert!(parameters.contains_key(key), "preset JSON is missing {key}");
+        }
+
+        let parsed = SoundPreset::from_json(&json).unwrap();
+        let target = ParamStore::new();
+        parsed.apply(&target).unwrap();
+        assert!(target.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(target.get(ParamId::COLOR_FILTER_SWEEP), -0.65);
+        assert_eq!(target.get(ParamId::COLOR_FILTER_RESONANCE), 5.5);
+        assert!(target.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(target.get(ParamId::BUS_GLUE_THRESHOLD_DB), -24.0);
+        assert_eq!(target.get(ParamId::BUS_GLUE_MIX), 0.75);
+        assert!(!target.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(!target.get_bool(ParamId::DECK_B_FX_ENABLED));
+        // Phones level is not FX-scoped, so apply leaves it at its prior value.
+        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.8);
+        // apply_full is the debug dev_state path and restores the full snapshot.
+        parsed.apply_full(&target).unwrap();
+        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.35);
+
+        // Full snapshot round-trip restores every parameter bit-for-bit.
+        let source = ParamStore::new();
+        for id in ParamId::all() {
+            source.set(id, dirty_value(id));
+        }
+        let expected = source.snapshot();
+        assert_eq!(expected.len(), ParamId::COUNT);
+
+        let preset = SoundPreset::from_store(&source, "Full Snapshot");
+        assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        let json = preset.to_json_pretty().unwrap();
+        let parsed = SoundPreset::from_json(&json).unwrap();
+
+        let target = ParamStore::new();
+        for id in ParamId::all() {
+            target.set(id, id.spec().default);
+        }
+        parsed.apply_full(&target).unwrap();
+        for (id, value) in &expected {
+            assert_eq!(
+                target.get(*id).to_bits(),
+                value.to_bits(),
+                "apply_full did not restore {}",
+                id.name()
+            );
+        }
+
+        // apply_full ignores unknown keys just like the legacy apply did.
+        let parsed_with_unknown = SoundPreset::from_json(
+            &json!({
+                "schema_version": 1,
+                "name": "Full plus unknown",
+                "parameters": {
+                    "future_parameter": 7.0,
+                    "echo_feedback": 0.33,
+                    "master_gain": -4.5
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let full_store = ParamStore::new();
+        full_store.set(ParamId::ECHO_TONE, 0.12);
+        full_store.set(ParamId::BAND_GAIN[0], 3.0);
+        parsed_with_unknown.apply_full(&full_store).unwrap();
+        assert_eq!(full_store.get(ParamId::ECHO_FEEDBACK), 0.33);
+        assert_eq!(full_store.get(ParamId::MASTER_GAIN), -4.5);
+        // Missing keys take defaults on the full apply path.
+        assert_eq!(
+            full_store.get(ParamId::ECHO_TONE),
+            ParamId::ECHO_TONE.spec().default
+        );
+        assert_eq!(full_store.get(ParamId::BAND_GAIN[0]), 0.0);
+    }
+
+    const PHASE_TWO_PARAMS: [ParamId; 9] = [
+        ParamId::COLOR_FILTER_ENABLED,
+        ParamId::COLOR_FILTER_SWEEP,
+        ParamId::COLOR_FILTER_RESONANCE,
+        ParamId::BUS_GLUE_ENABLED,
+        ParamId::BUS_GLUE_THRESHOLD_DB,
+        ParamId::BUS_GLUE_MIX,
+        ParamId::DECK_A_FX_ENABLED,
+        ParamId::DECK_B_FX_ENABLED,
+        ParamId::PHONES_LEVEL,
+    ];
+
+    #[test]
+    fn legacy_and_unknown_preset_keys_take_fx_defaults_and_ignore_non_fx() {
+        // A pre-Phase 2 file: stable 0.1.0 keys only, no colour/glue/deck-FX/phones entries.
+        let json = json!({
+            "schema_version": 1,
+            "name": "Legacy 0.1.0",
+            "parameters": {
+                "echo_feedback": 0.82,
+                "master_gain": -6.0,
+                "deck_a_echo_send": 0.7,
+                "dub_drive_enabled": 1.0,
+                "tremolo_enabled": 1.0,
+                "tremolo_rate": 6.0
+            }
+        })
+        .to_string();
+        let preset = SoundPreset::from_json(&json).unwrap();
+        let store = ParamStore::new();
+        // Dirty every Phase 2 slot so the assertions prove missing FX keys reset while non-FX
+        // slots are left untouched.
+        for id in PHASE_TWO_PARAMS {
+            let spec = id.spec();
+            store.set(
+                id,
+                if spec.default == spec.max {
+                    spec.min
+                } else {
+                    spec.max
+                },
+            );
+        }
+        let phones_before = store.get(ParamId::PHONES_LEVEL);
+
+        preset.apply(&store).unwrap();
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
+        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.7);
+        // master_gain is not FX-scoped, so the legacy key is ignored.
+        assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
+        // Legacy insert keys remain addressable so old files still reproduce their state.
+        assert!(store.get_bool(ParamId::DUB_DRIVE_ENABLED));
+        assert!(store.get_bool(ParamId::TREMOLO_ENABLED));
+        assert_eq!(store.get(ParamId::TREMOLO_RATE_HZ), 6.0);
+
+        assert!(!store.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.0);
+        assert_eq!(store.get(ParamId::COLOR_FILTER_RESONANCE), 2.0);
+        assert!(!store.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(store.get(ParamId::BUS_GLUE_THRESHOLD_DB), -18.0);
+        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.5);
+        assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
+        // Phones level is headphone monitoring, not FX: its dirtied value stays.
+        assert_eq!(store.get(ParamId::PHONES_LEVEL), phones_before);
+
+        // Unknown keys are ignored; present FX keys apply and missing FX keys take defaults.
+        let json = json!({
+            "schema_version": 1,
+            "name": "Future",
+            "parameters": {
+                "future_parameter": 42.0,
+                "echo_feedback": 0.9
+            }
+        })
+        .to_string();
+        let preset = SoundPreset::from_json(&json).unwrap();
+        let store = ParamStore::new();
+        store.set(ParamId::ECHO_FEEDBACK, 0.1);
+        store.set(ParamId::ECHO_TONE, 0.17);
+        store.set(ParamId::BAND_GAIN[2], 4.0);
+        preset.apply(&store).unwrap();
+        // Present FX key is applied; missing FX key returns to its default.
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.9);
+        assert_eq!(
+            store.get(ParamId::ECHO_TONE),
+            ParamId::ECHO_TONE.spec().default
+        );
+        // Non-FX key stays at its prior value.
+        assert_eq!(store.get(ParamId::BAND_GAIN[2]), 4.0);
+    }
+
+    fn dirty_value(id: ParamId) -> f32 {
+        let spec = id.spec();
+        let raw = match spec.kind {
+            crate::params::ParamKind::Boolean => {
+                if spec.default >= 0.5 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            crate::params::ParamKind::Choice => {
+                let count = spec.variants.len() as f32;
+                (spec.default.round() + 1.0) % count
+            }
+            crate::params::ParamKind::Continuous => {
+                if (spec.default - spec.min).abs() > (spec.max - spec.default).abs() {
+                    spec.min + (spec.default - spec.min) * 0.25
+                } else {
+                    spec.max - (spec.max - spec.default) * 0.25
+                }
+            }
+        };
+        spec.clamp(raw)
+    }
+
+    fn non_fx_ids() -> Vec<ParamId> {
+        ParamId::all().filter(|&id| !is_fx_scoped(id)).collect()
+    }
+
+    fn dirty_all_non_fx(store: &ParamStore) -> Vec<(ParamId, u32)> {
+        let mut before = Vec::new();
+        for id in non_fx_ids() {
+            store.set(id, dirty_value(id));
+            before.push((id, store.get(id).to_bits()));
+        }
+        before
+    }
+
+    fn assert_non_fx_bits_unchanged(store: &ParamStore, before: &[(ParamId, u32)], context: &str) {
+        for &(id, bits) in before {
+            assert_eq!(
+                store.get(id).to_bits(),
+                bits,
+                "{context} wrote non-FX {}",
+                id.name()
+            );
+        }
+    }
+
+    fn expected_fx_ids() -> Vec<ParamId> {
+        let mut ids = vec![
+            // Tape Echo
+            ParamId::ECHO_SYNC,
+            ParamId::ECHO_DIVISION,
+            ParamId::ECHO_CLOCK_SYNC,
+            ParamId::ECHO_ENABLED,
+            ParamId::ECHO_TIME_MS,
+            ParamId::ECHO_FEEDBACK,
+            ParamId::ECHO_TONE,
+            ParamId::ECHO_MODULATION,
+            ParamId::ECHO_RETURN,
+            ParamId::ECHO_SEND,
+            ParamId::ECHO_SEND_BANDPASS_HZ,
+            ParamId::ECHO_SEND_BANDPASS_Q,
+            ParamId::ECHO_PUNCH,
+            ParamId::DECK_A_ECHO_SEND,
+            ParamId::DECK_B_ECHO_SEND,
+            // Reverb
+            ParamId::REVERB_TYPE,
+            ParamId::REVERB_ENABLED,
+            ParamId::REVERB_DECAY,
+            ParamId::REVERB_DAMPING,
+            ParamId::REVERB_TONE,
+            ParamId::REVERB_RETURN,
+            ParamId::REVERB_SEND,
+            ParamId::REVERB_SEND_BANDPASS_HZ,
+            ParamId::REVERB_SEND_BANDPASS_Q,
+            ParamId::REVERB_PUNCH,
+            ParamId::DECK_A_REVERB_SEND,
+            ParamId::DECK_B_REVERB_SEND,
+            // Dub Filter
+            ParamId::FILTER_CUTOFF_HZ,
+            ParamId::FILTER_RESONANCE,
+            ParamId::FILTER_MODE,
+            ParamId::FILTER_ENABLED,
+            ParamId::DUB_FILTER_ROUTING,
+            // Dub Siren
+            ParamId::SIREN_WAVEFORM,
+            ParamId::SIREN_PITCH_HZ,
+            ParamId::SIREN_RATE_HZ,
+            ParamId::SIREN_DEPTH,
+            ParamId::SIREN_TRIGGER,
+            ParamId::SIREN_ECHO_SEND,
+            ParamId::SIREN_REVERB_SEND,
+            ParamId::SIREN_DRY,
+            ParamId::SIREN_LATCH,
+            ParamId::SIREN_ENABLED,
+            ParamId::SIREN_LFO_SHAPE,
+            // Master Inserts
+            ParamId::COLOR_FILTER_ENABLED,
+            ParamId::COLOR_FILTER_SWEEP,
+            ParamId::COLOR_FILTER_RESONANCE,
+            ParamId::BUS_GLUE_ENABLED,
+            ParamId::BUS_GLUE_THRESHOLD_DB,
+            ParamId::BUS_GLUE_MIX,
+            ParamId::DUB_DRIVE_ENABLED,
+            ParamId::DUB_DRIVE_AMOUNT,
+            ParamId::DUB_DRIVE_MIX,
+            ParamId::TREMOLO_ENABLED,
+            ParamId::TREMOLO_RATE_HZ,
+            ParamId::TREMOLO_DEPTH,
+            // FX path switches
+            ParamId::AUX_PUNCH_ENABLED,
+            ParamId::DECK_A_FX_ENABLED,
+            ParamId::DECK_B_FX_ENABLED,
+        ];
+        ids.extend(ParamId::SAMPLE_ECHO_SEND);
+        ids.extend(ParamId::SAMPLE_REVERB_SEND);
+        ids
+    }
+
+    #[test]
+    fn fx_scope_is_exactly_the_fx_module_allowlist() {
+        let mut expected = expected_fx_ids();
+        expected.sort_by_key(|id| id.index());
+        expected.dedup();
+        let mut actual = ParamId::all()
+            .filter(|&id| is_fx_scoped(id))
+            .collect::<Vec<_>>();
+        actual.sort_by_key(|id| id.index());
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 90);
+        assert_eq!(non_fx_ids().len(), ParamId::COUNT - 90);
+
+        // Deck/transport/isolator/master-state parameters must never be FX-scoped.
+        for id in [
+            ParamId::BAND_GAIN[0],
+            ParamId::BAND_GAIN_B[0],
+            ParamId::BAND_KILL[0],
+            ParamId::BAND_KILL_B[0],
+            ParamId::BAND_KILL_MOMENTARY[0],
+            ParamId::BAND_KILL_MOMENTARY_B[0],
+            ParamId::BAND_ECHO_SEND[0],
+            ParamId::BAND_REVERB_SEND[0],
+            ParamId::CROSSOVER_SUB_HZ,
+            ParamId::CROSSOVER_BASS_HZ,
+            ParamId::CROSSOVER_MID_HZ,
+            ParamId::DECK_A_SOURCE,
+            ParamId::DECK_B_SOURCE,
+            ParamId::DECK_A_LOOP_AB,
+            ParamId::INPUT_ENABLED,
+            ParamId::INPUT_GAIN,
+            ParamId::DECK_A_GAIN,
+            ParamId::DECK_B_GAIN,
+            ParamId::DECK_A_PITCH,
+            ParamId::DECK_B_PITCH,
+            ParamId::DECK_A_NUDGE,
+            ParamId::DECK_B_NUDGE,
+            ParamId::DECK_A_SYNC,
+            ParamId::DECK_B_SYNC,
+            ParamId::DECK_A_MASTER,
+            ParamId::DECK_B_MASTER,
+            ParamId::DECK_A_KEY_LOCK,
+            ParamId::DECK_B_KEY_LOCK,
+            ParamId::CROSSFADER,
+            ParamId::CROSSFADER_CURVE,
+            ParamId::MASTER_GAIN,
+            ParamId::LIMITER_CEILING,
+            ParamId::PHONES_LEVEL,
+            ParamId::DECK_A_CUE,
+            ParamId::DECK_B_CUE,
+            ParamId::CUE_MIX,
+            ParamId::CUE_SPLIT_MONO,
+            ParamId::TEMPO_BPM,
+            ParamId::SINGLE_DECK_MODE,
+            ParamId::INPUT_ROUTING,
+            ParamId::SAMPLER_THROUGH_KILLS,
+            ParamId::SAMPLE_GAIN[0],
+            ParamId::SAMPLE_PLAY_MODE[0],
+            ParamId::SAMPLE_START[0],
+        ] {
+            assert!(!is_fx_scoped(id), "{} must not be FX-scoped", id.name());
+        }
+    }
+
+    #[test]
+    fn sound_presets_only_write_fx_scoped_parameters() {
+        let presets = factory_presets();
+        let entries: &[(&str, f64)] = &[
+            ("echo_feedback", 0.77),
+            ("echo_time", 420.0),
+            ("reverb_decay", 0.41),
+            ("filter_cutoff", 2_200.0),
+            ("filter_enabled", 1.0),
+            ("siren_rate", 7.5),
+            ("color_filter_enabled", 1.0),
+            ("color_filter_sweep", 0.6),
+            ("bus_glue_enabled", 1.0),
+            ("bus_glue_mix", 0.66),
+            ("deck_a_echo_send", 0.83),
+            ("deck_b_reverb_send", 0.44),
+            ("pad_16_echo_send", 0.91),
+            ("pad_9_reverb_send", 0.52),
+            ("echo_enabled", 1.0),
+            ("siren_enabled", 0.0),
+            ("deck_a_fx_enabled", 0.0),
+            ("deck_b_fx_enabled", 1.0),
+            ("aux_punch_enabled", 0.0),
+        ];
+        let parameters = entries
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), json!(value)))
+            .collect::<serde_json::Map<_, _>>();
+        let custom = SoundPreset::from_json(
+            &json!({
+                "schema_version": 1,
+                "name": "Custom FX",
+                "parameters": parameters
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Mixed keys: FX keys apply (clamped), non-FX keys are present but must be ignored.
+        let mixed_entries: &[(&str, f64)] = &[
+            // FX keys: applied (clamped).
+            ("echo_feedback", 9.0),
+            ("echo_tone", 0.22),
+            ("reverb_decay", 0.41),
+            ("reverb_type", 1.0),
+            ("filter_cutoff", 2_200.0),
+            ("filter_enabled", 1.0),
+            ("siren_rate", 7.5),
+            ("siren_lfo_shape", 4.0),
+            ("color_filter_enabled", 1.0),
+            ("color_filter_sweep", 0.6),
+            ("bus_glue_enabled", 1.0),
+            ("bus_glue_mix", 0.66),
+            ("deck_a_echo_send", 0.83),
+            ("deck_b_reverb_send", 0.44),
+            ("pad_16_echo_send", 0.91),
+            ("pad_9_reverb_send", 0.52),
+            ("echo_enabled", 1.0),
+            ("siren_enabled", 0.0),
+            ("deck_a_fx_enabled", 0.0),
+            ("deck_b_fx_enabled", 1.0),
+            ("aux_punch_enabled", 0.0),
+            // Non-FX keys: present in the JSON but must be ignored.
+            ("sub_gain", 8.0),
+            ("deck_b_sub_gain", -9.0),
+            ("sub_echo_send", 0.99),
+            ("sub_reverb_send", 0.98),
+            ("deck_a_source", 1.0),
+            ("deck_b_source", 1.0),
+            ("master_gain", -20.0),
+            ("limiter_ceiling", -9.0),
+            ("phones_level", 0.11),
+            ("tempo", 200.0),
+            ("deck_gain", 9.0),
+            ("deck_pitch", 5.0),
+            ("deck_loop", 0.0),
+            ("a_b_loop", 1.0),
+            ("input_enabled", 1.0),
+            ("crossfader", -0.7),
+            ("crossfader_curve", 1.0),
+            ("deck_a_cue", 1.0),
+            ("cue_mix", 0.9),
+            ("cue_split_mono", 1.0),
+            ("deck_a_sync", 1.0),
+            ("single_deck_mode", 1.0),
+            ("input_routing", 2.0),
+            ("sampler_through_kills", 1.0),
+            ("pad_1_gain", 1.4),
+            ("pad_1_start", 0.5),
+            ("pad_1_play_mode", 1.0),
+        ];
+        let mixed_parameters = mixed_entries
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), json!(value)))
+            .collect::<serde_json::Map<_, _>>();
+        let mixed = SoundPreset::from_json(
+            &json!({
+                "schema_version": 1,
+                "name": "Mixed keys",
+                "parameters": mixed_parameters
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut all = presets.iter().collect::<Vec<_>>();
+        all.push(&custom);
+        all.push(&mixed);
+
+        for preset in all {
+            let store = ParamStore::new();
+            let non_fx_before = dirty_all_non_fx(&store);
+            preset.apply(&store).unwrap();
+            assert_non_fx_bits_unchanged(&store, &non_fx_before, &preset.name);
+            for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+                let expected = preset
+                    .parameters
+                    .get(&id.key())
+                    .map_or(id.spec().default, |&value| id.spec().clamp(value));
+                assert_eq!(
+                    store.get(id),
+                    expected,
+                    "{} did not apply FX {}",
+                    preset.name,
+                    id.name()
+                );
+            }
+        }
+
+        let store = ParamStore::new();
+        let non_fx_before = dirty_all_non_fx(&store);
+        mixed.apply(&store).unwrap();
+        assert_non_fx_bits_unchanged(&store, &non_fx_before, "Mixed keys");
+        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 1.05);
+        assert_eq!(store.get(ParamId::ECHO_TONE), 0.22);
+        assert_eq!(store.get(ParamId::REVERB_DECAY), 0.41);
+        assert_eq!(store.get_choice(ParamId::REVERB_TYPE), 1);
+        assert_eq!(store.get(ParamId::FILTER_CUTOFF_HZ), 2_200.0);
+        assert!(store.get_bool(ParamId::FILTER_ENABLED));
+        assert_eq!(store.get(ParamId::SIREN_RATE_HZ), 7.5);
+        assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 4);
+        assert!(store.get_bool(ParamId::COLOR_FILTER_ENABLED));
+        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.6);
+        assert!(store.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.66);
+        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.83);
+        assert_eq!(store.get(ParamId::DECK_B_REVERB_SEND), 0.44);
+        assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[15]), 0.91);
+        assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[8]), 0.52);
+        assert!(store.get_bool(ParamId::ECHO_ENABLED));
+        assert!(!store.get_bool(ParamId::SIREN_ENABLED));
+        assert!(!store.get_bool(ParamId::DECK_A_FX_ENABLED));
+        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
+        assert!(!store.get_bool(ParamId::AUX_PUNCH_ENABLED));
+        // Missing FX keys take defaults.
+        assert_eq!(
+            store.get(ParamId::ECHO_MODULATION),
+            ParamId::ECHO_MODULATION.spec().default
+        );
+        assert_eq!(
+            store.get(ParamId::SAMPLE_ECHO_SEND[0]),
+            ParamId::SAMPLE_ECHO_SEND[0].spec().default
+        );
+    }
+
+    #[test]
+    fn preset_schema_version_is_validated() {
+        let mut preset = SoundPreset::from_store(&ParamStore::new(), "Test");
+        preset.schema_version = 0;
+        assert!(preset.validate().is_err());
+        preset.schema_version = 2;
+        assert!(preset.validate().is_err());
+    }
+
+    #[test]
+    fn mapping_profile_json_round_trips_with_unknown_params() {
+        let table = MappingTable::builtin();
+        let mut profile = table.to_profile("Test");
+        profile.bindings.push(BindingSpec {
+            channel: None,
+            kind: BindingKind::Cc,
+            number: 100,
+            mode: BindingMode::Absolute,
+            param: Some("future_parameter".into()),
+            law: None,
+            action: None,
+        });
+        let json = serde_json::to_string_pretty(&profile).unwrap();
+        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
+        let restored = MappingTable::from_profile(&parsed).unwrap();
+        let params = ParamStore::new();
+        assert_eq!(
+            restored.dispatch(
+                crate::midi::MidiEvent::Control {
+                    channel: 1,
+                    controller: 100,
+                    value: 127
+                },
+                &params
+            ),
+            crate::midi::mapping::Dispatch::Unhandled
+        );
+    }
+
+    #[test]
+    fn factory_presets_stay_in_spec_reset_fx_and_keep_invariants() {
+        let presets = factory_presets();
+        assert_eq!(presets.len(), 5);
+        for preset in &presets {
+            assert_eq!(preset.parameters.len(), ParamId::COUNT);
+        }
+        assert_eq!(
+            presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            [
+                "Default",
+                "Heavy Dub",
+                "Siren / FX Ready",
+                "Sound System",
+                "Steppers / Club"
+            ]
+        );
+        let store = ParamStore::new();
+        presets[1].apply(&store).unwrap();
+        assert!(store.get_bool(ParamId::FILTER_ENABLED));
+        presets[0].apply(&store).unwrap();
+        assert!(!store.get_bool(ParamId::FILTER_ENABLED));
+
+        for preset in &presets {
+            let store = ParamStore::new();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                store.set(
+                    id,
+                    if spec.default == spec.max {
+                        spec.min
+                    } else {
+                        spec.max
+                    },
+                );
+            }
+            preset.apply(&store).unwrap();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                let value = store.get(id);
+                assert!(
+                    value.is_finite() && value >= spec.min && value <= spec.max,
+                    "factory preset {:?} left {} = {value} outside {}..={}",
+                    preset.name,
+                    id.name(),
+                    spec.min,
+                    spec.max
+                );
+                assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
+            }
+        }
+
+        // The Default preset resets FX slots to their documented defaults and leaves the
+        // non-FX phones level untouched.
+        let store = ParamStore::new();
+        for id in PHASE_TWO_PARAMS {
+            let spec = id.spec();
+            store.set(
+                id,
+                if spec.default == spec.max {
+                    spec.min
+                } else {
+                    spec.max
+                },
+            );
+        }
+        let phones_before = store.get(ParamId::PHONES_LEVEL);
+        presets[0].apply(&store).unwrap();
+        for id in PHASE_TWO_PARAMS {
+            if id == ParamId::PHONES_LEVEL {
+                assert_eq!(store.get(id), phones_before);
+            } else {
+                assert_eq!(
+                    store.get(id),
+                    id.spec().default,
+                    "{} preset changed FX {} away from its default",
+                    presets[0].name,
+                    id.name()
+                );
+            }
+        }
+
+        // Default resets every FX-scoped parameter without touching any non-FX parameter.
+        let preset = &factory_presets()[0];
+        assert_eq!(preset.name, "Default");
+        let store = ParamStore::new();
+        for id in ParamId::all() {
+            store.set(id, dirty_value(id));
+        }
+        let non_fx_before = non_fx_ids()
+            .into_iter()
+            .map(|id| (id, store.get(id).to_bits()))
+            .collect::<Vec<_>>();
+        preset.apply(&store).unwrap();
+        assert_non_fx_bits_unchanged(&store, &non_fx_before, "Default");
+        for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+            assert_eq!(
+                store.get(id),
+                id.spec().default,
+                "Default preset did not reset FX {}",
+                id.name()
+            );
+        }
+
+        for preset in &presets {
+            let store = ParamStore::new();
+            // Dirty the slots first so the preset has to write them back deliberately.
+            store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+            store.set(ParamId::COLOR_FILTER_SWEEP, 0.85);
+            store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+            store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+            preset.apply(&store).unwrap();
+            assert_eq!(
+                store.get(ParamId::COLOR_FILTER_SWEEP),
+                0.0,
+                "{} left the colour sweep off-centre",
+                preset.name
+            );
+            assert!(
+                !store.get_bool(ParamId::COLOR_FILTER_ENABLED),
+                "{} enabled the colour filter",
+                preset.name
+            );
+            assert!(
+                store.get_bool(ParamId::DECK_A_FX_ENABLED),
+                "{} disabled deck A FX",
+                preset.name
+            );
+            assert!(
+                store.get_bool(ParamId::DECK_B_FX_ENABLED),
+                "{} disabled deck B FX",
+                preset.name
+            );
+        }
+
+        let by_name = |name: &str| {
+            presets
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing factory preset {name}"))
+        };
+
+        let sound_system = ParamStore::new();
+        by_name("Sound System").apply(&sound_system).unwrap();
+        assert!(sound_system.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(sound_system.get(ParamId::BUS_GLUE_THRESHOLD_DB), -16.0);
+        assert_eq!(sound_system.get(ParamId::BUS_GLUE_MIX), 0.35);
+
+        let steppers = ParamStore::new();
+        by_name("Steppers / Club").apply(&steppers).unwrap();
+        assert!(steppers.get_bool(ParamId::BUS_GLUE_ENABLED));
+        assert_eq!(steppers.get(ParamId::BUS_GLUE_THRESHOLD_DB), -14.0);
+        assert_eq!(steppers.get(ParamId::BUS_GLUE_MIX), 0.30);
+
+        // The neutral reference must not turn bus glue on.
+        let default = ParamStore::new();
+        by_name("Default").apply(&default).unwrap();
+        assert!(!default.get_bool(ParamId::BUS_GLUE_ENABLED));
+    }
+
+    #[test]
+    fn config_files_round_trip_in_a_temp_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "slktr-preset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let preset_file = dir.join("preset.json");
+        let mapping_file = dir.join("mapping.json");
+        let store = ParamStore::new();
+        store.set(ParamId::REVERB_DECAY, 0.88);
+        let preset = SoundPreset::from_store(&store, "File Test");
+        export_preset(&preset_file, &preset).unwrap();
+        let loaded = import_preset(&preset_file).unwrap();
+        let target = ParamStore::new();
+        loaded.apply(&target).unwrap();
+        assert_eq!(target.get(ParamId::REVERB_DECAY), 0.88);
+
+        let table = MappingTable::builtin();
+        export_mapping(&mapping_file, &table).unwrap();
+        let loaded_table = import_mapping(&mapping_file).unwrap();
+        let params = ParamStore::new();
+        assert_eq!(
+            loaded_table.dispatch(
+                crate::midi::MidiEvent::Note {
+                    channel: 1,
+                    note: 3,
+                    velocity: 127
+                },
+                &params
+            ),
+            crate::midi::mapping::Dispatch::Action(crate::midi::mapping::MidiAction::TriggerPad(0))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_json_round_trips_enums_devices_and_phones_output() {
+        assert_eq!(
+            Theme::ALL.map(Theme::key),
+            ["matte", "rasta", "preamp", "vintage_rasta"]
+        );
+        assert_eq!(
+            Theme::ALL.map(Theme::label),
+            ["MATTE", "RASTA", "PREAMP", "ROOTS"]
+        );
+        for (index, theme) in Theme::ALL.into_iter().enumerate() {
+            assert_eq!(theme.index(), index);
+            let value = serde_json::to_value(theme).unwrap();
+            assert_eq!(value, json!(theme.key()));
+            assert_eq!(
+                serde_json::from_value::<Theme>(value).unwrap(),
+                theme,
+                "{theme:?} did not deserialize from its key"
+            );
+            let settings = AppSettings {
+                theme,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, settings);
+            assert_eq!(parsed.theme, theme);
+        }
+
+        assert_eq!(
+            LayoutMode::ALL.map(LayoutMode::key),
+            ["single_deck", "dual_deck"]
+        );
+        assert_eq!(LayoutMode::ALL.map(LayoutMode::label), ["1 DECK", "2 DECK"]);
+        for (index, layout) in LayoutMode::ALL.into_iter().enumerate() {
+            assert_eq!(layout.index(), index);
+            let value = serde_json::to_value(layout).unwrap();
+            assert_eq!(value, json!(layout.key()));
+            assert_eq!(
+                serde_json::from_value::<LayoutMode>(value).unwrap(),
+                layout,
+                "{layout:?} did not deserialize from its key"
+            );
+            let settings = AppSettings {
+                layout,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, settings);
+            assert_eq!(parsed.layout, layout);
+        }
+
+        // Device fields round-trip and explicit nulls load as None.
+        let populated = AppSettings {
+            output_device: Some("Speakers (Realtek)".into()),
+            deck_a_input_device: Some("Line In 1/2".into()),
+            deck_b_input_device: Some("Line In 3/4".into()),
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string_pretty(&populated).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, populated);
+        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
+
+        let defaults = AppSettings::default();
+        let json = serde_json::to_string_pretty(&defaults).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, defaults);
+        assert_eq!(parsed.output_device, None);
+        assert_eq!(parsed.deck_a_input_device, None);
+        assert_eq!(parsed.deck_b_input_device, None);
+
+        let explicit_nulls = json!({
+            "schema_version": SETTINGS_SCHEMA_VERSION,
+            "theme": "matte",
+            "layout": "dual_deck",
+            "output_device": null,
+            "deck_a_input_device": null,
+            "deck_b_input_device": null
+        });
+        let parsed: AppSettings = serde_json::from_value(explicit_nulls).unwrap();
+        assert_eq!(parsed, defaults);
+
+        // Phones output selector round-trips, older files default to Off, and key names stay stable.
+        for phones in [
+            PhonesOutput::Off,
+            PhonesOutput::MainCh34,
+            PhonesOutput::Device("USB Headset".into()),
+        ] {
+            let settings = AppSettings {
+                phones_output: phones.clone(),
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.phones_output, phones);
+            assert_eq!(parsed, settings);
+        }
+
+        // A v2 file written before the selector existed must load cleanly as Off.
+        let legacy = json!({
+            "schema_version": SETTINGS_SCHEMA_VERSION,
+            "theme": "preamp",
+            "layout": "dual_deck",
+            "output_device": "Speakers (Realtek)",
+            "deck_a_input_device": null,
+            "deck_b_input_device": null
+        });
+        let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.phones_output, PhonesOutput::Off);
+        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
+
+        assert_eq!(
+            serde_json::to_value(PhonesOutput::Off).unwrap(),
+            json!("off")
+        );
+        assert_eq!(
+            serde_json::to_value(PhonesOutput::MainCh34).unwrap(),
+            json!("main_ch34")
+        );
+        assert_eq!(
+            serde_json::to_value(PhonesOutput::Device("USB Headset".into())).unwrap(),
+            json!({ "device": "USB Headset" })
+        );
+        assert_eq!(
+            serde_json::from_value::<PhonesOutput>(json!("Off")).unwrap(),
+            PhonesOutput::Off
+        );
+        assert_eq!(
+            serde_json::from_value::<PhonesOutput>(json!("MainCh34")).unwrap(),
+            PhonesOutput::MainCh34
+        );
+        assert_eq!(
+            serde_json::from_value::<PhonesOutput>(json!({ "Device": "USB Headset" })).unwrap(),
+            PhonesOutput::Device("USB Headset".into())
+        );
+        assert_eq!(PhonesOutput::Off.label(), "OFF / SPLIT");
+        assert_eq!(PhonesOutput::MainCh34.label(), "MAIN CH 3/4");
+        assert_eq!(
+            PhonesOutput::Device("USB Headset".into()).label(),
+            "USB Headset"
+        );
+        assert!(PhonesOutput::Off.is_off());
+        assert!(!PhonesOutput::MainCh34.is_off());
+        assert_eq!(
+            PhonesOutput::Device("USB Headset".into()).device_name(),
+            Some("USB Headset")
+        );
+
+        // Key notation defaults to Standard and round-trips under exact keys.
+        assert_eq!(AppSettings::default().key_notation, KeyNotation::Standard);
+
+        for notation in KeyNotation::ALL {
+            let settings = AppSettings {
+                key_notation: notation,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.key_notation, notation);
+            assert_eq!(parsed, settings);
+            parsed.validate().unwrap();
+        }
+
+        assert_eq!(
+            serde_json::to_value(KeyNotation::Standard).unwrap(),
+            json!("standard")
+        );
+        assert_eq!(
+            serde_json::to_value(KeyNotation::Camelot).unwrap(),
+            json!("camelot")
+        );
+        assert_eq!(
+            serde_json::to_value(KeyNotation::OpenKey).unwrap(),
+            json!("open_key")
+        );
+    }
+
+    fn temp_settings_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "slktr-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ))
+    }
+
+    #[test]
+    fn settings_round_trip_in_a_temp_directory() {
+        let dir = temp_settings_dir();
+        let path = dir.join("settings.json");
+        for theme in Theme::ALL {
+            for layout in LayoutMode::ALL {
+                let settings = AppSettings {
+                    schema_version: SETTINGS_SCHEMA_VERSION,
+                    theme,
+                    layout,
+                    ..AppSettings::default()
+                };
+                save_settings_file(&path, &settings).unwrap();
+                assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
+            }
+        }
+
+        // A serialization failure after writing starts must leave the last save intact.
+        let previous = std::fs::read(&path).unwrap();
+        let invalid_keys = std::collections::BTreeMap::from([((1, 2), true)]);
+        assert!(save_json(&path, &invalid_keys).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert!(!dir.join("settings.json.tmp").exists());
+
+        std::fs::write(&path, "{\"schema_version\":1,\"theme\":\"neon\"}").unwrap();
+        assert!(load_settings_file(&path).is_err());
+
+        for version in [0, SETTINGS_SCHEMA_VERSION + 1] {
+            let settings = AppSettings {
+                schema_version: version,
+                ..AppSettings::default()
+            };
+            save_settings_file(&path, &settings).unwrap();
+            assert!(
+                load_settings_file(&path).is_err(),
+                "schema version {version} should be rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_settings_default_new_fields() {
+        for version in [1, SETTINGS_SCHEMA_VERSION] {
+            let legacy = json!({
+                "schema_version": version,
+                "theme": "rasta",
+                "layout": "single_deck",
+                "output_device": null,
+                "deck_a_input_device": null,
+                "deck_b_input_device": null
+            });
+            let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+            assert_eq!(parsed.console_mode, ConsoleMode::Selector);
+            assert_eq!(parsed.key_notation, KeyNotation::Standard);
+            assert_eq!(parsed.schema_version, version);
+        }
+
+        for mode in ConsoleMode::ALL {
+            let settings = AppSettings {
+                console_mode: mode,
+                ..AppSettings::default()
+            };
+            let raw = serde_json::to_string(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.console_mode, mode);
+        }
+
+        // Phase 1 files without device fields load as None for every theme/layout pair.
+        for theme in Theme::ALL {
+            for layout in LayoutMode::ALL {
+                let json = json!({
+                    "schema_version": SETTINGS_SCHEMA_VERSION,
+                    "theme": theme.key(),
+                    "layout": layout.key()
+                });
+                let parsed: AppSettings = serde_json::from_value(json).unwrap();
+                parsed.validate().unwrap();
+                assert_eq!(parsed.theme, theme);
+                assert_eq!(parsed.layout, layout);
+                assert_eq!(parsed.output_device, None);
+                assert_eq!(parsed.deck_a_input_device, None);
+                assert_eq!(parsed.deck_b_input_device, None);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_settings_reset_the_output_device_once_and_persist() {
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let legacy = json!({
+            "schema_version": 1,
+            "theme": "rasta",
+            "layout": "single_deck",
+            "output_device": "Speakers (Realtek)",
+            "deck_a_input_device": "Line In 1/2",
+            "deck_b_input_device": null
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+
+        let migrated = load_settings_file(&path).unwrap().unwrap();
+        assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(migrated.output_device, None);
+        assert_eq!(migrated.theme, Theme::Rasta);
+        assert_eq!(migrated.layout, LayoutMode::SingleDeck);
+        assert_eq!(migrated.deck_a_input_device.as_deref(), Some("Line In 1/2"));
+
+        // The reset is written straight back, so later launches keep their new output choice.
+        let on_disk: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, migrated);
+        assert_eq!(on_disk.output_device, None);
+
+        let mut next = on_disk;
+        next.output_device = Some("Speakers (Realtek)".into());
+        save_settings_file(&path, &next).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_settings_file_still_loads_as_none() {
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert!(!path.exists());
+        assert_eq!(load_settings_file(&path).unwrap(), None);
+
+        let settings = AppSettings {
+            output_device: Some("Speakers".into()),
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sidebar_width_clamping_and_settings_round_trip() {
+        assert_eq!(clamp_sidebar_width(120.0, 1600.0, false), 180.0);
+        assert_eq!(clamp_sidebar_width(500.0, 1600.0, false), 420.0);
+        assert_eq!(clamp_sidebar_width(310.0, 1360.0, true), 310.0);
+        // Narrow window with QUEUE open protects the center track table minimum width.
+        assert_eq!(clamp_sidebar_width(420.0, 1020.0, true), 198.0);
+
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let settings = AppSettings {
+            library_sidebar_width: 320,
+            queue_panel_width: 370,
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        let loaded = load_settings_file(&path).unwrap().unwrap();
+        assert_eq!(loaded.library_sidebar_width, 320);
+        assert_eq!(loaded.queue_panel_width, 370);
+        assert_eq!(clamp_queue_width(500., 1360., 420.), 368.);
+        assert_eq!(clamp_queue_width(500., 1600., 420.), 420.);
+        assert_eq!(clamp_queue_width(100., 1600., 420.), 200.);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

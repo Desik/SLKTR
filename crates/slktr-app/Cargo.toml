@@ -1,0 +1,31 @@
+[package]
+name = "slktr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "A native dual-deck dub console: per-deck isolators, tape echo, spring reverb and sampler"
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+# Development-only live UI patching (rune/hot + subsecond). Never enable in release builds;
+# src/main.rs rejects it when debug assertions are off.
+hot = ["rune/hot"]
+
+[dependencies]
+slktr-core.workspace = true
+rune-kit.workspace = true
+rune.workspace = true
+arc-swap.workspace = true
+cpal.workspace = true
+hound.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres.workspace = true

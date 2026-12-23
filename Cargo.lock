@@ -3908,19 +3908,30 @@ dependencies = [
  "arc-swap",
  "cpal",
  "hound",
- "lofty",
- "midir",
- "opuscule",
- "quick-xml 0.42.0",
  "rtrb",
  "rune",
  "rune-kit",
  "serde",
  "serde_json",
+ "slktr-core",
+ "winres",
+]
+
+[[package]]
+name = "slktr-core"
+version = "0.1.7"
+dependencies = [
+ "hound",
+ "lofty",
+ "midir",
+ "opuscule",
+ "quick-xml 0.42.0",
+ "rtrb",
+ "serde",
+ "serde_json",
  "stratum-dsp",
  "symphonia",
  "timestretch",
- "winres",
 ]
 
 [[package]]

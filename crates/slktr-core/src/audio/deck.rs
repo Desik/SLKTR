@@ -1,0 +1,590 @@
+//! Deck playhead, varispeed pitch, momentary nudge and the vinyl backspin envelope.
+//!
+//! Decoding and file I/O stay in the engine/worker; this module owns the fractional playhead so
+//! pitch changes interpolate between frames and never read a whole-frame step. Both decks own one
+//! `Deck`, so the playhead, pitch, nudge and backspin state are independent.
+
+use super::biquad::Smoothed;
+use super::keylock::KeylockAdapter;
+use super::track::{ENGINE_RATE, Track};
+
+/// Total vinyl backspin / pull-up duration.
+pub const BACKSPIN_TOTAL_SECONDS: f32 = 0.85;
+
+const BRAKE_SECONDS: f32 = 0.08;
+const ZIP_SECONDS: f32 = 0.45;
+const COAST_SECONDS: f32 = 0.32;
+const BACKSPIN_SPEED: f32 = -10.0;
+
+const TOTAL_SAMPLES: u32 = (BACKSPIN_TOTAL_SECONDS * ENGINE_RATE as f32) as u32;
+const BRAKE_SAMPLES: u32 = (BRAKE_SECONDS * ENGINE_RATE as f32) as u32;
+const ZIP_SAMPLES: u32 = (ZIP_SECONDS * ENGINE_RATE as f32) as u32;
+const COAST_SAMPLES: u32 = (COAST_SECONDS * ENGINE_RATE as f32) as u32;
+const FADE_SAMPLES: u32 = ENGINE_RATE / 100; // 10 ms click-free tail
+const CANCEL_SAMPLES: u32 = ENGINE_RATE / 100; // 10 ms resume ramp
+/// Half of the anti-click seek crossfade. A clock/sync seek fades out for this long, jumps,
+/// then fades back in for the same duration (10 ms total).
+const SEEK_RAMP_SAMPLES: u32 = ENGINE_RATE / 200;
+/// 4 ms click-free fade-in applied when a deck starts from silence (e.g. Instant Doubles).
+const MICRO_FADE_IN_SAMPLES: u32 = ENGINE_RATE / 250; // 4 ms at 48 kHz
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackspinEnd {
+    /// The spin ran to the end; the caller should land on the cue point.
+    Landed,
+    /// PLAY cancelled the spin; leave the playhead where the ramp ended.
+    Cancelled,
+}
+
+struct BackspinState {
+    elapsed: u32,
+    start_speed: f32,
+    cancel: Option<CancelRamp>,
+}
+
+struct CancelRamp {
+    elapsed: u32,
+    from_speed: f32,
+    target_speed: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SeekRamp {
+    target: f64,
+    elapsed: u32,
+}
+
+pub struct Deck {
+    position: f64,
+    pitch: Smoothed,
+    nudge: Smoothed,
+    sync_rate: Smoothed,
+    sync_active: bool,
+    backspin: Option<BackspinState>,
+    seek_ramp: Option<SeekRamp>,
+    micro_fade_in_elapsed: Option<u32>,
+}
+
+impl Deck {
+    pub fn new() -> Self {
+        Self {
+            position: 0.0,
+            pitch: Smoothed::with_coeff(1.0, 0.002),
+            nudge: Smoothed::with_coeff(0.0, 0.002),
+            sync_rate: Smoothed::with_coeff(1.0, 0.002),
+            sync_active: false,
+            backspin: None,
+            seek_ramp: None,
+            micro_fade_in_elapsed: None,
+        }
+    }
+
+    pub fn set_position(&mut self, frame: u64) {
+        self.position = frame as f64;
+        self.seek_ramp = None;
+    }
+
+    /// Requests a click-free seek. The deck fades out, jumps to `frame`, then fades back in.
+    pub fn seek_smoothed(&mut self, frame: u64) {
+        self.seek_ramp = Some(SeekRamp {
+            target: frame as f64,
+            elapsed: 0,
+        });
+    }
+
+    pub fn position_frames(&self) -> u64 {
+        if !self.position.is_finite() {
+            return 0;
+        }
+        self.position.max(0.0) as u64
+    }
+
+    pub fn position(&self) -> f64 {
+        self.position
+    }
+
+    /// Sets the varispeed pitch in percent. The playhead ratio is `1 + percent / 100`.
+    pub fn set_pitch_percent(&mut self, percent: f32) {
+        self.pitch.set((1.0 + percent / 100.0).clamp(0.5, 2.0));
+    }
+
+    /// Snaps the varispeed pitch in percent immediately, bypassing the smoother so a cloned deck
+    /// (Instant Doubles) starts at the exact source rate on frame 0.
+    pub fn snap_pitch_percent(&mut self, percent: f32) {
+        self.pitch.snap((1.0 + percent / 100.0).clamp(0.5, 2.0));
+    }
+
+    /// Arms a 4 ms linear 0.0 → 1.0 gain ramp for the next output frames.
+    pub fn start_micro_fade_in(&mut self) {
+        self.micro_fade_in_elapsed = Some(0);
+    }
+
+    /// Applies the armed micro-fade-in gain to one output frame and disarms at unity.
+    #[inline]
+    fn apply_micro_fade_in(&mut self, sample: [f32; 2]) -> [f32; 2] {
+        let Some(elapsed) = self.micro_fade_in_elapsed else {
+            return sample;
+        };
+        let gain = elapsed as f32 / MICRO_FADE_IN_SAMPLES as f32;
+        self.micro_fade_in_elapsed = if elapsed + 1 >= MICRO_FADE_IN_SAMPLES {
+            None
+        } else {
+            Some(elapsed + 1)
+        };
+        [sample[0] * gain, sample[1] * gain]
+    }
+
+    /// Transport direction shared with snapshots: reverse while backspinning or running a
+    /// negative rate, forward while playing, otherwise stopped/parked.
+    pub fn transport_direction(&self, is_playing: bool) -> i8 {
+        if self.backspin.is_some() || self.playback_rate() < 0.0 {
+            -1
+        } else if is_playing {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Sets the momentary nudge in percentage points, added on top of varispeed or sync.
+    pub fn set_nudge_percent(&mut self, percent: f32) {
+        self.nudge.set((percent / 100.0).clamp(-0.2, 0.2));
+    }
+
+    /// Applies the clock's tempo sync. While active, the sync rate replaces the pitch fader;
+    /// the manual nudge remains additive. The rate change is smoothed to avoid a speed jump.
+    pub fn set_sync(&mut self, active: bool, rate: f32) {
+        if active && !self.sync_active {
+            // Start from the fader's current speed so enabling sync is a smooth transition.
+            self.sync_rate.snap(self.pitch.current());
+        }
+        self.sync_active = active;
+        if active {
+            // Sync rate range plus the clock's +-2% trim. Nudge remains additive on top.
+            self.sync_rate.set(rate.clamp(0.49, 2.04));
+        }
+    }
+
+    /// The smoothed playback ratio the clock should see. Sync replaces the pitch fader when
+    /// active; nudge is always additive.
+    pub fn playback_rate(&self) -> f32 {
+        let base = if self.sync_active {
+            self.sync_rate.current()
+        } else {
+            self.pitch.current()
+        };
+        base + self.nudge.current()
+    }
+
+    /// Advances the smoothed speed for one output frame.
+    #[inline]
+    fn next_speed(&mut self) -> f32 {
+        let base = if self.sync_active {
+            self.sync_rate.next()
+        } else {
+            self.pitch.next()
+        };
+        base + self.nudge.next()
+    }
+
+    /// Advances the playhead at the current smoothed pitch plus nudge, or performs the seek
+    /// crossfade when one is pending.
+    #[inline]
+    pub fn next_sample(&mut self, track: &Track) -> [f32; 2] {
+        if let Some(ramp) = self.seek_ramp {
+            // At the midpoint the playhead jumps; both sides of the crossfade are near zero.
+            if ramp.elapsed == SEEK_RAMP_SAMPLES {
+                self.position = ramp.target;
+            }
+            let sample = track.interpolated_frame(self.position);
+            let gain = if ramp.elapsed < SEEK_RAMP_SAMPLES {
+                1.0 - ramp.elapsed as f32 / SEEK_RAMP_SAMPLES as f32
+            } else {
+                (ramp.elapsed - SEEK_RAMP_SAMPLES) as f32 / SEEK_RAMP_SAMPLES as f32
+            };
+            self.position += f64::from(self.next_speed());
+            let next_elapsed = ramp.elapsed + 1;
+            if next_elapsed >= SEEK_RAMP_SAMPLES * 2 {
+                self.seek_ramp = None;
+            } else {
+                self.seek_ramp = Some(SeekRamp {
+                    elapsed: next_elapsed,
+                    ..ramp
+                });
+            }
+            return self.apply_micro_fade_in([sample[0] * gain, sample[1] * gain]);
+        }
+        let sample = track.interpolated_frame(self.position);
+        self.position += f64::from(self.next_speed());
+        self.apply_micro_fade_in(sample)
+    }
+
+    /// True while the anti-click seek crossfade owns the output.
+    pub fn is_seek_ramping(&self) -> bool {
+        self.seek_ramp.is_some()
+    }
+
+    /// Key-locked variant of [`Self::next_sample`]. The adapter returns the varispeed frame while
+    /// bypassed/priming, then the blended key-locked frame. Once the adapter is audible, its
+    /// acknowledged source playhead becomes the deck's canonical position.
+    #[inline]
+    pub fn next_sample_keylocked(
+        &mut self,
+        track: &Track,
+        adapter: &mut KeylockAdapter,
+    ) -> [f32; 2] {
+        if self.seek_ramp.is_some() {
+            return self.next_sample(track);
+        }
+        let normal = track.interpolated_frame(self.position);
+        let output = adapter.next_frame(normal);
+        if adapter.mix() > 0.0 {
+            self.position = adapter.position_frame() as f64;
+        } else {
+            self.position += f64::from(self.next_speed());
+        }
+        self.apply_micro_fade_in(output)
+    }
+
+    /// Begins the fixed-duration brake → reverse zip → coast envelope.
+    pub fn start_backspin(&mut self) {
+        self.backspin = Some(BackspinState {
+            elapsed: 0,
+            start_speed: self.playback_rate(),
+            cancel: None,
+        });
+    }
+
+    /// Requests a short speed ramp back to normal forward playback instead of a hard cut.
+    pub fn cancel_backspin(&mut self) {
+        let target_speed = self.playback_rate();
+        let Some(state) = self.backspin.as_mut() else {
+            return;
+        };
+        if state.cancel.is_some() {
+            return;
+        }
+        let current = backspin_speed(state.elapsed, state.start_speed);
+        state.cancel = Some(CancelRamp {
+            elapsed: 0,
+            from_speed: current,
+            target_speed,
+        });
+    }
+
+    /// Drops the envelope without a ramp (used when a deck leaves FILE mode or unloads).
+    pub fn stop_backspin(&mut self) {
+        self.backspin = None;
+    }
+
+    pub fn is_backspinning(&self) -> bool {
+        self.backspin.is_some()
+    }
+
+    /// Renders one sample of the backspin envelope. Reverse playback clamps at frame zero.
+    ///
+    /// Returns the sample plus an end marker when the spin lands or a PLAY cancel completes.
+    pub fn next_backspin(&mut self, track: &Track) -> ([f32; 2], Option<BackspinEnd>) {
+        let Some(state) = self.backspin.as_mut() else {
+            return ([0.0, 0.0], None);
+        };
+
+        if let Some(cancel) = state.cancel.as_mut() {
+            let progress = (cancel.elapsed as f32 / CANCEL_SAMPLES as f32).clamp(0.0, 1.0);
+            let smooth = smoothstep(progress);
+            let speed = cancel.from_speed + (cancel.target_speed - cancel.from_speed) * smooth;
+            let sample = track.interpolated_frame(self.position);
+            self.position = (self.position + f64::from(speed)).max(0.0);
+            cancel.elapsed += 1;
+            if cancel.elapsed >= CANCEL_SAMPLES {
+                self.backspin = None;
+                return (sample, Some(BackspinEnd::Cancelled));
+            }
+            return (sample, None);
+        }
+
+        let elapsed = state.elapsed;
+        if elapsed >= TOTAL_SAMPLES {
+            self.backspin = None;
+            return ([0.0, 0.0], Some(BackspinEnd::Landed));
+        }
+
+        let speed = backspin_speed(elapsed, state.start_speed);
+        let gain = tail_gain(elapsed);
+        let sample = track.interpolated_frame(self.position);
+        self.position = (self.position + f64::from(speed)).max(0.0);
+        state.elapsed += 1;
+        let sample = [sample[0] * gain, sample[1] * gain];
+        if state.elapsed >= TOTAL_SAMPLES {
+            self.backspin = None;
+            (sample, Some(BackspinEnd::Landed))
+        } else {
+            (sample, None)
+        }
+    }
+
+    /// Snaps to a landing frame after a completed spin.
+    pub fn land_backspin(&mut self, frame: u64) {
+        self.backspin = None;
+        self.seek_ramp = None;
+        self.position = frame as f64;
+    }
+
+    /// Current smoothed playback ratio, useful for offline verification.
+    #[cfg(test)]
+    pub fn speed(&self) -> f32 {
+        self.playback_rate()
+    }
+
+    pub fn at_or_past_end(&self, track: &Track) -> bool {
+        self.position >= track.frames() as f64
+    }
+}
+
+impl Default for Deck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn smoothstep(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn backspin_speed(elapsed: u32, start_speed: f32) -> f32 {
+    if elapsed < BRAKE_SAMPLES {
+        let progress = elapsed as f32 / BRAKE_SAMPLES as f32;
+        start_speed * (1.0 - smoothstep(progress))
+    } else if elapsed < BRAKE_SAMPLES + ZIP_SAMPLES {
+        let progress = (elapsed - BRAKE_SAMPLES) as f32 / ZIP_SAMPLES as f32;
+        // Zero slope at both ends: joins the brake cleanly and hands a full reverse speed to
+        // the coast segment.
+        let eased = progress * progress;
+        BACKSPIN_SPEED * eased
+    } else {
+        let progress = ((elapsed - BRAKE_SAMPLES - ZIP_SAMPLES).min(COAST_SAMPLES) as f32
+            / COAST_SAMPLES as f32)
+            .clamp(0.0, 1.0);
+        BACKSPIN_SPEED * (1.0 - smoothstep(progress))
+    }
+}
+
+fn tail_gain(elapsed: u32) -> f32 {
+    let remaining = TOTAL_SAMPLES.saturating_sub(elapsed);
+    if remaining < FADE_SAMPLES {
+        remaining as f32 / FADE_SAMPLES as f32
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deck_speed_combines_pitch_sync_and_nudge() {
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 4_800]).unwrap();
+        deck.set_position(0);
+        deck.set_pitch_percent(12.0);
+        for _ in 0..4_800 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            deck.position_frames() > 5_000,
+            "12% pitch should advance the playhead faster than unity, got {}",
+            deck.position_frames()
+        );
+
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000]).unwrap();
+        deck.set_pitch_percent(6.0);
+        deck.set_nudge_percent(3.5);
+        for _ in 0..20_000 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            (deck.speed() - 1.095).abs() < 0.001,
+            "nudge should add on top of varispeed: {}",
+            deck.speed()
+        );
+
+        deck.set_nudge_percent(0.0);
+        for _ in 0..20_000 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            (deck.speed() - 1.06).abs() < 0.001,
+            "nudge release should return to varispeed: {}",
+            deck.speed()
+        );
+
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
+        deck.set_pitch_percent(10.0);
+        deck.set_sync(true, 0.8);
+        deck.set_nudge_percent(3.5);
+        for _ in 0..40_000 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            (deck.speed() - 0.835).abs() < 0.002,
+            "sync should replace the pitch fader while keeping nudge additive: {}",
+            deck.speed()
+        );
+        deck.set_sync(false, 1.0);
+        for _ in 0..40_000 {
+            let _ = deck.next_sample(&track);
+        }
+        assert!(
+            (deck.speed() - 1.135).abs() < 0.002,
+            "disabling sync should restore the pitch fader plus nudge: {}",
+            deck.speed()
+        );
+    }
+
+    #[test]
+    fn micro_fade_in_starts_at_zero_and_reaches_unity() {
+        let mut deck = Deck::new();
+        deck.snap_pitch_percent(10.0);
+        assert!(
+            (deck.speed() - 1.1).abs() < 1e-6,
+            "snap_pitch_percent should bypass the pitch smoother: {}",
+            deck.speed()
+        );
+        deck.snap_pitch_percent(0.0);
+        assert_eq!(deck.transport_direction(false), 0);
+        assert_eq!(deck.transport_direction(true), 1);
+
+        let track = Track::from_pcm("dc", ENGINE_RATE, 2, &[0.5; 4_800]).unwrap();
+        deck.set_position(0);
+        deck.start_micro_fade_in();
+        let first = deck.next_sample(&track);
+        assert_eq!(first, [0.0, 0.0], "micro fade should start silent");
+        let mut last = 0.0_f32;
+        for index in 1..MICRO_FADE_IN_SAMPLES {
+            let sample = deck.next_sample(&track);
+            assert!(
+                sample[0].is_finite() && sample[1].is_finite(),
+                "micro fade must stay finite"
+            );
+            let expected = 0.5 * index as f32 / MICRO_FADE_IN_SAMPLES as f32;
+            assert!(
+                (sample[0] - expected).abs() < 1e-5,
+                "ramp at frame {index} should be {expected}, got {}",
+                sample[0]
+            );
+            last = sample[0];
+        }
+        assert!((last - 0.497_396).abs() < 1e-4);
+        let full = deck.next_sample(&track);
+        assert!(
+            (full[0] - 0.5).abs() < 1e-5 && (full[1] - 0.5).abs() < 1e-5,
+            "micro fade should reach unity after the ramp: {full:?}"
+        );
+
+        deck.start_backspin();
+        assert_eq!(
+            deck.transport_direction(true),
+            -1,
+            "backspin should report reverse direction"
+        );
+    }
+
+    #[test]
+    fn backspin_handles_landing_underflow_and_cancel() {
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
+        deck.set_position(48_000);
+        deck.start_backspin();
+        let mut ended = None;
+        for _ in 0..(BACKSPIN_TOTAL_SECONDS * ENGINE_RATE as f32 + 2.0) as usize {
+            let (_, end) = deck.next_backspin(&track);
+            if end.is_some() {
+                ended = end;
+                break;
+            }
+        }
+        assert_eq!(
+            ended,
+            Some(BackspinEnd::Landed),
+            "backspin from a mid-track position should land on cue"
+        );
+        assert!(
+            deck.position_frames() < 48_000,
+            "backspin should move the playhead backward"
+        );
+        assert!(
+            !deck.is_backspinning(),
+            "backspin should stop once it lands"
+        );
+
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.2; 48_000]).unwrap();
+        deck.set_position(0);
+        deck.start_backspin();
+        for _ in 0..(BACKSPIN_TOTAL_SECONDS * ENGINE_RATE as f32 + 2.0) as usize {
+            let (sample, end) = deck.next_backspin(&track);
+            assert!(
+                sample[0].is_finite() && sample[1].is_finite(),
+                "backspin at frame zero must stay finite"
+            );
+            if end.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            deck.position_frames(),
+            0,
+            "backspin at frame zero must not underflow"
+        );
+
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("sine", ENGINE_RATE, 2, &[0.1; 48_000 * 4]).unwrap();
+        deck.set_position(48_000);
+        deck.start_backspin();
+        for _ in 0..12_000 {
+            let _ = deck.next_backspin(&track);
+        }
+        deck.cancel_backspin();
+        let mut cancelled = false;
+        for _ in 0..1_000 {
+            let (sample, end) = deck.next_backspin(&track);
+            assert!(
+                sample[0].is_finite() && sample[1].is_finite(),
+                "cancelled backspin should stay finite"
+            );
+            if end == Some(BackspinEnd::Cancelled) {
+                cancelled = true;
+                break;
+            }
+        }
+        assert!(cancelled, "cancel should ramp back and report Cancelled");
+        assert!(!deck.is_backspinning(), "cancel should stop the backspin");
+    }
+
+    #[test]
+    fn sync_seek_fades_out_jumps_and_fades_back_in() {
+        let mut deck = Deck::new();
+        let track = Track::from_pcm("dc", ENGINE_RATE, 2, &[0.5; 48_000 * 4]).unwrap();
+        deck.set_position(0);
+        deck.seek_smoothed(96_000);
+        let mut minimum = f32::MAX;
+        for _ in 0..SEEK_RAMP_SAMPLES * 2 {
+            let sample = deck.next_sample(&track);
+            assert!(sample[0].is_finite() && sample[1].is_finite());
+            minimum = minimum.min(sample[0]);
+        }
+        assert!(
+            minimum.abs() < 0.05,
+            "seek midpoint should be faded: {minimum}"
+        );
+        assert!(
+            deck.position_frames() >= 96_000,
+            "seek should land at the requested frame"
+        );
+    }
+}

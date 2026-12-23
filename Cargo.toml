@@ -1,22 +1,26 @@
-[package]
-name = "slktr"
+[workspace]
+resolver = "2"
+members = [
+    "crates/slktr-core",
+    "crates/slktr-app",
+]
+default-members = [
+    "crates/slktr-core",
+    "crates/slktr-app",
+]
+
+[workspace.package]
 version = "0.1.7"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Desik"]
 license = "MIT"
-description = "A native dual-deck dub console: per-deck isolators, tape echo, spring reverb and sampler"
 repository = "https://github.com/desik/slktr"
-readme = "README.md"
 keywords = ["audio", "dub", "music", "midi", "realtime"]
 categories = ["multimedia::audio"]
 
-[features]
-# Development-only live UI patching (rune/hot + subsecond). Never enable in release builds;
-# src/main.rs rejects it when debug assertions are off.
-hot = ["rune/hot"]
-
-[dependencies]
+[workspace.dependencies]
+slktr-core = { path = "crates/slktr-core" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a532d671b5c98f9c8cb3", default-features = false }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a532d671b5c98f9c8cb3", features = ["native-file-dialog", "tooling"] }
 arc-swap = "1.7"
@@ -32,8 +36,6 @@ serde_json = "1"
 stratum-dsp = "2.2"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "aiff", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 timestretch = { version = "0.17", default-features = false }
-
-[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
 # Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
