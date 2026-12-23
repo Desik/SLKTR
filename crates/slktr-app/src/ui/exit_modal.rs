@@ -128,8 +128,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             .label("Cancel closing SLKTR (Esc)")
             .help("Keep SLKTR open (Esc)");
         let exit = modal_button(p, "exit-confirm-exit", "EXIT", true)
-            .label("Exit SLKTR (Enter)")
-            .help("Close SLKTR and stop the audio engine (Enter)")
+            .label("Exit SLKTR")
+            .help("Close SLKTR and stop the audio engine")
             .on_press(|state: &mut State, tx: &mut rune::Tx| {
                 state.confirm_exit_confirmation();
                 tx.close_window();

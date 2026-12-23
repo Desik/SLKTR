@@ -2073,8 +2073,8 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
         .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_deck_drop());
     let load = deck_drop_button(p, "deck-drop-confirm", "LOAD", accent, true)
-        .label("Load track (Enter)")
-        .help("Replace the playing track (Enter)")
+        .label("Load track")
+        .help("Replace the playing track")
         .on_press(|state: &mut State| state.confirm_pending_deck_drop());
     let actions = row()
         .w_full()
@@ -2163,8 +2163,8 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
         .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_source_switch());
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
-        .label("Confirm source switch (Enter)")
-        .help("Switch the deck source (Enter)")
+        .label("Confirm source switch")
+        .help("Switch the deck source")
         .on_press(|state: &mut State| state.confirm_pending_source_switch());
     let actions = row()
         .w_full()
