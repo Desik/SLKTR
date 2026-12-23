@@ -1,0 +1,22 @@
+[package]
+name = "slktr-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Model Context Protocol server for SLKTR: deck control and music library tools over stdio"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "slktr-mcp"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slktr-core.workspace = true
+slktr-ipc.workspace = true

@@ -4152,6 +4152,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "slktr-mcp"
+version = "0.1.7"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "slktr-core",
+ "slktr-ipc",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

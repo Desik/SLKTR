@@ -4,12 +4,14 @@ members = [
     "crates/slktr-core",
     "crates/slktr-ipc",
     "crates/slktr-cli",
+    "crates/slktr-mcp",
     "crates/slktr-app",
 ]
 default-members = [
     "crates/slktr-core",
     "crates/slktr-ipc",
     "crates/slktr-cli",
+    "crates/slktr-mcp",
     "crates/slktr-app",
 ]
 
