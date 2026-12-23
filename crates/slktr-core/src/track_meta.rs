@@ -403,7 +403,7 @@ pub enum BeatGridKind {
 ///
 /// `bpm` plus `first_beat_seconds` describes a constant grid. `beats`, `downbeats` and `bars`
 /// carry full imported or analyzed times when the grid varies. Phase 1 persists those arrays
-/// only for variable grids so a large Rekordbox/Serato import does not bloat `crate.json`.
+/// only for variable grids so a large Rekordbox/Serato import does not bloat `library.db`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BeatGrid {
     pub bpm: f64,
@@ -730,15 +730,17 @@ pub struct CachedTrackAnalysis {
 
 /// Shared analysis cache for both decks.
 ///
-/// Persisted once at the top level of `crate.json`. Every lookup here is a pure in-memory map
+/// Persisted in `library.db` by the library worker. Every lookup here is a pure in-memory map
 /// operation. Fingerprint reads (`std::fs::metadata`) happen only at scan, import and track-load
 /// boundaries, never from `analysis_for_path` / `analysis_for_virtual` or Rune rendering.
 ///
-/// The map lives behind an `Arc`, so cloning the cache into a persistence snapshot is O(1).
-/// Writes use `Arc::make_mut` and only clone the map if another owner still shares it.
+/// The map lives behind an `Arc` and each entry is its own `Arc`, so cloning the cache into a
+/// persistence snapshot is O(1) and the first write after a save copies map pointers, not beat
+/// grids. Writes use `Arc::make_mut` at both levels, so an entry untouched since the last snapshot
+/// stays pointer-equal and the persistence diff can skip it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackAnalysisCache {
-    entries: Arc<BTreeMap<String, CachedTrackAnalysis>>,
+    entries: Arc<BTreeMap<String, Arc<CachedTrackAnalysis>>>,
 }
 
 impl Serialize for TrackAnalysisCache {
@@ -746,7 +748,12 @@ impl Serialize for TrackAnalysisCache {
     where
         S: serde::Serializer,
     {
-        self.entries.as_ref().serialize(serializer)
+        // serde's `rc` feature is not enabled, so write the map by hand (same wire format).
+        serializer.collect_map(
+            self.entries
+                .iter()
+                .map(|(key, entry)| (key, entry.as_ref())),
+        )
     }
 }
 
@@ -770,7 +777,7 @@ impl<'de> Deserialize<'de> for TrackAnalysisCache {
                     slot.insert(entry);
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    // Differently cased / slash-variant legacy keys collapse into one entry.
+                    // Differently cased / slash-variant keys collapse into one entry.
                     let existing = slot.get_mut();
                     existing.analysis.fill_missing_from(&entry.analysis);
                     if existing.fingerprint.is_empty() && !entry.fingerprint.is_empty() {
@@ -781,7 +788,12 @@ impl<'de> Deserialize<'de> for TrackAnalysisCache {
             }
         }
         Ok(Self {
-            entries: Arc::new(entries),
+            entries: Arc::new(
+                entries
+                    .into_iter()
+                    .map(|(key, entry)| (key, Arc::new(entry)))
+                    .collect(),
+            ),
         })
     }
 }
@@ -800,11 +812,11 @@ impl TrackAnalysisCache {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &CachedTrackAnalysis> {
-        self.entries.values()
+        self.entries.values().map(Arc::as_ref)
     }
 
     pub fn get_entry(&self, path: &Path) -> Option<&CachedTrackAnalysis> {
-        self.entries.get(&path_cache_key(path))
+        self.entries.get(&path_cache_key(path)).map(Arc::as_ref)
     }
 
     /// Pure in-memory lookup. No `stat` call.
@@ -814,9 +826,12 @@ impl TrackAnalysisCache {
 
     /// Mutable lookup for UI actions such as the 0.5x/2x BPM override.
     pub fn get_mut(&mut self, path: &Path) -> Option<&mut TrackAnalysis> {
-        Arc::make_mut(&mut self.entries)
-            .get_mut(&path_cache_key(path))
-            .map(|entry| &mut entry.analysis)
+        let key = path_cache_key(path);
+        if !self.entries.contains_key(&key) {
+            return None;
+        }
+        let entry = Arc::make_mut(&mut self.entries).get_mut(&key)?;
+        Some(&mut Arc::make_mut(entry).analysis)
     }
 
     pub fn fingerprint(&self, path: &Path) -> Option<FileFingerprint> {
@@ -839,11 +854,11 @@ impl TrackAnalysisCache {
         let key = path_cache_key(&path);
         Arc::make_mut(&mut self.entries).insert(
             key,
-            CachedTrackAnalysis {
+            Arc::new(CachedTrackAnalysis {
                 path,
                 fingerprint,
                 analysis,
-            },
+            }),
         );
     }
 
@@ -896,18 +911,56 @@ impl TrackAnalysisCache {
         let tags = normalize_tags(tags);
         let entry = Arc::make_mut(&mut self.entries)
             .entry(key)
-            .or_insert_with(|| CachedTrackAnalysis {
-                path: path.to_path_buf(),
-                fingerprint: FileFingerprint::default(),
-                analysis: TrackAnalysis::default(),
+            .or_insert_with(|| {
+                Arc::new(CachedTrackAnalysis {
+                    path: path.to_path_buf(),
+                    fingerprint: FileFingerprint::default(),
+                    analysis: TrackAnalysis::default(),
+                })
             });
+        let entry = Arc::make_mut(entry);
         entry.analysis.genre = genre;
         entry.analysis.riddim = riddim;
         entry.analysis.tags = tags;
     }
 
     pub fn remove(&mut self, path: &Path) -> Option<CachedTrackAnalysis> {
-        Arc::make_mut(&mut self.entries).remove(&path_cache_key(path))
+        let key = path_cache_key(path);
+        if !self.entries.contains_key(&key) {
+            return None;
+        }
+        let removed = Arc::make_mut(&mut self.entries).remove(&key)?;
+        Some(Arc::try_unwrap(removed).unwrap_or_else(|shared| (*shared).clone()))
+    }
+
+    /// Call when a file's fingerprint no longer matches: drops everything derived from the audio
+    /// (BPM, key, grid, cues, fingerprint). User-authored riddim and tags are not derived from
+    /// the audio, so when either is set the entry survives holding only genre, riddim and tags
+    /// under a default fingerprint; the next analysis merges back into it. Otherwise the entry is
+    /// removed. Returns whether an entry existed.
+    pub fn invalidate(&mut self, path: &Path) -> bool {
+        let key = path_cache_key(path);
+        let Some(existing) = self.entries.get(&key) else {
+            return false;
+        };
+        let kept = &existing.analysis;
+        if kept.riddim.is_none() && kept.tags.is_empty() {
+            Arc::make_mut(&mut self.entries).remove(&key);
+            return true;
+        }
+        let analysis = TrackAnalysis {
+            genre: kept.genre.clone(),
+            riddim: kept.riddim.clone(),
+            tags: kept.tags.clone(),
+            ..TrackAnalysis::default()
+        };
+        let entry = Arc::new(CachedTrackAnalysis {
+            path: existing.path.clone(),
+            fingerprint: FileFingerprint::default(),
+            analysis,
+        });
+        Arc::make_mut(&mut self.entries).insert(key, entry);
+        true
     }
 
     /// Removes cached analyses whose normalized path is not referenced by either crate or a
@@ -917,6 +970,9 @@ impl TrackAnalysisCache {
         referenced: impl IntoIterator<Item = &'a Path>,
     ) -> usize {
         let keep: HashSet<String> = referenced.into_iter().map(path_cache_key).collect();
+        if self.entries.keys().all(|key| keep.contains(key)) {
+            return 0;
+        }
         let entries = Arc::make_mut(&mut self.entries);
         let before = entries.len();
         entries.retain(|key, _| keep.contains(key));
@@ -2331,7 +2387,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_cache_dedupes_slash_and_case_variants_and_migrates_legacy_keys() {
+    fn shared_cache_dedupes_slash_and_case_variants_on_insert_and_load() {
         let fingerprint = FileFingerprint {
             size: 42,
             modified_unix_ms: Some(1_700_000_000_000),
@@ -2369,7 +2425,7 @@ mod tests {
             );
         }
 
-        let legacy = r#"{
+        let stored = r#"{
             "C:/Music/Track.wav": {
                 "path": "C:/Music/Track.wav",
                 "fingerprint": {"size": 42},
@@ -2381,8 +2437,8 @@ mod tests {
                 "analysis": {"key": {"Minor": 9}}
             }
         }"#;
-        let migrated: TrackAnalysisCache = serde_json::from_str(legacy).unwrap();
-        assert_eq!(migrated.len(), 1, "legacy duplicate keys collapse on load");
+        let migrated: TrackAnalysisCache = serde_json::from_str(stored).unwrap();
+        assert_eq!(migrated.len(), 1, "duplicate keys collapse on load");
         let merged = migrated.get(Path::new("C:/Music/Track.wav")).unwrap();
         assert_eq!(merged.bpm, Some(140.0));
         assert_eq!(merged.key, Some(MusicalKey::minor(9)));
@@ -2409,6 +2465,51 @@ mod tests {
         assert!(cache.get(&kept_b).is_some());
         assert!(cache.get(&orphan).is_none());
         assert_eq!(cache.prune_unreferenced(referenced), 0);
+    }
+
+    #[test]
+    fn invalidate_keeps_user_tags_across_reanalysis() {
+        let path = PathBuf::from("Z:/does/not/exist/changed.wav");
+        let old = FileFingerprint {
+            size: 1,
+            modified_unix_ms: Some(1),
+        };
+        let mut analysis = TrackAnalysis::new(old);
+        analysis.set_bpm(140.0, 0.9);
+        analysis.beat_grid = BeatGrid::constant(140.0, 0.0);
+        let mut cache = TrackAnalysisCache::default();
+        cache.insert(path.clone(), old, analysis);
+        cache.set_track_tags(
+            &path,
+            Some("Dub".into()),
+            Some("Sleng Teng".into()),
+            vec!["Roots".into()],
+        );
+
+        assert!(cache.invalidate(&path));
+        let kept = cache.get_entry(&path).unwrap();
+        assert!(kept.fingerprint.is_empty());
+        assert_eq!(kept.analysis.bpm, None);
+        assert!(kept.analysis.beat_grid.is_none());
+        assert_eq!(kept.analysis.riddim.as_deref(), Some("Sleng Teng"));
+
+        let fresh = FileFingerprint {
+            size: 2,
+            modified_unix_ms: Some(2),
+        };
+        let mut reanalyzed = TrackAnalysis::new(fresh);
+        reanalyzed.set_bpm(141.0, 0.9);
+        cache.merge_analysis(path.clone(), fresh, reanalyzed);
+        let merged = cache.get(&path).unwrap();
+        assert_eq!(merged.bpm, Some(141.0));
+        assert_eq!(merged.riddim.as_deref(), Some("Sleng Teng"));
+        assert_eq!(merged.tags, vec!["Roots".to_owned()]);
+
+        // Without user-authored riddim/tags nothing is worth keeping.
+        cache.set_track_tags(&path, Some("Dub".into()), None, Vec::new());
+        assert!(cache.invalidate(&path));
+        assert!(cache.get_entry(&path).is_none());
+        assert!(!cache.invalidate(&path));
     }
 
     struct TempArtRoot(PathBuf);
