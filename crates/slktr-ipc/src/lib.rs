@@ -1,0 +1,72 @@
+//! Local IPC bus between the SLKTR desktop app and its companion tools (`slktr`, `slktr-mcp`).
+//!
+//! JSON-RPC 2.0, one UTF-8 JSON object per `\n`-terminated line, over a user-local named pipe
+//! (Windows) or Unix domain socket. Blocking threads only; there is no async runtime.
+//!
+//! The desktop app hosts an [`IpcServer`] and answers through a [`RequestHandler`]. Tools use
+//! [`IpcClient`] and get [`IpcError::NotRunning`] when no app is listening.
+#![forbid(unsafe_code)]
+
+mod client;
+mod endpoint;
+pub mod protocol;
+mod server;
+mod transport;
+
+pub use client::IpcClient;
+pub use endpoint::{ENDPOINT_ENV, Endpoint};
+pub use server::{IpcServer, MAX_CONNECTIONS, RequestHandler};
+
+use protocol::RpcError;
+use std::fmt;
+use std::io;
+use std::time::Duration;
+
+/// Largest accepted frame in either direction, excluding the newline.
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+
+#[derive(Debug)]
+pub enum IpcError {
+    /// No desktop app is listening on the endpoint.
+    NotRunning,
+    /// Another live process already serves the endpoint.
+    AlreadyRunning,
+    /// The peer did not answer in time. The connection is unusable afterwards.
+    Timeout(Duration),
+    /// The peer closed the connection.
+    Disconnected,
+    FrameTooLarge,
+    /// The peer sent something that is not a valid response to the request.
+    Protocol(String),
+    /// The app received the request and refused it.
+    Rpc(RpcError),
+    InvalidEndpoint(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRunning => f.write_str("SLKTR is not running"),
+            Self::AlreadyRunning => {
+                f.write_str("another SLKTR instance already serves this endpoint")
+            }
+            Self::Timeout(after) => write!(f, "SLKTR did not answer within {after:?}"),
+            Self::Disconnected => f.write_str("SLKTR closed the connection"),
+            Self::FrameTooLarge => write!(f, "message exceeds {MAX_FRAME_BYTES} bytes"),
+            Self::Protocol(message) => write!(f, "invalid IPC message: {message}"),
+            Self::Rpc(error) => f.write_str(&error.message),
+            Self::InvalidEndpoint(message) => write!(f, "invalid IPC endpoint: {message}"),
+            Self::Io(error) => write!(f, "IPC I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
