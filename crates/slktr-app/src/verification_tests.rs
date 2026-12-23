@@ -454,104 +454,6 @@ fn session_boot_clears_persisted_loaded_markers_but_mark_loaded_sets_them() {
 }
 
 #[test]
-fn schema_v3_dual_crate_round_trip_keeps_tree_and_runtime_state_out() {
-    let root = TempRoot::new("schema");
-    let deck_a_root = root.dir("Deck A");
-    let set_one = root.dir("Deck A/Set One");
-    root.file("Deck A/alpha.wav");
-    root.file("Deck A/beta.wav");
-    root.file("Deck A/Set One/delta.wav");
-    root.file("Deck A/Set One/gamma.wav");
-
-    let deck_b_root = root.dir("Deck B");
-    let night = root.dir("Deck B/Night");
-    root.file("Deck B/echo.mp3");
-    root.file("Deck B/foxtrot.flac");
-    root.file("Deck B/Night/golf.WAV");
-
-    let mut a = CrateList::new();
-    assert_eq!(a.add_scan(scan_folder(&deck_a_root)), 4);
-    let mut b = CrateList::new();
-    assert_eq!(b.add_scan(scan_folder(&deck_b_root)), 3);
-
-    a.select(1); // beta
-    a.mark_loaded(3, Some(31.5)); // gamma
-    a.auto_next = true;
-    a.expand_folder(&set_one);
-    a.sync_selection();
-    assert_eq!(a.selected, 1);
-    assert_eq!(a.loaded, Some(3));
-    assert_eq!(a.selected_row, 5);
-    assert!(!a.expanded.is_empty());
-
-    b.select(2); // golf
-    b.mark_loaded(0, Some(12.0)); // echo
-    b.auto_next = false;
-    b.expand_folder(&night);
-    b.sync_selection();
-    assert_eq!(b.selected, 2);
-    assert_eq!(b.loaded, Some(0));
-    assert_eq!(b.selected_row, 2);
-
-    let file = root.path().join("backup").join("crates.json");
-    save_crates_to_path(&a, &b, &file).expect("save dual crate");
-
-    let raw = std::fs::read_to_string(&file).expect("read saved crate");
-    let value: serde_json::Value = serde_json::from_str(&raw).expect("valid crate json");
-    assert_eq!(value["schema_version"].as_u64(), Some(3));
-    let decks = value.get("decks").expect("schema v3 writes a decks object");
-    assert!(decks.get("a").is_some());
-    assert!(decks.get("b").is_some());
-
-    let deck_a_json = &value["decks"]["a"];
-    let deck_b_json = &value["decks"]["b"];
-    assert_eq!(deck_a_json["entries"].as_array().map(Vec::len), Some(4));
-    assert_eq!(deck_b_json["entries"].as_array().map(Vec::len), Some(3));
-    assert_eq!(deck_a_json["folders"].as_array().map(Vec::len), Some(1));
-    assert_eq!(deck_b_json["folders"].as_array().map(Vec::len), Some(1));
-    assert_eq!(deck_a_json["selected"].as_u64(), Some(1));
-    assert_eq!(deck_a_json["loaded"].as_u64(), Some(3));
-    assert_eq!(deck_a_json["auto_next"].as_bool(), Some(true));
-    assert_eq!(deck_b_json["selected"].as_u64(), Some(2));
-    assert_eq!(deck_b_json["loaded"].as_u64(), Some(0));
-    assert_eq!(deck_b_json["auto_next"].as_bool(), Some(false));
-    assert!(deck_a_json["entries"][3]["duration"].is_number());
-
-    assert!(
-        !raw.contains("\"expanded\""),
-        "folder expansion is runtime-only"
-    );
-    assert!(
-        !raw.contains("\"selected_row\""),
-        "the visible cursor is runtime-only"
-    );
-
-    let (restored_a, restored_b) = load_crates_from_path(&file)
-        .expect("load dual crate")
-        .expect("saved crate exists");
-
-    assert_eq!(restored_a.entries, a.entries);
-    assert_eq!(restored_b.entries, b.entries);
-    assert_eq!(restored_a.folders, a.folders);
-    assert_eq!(restored_b.folders, b.folders);
-    assert_eq!(restored_a.selected, 1);
-    assert_eq!(restored_a.loaded, Some(3));
-    assert!(restored_a.auto_next);
-    assert_eq!(restored_a.entries[3].duration, Some(31.5));
-    assert_eq!(restored_b.selected, 2);
-    assert_eq!(restored_b.loaded, Some(0));
-    assert!(!restored_b.auto_next);
-
-    // Expansion and the row cursor reset on load; `selected` still points at the track.
-    assert!(restored_a.expanded.is_empty());
-    assert!(restored_b.expanded.is_empty());
-    assert_eq!(restored_a.selected_row, 0);
-    assert_eq!(restored_b.selected_row, 0);
-    assert_eq!(restored_a.entries[restored_a.selected].title, "beta");
-    assert_eq!(restored_b.entries[restored_b.selected].title, "golf");
-}
-
-#[test]
 fn missing_scan_root_reports_error_without_panicking() {
     let root = TempRoot::new("missing");
     let missing = root.path().join("does-not-exist");
@@ -565,17 +467,6 @@ fn missing_scan_root_reports_error_without_panicking() {
     assert_eq!(list.add_scan(scan), 0);
     assert!(list.folders.is_empty());
     assert!(list.visible_rows().is_empty());
-
-    assert!(
-        CrateList::load_from_path(&root.path().join("absent.json"))
-            .expect("missing crate is not an error")
-            .is_none()
-    );
-    assert!(
-        load_crates_from_path(&root.path().join("absent.json"))
-            .expect("missing dual crate is not an error")
-            .is_none()
-    );
 }
 
 /// Pads 1, 9 and 16 cover both pad rows (the second row was appended without renumbering), and

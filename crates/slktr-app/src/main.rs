@@ -7,7 +7,7 @@ compile_error!(
 );
 
 pub(crate) use slktr_core::{
-    analysis, art_cache, crate_list, drop_files, importers, library, midi, params, preset,
+    analysis, art_cache, crate_list, db, drop_files, importers, library, midi, params, preset,
     sample_kit, smart_crate, track_meta,
 };
 mod audio;
@@ -28,6 +28,7 @@ use crate::crate_list::{
     CrateActivation, CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
     DEFAULT_BPM_WINDOW_PCT, VirtualTrackId, scan_folder,
 };
+use crate::db::{LibraryDb, LibrarySnapshot};
 use crate::drop_files::{
     DropAction, DropBatch, DropHover, DropTarget, PendingDeckDrop, SUPPORTED_AUDIO_LABEL,
     TrackDragPayload, TrackDropTarget, plan_drop, summarize_paths, target_label,
@@ -640,10 +641,36 @@ fn fingerprint_import(playlists: &mut [ImportedPlaylist]) {
 
 type ValidationBatch = Vec<(PathBuf, FileFingerprint)>;
 
-struct LibrarySnapshot {
-    library: library::LibraryState,
-    decks: [CrateList; 2],
-    analysis: TrackAnalysisCache,
+/// The open database plus the last snapshot known to be on disk. Only the library worker thread
+/// touches it after startup.
+struct LibraryStore {
+    db: LibraryDb,
+    baseline: LibrarySnapshot,
+}
+
+impl LibraryStore {
+    /// Writes the difference from the baseline. The baseline only advances on success, so a failed
+    /// save is retried in full by the next one.
+    fn save(&mut self, next: LibrarySnapshot) -> Result<(), String> {
+        self.db.sync(&self.baseline, &next)?;
+        self.baseline = next;
+        Ok(())
+    }
+}
+
+/// `None` is a private in-memory database: tests and headless captures never open the user's
+/// real `library.db`.
+fn library_target() -> Option<PathBuf> {
+    (!(rune::is_headless() || cfg!(test))).then(LibraryDb::default_path)
+}
+
+fn open_library(target: Option<PathBuf>) -> Result<(LibraryDb, LibrarySnapshot), String> {
+    let db = match target {
+        Some(path) => LibraryDb::open(&path)?,
+        None => LibraryDb::open_in_memory()?,
+    };
+    let snapshot = db.load()?;
+    Ok((db, snapshot))
 }
 
 enum LibraryJob {
@@ -667,20 +694,7 @@ struct LibraryWorker {
 }
 
 impl LibraryWorker {
-    fn start() -> std::io::Result<Self> {
-        Self::with_writer(|snapshot| {
-            crate_list::save_default_library_v4(
-                &snapshot.library,
-                &snapshot.decks[0],
-                &snapshot.decks[1],
-                &snapshot.analysis,
-            )
-        })
-    }
-
-    fn with_writer(
-        write: impl Fn(&LibrarySnapshot) -> Result<(), String> + Send + 'static,
-    ) -> std::io::Result<Self> {
+    fn start(mut store: Option<LibraryStore>) -> std::io::Result<Self> {
         let (jobs, incoming) = mpsc::channel();
         let (outgoing, results) = mpsc::channel();
         let handle = std::thread::Builder::new()
@@ -698,15 +712,21 @@ impl LibraryWorker {
                             });
                             LibraryResult::Invalid(paths)
                         }
-                        LibraryJob::Save(version, snapshot) => {
-                            LibraryResult::Saved(version, write(&snapshot))
-                        }
+                        LibraryJob::Save(version, snapshot) => LibraryResult::Saved(
+                            version,
+                            store.as_mut().map_or_else(
+                                || Err("library database is unavailable".into()),
+                                |store| store.save(*snapshot),
+                            ),
+                        ),
                         LibraryJob::Barrier => LibraryResult::Barrier,
                     };
                     if outgoing.send(result).is_err() {
                         break;
                     }
                 }
+                // Dropping the database here checkpoints the WAL.
+                drop(store);
             })?;
         Ok(Self {
             jobs,
@@ -720,6 +740,8 @@ impl LibraryWorker {
 // one is being written. Repeated edits share the first pending deadline.
 #[derive(Default)]
 struct LibraryIo {
+    /// Held until the worker starts and takes ownership.
+    store: Option<LibraryStore>,
     worker: Option<LibraryWorker>,
     finalized: bool,
     revision: u64,
@@ -730,7 +752,7 @@ struct LibraryIo {
 impl LibraryIo {
     fn send(&mut self, job: LibraryJob) -> Result<(), String> {
         if self.worker.is_none() {
-            self.worker = Some(LibraryWorker::start().map_err(|e| e.to_string())?);
+            self.worker = Some(LibraryWorker::start(self.store.take()).map_err(|e| e.to_string())?);
         }
         self.worker
             .as_ref()
@@ -1014,7 +1036,7 @@ pub struct State {
     scanning_root: [Option<PathBuf>; 2],
     crate_scan: [Option<Receiver<Result<CrateScanResult, String>>>; 2],
     crate_scan_queue: [VecDeque<PathBuf>; 2],
-    /// Tag/audio analysis shared by both decks. Persisted once at the root of `crate.json`.
+    /// Tag/audio analysis shared by both decks. Persisted in `library.db`.
     pub analysis_cache: TrackAnalysisCache,
     analysis_worker: AnalysisWorker,
     /// Lazy background album-art extractor and disk-cache owner.
@@ -1234,6 +1256,11 @@ pub struct QueuePanelItem {
 
 impl State {
     fn new() -> Self {
+        Self::with_library(library_target())
+    }
+
+    /// `target` is the library database file, or `None` for a private in-memory one.
+    fn with_library(target: Option<PathBuf>) -> Self {
         let params = Arc::new(ParamStore::new());
         let mut settings = match preset::load_settings() {
             Ok(Some(settings)) => settings,
@@ -1256,7 +1283,10 @@ impl State {
         // Deserialize the session while device discovery and engine setup run.
         let session = std::thread::Builder::new()
             .name("slktr-session".into())
-            .spawn(crate_list::load_default_library_v4);
+            .spawn({
+                let target = target.clone();
+                move || open_library(target)
+            });
         let initial_output = settings.output_device.clone();
         let initial_phones = settings.phones_output.clone();
         let (engine, output_selection) = Engine::new_with_output(
@@ -1289,33 +1319,29 @@ impl State {
         // synthesis is needed. Release builds with a real persisted library skip it; debug
         // builds keep it for the headless staging fixtures.
         let loaded_session = session.map_or_else(
-            |_| crate_list::load_default_library_v4(),
+            |_| open_library(target),
             |thread| {
                 thread
                     .join()
                     .unwrap_or_else(|_| Err("Session loader stopped".into()))
             },
         );
-        let (library, mut crate_a, mut crate_b, analysis_cache, crate_error) = match loaded_session
-        {
-            Ok(Some((library, crate_a, crate_b, analysis_cache))) => {
-                (library, crate_a, crate_b, analysis_cache, None)
-            }
-            Ok(None) => (
-                library::LibraryState::new(),
-                CrateList::new(),
-                CrateList::new(),
-                TrackAnalysisCache::new(),
+        let (store, snapshot, crate_error) = match loaded_session {
+            Ok((db, snapshot)) => (
+                Some(LibraryStore {
+                    db,
+                    baseline: snapshot.clone(),
+                }),
+                snapshot,
                 None,
             ),
-            Err(error) => (
-                library::LibraryState::new(),
-                CrateList::new(),
-                CrateList::new(),
-                TrackAnalysisCache::new(),
-                Some(error),
-            ),
+            Err(error) => (None, LibrarySnapshot::default(), Some(error)),
         };
+        let LibrarySnapshot {
+            library,
+            decks: [mut crate_a, mut crate_b],
+            analysis: analysis_cache,
+        } = snapshot;
         let demo_deferred = !cfg!(debug_assertions) && library.total_track_count() > 0;
         let demo_loaded = if demo_deferred {
             false
@@ -1389,9 +1415,9 @@ impl State {
             },
             |error| {
                 if demo_loaded {
-                    format!("Demo riddim loaded on Deck A. Crate unavailable: {error}")
+                    format!("Demo riddim loaded on Deck A. Library unavailable: {error}")
                 } else {
-                    format!("Library restored. Crate unavailable: {error}")
+                    format!("Library restored. Library unavailable: {error}")
                 }
             },
         );
@@ -1460,7 +1486,10 @@ impl State {
             analysis_cache,
             analysis_worker: AnalysisWorker::new(),
             art_worker: None,
-            persistence: LibraryIo::default(),
+            persistence: LibraryIo {
+                store,
+                ..LibraryIo::default()
+            },
             art_pending: HashSet::new(),
             art_negative: HashSet::new(),
             analysis_seen: HashMap::new(),
@@ -3099,7 +3128,7 @@ impl State {
     }
 
     fn flush_library_save_now(&mut self) {
-        if rune::is_headless() || self.crate_load_failed {
+        if self.crate_load_failed {
             return;
         }
         self.persistence.pending = None;
@@ -3110,24 +3139,21 @@ impl State {
             decks: [self.crate_a.clone(), self.crate_b.clone()],
             analysis: self.analysis_cache.clone(),
         });
-        if let Some(worker) = self.persistence.worker.take() {
-            let _ = worker.jobs.send(LibraryJob::Save(version, snapshot));
-            if worker.jobs.send(LibraryJob::Barrier).is_ok() {
-                while let Ok(result) = worker.results.recv() {
-                    if matches!(result, LibraryResult::Barrier) {
-                        break;
-                    }
-                    self.apply_library_result(result);
+        if let Err(error) = self.persistence.send(LibraryJob::Save(version, snapshot)) {
+            self.status = error;
+            return;
+        }
+        self.persistence.writing = Some(version);
+        if self.persistence.send(LibraryJob::Barrier).is_ok()
+            && let Some(worker) = self.persistence.worker.take()
+        {
+            while let Ok(result) = worker.results.recv() {
+                if matches!(result, LibraryResult::Barrier) {
+                    break;
                 }
+                self.apply_library_result(result);
             }
             self.persistence.worker = Some(worker);
-        } else {
-            let _ = crate_list::save_default_library_v4(
-                &self.library,
-                &self.crate_a,
-                &self.crate_b,
-                &self.analysis_cache,
-            );
         }
     }
 
@@ -6392,8 +6418,13 @@ impl State {
             } else {
                 self.manual_analysis_edits
                     .remove(&path_cache_key(&track.path));
-                self.analysis_cache
-                    .insert(track.path.clone(), fingerprint, track.analysis.clone());
+                // Keep the user's riddim and tags when a changed file replaces its entry.
+                self.analysis_cache.invalidate(&track.path);
+                self.analysis_cache.merge_analysis(
+                    track.path.clone(),
+                    fingerprint,
+                    track.analysis.clone(),
+                );
             }
             self.republish_analysis_for_path(&track.path);
             if self
@@ -6651,7 +6682,7 @@ impl State {
         let paths: ValidationBatch = self
             .analysis_cache
             .entries()
-            .filter(|entry| entry.path.starts_with(folder))
+            .filter(|entry| entry.path.starts_with(folder) && !entry.fingerprint.is_empty())
             .map(|entry| (entry.path.clone(), entry.fingerprint))
             .collect();
         if !paths.is_empty()
@@ -6670,10 +6701,13 @@ impl State {
                     return false;
                 }
                 let mut invalidated = false;
-                if self.analysis_cache.get(&path).is_some()
-                    && self.analysis_cache.fingerprint(&path) != fingerprint
+                // An entry holding only tags has an empty fingerprint: nothing to invalidate.
+                if self
+                    .analysis_cache
+                    .fingerprint(&path)
+                    .is_some_and(|stored| !stored.is_empty() && Some(stored) != fingerprint)
                 {
-                    self.analysis_cache.remove(&path);
+                    self.analysis_cache.invalidate(&path);
                     self.manual_analysis_edits.remove(&path_cache_key(&path));
                     self.library.invalidate_indexes();
                     self.analysis_cache_dirty = true;
@@ -6693,8 +6727,8 @@ impl State {
             LibraryResult::Invalid(paths) => {
                 let mut changed = false;
                 for (path, expected) in paths {
-                    if self.analysis_cache.is_current(&path, expected) {
-                        self.analysis_cache.remove(&path);
+                    if !expected.is_empty() && self.analysis_cache.is_current(&path, expected) {
+                        self.analysis_cache.invalidate(&path);
                         self.republish_analysis_for_path(&path);
                         self.manual_analysis_edits.remove(&path_cache_key(&path));
                         changed = true;
@@ -6712,7 +6746,7 @@ impl State {
                     self.persistence.writing = None;
                 }
                 if let Err(error) = result {
-                    self.status = format!("Could not save crate: {error}");
+                    self.status = format!("Could not save library: {error}");
                     return true;
                 }
                 false
@@ -7380,7 +7414,7 @@ impl State {
     }
 
     fn schedule_library_save(&mut self) {
-        if rune::is_headless() || self.crate_load_failed {
+        if self.crate_load_failed {
             return;
         }
         self.persistence.schedule();
@@ -8443,7 +8477,7 @@ impl State {
     // Native shutdown can end the process before Drop. Run the barrier from
     // Rune's close hook and keep Drop as a fallback without saving twice.
     fn finish_library_save(&mut self) {
-        if self.persistence.finalized || rune::is_headless() || self.crate_load_failed {
+        if self.persistence.finalized || self.crate_load_failed {
             return;
         }
         self.persistence.finalized = true;
@@ -8470,15 +8504,15 @@ impl State {
         });
         let version = self.persistence.revision.wrapping_add(1);
         if let Err(error) = self.persistence.send(LibraryJob::Save(version, snapshot)) {
-            eprintln!("slktr crate: could not queue final save: {error}");
+            eprintln!("slktr library: could not queue final save: {error}");
         }
         if let Some(worker) = self.persistence.worker.take() {
             drop(worker.jobs);
             if let Ok(LibraryResult::Saved(_, Err(error))) = worker.results.recv() {
-                eprintln!("slktr crate: could not save on exit: {error}");
+                eprintln!("slktr library: could not save on exit: {error}");
             }
             if worker.handle.join().is_err() {
-                eprintln!("slktr crate: final writer stopped unexpectedly");
+                eprintln!("slktr library: final writer stopped unexpectedly");
             }
         }
     }
@@ -9736,7 +9770,7 @@ mod tests {
         assert!(
             profile.starts_with(std::env::temp_dir()) && preset::config_dir().starts_with(&profile)
         );
-        let mut state = State::new();
+        let mut state = State::with_library(Some(LibraryDb::default_path()));
         state.settings.sampler_hidden = false;
         state.set_console_mode(ConsoleMode::Dj);
         state.open_crate(1);
@@ -9866,14 +9900,22 @@ mod tests {
             state.poll_library_io();
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (saved, ..) = crate_list::load_default_library_v4().unwrap().unwrap();
+        let saved = LibraryDb::open(&LibraryDb::default_path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .library;
         assert_eq!(saved.custom_crates[0].name, "Set");
         assert_eq!(saved.custom_crates[0].tracks.len(), 3);
         state.library_action(DeleteCrate("Set".into()));
         assert_eq!(state.library.entries.len(), 15_000);
         state.library_action(RemoveFolder(folder));
         drop(state);
-        let (saved, ..) = crate_list::load_default_library_v4().unwrap().unwrap();
+        let saved = LibraryDb::open(&LibraryDb::default_path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .library;
         assert!(saved.folders.is_empty() && saved.custom_crates.is_empty());
     }
 
@@ -9893,12 +9935,9 @@ mod tests {
     #[test]
     fn closing_library_queue_flushes_latest_version() {
         let file =
-            std::env::temp_dir().join(format!("slktr-library-flush-{}.json", std::process::id()));
-        let target = file.clone();
-        let worker = LibraryWorker::with_writer(move |s| {
-            crate_list::save_library_v4(&s.library, &s.decks[0], &s.decks[1], &s.analysis, &target)
-        })
-        .unwrap();
+            std::env::temp_dir().join(format!("slktr-library-flush-{}.db", std::process::id()));
+        let (db, baseline) = open_library(Some(file.clone())).unwrap();
+        let worker = LibraryWorker::start(Some(LibraryStore { db, baseline })).unwrap();
         for version in [1, 17] {
             let mut library = library::LibraryState::new();
             library
@@ -9906,8 +9945,7 @@ mod tests {
                 .push(PathBuf::from(format!("{version}.wav")));
             let snapshot = LibrarySnapshot {
                 library,
-                decks: Default::default(),
-                analysis: Default::default(),
+                ..Default::default()
             };
             worker
                 .jobs
@@ -9921,14 +9959,18 @@ mod tests {
                 matches!(worker.results.recv(),Ok(LibraryResult::Saved(version,Ok(()))) if version == expected)
             );
         }
-        let (library, ..) = crate_list::load_library_v4(&file).unwrap().unwrap();
-        std::fs::remove_file(file).unwrap();
+        let library = LibraryDb::open(&file).unwrap().load().unwrap().library;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = file.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
         assert_eq!(library.prepare, [PathBuf::from("17.wav")]);
     }
 
     #[test]
     fn validation_finishes_before_shutdown_barrier() {
-        let worker = LibraryWorker::start().unwrap();
+        let worker = LibraryWorker::start(None).unwrap();
         let path = PathBuf::from("Cargo.toml");
         let expected = FileFingerprint::from_path(&path).unwrap();
         let missing = PathBuf::from("target/nonexistent-validation-test-track.flac");
@@ -9947,6 +9989,34 @@ mod tests {
         assert!(matches!(worker.results.recv(), Ok(LibraryResult::Barrier)));
         drop(worker.jobs);
         worker.handle.join().unwrap();
+    }
+
+    #[test]
+    fn loading_a_tagged_unanalyzed_track_keeps_its_tags_and_queues_analysis() {
+        let mut state = State::new();
+        let path = PathBuf::from("Cargo.toml");
+        let fingerprint = FileFingerprint::from_path(&path).unwrap();
+        state.save_track_tags(
+            path.clone(),
+            String::new(),
+            "Steppa".into(),
+            vec!["dub".into()],
+        );
+        state.deck_load_request_id[0] = 7;
+        state.deck_track_paths[0] = Some(path.clone());
+        state.analysis_cache_dirty = false;
+        assert!(state.apply_library_result(LibraryResult::Loaded(
+            0,
+            7,
+            path.clone(),
+            Some(fingerprint)
+        )));
+        let kept = state.analysis_cache.get(&path).unwrap();
+        assert_eq!(kept.riddim.as_deref(), Some("Steppa"));
+        assert_eq!(kept.tags, ["dub"]);
+        // A tags-only entry is not stale, so loading it must not mark the cache dirty.
+        assert!(!state.analysis_cache_dirty);
+        assert!(state.analysis_seen.contains_key(&path_cache_key(&path)));
     }
 
     #[test]
@@ -11007,7 +11077,7 @@ mod tests {
             std::fs::write(path, b"RIFF").unwrap();
         }
 
-        let mut state = State::new();
+        let mut state = State::with_library(Some(LibraryDb::default_path()));
         state.library = library::LibraryState::new();
         state.library.folders = vec![folder_a.clone(), folder_b.clone()];
         state.library.entries = vec![
@@ -11072,7 +11142,14 @@ mod tests {
         assert!(state.analysis_cache.is_empty());
         drop(state);
 
-        let (saved, _, _, saved_analysis) = crate_list::load_default_library_v4().unwrap().unwrap();
+        let LibrarySnapshot {
+            library: saved,
+            analysis: saved_analysis,
+            ..
+        } = LibraryDb::open(&LibraryDb::default_path())
+            .unwrap()
+            .load()
+            .unwrap();
         assert!(saved.entries.is_empty());
         assert!(saved.folders.is_empty());
         assert!(saved.custom_crates.is_empty());
