@@ -278,6 +278,21 @@ impl IpcSlot {
     }
 }
 
+fn local_failure_notice(error: &IpcError) -> String {
+    match error {
+        IpcError::AlreadyRunning => {
+            "Another SLKTR is already running; the command line and MCP control that one".into()
+        }
+        error => format!("Command line and MCP control not available: {error}"),
+    }
+}
+
+fn tcp_failure_notice(error: &IpcError) -> String {
+    let message = format!("TCP remote control not available: {error}");
+    eprintln!("slktr ipc: {message}");
+    message
+}
+
 fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -290,8 +305,10 @@ impl State {
         if !explicit && (rune::is_headless() || cfg!(test)) {
             return;
         }
+        let mut notices = Vec::new();
         if let Err(error) = Endpoint::resolve().and_then(|endpoint| self.start_ipc(endpoint)) {
             eprintln!("slktr ipc: not available: {error}");
+            notices.push(local_failure_notice(&error));
         }
         // After the local socket, which restarts the host, and whether or not it started.
         match TcpConfig::from_env() {
@@ -304,21 +321,29 @@ impl State {
                 };
                 match self.start_ipc_tcp(config) {
                     Ok(addr) => eprintln!("slktr ipc: TCP on {addr} ({auth})"),
-                    Err(error) => self.report_tcp_failure(&error),
+                    Err(error) => notices.push(tcp_failure_notice(&error)),
                 }
             }
-            Err(error) => self.report_tcp_failure(&error),
+            Err(error) => notices.push(tcp_failure_notice(&error)),
         }
+        self.show_ipc_notices(&notices);
     }
 
-    /// The user opted in to TCP, so say so on screen without hiding a startup error.
-    fn report_tcp_failure(&mut self, error: &IpcError) {
-        let message = format!("TCP remote control not available: {error}");
-        eprintln!("slktr ipc: {message}");
-        self.status = if self.ipc.library_error.is_some() {
-            format!("{} {message}", self.status)
+    /// Says on screen what remote control is missing, without hiding a startup error: that stays
+    /// first in the status line.
+    fn show_ipc_notices(&mut self, notices: &[String]) {
+        if notices.is_empty() {
+            return;
+        }
+        let notice = notices.join(". ");
+        let output = self.engine.output_status();
+        let failed_start = self.ipc.library_error.is_some()
+            || output.starts_with("Silent output")
+            || output.starts_with("Audio unavailable");
+        self.status = if failed_start {
+            format!("{} {notice}.", self.status)
         } else {
-            format!("{message}. {}", self.status)
+            format!("{notice}. {}", self.status)
         };
     }
 
