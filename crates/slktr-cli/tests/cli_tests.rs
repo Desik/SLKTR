@@ -226,6 +226,7 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
         AppCommand::AppStatus(_) => Reply::AppStatus(Box::new(
             serde_json::from_value(json!({
                 "version": "9.9.9",
+                "pid": 4242,
                 "mode": {"console": "dj", "layout": "dual_deck"},
                 "audio_running": true, "master_deck": "a", "crossfader": 0.0,
                 "deck_a": deck_status(DeckId::A), "deck_b": deck_status(DeckId::B)
@@ -696,7 +697,10 @@ fn live_commands_reach_the_app() {
     assert_eq!(ping, json!({"version": "9.9.9", "pid": 4242}));
     assert_eq!(command, AppCommand::AppPing(NoParams {}));
     let (status, command) = sent(&["status"]);
-    assert_eq!(status["deck_b"]["deck"], "b");
+    assert_eq!(
+        (&status["pid"], &status["deck_b"]["deck"]),
+        (&json!(4242), &json!("b"))
+    );
     assert_eq!(command, AppCommand::AppStatus(NoParams {}));
     let (deck, command) = sent(&["deck", "status", "a"]);
     assert_eq!(deck["title"], "Dub One");
@@ -749,6 +753,17 @@ fn live_commands_reach_the_app() {
         run(&args).json_error(2);
     }
     assert!(take(&seen).is_empty());
+
+    let status = run(&["status"]).ok();
+    assert!(
+        status
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("pid") && line.ends_with("4242")),
+        "{}",
+        status.stdout
+    );
+    take(&seen);
 
     let human = run(&["deck", "play", "a"]).ok();
     assert_eq!(
@@ -913,7 +928,10 @@ fn exit_codes_and_error_shape() {
     assert!(absent.get("rpc_code").is_none());
     let human = sandbox.run(&["ping"]);
     assert_eq!((human.code, human.stdout.as_str()), (3, ""));
-    assert!(human.stderr.starts_with("error: "), "{}", human.stderr);
+    assert_eq!(
+        human.stderr.trim_end(),
+        "error: SLKTR is not running (or is still starting)"
+    );
 
     let (_server, name, _) = serve(|command| {
         Err(match command {

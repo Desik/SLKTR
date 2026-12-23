@@ -33,7 +33,7 @@ pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub enum IpcError {
-    /// No desktop app is listening on the endpoint.
+    /// No desktop app is listening on the endpoint, possibly because it is still starting.
     NotRunning,
     /// Another live process already serves the endpoint.
     AlreadyRunning,
@@ -57,7 +57,7 @@ pub enum IpcError {
 impl fmt::Display for IpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotRunning => f.write_str("SLKTR is not running"),
+            Self::NotRunning => f.write_str("SLKTR is not running (or is still starting)"),
             Self::AlreadyRunning => {
                 f.write_str("another SLKTR instance already serves this endpoint")
             }

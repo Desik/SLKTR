@@ -639,6 +639,7 @@ impl State {
         let master = self.clock_frame().active_master;
         AppStatusResult {
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
             mode: AppMode {
                 console: match self.settings.console_mode {
                     ConsoleMode::Selector => ConsoleKind::Selector,

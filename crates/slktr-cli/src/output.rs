@@ -784,6 +784,7 @@ impl Render for AppStatusResult {
             "",
             &[
                 ("version", self.version.clone()),
+                ("pid", self.pid.to_string()),
                 ("mode", format!("{console}, {layout}")),
                 ("audio", audio.into()),
                 (

@@ -9,8 +9,8 @@ use std::path::PathBuf;
     name = "slktr-cli",
     version,
     about = "Control SLKTR and its music library from the command line",
-    after_help = "Exit codes: 0 success, 1 error, 2 usage, 3 SLKTR is not running, \
-                  4 SLKTR refused the command or timed out."
+    after_help = "Exit codes: 0 success, 1 error, 2 usage, 3 SLKTR is not running \
+                  (or is still starting), 4 SLKTR refused the command or timed out."
 )]
 pub struct Cli {
     #[command(flatten)]

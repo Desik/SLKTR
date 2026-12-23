@@ -144,6 +144,7 @@ fn status(deck: DeckId) -> DeckStatusResult {
 
 fn app_status() -> AppStatusResult {
     AppStatusResult {
+        pid: 4242,
         version: "9.9.9".into(),
         mode: AppMode {
             console: ConsoleKind::Dj,

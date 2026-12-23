@@ -306,6 +306,8 @@ pub struct PingResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppStatusResult {
     pub version: String,
+    /// Process ID, to tell which SLKTR answered.
+    pub pid: u32,
     pub mode: AppMode,
     /// True while an output stream is rendering audio.
     pub audio_running: bool,
@@ -345,6 +347,9 @@ pub enum DeckSource {
 }
 
 /// All numbers are finite. Track fields are `None` for an empty or LIVE deck.
+///
+/// A built-in track such as the demo has a `title` but no `path_key`, so test both before
+/// treating a deck as empty.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeckStatusResult {
     pub deck: DeckId,
