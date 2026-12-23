@@ -5,21 +5,27 @@
 //!
 //! The desktop app hosts an [`IpcServer`] and answers through a [`RequestHandler`]. Tools use
 //! [`IpcClient`] and get [`IpcError::NotRunning`] when no app is listening.
+//!
+//! The local socket is the primary bus. The same protocol can additionally be served over TCP
+//! ([`IpcServer::start_tcp`]) for WSL2, scripts and LAN remotes; see [`TcpConfig`] for its rules.
 #![forbid(unsafe_code)]
 
 mod client;
 mod endpoint;
 pub mod protocol;
 mod server;
+mod tcp;
 mod transport;
 
 pub use client::IpcClient;
 pub use endpoint::{ENDPOINT_ENV, Endpoint};
 pub use server::{IpcServer, MAX_CONNECTIONS, RequestHandler};
+pub use tcp::{IpcTarget, TCP_ENV, TOKEN_ENV, TcpConfig};
 
 use protocol::RpcError;
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// Largest accepted frame in either direction, excluding the newline.
@@ -41,6 +47,10 @@ pub enum IpcError {
     /// The app received the request and refused it.
     Rpc(RpcError),
     InvalidEndpoint(String),
+    /// Refused to serve TCP beyond this machine without a token.
+    TokenRequired(SocketAddr),
+    /// Something already listens on the TCP address.
+    AddressInUse(SocketAddr),
     Io(io::Error),
 }
 
@@ -57,6 +67,11 @@ impl fmt::Display for IpcError {
             Self::Protocol(message) => write!(f, "invalid IPC message: {message}"),
             Self::Rpc(error) => f.write_str(&error.message),
             Self::InvalidEndpoint(message) => write!(f, "invalid IPC endpoint: {message}"),
+            Self::TokenRequired(addr) => write!(
+                f,
+                "{addr} is reachable from the network; set {TOKEN_ENV} to a secret token first"
+            ),
+            Self::AddressInUse(addr) => write!(f, "{addr} is already in use"),
             Self::Io(error) => write!(f, "IPC I/O error: {error}"),
         }
     }

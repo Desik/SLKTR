@@ -1,17 +1,123 @@
-//! Non-blocking local stream, listener and newline framing shared by server and client.
+//! Non-blocking streams, listeners and newline framing shared by server and client.
 //!
 //! Everything polls: named pipes have no I/O timeouts, and polling lets one code path enforce
 //! deadlines and the server's stop flag on every platform.
 
 use crate::{Endpoint, IpcError, MAX_FRAME_BYTES};
-use std::io;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(crate) use sys::{Listener, Stream, Unlink};
+pub(crate) use sys::Unlink;
 
 const READ_CHUNK: usize = 8 * 1024;
+
+/// Windows retries a refused loopback connect for ~2 s, so this is what "not running" costs.
+const LOOPBACK_CONNECT: Duration = Duration::from_millis(500);
+const REMOTE_CONNECT: Duration = Duration::from_secs(3);
+
+/// A non-blocking connection over either transport.
+pub(crate) enum Stream {
+    Local(sys::Stream),
+    Tcp(TcpStream),
+}
+
+impl Stream {
+    pub(crate) fn connect(endpoint: &Endpoint) -> Result<Self, IpcError> {
+        sys::Stream::connect(endpoint).map(Self::Local)
+    }
+
+    pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<Self, IpcError> {
+        let loopback = addr.ip().is_loopback();
+        let timeout = if loopback {
+            LOOPBACK_CONNECT
+        } else {
+            REMOTE_CONNECT
+        };
+        let stream =
+            TcpStream::connect_timeout(&addr, timeout).map_err(|error| match error.kind() {
+                io::ErrorKind::ConnectionRefused => IpcError::NotRunning,
+                io::ErrorKind::TimedOut if loopback => IpcError::NotRunning,
+                io::ErrorKind::TimedOut => IpcError::Timeout(timeout),
+                _ => IpcError::Io(error),
+            })?;
+        Self::tcp(stream).map_err(IpcError::Io)
+    }
+
+    fn tcp(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        stream.set_nodelay(true)?;
+        Ok(Self::Tcp(stream))
+    }
+
+    /// `None` when nothing is waiting, `Some(0)` when the peer is gone.
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        match self {
+            Self::Local(stream) => stream.try_read(buf),
+            Self::Tcp(stream) => match stream.read(buf) {
+                Ok(read) => Ok(Some(read)),
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(None),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                        Ok(Some(0))
+                    }
+                    _ => Err(error),
+                },
+            },
+        }
+    }
+
+    /// Returns 0 when the send buffer is full.
+    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(stream) => stream.try_write(buf),
+            Self::Tcp(stream) => match stream.write(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(0)
+                }
+                other => other,
+            },
+        }
+    }
+}
+
+pub(crate) enum Listener {
+    Local(sys::Listener),
+    Tcp(TcpListener),
+}
+
+impl Listener {
+    pub(crate) fn bind(endpoint: &Endpoint) -> Result<sys::Listener, IpcError> {
+        sys::Listener::bind(endpoint)
+    }
+
+    /// Also returns the address actually bound.
+    pub(crate) fn bind_tcp(addr: SocketAddr) -> Result<(Self, SocketAddr), IpcError> {
+        let listener = TcpListener::bind(addr).map_err(|error| match error.kind() {
+            io::ErrorKind::AddrInUse => IpcError::AddressInUse(addr),
+            _ => IpcError::Io(error),
+        })?;
+        listener.set_nonblocking(true).map_err(IpcError::Io)?;
+        let bound = listener.local_addr().map_err(IpcError::Io)?;
+        Ok((Self::Tcp(listener), bound))
+    }
+
+    /// Fails with `WouldBlock` when no client is waiting.
+    pub(crate) fn accept(&self) -> io::Result<Stream> {
+        match self {
+            Self::Local(listener) => listener.accept().map(Stream::Local),
+            // Whether accepted sockets inherit non-blocking mode differs between platforms.
+            Self::Tcp(listener) => Stream::tcp(listener.accept()?.0),
+        }
+    }
+}
 
 /// Sleep that starts short so busy exchanges stay fast and grows so idle ones cost little.
 pub(crate) struct Backoff(Duration);
@@ -145,7 +251,9 @@ impl Framed {
             let written = self.stream.try_write(frame).map_err(|error| {
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
                 ) {
                     FrameError::Closed
                 } else {
@@ -164,6 +272,25 @@ impl Framed {
             }
         }
         Ok(())
+    }
+
+    /// Tells a TCP peer that nothing more follows. False for local streams, which cannot
+    /// half-close and do not need to: closing one keeps what was written readable.
+    pub(crate) fn end_output(&mut self) -> bool {
+        let Stream::Tcp(stream) = &self.stream else {
+            return false;
+        };
+        // A failure means the peer is already gone.
+        let _ = stream.shutdown(Shutdown::Write);
+        true
+    }
+
+    /// Call before dropping a connection the server ends itself. Closing a TCP socket with
+    /// unread input sends a reset, which can destroy the response still on its way.
+    pub(crate) fn finish(&mut self, limit: Limit<'_>) {
+        if self.end_output() {
+            self.drain(limit);
+        }
     }
 
     /// Discards input until the peer closes or pauses, so a peer still writing can finish and

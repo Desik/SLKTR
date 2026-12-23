@@ -1,7 +1,10 @@
-use crate::protocol::{JSONRPC_VERSION, Method, Request, RequestId, RpcError};
+use crate::protocol::{
+    AuthHello, AuthParams, JSONRPC_VERSION, Method, Request, RequestId, RpcError,
+};
 use crate::transport::{FrameError, Framed, Limit, Stream};
-use crate::{Endpoint, IpcError, MAX_FRAME_BYTES};
+use crate::{Endpoint, IpcError, IpcTarget, MAX_FRAME_BYTES};
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 /// Added to a method's timeout so the app's own `APP_TIMEOUT` answer arrives first.
@@ -20,17 +23,49 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
-    /// Connects to [`Endpoint::resolve`].
+    /// Connects to [`IpcTarget::resolve`]: TCP when configured, else the local socket.
     pub fn connect_default() -> Result<Self, IpcError> {
-        Self::connect(&Endpoint::resolve()?)
+        Self::connect_target(&IpcTarget::resolve()?)
+    }
+
+    pub fn connect_target(target: &IpcTarget) -> Result<Self, IpcError> {
+        match target {
+            IpcTarget::Local(endpoint) => Self::connect(endpoint),
+            IpcTarget::Tcp(config) => Self::connect_tcp(config.addr(), config.token()),
+        }
+    }
+
+    /// Connects over TCP and, when `token` is given, authenticates before returning. A wrong
+    /// token is an [`IpcError::Rpc`] with [`crate::protocol::UNAUTHORIZED`]. Without a token a
+    /// server that needs one refuses the first call with the same code. An unspecified address
+    /// (`0.0.0.0`, `::`) means this machine, so server and client can share one setting.
+    pub fn connect_tcp(addr: SocketAddr, token: Option<&str>) -> Result<Self, IpcError> {
+        let mut addr = addr;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(match addr {
+                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+        }
+        let mut client = Self::over(Stream::connect_tcp(addr)?);
+        if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+            client.call::<AuthHello>(&AuthParams {
+                token: token.into(),
+            })?;
+        }
+        Ok(client)
     }
 
     /// Fails quickly with [`IpcError::NotRunning`] when nothing listens.
     pub fn connect(endpoint: &Endpoint) -> Result<Self, IpcError> {
-        Ok(Self {
-            connection: Some(Framed::new(Stream::connect(endpoint)?)),
+        Stream::connect(endpoint).map(Self::over)
+    }
+
+    fn over(stream: Stream) -> Self {
+        Self {
+            connection: Some(Framed::new(stream)),
             next_id: 1,
-        })
+        }
     }
 
     /// Typed call, e.g. `client.call::<DeckStatus>(&DeckParams { deck: DeckId::A })`. Waits for

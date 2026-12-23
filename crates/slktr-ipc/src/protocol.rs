@@ -23,6 +23,8 @@ pub const REJECTED: i32 = -32000;
 pub const APP_TIMEOUT: i32 = -32001;
 /// Too many open connections.
 pub const SERVER_BUSY: i32 = -32002;
+/// The TCP connection has not authenticated with [`AuthHello`], or the token was wrong.
+pub const UNAUTHORIZED: i32 = -32003;
 
 // ── Envelopes ─────────────────────────────────────────────────────────────────────────────
 
@@ -161,6 +163,18 @@ methods! {
     LibraryReload = "library.reload" (NoParams) -> ReloadResult, timeout Duration::from_secs(20);
 }
 
+/// Authenticates one TCP connection. The server answers it itself, so it is not a [`Command`]
+/// and never reaches the [`crate::RequestHandler`]. Connections that need no token (local
+/// sockets, TCP without a configured token) always succeed, so clients may send it anywhere.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthHello;
+
+impl Method for AuthHello {
+    const NAME: &'static str = "auth.hello";
+    type Params = AuthParams;
+    type Output = AuthResult;
+}
+
 // ── Params ────────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -189,6 +203,18 @@ impl DeckId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthParams {
+    pub token: String,
+}
+
+impl std::fmt::Debug for AuthParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthParams { token: <redacted> }")
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -264,6 +290,12 @@ impl TryFrom<RawInstantDouble> for InstantDoubleParams {
 /// `deck.status` may still show the previous transport state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResult {
+    /// Always true; a wrong token is an [`UNAUTHORIZED`] error.
+    pub authenticated: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingResult {
