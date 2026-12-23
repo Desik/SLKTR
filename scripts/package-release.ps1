@@ -32,7 +32,30 @@ $stageRoot = Join-Path $distDir ([Guid]::NewGuid().ToString('N'))
 $stageDir = Join-Path $stageRoot $stageName
 $zipPath = Join-Path $distDir "$stageName.zip"
 $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
-$exePath = Join-Path $repoRoot 'target\release\slktr.exe'
+$releaseDir = Join-Path $repoRoot 'target\release'
+$exePath = Join-Path $releaseDir 'slktr.exe'
+$toolNames = @('slktr-cli', 'slktr-mcp')
+$exeNames = @('slktr.exe') + @($toolNames | ForEach-Object { "$_.exe" })
+
+# slktr-mcp keeps stdout for its protocol and prints the version to stderr, so read both.
+function Assert-ToolVersion([string]$Path, [string]$Name) {
+    $info = [System.Diagnostics.ProcessStartInfo]::new($Path, '--version')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(30000)) {
+        $process.Kill()
+        throw "$Name --version timed out"
+    }
+    $text = ($stdout.Result + $stderr.Result).Trim()
+    if ($process.ExitCode -ne 0 -or $text -cne "$Name $version") {
+        throw "Expected '$Name $version' from --version, got '$text' (exit code $($process.ExitCode))"
+    }
+    Write-Host "Verified $text"
+}
 
 Push-Location $repoRoot
 try {
@@ -48,8 +71,11 @@ try {
         Write-Host 'Skipping build (-SkipBuild)'
     }
 
-    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-        throw "Release executable not found: $exePath"
+    foreach ($name in $exeNames) {
+        $path = Join-Path $releaseDir $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Release executable not found: $path"
+        }
     }
 
     $versionInfo = (Get-Item -LiteralPath $exePath).VersionInfo
@@ -60,6 +86,9 @@ try {
         throw "Expected ProductVersion '$version', found '$($versionInfo.ProductVersion)'"
     }
     Write-Host "Verified executable metadata: ProductName=SLKTR ProductVersion=$version"
+    foreach ($name in $toolNames) {
+        Assert-ToolVersion (Join-Path $releaseDir "$name.exe") $name
+    }
 
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
@@ -84,10 +113,12 @@ try {
         "=== $title ===`r`n`r`n$text"
     }
     [IO.File]::WriteAllText((Join-Path $stageDir 'LICENSE'), ($sections -join "`r`n`r`n"))
-    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'slktr.exe')
+    foreach ($name in $exeNames) {
+        Copy-Item -LiteralPath (Join-Path $releaseDir $name) -Destination (Join-Path $stageDir $name)
+    }
 
-    # The executable embeds its UI. Only verified samples and their documentation ship.
-    $allowedRootFiles = @('slktr.exe', 'LICENSE') + $requiredFiles
+    # The app embeds its UI. Besides the three programs, only verified samples and documentation ship.
+    $allowedRootFiles = $exeNames + @('LICENSE') + $requiredFiles
     $stagedFiles = $allowedRootFiles
     $presets = [ordered]@{
         reggae = 'Reggae'; roots = 'Roots'; steppers = 'Steppers'; grime = 'Grime'

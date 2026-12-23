@@ -56,6 +56,7 @@ zip_name="SLKTR-${version}-macos-arm64-experimental.zip"
 sums_name="SHA256SUMS-macos-arm64.txt"
 dist_dir="$repo_root/dist"
 exe_path="$repo_root/target/release/slktr"
+tool_names=(slktr-cli slktr-mcp)
 
 if [[ $skip_build -eq 0 ]]; then
     (cd "$repo_root" && cargo build --release --locked --workspace)
@@ -64,6 +65,11 @@ else
 fi
 [[ -x "$exe_path" ]] || fail "Release executable not found or not executable: $exe_path"
 lipo -archs "$exe_path" | grep -qw arm64 || fail "Release executable is not an arm64 Mach-O binary."
+for tool in "${tool_names[@]}"; do
+    tool_path="$repo_root/target/release/$tool"
+    [[ -x "$tool_path" ]] || fail "Release executable not found or not executable: $tool_path"
+    lipo -archs "$tool_path" | grep -qw arm64 || fail "$tool is not an arm64 Mach-O binary."
+done
 
 temp_root="$(mktemp -d "${TMPDIR:-/tmp}/slktr-macos.XXXXXX")"
 cleanup() {
@@ -83,6 +89,10 @@ mkdir -p "$macos_dir" "$presets_dir" "$dist_dir"
 echo "Packaging SLKTR $version for macOS arm64 (experimental)"
 
 install -m 755 "$exe_path" "$macos_dir/slktr"
+# The command line programs sit next to the app, not inside it.
+for tool in "${tool_names[@]}"; do
+    install -m 755 "$repo_root/target/release/$tool" "$stage_dir/$tool"
+done
 
 # Build SLKTR.icns from the checked-in application icon using macOS built-ins.
 icon_source="$repo_root/assets/slktr-icon.png"
@@ -255,6 +265,14 @@ license_sources=(
 # Ad-hoc sign the complete bundle so Apple Silicon does not immediately SIGKILL it.
 codesign --force --deep --sign - "$app_dir"
 codesign --verify --deep --strict --verbose=2 "$app_dir"
+for tool in "${tool_names[@]}"; do
+    codesign --force --sign - "$stage_dir/$tool"
+    codesign --verify --strict --verbose=2 "$stage_dir/$tool"
+    # slktr-mcp prints its version to stderr: stdout is reserved for its protocol.
+    tool_version="$("$stage_dir/$tool" --version 2>&1)" || fail "$tool --version failed: $tool_version"
+    [[ "$tool_version" == "$tool $version" ]] \
+        || fail "Expected '$tool $version' from --version, got '$tool_version'"
+done
 
 staged_files_before="$temp_root/staged-before-smoke.txt"
 find "$stage_dir" -type f -print | sed "s|^$stage_dir/||" | LC_ALL=C sort > "$staged_files_before"
@@ -316,6 +334,8 @@ for required in \
     "$package_name/SLKTR.app/Contents/Resources/Library/CREDITS.txt" \
     "$package_name/SLKTR.app/Contents/Resources/Library/PADS.md" \
     "$package_name/SLKTR.app/Contents/Resources/Library/PRESETS.md" \
+    "$package_name/slktr-cli" \
+    "$package_name/slktr-mcp" \
     "$package_name/LICENSE" \
     "$package_name/README.md" \
     "$package_name/CHANGELOG.md"; do
