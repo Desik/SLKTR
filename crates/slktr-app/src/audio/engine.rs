@@ -35,7 +35,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, O
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const NO_SEEK: u64 = u64::MAX;
 const BAND_COUNT: usize = 4;
 pub const DECK_COUNT: usize = 2;
 pub(crate) const RECORD_MAX_SECONDS: usize = 180;
@@ -487,14 +486,102 @@ struct DecodeQueue {
     pending: Option<DecodeJob>,
 }
 
+/// One seek request packed into a word: kind (2 bits), wrapping sequence (14) and frame (48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeekRequest(u64);
+
+#[derive(Clone, Copy)]
+enum SeekKind {
+    /// Lands directly.
+    Hard = 1,
+    /// Uses `Deck::seek_smoothed` while playing and lands directly while paused.
+    Smoothed = 2,
+}
+
+impl SeekRequest {
+    const EMPTY: Self = Self(u64::MAX);
+    const FRAME_BITS: u32 = 48;
+    const FRAME_MASK: u64 = (1 << Self::FRAME_BITS) - 1;
+
+    fn new(kind: SeekKind, sequence: u32, frame: u64) -> Self {
+        let sequence = u64::from(sequence & 0x3fff) << Self::FRAME_BITS;
+        Self((kind as u64) << 62 | sequence | frame.min(Self::FRAME_MASK))
+    }
+
+    fn frame(self) -> Option<u64> {
+        (self != Self::EMPTY).then_some(self.0 & Self::FRAME_MASK)
+    }
+
+    fn is_smoothed(self) -> bool {
+        self.0 >> 62 == SeekKind::Smoothed as u64
+    }
+}
+
+/// Latest-wins seek mailbox. It keeps a request until the audio thread has landed it, so control
+/// code can always tell where the playhead is going. Audio stores the landed playhead before
+/// releasing `EMPTY`; control acquires the cell first, so it never pairs `EMPTY` with an older
+/// playhead.
+struct SeekMailbox {
+    cell: AtomicU64,
+    sequence: AtomicU32,
+}
+
+impl SeekMailbox {
+    fn new() -> Self {
+        Self {
+            cell: AtomicU64::new(SeekRequest::EMPTY.0),
+            sequence: AtomicU32::new(0),
+        }
+    }
+
+    fn load(&self) -> SeekRequest {
+        SeekRequest(self.cell.load(Ordering::Acquire))
+    }
+
+    fn request(&self, kind: SeekKind, frame: u64) -> SeekRequest {
+        SeekRequest::new(kind, self.sequence.fetch_add(1, ORDER), frame)
+    }
+
+    fn post(&self, kind: SeekKind, frame: u64) {
+        self.cell
+            .store(self.request(kind, frame).0, Ordering::Release);
+    }
+
+    /// Posts only if `seen` is still current, else returns the newer value.
+    fn replace(&self, seen: SeekRequest, kind: SeekKind, frame: u64) -> Result<(), SeekRequest> {
+        self.cell
+            .compare_exchange(
+                seen.0,
+                self.request(kind, frame).0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(drop)
+            .map_err(SeekRequest)
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.cell.store(SeekRequest::EMPTY.0, Ordering::Release);
+    }
+
+    /// Audio side: empties the cell unless a newer request replaced `landed`.
+    fn consume(&self, landed: SeekRequest) {
+        let _ = self.cell.compare_exchange(
+            landed.0,
+            SeekRequest::EMPTY.0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 struct DeckShared {
     playing: AtomicBool,
     track_ended: AtomicBool,
     position: AtomicU64,
-    seek: AtomicU64,
-    /// Latest hot-cue jump request. Applied with `Deck::seek_smoothed` while playing and as a
-    /// direct landing while paused, so play/pause state is never changed by a cue jump.
-    smoothed_seek: AtomicU64,
+    /// Pending seek or jump. Play/pause state is never changed by it.
+    seek: SeekMailbox,
     track: ArcSwapOption<Track>,
     /// Latest tag/audio analysis for the clock. Published by the UI/worker, never mutated here.
     analysis: ArcSwapOption<TrackAnalysis>,
@@ -520,8 +607,7 @@ impl DeckShared {
             playing: AtomicBool::new(false),
             track_ended: AtomicBool::new(false),
             position: AtomicU64::new(0),
-            seek: AtomicU64::new(NO_SEEK),
-            smoothed_seek: AtomicU64::new(NO_SEEK),
+            seek: SeekMailbox::new(),
             track: ArcSwapOption::empty(),
             analysis: ArcSwapOption::empty(),
             analysis_write: Mutex::new(()),
@@ -537,6 +623,16 @@ impl DeckShared {
             micro_fade_in: AtomicBool::new(false),
             snap_pitch: AtomicBool::new(false),
         }
+    }
+
+    /// Where the playhead is, or is about to be: a queued or unlanded seek, else the published
+    /// position.
+    fn effective_position(&self) -> u64 {
+        // The mailbox must be read first; see `SeekMailbox`.
+        self.seek
+            .load()
+            .frame()
+            .unwrap_or_else(|| self.position.load(ORDER))
     }
 
     /// Marks `request` terminal only if it is still the deck's latest request, recording any
@@ -655,7 +751,7 @@ impl Shared {
     pub(crate) fn set_deck_track(&self, deck: usize, track: Track) {
         self.decks[deck].track.store(Some(Arc::new(track)));
         self.decks[deck].position.store(0, ORDER);
-        self.decks[deck].seek.store(NO_SEEK, ORDER);
+        self.decks[deck].seek.clear();
     }
 
     #[cfg(test)]
@@ -673,6 +769,7 @@ impl Shared {
         self.set_deck_playing(0, playing);
     }
 
+    #[cfg(test)]
     pub(crate) fn deck_position_frames(&self, deck: usize) -> u64 {
         self.decks[deck].position.load(ORDER)
     }
@@ -766,11 +863,7 @@ impl Shared {
             .load_full()
             .ok_or_else(|| "No track loaded on source deck".to_owned())?;
         let snapshot = self.deck_transport_snapshot(source_deck);
-        let playhead = if snapshot.playhead_samples == 0 {
-            self.deck_position_frames(source_deck)
-        } else {
-            snapshot.playhead_samples
-        };
+        let playhead = source.effective_position();
         let pitch_percent = self.params.get(ParamId::DECK_PITCHES[source_deck]);
         self.params
             .set(ParamId::DECK_PITCHES[target_deck], pitch_percent);
@@ -824,8 +917,7 @@ impl Shared {
             }
             self.wash_hz[target_deck].store(0, ORDER);
             target.position.store(playhead, ORDER);
-            target.seek.store(playhead, ORDER);
-            target.smoothed_seek.store(NO_SEEK, ORDER);
+            target.seek.post(SeekKind::Hard, playhead);
             target.track_ended.store(false, ORDER);
             target.track.store(Some(track));
             target.load_generation.fetch_add(1, ORDER);
@@ -851,25 +943,26 @@ impl Shared {
         let Some(track) = state.track.load_full() else {
             return false;
         };
-        let snapshot = self.deck_transport_snapshot(deck);
-        let current = if snapshot.playhead_samples == 0 {
-            self.deck_position_frames(deck)
-        } else {
-            snapshot.playhead_samples
-        };
         let analysis = state.analysis.load_full();
-        let Some(target) = beat_jump_target_for_analysis(
-            current,
-            track.frames(),
-            beats,
-            analysis.as_deref(),
-            fallback_bpm,
-        ) else {
-            return false;
-        };
-        state.track_ended.store(false, ORDER);
-        state.smoothed_seek.store(target, ORDER);
-        true
+        // Build on a queued or unlanded jump; recompute if another request wins the race.
+        let mut seen = state.seek.load();
+        loop {
+            let current = seen.frame().unwrap_or_else(|| state.position.load(ORDER));
+            let Some(target) = beat_jump_target_for_analysis(
+                current,
+                track.frames(),
+                beats,
+                analysis.as_deref(),
+                fallback_bpm,
+            ) else {
+                return false;
+            };
+            state.track_ended.store(false, ORDER);
+            match state.seek.replace(seen, SeekKind::Smoothed, target) {
+                Ok(()) => return true,
+                Err(newer) => seen = newer,
+            }
+        }
     }
 
     fn finish_sample(&self, slot: usize, request: u64, result: Result<Track, String>) {
@@ -908,7 +1001,7 @@ impl Shared {
     pub(crate) fn set_deck_position(&self, deck: usize, frame: u64) {
         if deck < DECK_COUNT {
             self.decks[deck].position.store(frame, ORDER);
-            self.decks[deck].seek.store(frame, ORDER);
+            self.decks[deck].seek.post(SeekKind::Hard, frame);
         }
     }
 
@@ -1125,8 +1218,7 @@ impl Engine {
         }
         shared.wash_hz[deck].store(0, ORDER);
         state.position.store(0, ORDER);
-        state.seek.store(0, ORDER);
-        state.smoothed_seek.store(NO_SEEK, ORDER);
+        state.seek.post(SeekKind::Hard, 0);
         state.playing.store(autoplay, ORDER);
         state.track_ended.store(false, ORDER);
         state.track.store(Some(track));
@@ -1387,7 +1479,7 @@ impl Engine {
         let seconds = seconds.clamp(0.0, duration);
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
         self.shared.decks[deck].track_ended.store(false, ORDER);
-        self.shared.decks[deck].seek.store(frame, ORDER);
+        self.shared.decks[deck].seek.post(SeekKind::Hard, frame);
     }
 
     /// Jumps to a cue position without changing the play/pause state. Playing decks use the
@@ -1405,7 +1497,7 @@ impl Engine {
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
         let state = &self.shared.decks[deck];
         state.track_ended.store(false, ORDER);
-        state.smoothed_seek.store(frame, ORDER);
+        state.seek.post(SeekKind::Smoothed, frame);
         true
     }
 
@@ -1941,7 +2033,7 @@ impl Engine {
         let position = self.position_deck_seconds(deck);
         let duration = self.duration_deck_seconds(deck);
         if duration > 0.0 && position + 0.01 >= duration {
-            state.seek.store(0, ORDER);
+            state.seek.post(SeekKind::Hard, 0);
         }
         state.playing.store(true, ORDER);
     }
@@ -2029,16 +2121,17 @@ impl Engine {
         let seconds = (fraction.clamp(0.0, 1.0) as f64) * duration;
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
         self.shared.decks[deck].track_ended.store(false, ORDER);
-        self.shared.decks[deck].seek.store(frame, ORDER);
+        self.shared.decks[deck].seek.post(SeekKind::Hard, frame);
     }
 
     pub fn seek_fraction(&self, fraction: f32) {
         self.seek_deck_fraction(0, fraction);
     }
 
+    /// Playhead including a queued or unlanded seek, so chained actions build on each other.
     pub fn position_deck_seconds(&self, deck: usize) -> f64 {
         self.shared.decks.get(deck).map_or(0.0, |state| {
-            state.position.load(ORDER) as f64 / f64::from(ENGINE_RATE)
+            state.effective_position() as f64 / f64::from(ENGINE_RATE)
         })
     }
 
@@ -2641,6 +2734,8 @@ pub(crate) struct Dsp {
     cue_retire_rx: Option<Consumer<Producer<f32>>>,
     /// Last Global Stop generation whose effect tails were flushed.
     fx_tail_clear_seen: u64,
+    /// Last mailbox value applied per deck; it stays there until its jump lands.
+    applied_seek: [SeekRequest; DECK_COUNT],
 }
 
 struct DeckTransport<'a> {
@@ -2733,6 +2828,7 @@ impl Dsp {
             cue_retire_tx,
             cue_retire_rx: Some(cue_retire_rx),
             fx_tail_clear_seen: 0,
+            applied_seek: [SeekRequest::EMPTY; DECK_COUNT],
         };
         dsp.echo.set_time(0.321);
         dsp.echo.set_feedback(0.55);
@@ -2818,31 +2914,35 @@ impl Dsp {
         let mut smoothed_seek = [None; DECK_COUNT];
         let mut cue_seek_override = [false; DECK_COUNT];
         for (deck, transport) in transports.iter().enumerate() {
-            let seek = shared.decks[deck].seek.swap(NO_SEEK, ORDER);
-            if seek != NO_SEEK {
-                let last_frame = transport
-                    .track
-                    .map_or(0, |track| track.frames().saturating_sub(1));
-                self.decks[deck].set_position(seek.min(last_frame));
-                hard_seek[deck] = true;
-            }
-            let cue_seek = shared.decks[deck].smoothed_seek.swap(NO_SEEK, ORDER);
-            if cue_seek != NO_SEEK && transport.track.is_some() {
-                let last_frame = transport
-                    .track
-                    .map_or(0, |track| track.frames().saturating_sub(1));
-                let frame = cue_seek.min(last_frame);
-                if transport.playing && !self.decks[deck].is_backspinning() {
-                    self.decks[deck].seek_smoothed(frame);
-                    smoothed_seek[deck] = Some(frame);
-                } else {
-                    // A paused deck renders no samples, so land directly; the next PLAY starts
-                    // from the cue. The play/pause atomic is never changed by a cue jump.
-                    self.decks[deck].set_position(frame);
-                    hard_seek[deck] = true;
+            let request = shared.decks[deck].seek.load();
+            match request.frame() {
+                None => self.applied_seek[deck] = SeekRequest::EMPTY,
+                // Already applied and still waiting for its ramp to jump.
+                Some(_) if request == self.applied_seek[deck] => {}
+                Some(target) => {
+                    self.applied_seek[deck] = request;
+                    let last_frame = transport
+                        .track
+                        .map_or(0, |track| track.frames().saturating_sub(1));
+                    let frame = target.min(last_frame);
+                    if !request.is_smoothed() {
+                        self.decks[deck].set_position(frame);
+                        hard_seek[deck] = true;
+                    } else if transport.track.is_some() {
+                        if transport.playing && !self.decks[deck].is_backspinning() {
+                            self.decks[deck].seek_smoothed(frame);
+                            smoothed_seek[deck] = Some(frame);
+                        } else {
+                            // A paused deck renders no samples, so land directly; the next PLAY
+                            // starts from the cue.
+                            self.decks[deck].set_position(frame);
+                            hard_seek[deck] = true;
+                        }
+                    }
                 }
-                cue_seek_override[deck] = true;
             }
+            // Phase sync must not replace a user jump computed against the old playhead.
+            cue_seek_override[deck] = self.applied_seek[deck].is_smoothed();
             let deck_shared = &shared.decks[deck];
             let pitch_percent = params.get(ParamId::DECK_PITCHES[deck]);
             self.decks[deck].set_pitch_percent(pitch_percent);
@@ -3348,7 +3448,8 @@ impl Dsp {
                         self.decks[deck].set_position(transport.loop_start as u64);
                     } else if transport.looping {
                         self.decks[deck].set_position(0);
-                    } else {
+                    } else if !self.decks[deck].seek_jump_pending() {
+                        // A jump requested right at the end still wins over ending the track.
                         ended[deck] = true;
                         continue;
                     }
@@ -3730,6 +3831,17 @@ impl Dsp {
                 direction,
                 is_playing,
             });
+            // Release the request only after the landed playhead is published. A backspin parks
+            // the ramp, so the published playhead is the truth until it ends.
+            let applied = self.applied_seek[deck];
+            if applied != SeekRequest::EMPTY
+                && (!applied.is_smoothed()
+                    || !self.decks[deck].seek_jump_pending()
+                    || self.decks[deck].is_backspinning())
+            {
+                shared.decks[deck].seek.consume(applied);
+                self.applied_seek[deck] = SeekRequest::EMPTY;
+            }
         }
 
         // Report silence after the gain smoother, so temporary EQ/FX can be restored
@@ -3950,7 +4062,7 @@ mod tests {
         assert!(!dsp.decks[0].is_seek_ramping());
 
         let target = 3 * u64::from(ENGINE_RATE);
-        shared.decks[0].smoothed_seek.store(target, ORDER);
+        shared.decks[0].seek.post(SeekKind::Smoothed, target);
         dsp.render(&shared, &mut output, 2);
         assert!(
             shared.decks[0].playing.load(ORDER),
@@ -3975,7 +4087,7 @@ mod tests {
         // Paused: no samples are rendered, so the cue lands directly and stays paused.
         shared.set_deck_playing(0, false);
         let paused_target = 4 * u64::from(ENGINE_RATE);
-        shared.decks[0].smoothed_seek.store(paused_target, ORDER);
+        shared.decks[0].seek.post(SeekKind::Smoothed, paused_target);
         dsp.render(&shared, &mut output, 2);
         assert!(
             !shared.decks[0].playing.load(ORDER),
@@ -4011,7 +4123,7 @@ mod tests {
         );
 
         let target = 5 * u64::from(ENGINE_RATE);
-        shared.decks[0].smoothed_seek.store(target, ORDER);
+        shared.decks[0].seek.post(SeekKind::Smoothed, target);
         let mut probe = vec![0.0f32; 64 * 2];
         dsp.render(&shared, &mut probe, 2);
         assert!(dsp.decks[0].is_seek_ramping());
@@ -5202,7 +5314,10 @@ mod tests {
             shared.decks[1].position.load(ORDER),
             source.playhead_samples
         );
-        assert_eq!(shared.decks[1].seek.load(ORDER), source.playhead_samples);
+        assert_eq!(
+            shared.decks[1].seek.load().frame(),
+            Some(source.playhead_samples)
+        );
         assert!(shared.decks[1].playing.load(ORDER));
         assert!(shared.decks[1].snap_pitch.load(ORDER));
         assert!(shared.decks[1].micro_fade_in.load(ORDER));
@@ -5303,8 +5418,8 @@ mod tests {
             let expected =
                 (before as i64 + i64::from(beats) * beat).clamp(0, track_len as i64) as u64;
             assert_eq!(
-                shared.decks[0].smoothed_seek.load(ORDER),
-                expected,
+                shared.decks[0].seek.load().frame(),
+                Some(expected),
                 "queued target for {beats} beats from {before}"
             );
             assert!(!shared.decks[0].track_ended.load(ORDER));
@@ -5330,13 +5445,75 @@ mod tests {
         }
 
         assert!(shared.publish_deck_analysis(0, None));
-        shared.decks[0].smoothed_seek.store(NO_SEEK, ORDER);
+        shared.decks[0].seek.clear();
         assert!(!shared.beat_jump_deck(0, 4, None));
-        assert_eq!(shared.decks[0].smoothed_seek.load(ORDER), NO_SEEK);
+        assert_eq!(shared.decks[0].seek.load(), SeekRequest::EMPTY);
         assert!(shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
         assert!(!shared.beat_jump_deck(0, 4, None));
         assert!(shared.beat_jump_deck(0, 4, Some(120.0)));
-        assert_eq!(shared.decks[0].smoothed_seek.load(ORDER), track_len);
+        assert_eq!(shared.decks[0].seek.load().frame(), Some(track_len));
         assert!(!shared.beat_jump_deck(1, 4, Some(120.0)));
+    }
+
+    #[test]
+    fn chained_seeks_accumulate_before_and_after_the_audio_thread_sees_them() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Cue,
+            Jump(i32),
+        }
+        use Step::{Cue, Jump};
+
+        let second = u64::from(ENGINE_RATE);
+        let (start, cue, beat) = (10 * second, 2 * second, second / 2);
+        let cases: [(&[Step], u64); 4] = [
+            (&[Cue, Jump(4)], cue + 4 * beat),
+            (&[Jump(4), Jump(4), Jump(4)], start + 12 * beat),
+            (&[Jump(4), Cue], cue),
+            (&[Jump(4), Jump(-4)], start),
+        ];
+        // Frames rendered between requests: none, or a block shorter than the ramp midpoint.
+        for (steps, expected) in cases {
+            for (playing, between) in [(true, 0), (true, 64), (false, 0), (false, 64)] {
+                let shared = test_shared();
+                let track = test_dc(20 * second as usize, 0.25);
+                Engine::publish_track(&shared, 0, track, true, false).unwrap();
+                shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+                shared.set_deck_playing(0, playing);
+                shared.set_deck_position(0, start);
+                let mut dsp = test_dsp();
+
+                for &step in steps {
+                    match step {
+                        Cue => shared.decks[0].seek.post(SeekKind::Hard, cue),
+                        Jump(beats) => assert!(shared.beat_jump_deck(0, beats, Some(120.0))),
+                    }
+                    if between > 0 {
+                        dsp.render(&shared, &mut vec![0.0; between * 2], 2);
+                    }
+                }
+                let mut settle = [0.0; 1024 * 2];
+                dsp.render(&shared, &mut settle, 2);
+                assert_eq!(shared.decks[0].seek.load(), SeekRequest::EMPTY);
+                let position = shared.position_frames();
+                // A playing deck keeps advancing by at most what was rendered.
+                let slack = if playing { 1024 + 3 * 64 } else { 0 };
+                assert!(
+                    (expected..=expected + slack).contains(&position),
+                    "{steps:?} playing={playing} between={between}: {position} != {expected}"
+                );
+            }
+        }
+
+        // Cue then play on an ended deck resumes at the cue instead of restarting at zero.
+        let params = Arc::new(ParamStore::new());
+        let (engine, _) = Engine::new_with_output(params, None, PhonesOutput::Off, true);
+        let track = test_dc(4 * second as usize, 0.25);
+        Engine::publish_track(&engine.shared, 0, track, false, false).unwrap();
+        engine.shared.set_deck_position(0, 4 * second);
+        engine.shared.decks[0].seek.clear();
+        engine.seek_deck_seconds(0, 2.0);
+        engine.play_deck(0);
+        assert_eq!(engine.position_deck_seconds(0), 2.0);
     }
 }

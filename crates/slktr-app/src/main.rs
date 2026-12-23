@@ -3702,7 +3702,10 @@ impl State {
             .deck_analysis(deck)
             .and_then(TrackAnalysis::effective_bpm);
         let jumped = self.engine.beat_jump_deck(deck, beats, fallback_bpm);
-        if !jumped {
+        if jumped {
+            // So a cue set before the next poll captures the jump target.
+            self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+        } else {
             self.status = "Beat Jump requires a BPM or beatgrid.".into();
         }
         jumped

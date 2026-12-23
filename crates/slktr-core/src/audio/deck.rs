@@ -224,6 +224,12 @@ impl Deck {
         self.seek_ramp.is_some()
     }
 
+    /// True while a smoothed seek is still fading out: the playhead has not jumped yet.
+    pub fn seek_jump_pending(&self) -> bool {
+        self.seek_ramp
+            .is_some_and(|ramp| ramp.elapsed <= SEEK_RAMP_SAMPLES)
+    }
+
     /// Key-locked variant of [`Self::next_sample`]. The adapter returns the varispeed frame while
     /// bypassed/priming, then the blended key-locked frame. Once the adapter is audible, its
     /// acknowledged source playhead becomes the deck's canonical position.
