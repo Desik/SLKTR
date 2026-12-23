@@ -1,0 +1,975 @@
+//! End to end: the `slktr-cli` binary against temporary databases and test IPC servers.
+//!
+//! Children never see the user's settings or library, and can only reach a server started here.
+
+use serde_json::{Value, json};
+use slktr_core::crate_list::CrateEntry;
+use slktr_core::db::{LibraryDb, LibrarySnapshot};
+use slktr_core::smart_crate::{
+    MatchMode, SmartCrate, SmartCrateRule, TextMatchOp, evaluate_smart_crate,
+};
+use slktr_core::track_meta::{
+    BpmMultiplier, FileFingerprint, MusicalKey, TrackAnalysis, path_cache_key,
+};
+use slktr_ipc::protocol::{
+    APP_TIMEOUT, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
+    DeckStatusResult, INTERNAL_ERROR, InstantDoubleParams, NoParams, PingResult, REJECTED,
+    ReloadResult, Reply, RpcError,
+};
+use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DEADLINE: Duration = Duration::from_secs(90);
+
+// ── Sandbox ───────────────────────────────────────────────────────────────────────────────
+
+/// Short, because it also has to fit in a Unix socket path.
+fn unique() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!(
+        "slt-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A temporary directory, removed on drop, that is each child's whole world.
+struct Sandbox {
+    dir: PathBuf,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(unique());
+        std::fs::create_dir(&dir).unwrap();
+        // A child's working directory is reported with symlinks resolved (macOS `/var`).
+        #[cfg(unix)]
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn database(&self) -> PathBuf {
+        self.path("library.db")
+    }
+
+    fn db(&self) -> LibraryDb {
+        LibraryDb::open(&self.database()).unwrap()
+    }
+
+    fn load(&self) -> LibrarySnapshot {
+        self.db().load().unwrap()
+    }
+
+    /// The only way a child is built.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_slktr-cli"));
+        for name in [
+            "SLKTR_DB_PATH",
+            "SLKTR_IPC_ENDPOINT",
+            "SLKTR_IPC_TCP",
+            "SLKTR_IPC_TOKEN",
+        ] {
+            command.env_remove(name);
+        }
+        for name in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "HOME"] {
+            command.env(name, &self.dir);
+        }
+        command
+            .env("SLKTR_IPC_ENDPOINT", unique())
+            .current_dir(&self.dir)
+            .arg("--db")
+            .arg(self.database())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        finish(self.command(args))
+    }
+
+    fn run_env(&self, env: &[(&str, &str)], args: &[&str]) -> Run {
+        let mut command = self.command(args);
+        command.envs(env.iter().copied());
+        finish(command)
+    }
+}
+
+#[derive(Debug)]
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn wait(child: &mut Child) -> ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if start.elapsed() > DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("slktr-cli did not finish within {DEADLINE:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        String::from_utf8(bytes).expect("output is UTF-8")
+    })
+}
+
+fn finish(mut command: Command) -> Run {
+    let mut child = command.spawn().unwrap();
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let status = wait(&mut child);
+    Run {
+        code: status.code().expect("exit code"),
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+/// Exactly one JSON document; `from_str` rejects anything after it.
+fn document(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("not one JSON document ({e}): {text:?}"))
+}
+
+impl Run {
+    #[track_caller]
+    fn ok(self) -> Self {
+        assert_eq!(self.code, 0, "{self:?}");
+        self
+    }
+
+    /// Success with `--json`.
+    #[track_caller]
+    fn json(self) -> Value {
+        assert_eq!((self.code, self.stderr.as_str()), (0, ""), "{self:?}");
+        document(&self.stdout)
+    }
+
+    /// Failure with `--json`; returns the `error` object.
+    #[track_caller]
+    fn json_error(self, code: i32) -> Value {
+        assert_eq!(
+            (self.code, self.stdout.as_str()),
+            (code, ""),
+            "{}",
+            self.stderr
+        );
+        let mut envelope = document(&self.stderr);
+        assert_eq!(envelope.as_object().unwrap().len(), 1, "{envelope}");
+        assert_eq!(envelope["error"]["exit_code"], code, "{envelope}");
+        assert!(envelope["error"]["message"].is_string(), "{envelope}");
+        envelope["error"].take()
+    }
+}
+
+// ── Test servers and data ─────────────────────────────────────────────────────────────────
+
+type Seen = Arc<Mutex<Vec<AppCommand>>>;
+
+fn deck_status(deck: DeckId) -> DeckStatusResult {
+    serde_json::from_value(json!({
+        "deck": deck, "source": "file", "loading": false, "is_playing": true,
+        "playhead_samples": 48000, "playhead_seconds": 1.0, "sample_rate": 48000,
+        "duration_seconds": 180.0, "playback_rate": 1.0, "bpm": 140.0, "key": "Am",
+        "title": "Dub One", "artist": null, "path_key": "a/b.wav", "loop_active": false,
+        "loop_beats": null, "sync": false, "master": true, "quantize": true
+    }))
+    .unwrap()
+}
+
+fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
+    Ok(match command {
+        AppCommand::AppPing(_) => Reply::Ping(PingResult {
+            version: "9.9.9".into(),
+            pid: 4242,
+        }),
+        AppCommand::AppStatus(_) => Reply::AppStatus(Box::new(
+            serde_json::from_value(json!({
+                "version": "9.9.9",
+                "mode": {"console": "dj", "layout": "dual_deck"},
+                "audio_running": true, "master_deck": "a", "crossfader": 0.0,
+                "deck_a": deck_status(DeckId::A), "deck_b": deck_status(DeckId::B)
+            }))
+            .unwrap(),
+        )),
+        AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
+        AppCommand::LibraryReload(_) => Reply::Reload(ReloadResult {
+            tracks: 3,
+            crates: 2,
+            smart_crates: 1,
+        }),
+        _ => Reply::ACK,
+    })
+}
+
+type Answer = fn(&AppCommand) -> Result<Reply, RpcError>;
+
+/// A local socket server that records what it is asked; returns its endpoint name.
+fn serve(answer: Answer) -> (IpcServer, String, Seen) {
+    let name = unique();
+    let seen = Seen::default();
+    let record = Arc::clone(&seen);
+    let server = IpcServer::start(
+        Endpoint::new(&name).unwrap(),
+        Arc::new(move |command: AppCommand| {
+            record.lock().unwrap().push(command.clone());
+            answer(&command)
+        }),
+    )
+    .unwrap();
+    (server, name, seen)
+}
+
+fn take(seen: &Seen) -> Vec<AppCommand> {
+    std::mem::take(&mut *seen.lock().unwrap())
+}
+
+/// Tracks that exist only in the database; `edit` describes the analysis, if any.
+fn seed(sandbox: &Sandbox, file: &str, edit: Option<&dyn Fn(&mut TrackAnalysis)>) -> PathBuf {
+    let path = sandbox.path(file);
+    let mut db = sandbox.db();
+    db.import_tracks(&[CrateEntry::from_path(path.clone()).unwrap()])
+        .unwrap();
+    if let Some(edit) = edit {
+        let mut analysis = TrackAnalysis::default();
+        edit(&mut analysis);
+        db.merge_analysis(&path, FileFingerprint::default(), &analysis)
+            .unwrap();
+    }
+    path
+}
+
+fn described(
+    bpm: f64,
+    key: &'static str,
+    genre: &'static str,
+    riddim: &'static str,
+    tags: &'static [&'static str],
+) -> impl Fn(&mut TrackAnalysis) {
+    move |analysis| {
+        analysis.set_bpm(bpm, 0.9);
+        analysis.set_key(MusicalKey::parse(key).unwrap(), 0.9);
+        analysis.genre = Some(genre.into()).filter(|g: &String| !g.is_empty());
+        analysis.riddim = Some(riddim.into()).filter(|r: &String| !r.is_empty());
+        analysis.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+    }
+}
+
+fn titles(report: &Value) -> Vec<&str> {
+    report["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect()
+}
+
+/// 16-bit mono PCM at 22.05 kHz, 12 s. With `bpm`, a decaying kick-like burst on every beat.
+fn wav(bpm: Option<f64>) -> Vec<u8> {
+    const RATE: u32 = 22_050;
+    let frames = RATE * 12;
+    let mut bytes = Vec::new();
+    bytes.extend(b"RIFF");
+    bytes.extend((36 + frames * 2).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes()); // PCM
+    bytes.extend(1u16.to_le_bytes()); // mono
+    bytes.extend(RATE.to_le_bytes());
+    bytes.extend((RATE * 2).to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(16u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend((frames * 2).to_le_bytes());
+    for frame in 0..frames {
+        let sample = bpm.map_or(0.0, |bpm| {
+            let t = f64::from(frame) / f64::from(RATE);
+            let since = t % (60.0 / bpm);
+            (std::f64::consts::TAU * 110.0 * since).sin() * (-since * 30.0).exp() * 0.9
+        });
+        bytes.extend(((sample * f64::from(i16::MAX)) as i16).to_le_bytes());
+    }
+    bytes
+}
+
+// ── Library ───────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn scan_is_the_only_command_that_creates_the_library() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["library", "search"][..],
+        &["library", "analyze"],
+        &["library", "tag", "a.wav", "--genre", "Dub"],
+        &["crates", "list"],
+        &["crates", "show", "x"],
+        &["smart-crates", "list"],
+        &["smart-crates", "eval", "x"],
+    ] {
+        let mut args = args.to_vec();
+        args.push("--json");
+        assert_eq!(sandbox.run(&args).json_error(1)["kind"], "failed");
+    }
+    sandbox.file("music/a.wav", b"a");
+    sandbox.file("music/deeper/b.mp3", b"b");
+    sandbox.file("music/notes.txt", b"n");
+    for bad in ["music/notes.txt", "music/missing.wav"] {
+        sandbox
+            .run(&["library", "scan", "music/a.wav", bad, "--json"])
+            .json_error(1);
+    }
+    assert!(!sandbox.database().exists());
+
+    let scan = ["library", "scan", "music", "music/a.wav", "--json"];
+    let first = sandbox.run(&scan).json();
+    assert_eq!((&first["found"], &first["added"]), (&json!(2), &json!(2)));
+    let second = sandbox.run(&scan).json();
+    assert_eq!((&second["found"], &second["added"]), (&json!(2), &json!(0)));
+    let library = sandbox.load().library;
+    assert_eq!(library.entries.len(), 2);
+    let roots: Vec<String> = library.folders.iter().map(|f| path_cache_key(f)).collect();
+    assert_eq!(roots, [path_cache_key(&sandbox.path("music"))]);
+}
+
+#[test]
+fn analyze_progresses_past_failures_and_keeps_user_metadata() {
+    let sandbox = Sandbox::new();
+    sandbox.file("music/a_corrupt.wav", b"this is not audio");
+    sandbox.file("music/b_click.wav", &wav(Some(120.0)));
+    sandbox.file("music/c_silent.wav", &wav(None));
+    sandbox.run(&["library", "scan", "music"]).ok();
+    sandbox
+        .run(&[
+            "library",
+            "tag",
+            "music/b_click.wav",
+            "--riddim",
+            "Stalag",
+            "--add-tag",
+            "Heavy",
+        ])
+        .ok();
+
+    // A partial failure reports the good results on stdout and one error on stderr.
+    let analyze = |extra: &[&str]| {
+        let mut args = vec!["library", "analyze", "--json"];
+        args.extend(extra);
+        let run = sandbox.run(&args);
+        assert_eq!(run.code, 1, "{run:?}");
+        let error = document(&run.stderr);
+        assert_eq!(error["error"]["exit_code"], 1);
+        let report = document(&run.stdout);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{report}");
+        assert!(
+            failed[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("a_corrupt.wav")
+        );
+        report
+    };
+    let analyzed = |report: &Value| -> Vec<String> {
+        report["analyzed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let check_click = |track: &Value| {
+        let bpm = track["bpm"].as_f64().expect("a BPM for the click track");
+        assert!((bpm - 120.0).abs() < 1.5, "BPM {bpm}");
+        assert_eq!(track["riddim"], "Stalag");
+        assert_eq!(track["tags"], json!(["Heavy"]));
+    };
+
+    let first = analyze(&["--limit", "1"]);
+    assert_eq!(analyzed(&first), ["b_click"]);
+    assert_eq!(first["remaining"], 1);
+    check_click(&first["analyzed"][0]);
+    let second = analyze(&["--limit", "1"]);
+    assert_eq!(analyzed(&second), ["c_silent"]);
+    assert_eq!(second["analyzed"][0]["bpm"], Value::Null);
+    // Neither the finished click nor the BPM-less silence is selected again.
+    assert!(analyzed(&analyze(&[])).is_empty());
+    let all = analyze(&["--all"]);
+    assert_eq!(analyzed(&all), ["b_click", "c_silent"]);
+    check_click(&all["analyzed"][0]);
+}
+
+#[test]
+fn tag_edits_and_offline_writes() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("music/a.wav", b"a");
+    sandbox.run(&["library", "scan", "music"]).ok();
+    let key = path_cache_key(&file);
+    let file = file.to_str().unwrap();
+    let tag = |track: &str, edit: &[&str]| {
+        let mut args = vec!["library", "tag", track, "--json"];
+        args.extend(edit);
+        sandbox.run(&args).json()
+    };
+
+    // With no app running the write succeeds and is silent about the reload.
+    let added = tag("music/a.wav", &["--add-tag", "Dub", "--add-tag", "DUB"]);
+    assert_eq!(added["track"]["tags"], json!(["Dub"]));
+    assert_eq!(
+        (&added["changed"], &added["reloaded"]),
+        (&true.into(), &false.into())
+    );
+    assert!(added.get("reload_error").is_none(), "{added}");
+    let human = sandbox
+        .run(&["library", "tag", "music/a.wav", "--genre", "Roots"])
+        .ok();
+    assert_eq!(human.stderr, "");
+
+    for (track, edit) in [
+        (file, &["--add-tag", "dub"][..]),
+        (&key, &["--genre", "Roots"]),
+        (file, &["--remove-tag", "absent"]),
+    ] {
+        assert_eq!(tag(track, edit)["changed"], false, "{edit:?}");
+    }
+    assert_eq!(
+        tag(&key, &["--remove-tag", "dUb"])["track"]["tags"],
+        json!([])
+    );
+    let set = tag(
+        file,
+        &[
+            "--set-tags",
+            "Steppers, heavy,STEPPERS",
+            "--riddim",
+            "Stalag",
+        ],
+    );
+    assert_eq!(set["track"]["tags"], json!(["Steppers", "heavy"]));
+    let cleared = tag(file, &["--set-tags", "", "--genre", " ", "--riddim", ""]);
+    assert_eq!(cleared["changed"], true);
+    assert_eq!(cleared["track"]["tags"], json!([]));
+    assert_eq!(cleared["track"]["genre"], Value::Null);
+    assert_eq!(cleared["track"]["riddim"], Value::Null);
+
+    let conflict = [
+        "library",
+        "tag",
+        file,
+        "--set-tags",
+        "a",
+        "--add-tag",
+        "b",
+        "--json",
+    ];
+    assert_eq!(sandbox.run(&conflict).json_error(2)["kind"], "usage");
+    sandbox
+        .run(&["library", "tag", "nope.wav", "--genre", "x", "--json"])
+        .json_error(1);
+}
+
+#[test]
+fn search_filters_order_and_output() {
+    let sandbox = Sandbox::new();
+    let uni = "Alpha Ünïcode 低音";
+    seed(
+        &sandbox,
+        &format!("{uni}.wav"),
+        Some(&described(
+            140.0,
+            "Am",
+            "Dub",
+            "Sleng Teng",
+            &["Roots", "Heavy"],
+        )),
+    );
+    let half = described(70.0, "C", "", "", &["Heavy"]);
+    seed(
+        &sandbox,
+        "beta.wav",
+        Some(&|a: &mut TrackAnalysis| {
+            half(a);
+            a.bpm_multiplier = BpmMultiplier::Double;
+        }),
+    );
+    seed(
+        &sandbox,
+        "Gamma.wav",
+        Some(&described(174.0, "F#m", "Jungle", "", &[])),
+    );
+    seed(
+        &sandbox,
+        "delta.wav",
+        Some(&described(87.0, "Em", "", "", &[])),
+    );
+    seed(&sandbox, "Epsilon.wav", None);
+
+    let search = |filters: &[&str]| {
+        let mut args = vec!["library", "search", "--json"];
+        args.extend(filters);
+        sandbox.run(&args).json()
+    };
+    let everything = [uni, "beta", "delta", "Epsilon", "Gamma"];
+    for (filters, expected) in [
+        (&[][..], &everything[..]),
+        (&["--bpm-min", "140", "--bpm-max", "140"], &[uni, "beta"]),
+        (&["--bpm-min", "141"], &["Gamma"]),
+        (&["--bpm-max", "87"], &["delta"]),
+        (&["--key", "Am"], &[uni]),
+        (&["--key", "8A"], &[uni]),
+        (&["--key", "Am", "--harmonic"], &[uni, "beta", "delta"]),
+        (&["--riddim", "sleng"], &[uni]),
+        (&["--tag", "HEAVY"], &[uni, "beta"]),
+        (&["--tag", "heavy", "--tag", "roots"], &[uni]),
+        (&["DUB ünïcode"], &[uni]),
+        (
+            &["--bpm-min", "140", "--tag", "heavy", "--key", "C"],
+            &["beta"],
+        ),
+        (&["nothing-like-this"], &[]),
+    ] {
+        let report = search(filters);
+        assert_eq!(titles(&report), expected, "{filters:?}");
+        assert_eq!(report["total"], expected.len(), "{filters:?}");
+    }
+    let limited = search(&["--limit", "2"]);
+    assert_eq!(titles(&limited), &everything[..2]);
+    assert_eq!(limited["total"], 5);
+
+    for bad in [
+        &["--key", "H#"][..],
+        &["--bpm-min", "150", "--bpm-max", "100"],
+        &["--bpm-min=-1"],
+        &["--harmonic"],
+        &["--limit", "0"],
+    ] {
+        let mut args = vec!["library", "search", "--json"];
+        args.extend(bad);
+        assert_eq!(sandbox.run(&args).json_error(2)["kind"], "usage", "{bad:?}");
+    }
+
+    let human = sandbox.run(&["library", "search", "--limit", "1"]).ok();
+    assert!(human.stdout.starts_with("TITLE"), "{}", human.stdout);
+    assert!(human.stdout.contains(uni), "{}", human.stdout);
+    assert!(
+        human.stdout.ends_with("showing 1 of 5 tracks\n"),
+        "{}",
+        human.stdout
+    );
+    assert_eq!(human.stderr, "");
+}
+
+#[test]
+fn crates_and_smart_crates() {
+    let sandbox = Sandbox::new();
+    let tagged = |bpm| Some(described(bpm, "Am", "", "", &["Heavy"]));
+    let a = seed(&sandbox, "a.wav", tagged(140.0).as_ref().map(|f| f as _));
+    let b = seed(&sandbox, "b.wav", tagged(90.0).as_ref().map(|f| f as _));
+    let c = seed(&sandbox, "c.wav", tagged(141.0).as_ref().map(|f| f as _));
+    let smart = SmartCrate {
+        id: "heavy-140".into(),
+        name: "Heavy 140".into(),
+        match_mode: MatchMode::All,
+        rules: vec![
+            SmartCrateRule::RiddimTag {
+                op: TextMatchOp::Equals,
+                value: "heavy".into(),
+            },
+            SmartCrateRule::Bpm {
+                min: Some(138.0),
+                max: Some(142.0),
+                half_double: false,
+            },
+        ],
+    };
+    {
+        let mut db = sandbox.db();
+        db.set_crate_tracks("Warmup", &[c.clone(), a.clone()])
+            .unwrap();
+        db.set_crate_tracks("Peak Time", std::slice::from_ref(&b))
+            .unwrap();
+        db.upsert_smart_crate(&smart).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.push("--json");
+        sandbox.run(&args)
+    };
+
+    assert_eq!(
+        run(&["crates", "list"]).json()["crates"],
+        json!([
+            {"number": 1, "name": "Warmup", "tracks": 2},
+            {"number": 2, "name": "Peak Time", "tracks": 1}
+        ])
+    );
+    for wanted in ["warmup", "1"] {
+        let shown = run(&["crates", "show", wanted]).json();
+        assert_eq!(shown["name"], "Warmup");
+        assert_eq!(titles(&shown), ["c", "a"]);
+    }
+    run(&["crates", "show", "3"]).json_error(1);
+
+    let snapshot = sandbox.load();
+    let expected = evaluate_smart_crate(&snapshot.library, &snapshot.analysis, &smart);
+    assert_eq!(expected, [path_cache_key(&a), path_cache_key(&c)]);
+    assert_eq!(
+        run(&["smart-crates", "list"]).json()["smart_crates"][0]["tracks"],
+        2
+    );
+    for wanted in ["heavy 140", "heavy-140"] {
+        let report = run(&["smart-crates", "eval", wanted]).json();
+        let keys: Vec<&str> = report["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["path_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, expected);
+    }
+    let limited = run(&["smart-crates", "eval", "Heavy 140", "--limit", "1"]).json();
+    assert_eq!(
+        (&limited["total"], titles(&limited)),
+        (&json!(2), vec!["a"])
+    );
+    run(&["smart-crates", "eval", "nope"]).json_error(1);
+}
+
+// ── The running app ───────────────────────────────────────────────────────────────────────
+
+#[test]
+fn live_commands_reach_the_app() {
+    let sandbox = Sandbox::new();
+    let (_server, name, seen) = serve(answer);
+    let run = |args: &[&str]| sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], args);
+    let sent = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let reply = run(&args).json();
+        let mut commands = take(&seen);
+        assert_eq!(commands.len(), 1, "{args:?}: {commands:?}");
+        (reply, commands.remove(0))
+    };
+    let (a, b) = (DeckId::A, DeckId::B);
+    let on = |deck| DeckParams { deck };
+
+    let (ping, command) = sent(&["ping"]);
+    assert_eq!(ping, json!({"version": "9.9.9", "pid": 4242}));
+    assert_eq!(command, AppCommand::AppPing(NoParams {}));
+    let (status, command) = sent(&["status"]);
+    assert_eq!(status["deck_b"]["deck"], "b");
+    assert_eq!(command, AppCommand::AppStatus(NoParams {}));
+    let (deck, command) = sent(&["deck", "status", "a"]);
+    assert_eq!(deck["title"], "Dub One");
+    assert_eq!(command, AppCommand::DeckStatus(on(a)));
+    let (reload, command) = sent(&["reload"]);
+    assert_eq!(reload, json!({"tracks": 3, "crates": 2, "smart_crates": 1}));
+    assert_eq!(command, AppCommand::LibraryReload(NoParams {}));
+
+    let jump = |beats| AppCommand::DeckBeatJump(BeatJumpParams { deck: a, beats });
+    let double = |to| AppCommand::DeckInstantDouble(InstantDoubleParams::onto(to));
+    for (args, expected) in [
+        (&["deck", "play", "a"][..], AppCommand::DeckPlay(on(a))),
+        (&["deck", "pause", "B"], AppCommand::DeckPause(on(b))),
+        (&["deck", "toggle", "a"], AppCommand::DeckTogglePlay(on(a))),
+        (&["deck", "cue", "b"], AppCommand::DeckCue(on(b))),
+        (&["deck", "jump", "a", "-4"], jump(-4)),
+        (&["deck", "jump", "a", "8"], jump(8)),
+        (&["deck", "double", "a", "b"], double(b)),
+        // One deck names the source; the other one is the target.
+        (&["deck", "double", "b"], double(a)),
+    ] {
+        let (reply, command) = sent(args);
+        assert_eq!(command, expected, "{args:?}");
+        assert_eq!(reply, json!({"ok": true}), "{args:?}");
+    }
+    // The flag may also come before a negative number's command.
+    run(&["--json", "deck", "jump", "a", "-4"]).json();
+    assert_eq!(take(&seen), [jump(-4)]);
+
+    sandbox.file("x.wav", b"x");
+    let load = |track: &str| match sent(&["deck", "load", "b", track]).1 {
+        AppCommand::DeckLoad(DeckLoadParams {
+            deck: DeckId::B,
+            path_key_or_path,
+        }) => path_key_or_path,
+        other => panic!("{other:?}"),
+    };
+    let loaded = load("x.wav");
+    assert!(Path::new(&loaded).is_absolute(), "{loaded}");
+    assert_eq!(Path::new(&loaded), sandbox.path("x.wav"));
+    assert_eq!(load("some/Library Key.wav"), "some/Library Key.wav");
+
+    for bad in [
+        &["deck", "double", "a", "a"][..],
+        &["deck", "jump", "a", "0"],
+        &["deck", "play", "c"],
+    ] {
+        let mut args = bad.to_vec();
+        args.push("--json");
+        run(&args).json_error(2);
+    }
+    assert!(take(&seen).is_empty());
+
+    let human = run(&["deck", "play", "a"]).ok();
+    assert_eq!(
+        (human.stdout.as_str(), human.stderr.as_str()),
+        ("Deck A: play accepted\n", "")
+    );
+}
+
+#[test]
+fn library_writes_reload_the_app_only_when_something_changed() {
+    let sandbox = Sandbox::new();
+    sandbox.file("music/a.wav", b"a");
+    let (_server, name, seen) = serve(answer);
+    let run = |endpoint: &str, args: &[&str]| {
+        sandbox
+            .run_env(&[("SLKTR_IPC_ENDPOINT", endpoint)], args)
+            .json()
+    };
+    let reload = [AppCommand::LibraryReload(NoParams {})];
+
+    let scan = ["library", "scan", "music", "--json"];
+    assert_eq!(run(&name, &scan)["reloaded"], true);
+    assert_eq!(take(&seen), reload);
+    assert_eq!(run(&name, &scan)["reloaded"], false);
+    assert!(take(&seen).is_empty());
+
+    let tag = [
+        "library",
+        "tag",
+        "music/a.wav",
+        "--add-tag",
+        "One",
+        "--json",
+    ];
+    let written = run(&name, &tag);
+    assert_eq!(
+        (&written["changed"], &written["reloaded"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(take(&seen), reload);
+    assert_eq!(run(&name, &tag)["reloaded"], false);
+    let mut quiet = [
+        "library",
+        "tag",
+        "music/a.wav",
+        "--add-tag",
+        "Two",
+        "--json",
+    ]
+    .to_vec();
+    quiet.push("--no-reload");
+    let quiet = run(&name, &quiet);
+    assert_eq!(
+        (&quiet["changed"], &quiet["reloaded"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(take(&seen).is_empty());
+
+    let (_refusing, refusing, _) = serve(|_| Err(RpcError::rejected("busy saving")));
+    let args = [
+        "library",
+        "tag",
+        "music/a.wav",
+        "--add-tag",
+        "Three",
+        "--json",
+    ];
+    let refused = run(&refusing, &args);
+    assert_eq!(
+        (&refused["changed"], &refused["reloaded"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(refused["reload_error"], "busy saving");
+    let snapshot = sandbox.load();
+    let stored = snapshot.analysis.get(&sandbox.path("music/a.wav")).unwrap();
+    assert_eq!(stored.tags, ["One", "Two", "Three"]);
+}
+
+#[test]
+fn tcp_needs_the_token_and_never_prints_it() {
+    const TOKEN: &str = "Zq7-s3cr3t-token";
+    let sandbox = Sandbox::new();
+    let server = IpcServer::start_tcp(
+        TcpConfig::new("127.0.0.1:0".parse().unwrap(), Some(TOKEN)),
+        Arc::new(|command: AppCommand| match command {
+            AppCommand::DeckPlay(_) => Err(RpcError::rejected(format!("echo {TOKEN}"))),
+            command => answer(&command),
+        }),
+    )
+    .unwrap();
+    let address = server.tcp_addr().unwrap().to_string();
+    let env = [("SLKTR_IPC_TOKEN", TOKEN)];
+    let clean = |run: Run| {
+        assert!(!run.stdout.contains("s3cr3t"), "{run:?}");
+        assert!(!run.stderr.contains("s3cr3t"), "{run:?}");
+        run
+    };
+    let tcp = |args: &[&str]| {
+        let mut all = vec!["--tcp", address.as_str(), "--json"];
+        all.extend(args);
+        clean(sandbox.run(&all))
+    };
+
+    // `--tcp` wins over the (unbound) endpoint variable every child has.
+    assert_eq!(tcp(&["--token", TOKEN, "ping"]).json()["pid"], 4242);
+    clean(sandbox.run_env(&env, &["--tcp", &address, "ping", "--json"])).json();
+    for wrong in [&["--token", "Zq7-s3cr3t-wrong", "ping"][..], &["ping"]] {
+        assert_eq!(tcp(wrong).json_error(4)["kind"], "unauthorized");
+    }
+    let echoed = tcp(&["--token", TOKEN, "deck", "play", "a"]).json_error(4);
+    assert_eq!(echoed["message"], "echo <redacted>");
+
+    let joined = format!("--token{TOKEN}");
+    for args in [
+        &["ping", TOKEN][..],
+        &[&joined, "ping"],
+        &["--token", TOKEN, "nonsense"],
+        &[
+            "--token",
+            TOKEN,
+            "--tcp",
+            &address,
+            "--endpoint",
+            "x",
+            "ping",
+        ],
+        &["deck", "play", TOKEN],
+    ] {
+        for json in [true, false] {
+            let mut args = args.to_vec();
+            if json {
+                args.insert(0, "--json");
+            }
+            let run = clean(sandbox.run_env(&env, &args));
+            assert_eq!((run.code, run.stdout.as_str()), (2, ""), "{run:?}");
+        }
+    }
+    let misplaced = clean(sandbox.run(&["--tcp", TOKEN, "ping", "--json"]));
+    assert_eq!(misplaced.json_error(2)["kind"], "usage");
+    let help = clean(sandbox.run_env(&env, &["--help"])).ok();
+    assert!(help.stdout.contains("--token"), "{}", help.stdout);
+
+    // `--endpoint` wins over the TCP variable.
+    let (_local, name, _) = serve(answer);
+    let args = ["--endpoint", &name, "ping", "--json"];
+    clean(sandbox.run_env(&[("SLKTR_IPC_TCP", &address)], &args)).json();
+    // Without it the variable is used, and it wins over the endpoint variable.
+    let both = [
+        ("SLKTR_IPC_TCP", address.as_str()),
+        ("SLKTR_IPC_TOKEN", TOKEN),
+    ];
+    clean(sandbox.run_env(&both, &["ping", "--json"])).json();
+}
+
+// ── Failures ──────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn exit_codes_and_error_shape() {
+    let sandbox = Sandbox::new();
+    let absent = sandbox.run(&["ping", "--json"]).json_error(3);
+    assert_eq!(absent["kind"], "not_running");
+    assert!(absent.get("rpc_code").is_none());
+    let human = sandbox.run(&["ping"]);
+    assert_eq!((human.code, human.stdout.as_str()), (3, ""));
+    assert!(human.stderr.starts_with("error: "), "{}", human.stderr);
+
+    let (_server, name, _) = serve(|command| {
+        Err(match command {
+            AppCommand::DeckPlay(_) => RpcError::rejected("deck is live"),
+            AppCommand::DeckPause(_) => RpcError::new(APP_TIMEOUT, "too slow"),
+            _ => RpcError::new(INTERNAL_ERROR, "broke"),
+        })
+    });
+    for (action, exit, kind, rpc_code) in [
+        ("play", 4, "refused", REJECTED),
+        ("pause", 4, "timeout", APP_TIMEOUT),
+        ("cue", 1, "ipc", INTERNAL_ERROR),
+    ] {
+        let args = ["deck", action, "a", "--json"];
+        let error = sandbox
+            .run_env(&[("SLKTR_IPC_ENDPOINT", &name)], &args)
+            .json_error(exit);
+        assert_eq!(
+            (&error["kind"], &error["rpc_code"]),
+            (&json!(kind), &json!(rpc_code))
+        );
+    }
+
+    for args in [&[][..], &["deck"], &["nonsense"], &["ping", "--nope"]] {
+        let mut args = args.to_vec();
+        let human = sandbox.run(&args);
+        assert_eq!((human.code, human.stdout.as_str()), (2, ""), "{args:?}");
+        assert!(!human.stderr.is_empty(), "{args:?}");
+        args.push("--json");
+        assert_eq!(sandbox.run(&args).json_error(2)["kind"], "usage");
+    }
+    for flag in ["--help", "--version"] {
+        let run = sandbox.run(&[flag]).ok();
+        assert!(run.stdout.contains("slktr-cli"), "{}", run.stdout);
+        assert_eq!(run.stderr, "");
+    }
+}
+
+#[test]
+fn a_closed_stdout_pipe_is_not_an_error() {
+    let sandbox = Sandbox::new();
+    let entries: Vec<CrateEntry> = (0..2000)
+        .map(|i| {
+            let name = format!("a rather long track name to fill the pipe {i:05}.wav");
+            CrateEntry::from_path(sandbox.path(&name)).unwrap()
+        })
+        .collect();
+    sandbox.db().import_tracks(&entries).unwrap();
+
+    for args in [&["library", "search"][..], &["library", "search", "--json"]] {
+        // Far more than a pipe buffers, so the child is still writing when the reader goes.
+        let mut child = sandbox.command(args).spawn().unwrap();
+        drop(child.stdout.take());
+        let stderr = drain(child.stderr.take().unwrap());
+        let status = wait(&mut child);
+        let stderr = stderr.join().unwrap();
+        assert_eq!((status.code(), stderr.as_str()), (Some(0), ""), "{args:?}");
+    }
+}
