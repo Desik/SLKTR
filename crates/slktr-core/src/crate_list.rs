@@ -1,11 +1,9 @@
-//! Persistent DJ crate: supported-file filtering, folder scanning, imported playlists and
-//! crate JSON.
+//! Per-deck DJ crate: supported-file filtering, folder scanning and imported playlists.
 //!
-//! Schema v3 keeps the existing filesystem tree and adds two things on top of it:
-//! virtual crates imported from Rekordbox/Serato/M3U (pure in-memory trees, never rescanned)
-//! and the shared [`TrackAnalysisCache`] persisted once at the root of `crate.json`.
+//! A crate keeps the filesystem tree plus virtual crates imported from Rekordbox/Serato/M3U
+//! (pure in-memory trees, never rescanned). Persistence lives in `library.db`
+//! (`crate::db`), which rebuilds lists through `from_parts_with_virtual_crates`.
 
-use crate::preset::config_dir;
 use crate::track_meta::{
     AnalysisSource, FileFingerprint, ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack,
     MusicalKey, TrackAnalysis, TrackAnalysisCache, bpm_matches_window, path_cache_key,
@@ -15,9 +13,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const CRATE_SCHEMA_VERSION: u32 = 3;
-/// Schema v4 adds the Unified Library document alongside the legacy per-deck crate trees.
-pub const CRATE_SCHEMA_VERSION_V4: u32 = 4;
 /// Default BPM match/filter window: ±6% around the straight, half and double reference tempo.
 pub const DEFAULT_BPM_WINDOW_PCT: f64 = 6.0;
 
@@ -32,7 +27,7 @@ const MAX_SCAN_ENTRIES: usize = 50_000;
 
 /// Whether a crate entry refers to an audio track or a video file.
 ///
-/// Serialized lowercase (`"audio"` / `"video"`). Legacy v1–v4 entries that predate the field
+/// Serialized lowercase (`"audio"` / `"video"`). Entries stored before the field existed
 /// deserialize as [`MediaKind::Audio`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -436,23 +431,6 @@ fn scan_into(
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CrateFile {
-    pub schema_version: u32,
-    #[serde(default)]
-    pub entries: Vec<CrateEntry>,
-    #[serde(default)]
-    pub folders: Vec<PathBuf>,
-    #[serde(default)]
-    pub selected: usize,
-    #[serde(default)]
-    pub loaded: Option<usize>,
-    #[serde(default)]
-    pub auto_next: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub virtual_crates: Vec<VirtualCrate>,
-}
-
 /// One imported library tree. `playlists` are the crate's top-level playlists; tracks only
 /// exist inside them, which keeps `VirtualTrackId::playlist` non-empty.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -468,69 +446,6 @@ pub struct VirtualCrate {
     pub origin: Option<PathBuf>,
     #[serde(default)]
     pub playlists: Vec<ImportedPlaylist>,
-}
-
-/// One deck's payload inside the dual-crate file. Runtime expansion/selection state is
-/// deliberately absent so it can never leak into the persisted schema.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct DeckCrateFile {
-    #[serde(default)]
-    entries: Vec<CrateEntry>,
-    #[serde(default)]
-    folders: Vec<PathBuf>,
-    #[serde(default)]
-    selected: usize,
-    #[serde(default)]
-    loaded: Option<usize>,
-    #[serde(default)]
-    auto_next: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    virtual_crates: Vec<VirtualCrate>,
-}
-
-impl DeckCrateFile {
-    fn into_list(self) -> CrateList {
-        CrateList::from_parts_with_virtual_crates(
-            self.entries,
-            self.folders,
-            self.selected,
-            self.loaded,
-            self.auto_next,
-            self.virtual_crates,
-        )
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct DeckCratesFile {
-    #[serde(default)]
-    a: DeckCrateFile,
-    #[serde(default)]
-    b: DeckCrateFile,
-}
-
-/// Schema v3 file. The legacy v1/v2 fields remain deserializable at the top level so a
-/// single-crate `crate.json` still loads and migrates into Deck A. The shared analysis cache
-/// lives once at the root, outside both decks.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct CratesFile {
-    schema_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    decks: Option<DeckCratesFile>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    entries: Vec<CrateEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    folders: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    selected: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    loaded: Option<usize>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    auto_next: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    virtual_crates: Vec<VirtualCrate>,
-    #[serde(default, skip_serializing_if = "TrackAnalysisCache::is_empty")]
-    analysis: TrackAnalysisCache,
 }
 
 #[derive(Clone, Debug)]
@@ -582,18 +497,6 @@ impl CrateList {
             loaded_virtual: None,
             query: CrateQuery::default(),
         }
-    }
-
-    pub fn from_file(file: CrateFile) -> Result<Self, String> {
-        validate_schema_version(file.schema_version)?;
-        Ok(Self::from_parts_with_virtual_crates(
-            file.entries,
-            file.folders,
-            file.selected,
-            file.loaded,
-            file.auto_next,
-            file.virtual_crates,
-        ))
     }
 
     /// Normalizes, filters and sorts entries, then clamps the selection indices.
@@ -656,28 +559,6 @@ impl CrateList {
         };
         list.sync_selection();
         list
-    }
-
-    pub fn to_file(&self) -> CrateFile {
-        CrateFile {
-            schema_version: CRATE_SCHEMA_VERSION,
-            entries: self.entries.clone(),
-            folders: self.folders.clone(),
-            selected: self.selected,
-            loaded: self.loaded,
-            auto_next: self.auto_next,
-            virtual_crates: self.virtual_crates.clone(),
-        }
-    }
-
-    pub fn to_json_pretty(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(&self.to_file()).map_err(|error| format!("{error}"))
-    }
-
-    pub fn from_json(json: &str) -> Result<Self, String> {
-        let file: CrateFile =
-            serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
-        Self::from_file(file)
     }
 
     pub fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
@@ -1848,31 +1729,6 @@ impl CrateList {
             missing: false,
         }
     }
-
-    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        crate::preset::save_json(path, &self.to_file())
-    }
-
-    pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let json = std::fs::read_to_string(path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        Self::from_json(&json).map(Some)
-    }
-
-    pub fn save_default(&self) -> Result<(), String> {
-        self.save_to_path(&crate_path())
-    }
-
-    pub fn load_default() -> Result<Option<Self>, String> {
-        Self::load_from_path(&crate_path())
-    }
-}
-
-pub fn crate_path() -> PathBuf {
-    config_dir().join("crate.json")
 }
 
 fn folder_label(path: &Path) -> String {
@@ -2277,15 +2133,6 @@ fn count_playlists(playlists: &[ImportedPlaylist]) -> usize {
         .sum()
 }
 
-fn validate_schema_version(version: u32) -> Result<(), String> {
-    if (1..=CRATE_SCHEMA_VERSION).contains(&version) {
-        Ok(())
-    } else {
-        Err(format!("unsupported crate schema version {version}"))
-    }
-}
-
-/// Stable virtual crate identity: source plus normalised origin when the importer has one,
 /// otherwise source plus the lowercased display name. Pure string work, no disk access.
 pub fn virtual_crate_id(source: ImportSource, origin: Option<&Path>, name: &str) -> String {
     let source = source.label().to_ascii_lowercase();
@@ -2295,315 +2142,9 @@ pub fn virtual_crate_id(source: ImportSource, origin: Option<&Path>, name: &str)
     }
 }
 
-/// Saves both deck crates and the shared analysis cache to one JSON file. The cache lives at
-/// the root of the document, outside `decks.a` / `decks.b`.
-pub fn save_crates_with_cache(
-    a: &CrateList,
-    b: &CrateList,
-    cache: &TrackAnalysisCache,
-    path: &Path,
-) -> Result<(), String> {
-    // Borrow the libraries and cache for the duration of the write. The owned
-    // reader also accepts legacy single-deck fields that new files omit.
-    #[derive(Serialize)]
-    struct Deck<'a> {
-        entries: &'a [CrateEntry],
-        folders: &'a [PathBuf],
-        selected: usize,
-        loaded: Option<usize>,
-        auto_next: bool,
-        #[serde(skip_serializing_if = "<[VirtualCrate]>::is_empty")]
-        virtual_crates: &'a [VirtualCrate],
-    }
-    impl<'a> From<&'a CrateList> for Deck<'a> {
-        fn from(list: &'a CrateList) -> Self {
-            Self {
-                entries: &list.entries,
-                folders: &list.folders,
-                selected: list.selected,
-                loaded: list.loaded,
-                auto_next: list.auto_next,
-                virtual_crates: &list.virtual_crates,
-            }
-        }
-    }
-    #[derive(Serialize)]
-    struct Decks<'a> {
-        a: Deck<'a>,
-        b: Deck<'a>,
-    }
-    #[derive(Serialize)]
-    struct Library<'a> {
-        schema_version: u32,
-        decks: Decks<'a>,
-        #[serde(skip_serializing_if = "TrackAnalysisCache::is_empty")]
-        analysis: &'a TrackAnalysisCache,
-    }
-    crate::preset::save_json(
-        path,
-        &Library {
-            schema_version: CRATE_SCHEMA_VERSION,
-            decks: Decks {
-                a: a.into(),
-                b: b.into(),
-            },
-            analysis: cache,
-        },
-    )
-}
-
-/// Loads both deck crates and the shared analysis cache. Legacy v1 single-crate files
-/// migrate into Deck A and Deck B starts empty.
-pub fn load_crates_with_cache(
-    path: &Path,
-) -> Result<Option<(CrateList, CrateList, TrackAnalysisCache)>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let json = std::fs::read_to_string(path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    parse_crates_json(&json).map(Some)
-}
-
-pub fn save_default_crates_with_cache(
-    a: &CrateList,
-    b: &CrateList,
-    cache: &TrackAnalysisCache,
-) -> Result<(), String> {
-    save_crates_with_cache(a, b, cache, &crate_path())
-}
-
-pub fn load_default_crates_with_cache()
--> Result<Option<(CrateList, CrateList, TrackAnalysisCache)>, String> {
-    load_crates_with_cache(&crate_path())
-}
-
-// ── Unified Library schema v4 ───────────────────────────────────────────────────────────────
-
-#[derive(Serialize)]
-struct DeckRefV4<'a> {
-    entries: &'a [CrateEntry],
-    folders: &'a [PathBuf],
-    selected: usize,
-    loaded: Option<usize>,
-    auto_next: bool,
-    #[serde(skip_serializing_if = "<[VirtualCrate]>::is_empty")]
-    virtual_crates: &'a [VirtualCrate],
-}
-
-impl<'a> From<&'a CrateList> for DeckRefV4<'a> {
-    fn from(list: &'a CrateList) -> Self {
-        Self {
-            entries: &list.entries,
-            folders: &list.folders,
-            selected: list.selected,
-            loaded: list.loaded,
-            auto_next: list.auto_next,
-            virtual_crates: &list.virtual_crates,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct DecksRefV4<'a> {
-    a: DeckRefV4<'a>,
-    b: DeckRefV4<'a>,
-}
-
-#[derive(Serialize)]
-struct LibraryFileV4Ref<'a> {
-    schema_version: u32,
-    library: &'a crate::library::LibraryState,
-    decks: DecksRefV4<'a>,
-    #[serde(skip_serializing_if = "TrackAnalysisCache::is_empty")]
-    analysis: &'a TrackAnalysisCache,
-}
-
-#[derive(Deserialize)]
-struct LibraryDocument {
-    schema_version: u32,
-    #[serde(default)]
-    library: Option<crate::library::LibraryState>,
-    #[serde(default)]
-    decks: Option<DeckCratesFile>,
-    #[serde(default)]
-    entries: Vec<CrateEntry>,
-    #[serde(default)]
-    folders: Vec<PathBuf>,
-    #[serde(default)]
-    selected: usize,
-    #[serde(default)]
-    loaded: Option<usize>,
-    #[serde(default)]
-    auto_next: bool,
-    #[serde(default)]
-    virtual_crates: Vec<VirtualCrate>,
-    #[serde(default)]
-    analysis: TrackAnalysisCache,
-}
-
-/// Saves the Unified Library plus legacy per-deck crate trees and shared analysis cache as
-/// schema v4. Runtime-only library state is omitted by `LibraryState`'s serde attributes.
-pub fn save_library_v4(
-    library: &crate::library::LibraryState,
-    a: &CrateList,
-    b: &CrateList,
-    cache: &TrackAnalysisCache,
-    path: &Path,
-) -> Result<(), String> {
-    crate::preset::save_json(
-        path,
-        &LibraryFileV4Ref {
-            schema_version: CRATE_SCHEMA_VERSION_V4,
-            library,
-            decks: DecksRefV4 {
-                a: a.into(),
-                b: b.into(),
-            },
-            analysis: cache,
-        },
-    )
-}
-
-/// Loads a Unified Library file. Schema v1–v3 files transparently migrate by merging their
-/// legacy decks into [`crate::library::LibraryState::from_legacy_crates`].
-pub fn load_library_v4(
-    path: &Path,
-) -> Result<
-    Option<(
-        crate::library::LibraryState,
-        CrateList,
-        CrateList,
-        TrackAnalysisCache,
-    )>,
-    String,
-> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let json = std::fs::read_to_string(path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    parse_library_v4_json(&json).map(Some)
-}
-
-pub fn save_default_library_v4(
-    library: &crate::library::LibraryState,
-    a: &CrateList,
-    b: &CrateList,
-    cache: &TrackAnalysisCache,
-) -> Result<(), String> {
-    save_library_v4(library, a, b, cache, &crate_path())
-}
-
-pub fn load_default_library_v4() -> Result<
-    Option<(
-        crate::library::LibraryState,
-        CrateList,
-        CrateList,
-        TrackAnalysisCache,
-    )>,
-    String,
-> {
-    load_library_v4(&crate_path())
-}
-
-fn parse_library_v4_json(
-    json: &str,
-) -> Result<
-    (
-        crate::library::LibraryState,
-        CrateList,
-        CrateList,
-        TrackAnalysisCache,
-    ),
-    String,
-> {
-    // One deserialization handles schema v1–v3 (legacy decks or a single top-level crate) and
-    // v4 (Unified Library document) so large files are never parsed twice just to read the
-    // version or check migration fields.
-    let file: LibraryDocument =
-        serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
-    let version = file.schema_version;
-    if (1..=CRATE_SCHEMA_VERSION).contains(&version) {
-        let analysis = file.analysis;
-        let (a, b) = match file.decks {
-            Some(decks) => (decks.a.into_list(), decks.b.into_list()),
-            None => (
-                CrateList::from_parts_with_virtual_crates(
-                    file.entries,
-                    file.folders,
-                    file.selected,
-                    file.loaded,
-                    file.auto_next,
-                    file.virtual_crates,
-                ),
-                CrateList::new(),
-            ),
-        };
-        let library = crate::library::LibraryState::from_legacy_crates(&a, &b);
-        return Ok((library, a, b, analysis));
-    }
-    if version == CRATE_SCHEMA_VERSION_V4 {
-        let decks = file.decks.unwrap_or_default();
-        let a = decks.a.into_list();
-        let b = decks.b.into_list();
-        let library = file
-            .library
-            .unwrap_or_else(|| crate::library::LibraryState::from_legacy_crates(&a, &b));
-        return Ok((library, a, b, file.analysis));
-    }
-    Err(format!("unsupported crate schema version {version}"))
-}
-
-/// Compatibility save used by test fixtures. Production `State` calls
-/// [`save_crates_with_cache`] directly.
-pub fn save_crates_to_path(a: &CrateList, b: &CrateList, path: &Path) -> Result<(), String> {
-    let cache = load_crates_with_cache(path)
-        .ok()
-        .flatten()
-        .map_or_else(TrackAnalysisCache::new, |(_, _, cache)| cache);
-    save_crates_with_cache(a, b, &cache, path)
-}
-
-/// Compatibility loader used by test fixtures. Production `State` calls
-/// [`load_crates_with_cache`] directly.
-pub fn load_crates_from_path(path: &Path) -> Result<Option<(CrateList, CrateList)>, String> {
-    Ok(load_crates_with_cache(path)?.map(|(a, b, _)| (a, b)))
-}
-
-fn parse_crates_json(json: &str) -> Result<(CrateList, CrateList, TrackAnalysisCache), String> {
-    let file: CratesFile =
-        serde_json::from_str(json).map_err(|error| format!("invalid crate JSON: {error}"))?;
-    validate_schema_version(file.schema_version)?;
-    let analysis = file.analysis;
-    if let Some(decks) = file.decks {
-        return Ok((decks.a.into_list(), decks.b.into_list(), analysis));
-    }
-    // Legacy v1 files keep the crate fields at the top level. v2 and single-crate v3 files
-    // (as written by `CrateList::to_json_pretty`) migrate the same way.
-    let a = CrateList::from_parts_with_virtual_crates(
-        file.entries,
-        file.folders,
-        file.selected,
-        file.loaded,
-        file.auto_next,
-        file.virtual_crates,
-    );
-    Ok((a, CrateList::new(), analysis))
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::track_meta::{BeatGrid, BeatGridKind, HotCue, MusicalKey};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2744,100 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_versions_are_accepted_and_rejected_for_single_and_dual_files() {
-        let dir = temp_dir("schema");
-        write_file(&dir.join("one.wav"));
-        let mut value = serde_json::json!({
-            "schema_version": 1,
-            "entries": [
-                {"path": dir.join("one.wav"), "title": "One", "format": "WAV"},
-                {"path": dir.join("missing.wav"), "title": "Missing", "format": "WAV"}
-            ],
-            "folders": [],
-            "selected": 4,
-            "loaded": 9,
-            "auto_next": false
-        });
-        let restored = CrateList::from_json(&value.to_string()).unwrap();
-        assert_eq!(restored.entries.len(), 2);
-        assert_eq!(restored.selected, 1, "out-of-range selection clamps");
-        assert_eq!(restored.loaded, None, "out-of-range loaded clears");
-
-        value["schema_version"] = serde_json::json!(4);
-        assert!(CrateList::from_json(&value.to_string()).is_err());
-        value["schema_version"] = serde_json::json!(3);
-        assert!(CrateList::from_json(&value.to_string()).is_ok());
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("dual-schema");
-        let file = dir.join("crate.json");
-        for version in [0_u32, 4] {
-            let value = serde_json::json!({
-                "schema_version": version,
-                "decks": {
-                    "a": {"entries": [], "folders": [], "selected": 0, "auto_next": false},
-                    "b": {"entries": [], "folders": [], "selected": 0, "auto_next": false}
-                }
-            });
-            std::fs::write(&file, value.to_string()).unwrap();
-            assert!(
-                load_crates_from_path(&file).is_err(),
-                "dual schema version {version} should be rejected"
-            );
-        }
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("schema-three");
-        let file = dir.join("crate.json");
-        let value = serde_json::json!({
-            "schema_version": 3,
-            "decks": {
-                "a": {"entries": [], "folders": [], "selected": 0, "auto_next": false},
-                "b": {"entries": [], "folders": [], "selected": 0, "auto_next": false}
-            }
-        });
-        std::fs::write(&file, value.to_string()).unwrap();
-        let (a, b, cache) = load_crates_with_cache(&file).unwrap().unwrap();
-        assert!(a.entries.is_empty());
-        assert!(b.entries.is_empty());
-        assert!(a.virtual_crates.is_empty());
-        assert!(cache.is_empty());
-
-        let mut future = value;
-        future["schema_version"] = serde_json::json!(4);
-        std::fs::write(&file, future.to_string()).unwrap();
-        assert!(load_crates_with_cache(&file).is_err());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn crate_lists_round_trip_single_and_dual_files() {
-        let dir = temp_dir("json");
-        write_file(&dir.join("alpha.wav"));
-        write_file(&dir.join("beta.mp3"));
-        let mut crate_list = CrateList::new();
-        crate_list.add_paths(vec![dir.join("alpha.wav"), dir.join("beta.mp3")]);
-        crate_list.select(1);
-        crate_list.mark_loaded(0, Some(12.0));
-        crate_list.auto_next = true;
-        crate_list.folders.push(dir.clone());
-
-        let json = crate_list.to_json_pretty().unwrap();
-        let restored = CrateList::from_json(&json).unwrap();
-        assert_eq!(restored.entries.len(), 2);
-        assert_eq!(restored.selected, 1);
-        assert_eq!(restored.loaded, Some(0));
-        assert!(restored.auto_next);
-        assert_eq!(restored.folders, vec![dir.clone()]);
-
-        let file = dir.join("crate.json");
-        crate_list.save_to_path(&file).unwrap();
-        let from_file = CrateList::load_from_path(&file).unwrap().unwrap();
-        assert_eq!(from_file.entries.len(), 2);
-        assert_eq!(from_file.loaded, Some(0));
-        assert!(from_file.auto_next);
-        let _ = std::fs::remove_dir_all(dir);
-
+    fn next_prev_wrap_and_mark_loaded_update_the_list() {
         let mut crate_list = CrateList::new();
         crate_list.entries = vec![
             CrateEntry::from_path(PathBuf::from("one.wav")).unwrap(),
@@ -2851,256 +2299,6 @@ mod tests {
         crate_list.mark_loaded(1, Some(42.0));
         assert_eq!(crate_list.loaded, Some(1));
         assert_eq!(crate_list.entries[1].duration, Some(42.0));
-
-        let dir = temp_dir("dual");
-        write_file(&dir.join("alpha.wav"));
-        write_file(&dir.join("beta.wav"));
-        write_file(&dir.join("gamma.wav"));
-        write_file(&dir.join("yankee.mp3"));
-        write_file(&dir.join("zulu.mp3"));
-
-        let mut a = CrateList::new();
-        a.add_paths(vec![
-            dir.join("alpha.wav"),
-            dir.join("beta.wav"),
-            dir.join("gamma.wav"),
-        ]);
-        a.select(1);
-        a.mark_loaded(2, Some(12.0));
-        a.auto_next = true;
-        a.folders.push(dir.join("folder-a"));
-        a.virtual_crates.push(VirtualCrate {
-            id: "m3u:dual".to_owned(),
-            name: "Imported".to_owned(),
-            source: ImportSource::M3u,
-            origin: None,
-            playlists: vec![ImportedPlaylist {
-                name: "Set".to_owned(),
-                tracks: vec![imported_track(dir.join("alpha.wav"), "Alpha imported")],
-                children: Vec::new(),
-            }],
-        });
-
-        let mut b = CrateList::new();
-        b.add_paths(vec![dir.join("zulu.mp3"), dir.join("yankee.mp3")]);
-        b.select(0);
-        b.mark_loaded(0, Some(31.0));
-        b.auto_next = false;
-        b.folders.push(dir.join("folder-b"));
-
-        let file = dir.join("nested").join("crate.json");
-        save_crates_to_path(&a, &b, &file).unwrap();
-        let (restored_a, restored_b) = load_crates_from_path(&file).unwrap().unwrap();
-
-        assert_eq!(restored_a.entries.len(), 3);
-        assert_eq!(restored_b.entries.len(), 2);
-        assert_eq!(
-            restored_a
-                .entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>(),
-            a.entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            restored_b
-                .entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>(),
-            b.entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(restored_a.selected, 1);
-        assert_eq!(restored_a.loaded, Some(2));
-        assert!(restored_a.auto_next);
-        assert_eq!(restored_a.folders, vec![dir.join("folder-a")]);
-        assert_eq!(restored_b.selected, 0);
-        assert_eq!(restored_b.loaded, Some(0));
-        assert!(!restored_b.auto_next);
-        assert_eq!(restored_b.folders, vec![dir.join("folder-b")]);
-        assert_eq!(restored_a.entries[2].duration, Some(12.0));
-        assert_eq!(restored_b.entries[0].duration, Some(31.0));
-        assert_eq!(restored_a.virtual_crates, a.virtual_crates);
-        assert_eq!(restored_a.virtual_crates.len(), 1);
-        assert!(restored_a.expanded_virtual.is_empty());
-        assert!(restored_a.selected_virtual.is_none());
-        assert!(restored_a.loaded_virtual.is_none());
-        assert!(restored_b.virtual_crates.is_empty());
-
-        let json = std::fs::read_to_string(&file).unwrap();
-        assert!(json.contains("\"schema_version\": 3"));
-        assert!(json.contains("\"decks\""));
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(value.get("analysis").is_none(), "an empty cache is omitted");
-        assert!(value["decks"]["a"].get("analysis").is_none());
-        assert!(value["decks"]["b"].get("analysis").is_none());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn legacy_single_and_v2_dual_files_load_losslessly() {
-        let dir = temp_dir("legacy");
-        write_file(&dir.join("one.wav"));
-        write_file(&dir.join("two.mp3"));
-        let file = dir.join("crate.json");
-        let legacy = serde_json::json!({
-            "schema_version": 1,
-            "entries": [
-                {"path": dir.join("two.mp3"), "title": "Two", "format": "MP3", "duration": 9.0},
-                {"path": dir.join("one.wav"), "title": "One", "format": "WAV"}
-            ],
-            "folders": [dir.join("music")],
-            "selected": 1,
-            "auto_next": true
-        });
-        std::fs::write(&file, legacy.to_string()).unwrap();
-
-        let (a, b) = load_crates_from_path(&file).unwrap().unwrap();
-        assert_eq!(a.entries.len(), 2);
-        assert_eq!(a.entries[0].title, "One");
-        assert_eq!(a.entries[1].title, "Two");
-        assert_eq!(a.selected, 1);
-        assert_eq!(a.loaded, None);
-        assert!(a.auto_next);
-        assert_eq!(a.folders, vec![dir.join("music")]);
-        assert!(b.entries.is_empty());
-        assert_eq!(b.selected, 0);
-        assert_eq!(b.loaded, None);
-        assert!(!b.auto_next);
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("v2-load");
-        let track = dir.join("alpha.wav");
-        write_file(&track);
-        let file = dir.join("crate.json");
-        let legacy = serde_json::json!({
-            "schema_version": 2,
-            "decks": {
-                "a": {
-                    "entries": [
-                        {"path": track, "title": "Alpha", "format": "WAV", "duration": 12.5}
-                    ],
-                    "folders": [dir.join("music")],
-                    "selected": 0,
-                    "loaded": 0,
-                    "auto_next": true
-                },
-                "b": {
-                    "entries": [],
-                    "folders": [],
-                    "selected": 0,
-                    "loaded": null,
-                    "auto_next": false
-                }
-            }
-        });
-        std::fs::write(&file, legacy.to_string()).unwrap();
-
-        let (a, b, cache) = load_crates_with_cache(&file).unwrap().unwrap();
-        assert_eq!(a.entries.len(), 1);
-        assert_eq!(a.entries[0].title, "Alpha");
-        assert_eq!(a.entries[0].duration, Some(12.5));
-        assert_eq!(a.folders, vec![dir.join("music")]);
-        assert_eq!(a.selected, 0);
-        assert_eq!(a.loaded, Some(0));
-        assert!(a.auto_next);
-        assert!(a.virtual_crates.is_empty());
-        assert!(a.expanded_virtual.is_empty());
-        assert!(a.selected_virtual.is_none());
-        assert!(a.loaded_virtual.is_none());
-        assert!(b.entries.is_empty());
-        assert!(b.virtual_crates.is_empty());
-        assert_eq!(b.selected, 0);
-        assert_eq!(b.loaded, None);
-        assert!(!b.auto_next);
-        assert!(cache.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn library_v4_loads_legacy_single_and_v2_documents_in_one_pass() {
-        let dir = temp_dir("library-legacy-v1-v2");
-        let alpha = dir.join("alpha.wav");
-        let beta = dir.join("beta.mp3");
-        write_file(&alpha);
-        write_file(&beta);
-        let mut legacy_cache = TrackAnalysisCache::new();
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(140.0, 0.9);
-        legacy_cache.insert_analysis(alpha.clone(), analysis);
-
-        let v1_path = dir.join("v1.json");
-        let v1 = serde_json::json!({
-            "schema_version": 1,
-            "entries": [
-                {"path": beta, "title": "Beta", "format": "MP3"},
-                {"path": alpha, "title": "Alpha", "format": "WAV"}
-            ],
-            "folders": [dir.join("music")],
-            "selected": 1,
-            "auto_next": true,
-            "analysis": serde_json::to_value(&legacy_cache).unwrap()
-        });
-        std::fs::write(&v1_path, v1.to_string()).unwrap();
-        let (library, a, b, cache) = load_library_v4(&v1_path).unwrap().unwrap();
-        assert_eq!(
-            library
-                .entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>(),
-            vec![alpha.clone(), beta.clone()],
-            "legacy top-level crate migrates into the Unified Library and Deck A"
-        );
-        assert_eq!(a.entries.len(), 2);
-        assert_eq!(a.selected, 1);
-        assert!(a.auto_next);
-        assert!(b.entries.is_empty());
-        assert_eq!(cache.get(&alpha).unwrap().bpm, Some(140.0));
-
-        let v2_path = dir.join("v2.json");
-        let v2 = serde_json::json!({
-            "schema_version": 2,
-            "decks": {
-                "a": {
-                    "entries": [{"path": alpha, "title": "Alpha", "format": "WAV"}],
-                    "folders": [],
-                    "selected": 0,
-                    "loaded": 0,
-                    "auto_next": false
-                },
-                "b": {
-                    "entries": [{"path": beta, "title": "Beta", "format": "MP3"}],
-                    "folders": [],
-                    "selected": 0,
-                    "loaded": null,
-                    "auto_next": true
-                }
-            }
-        });
-        std::fs::write(&v2_path, v2.to_string()).unwrap();
-        let (library, a, b, cache) = load_library_v4(&v2_path).unwrap().unwrap();
-        assert_eq!(library.entries.len(), 2);
-        assert_eq!(a.entries.len(), 1);
-        assert_eq!(b.entries.len(), 1);
-        assert_eq!(a.loaded, Some(0));
-        assert!(b.auto_next);
-        assert!(cache.is_empty());
-
-        let v5_path = dir.join("v5.json");
-        std::fs::write(
-            &v5_path,
-            serde_json::json!({"schema_version": 5}).to_string(),
-        )
-        .unwrap();
-        assert!(load_library_v4(&v5_path).is_err());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3579,268 +2777,6 @@ mod tests {
                 .iter()
                 .any(|(id, _)| id == "missing:crate")
         );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn schema_v3_file_round_trips_shared_cache_virtual_crates_and_omits_runtime_state() {
-        let dir = temp_dir("schema-tree");
-        let mut list = model_list(&["archive/a.wav", "loose.wav"], &["archive"]);
-        list.expand_all();
-        list.mark_loaded(0, Some(3.5));
-        list.auto_next = true;
-        let row = list
-            .visible_rows()
-            .iter()
-            .position(|row| row.track_index() == Some(0))
-            .unwrap();
-        list.select_visible(row);
-        assert_eq!(list.selected, 0);
-        assert_eq!(list.selected_row, row);
-        assert!(!list.expanded.is_empty());
-
-        let json = list.to_json_pretty().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["schema_version"].as_u64(), Some(3));
-        assert!(value.get("expanded").is_none());
-        assert!(value.get("directories").is_none());
-        assert!(value.get("selected_row").is_none());
-        assert!(value.get("expanded_virtual").is_none());
-        assert!(value.get("selected_virtual").is_none());
-        assert!(value.get("loaded_virtual").is_none());
-        assert!(value.get("decks").is_none());
-
-        let restored = CrateList::from_json(&json).unwrap();
-        assert_eq!(restored.entries.len(), 2);
-        assert_eq!(restored.folders, list.folders);
-        assert_eq!(restored.selected, 0);
-        assert_eq!(restored.loaded, Some(0));
-        assert!(restored.auto_next);
-        assert!(restored.expanded.is_empty());
-        assert!(restored.directories.is_empty());
-        assert_eq!(restored.selected_row, 0);
-        assert_eq!(restored.entries[0].duration, Some(3.5));
-        assert!(restored.expanded_virtual.is_empty());
-        assert!(restored.selected_virtual.is_none());
-        assert!(restored.loaded_virtual.is_none());
-
-        let file = dir.join("crates.json");
-        save_crates_to_path(&list, &CrateList::new(), &file).unwrap();
-        let raw = std::fs::read_to_string(&file).unwrap();
-        assert!(!raw.contains("\"expanded\""));
-        assert!(!raw.contains("\"directories\""));
-        assert!(!raw.contains("\"selected_row\""));
-        assert!(!raw.contains("\"expanded_virtual\""));
-        assert!(!raw.contains("\"selected_virtual\""));
-        assert!(!raw.contains("\"loaded_virtual\""));
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let decks = value["decks"].as_object().unwrap();
-        for deck in ["a", "b"] {
-            let deck = decks.get(deck).unwrap().as_object().unwrap();
-            assert!(deck.get("expanded").is_none());
-            assert!(deck.get("directories").is_none());
-            assert!(deck.get("selected_row").is_none());
-            assert!(deck.get("expanded_virtual").is_none());
-            assert!(deck.get("selected_virtual").is_none());
-            assert!(deck.get("loaded_virtual").is_none());
-        }
-
-        let (restored_a, restored_b) = load_crates_from_path(&file).unwrap().unwrap();
-        assert_eq!(restored_a.entries.len(), 2);
-        assert_eq!(restored_a.folders, list.folders);
-        assert_eq!(restored_a.selected, 0);
-        assert_eq!(restored_a.loaded, Some(0));
-        assert!(restored_a.auto_next);
-        assert!(restored_a.expanded.is_empty());
-        assert_eq!(restored_a.selected_row, 0);
-        assert!(restored_a.directories.is_empty());
-        assert!(restored_a.expanded_virtual.is_empty());
-        assert!(restored_a.selected_virtual.is_none());
-        assert!(restored_a.loaded_virtual.is_none());
-        assert!(restored_b.entries.is_empty());
-        assert!(restored_b.expanded.is_empty());
-        assert!(restored_b.directories.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("cache-share");
-        let track = dir.join("cache-me.wav");
-        write_file(&track);
-        let fingerprint = FileFingerprint::from_path(&track).unwrap();
-        let mut analysis = TrackAnalysis::new(fingerprint);
-        analysis.set_bpm(128.0, 0.9);
-        analysis.set_key(MusicalKey::minor(9), 0.7);
-        let mut cache = TrackAnalysisCache::new();
-        cache.insert(track.clone(), fingerprint, analysis);
-
-        let mut a = CrateList::new();
-        a.add_paths(vec![track.clone()]);
-        let mut b = CrateList::new();
-        b.add_paths(vec![track.clone()]);
-
-        let file = dir.join("nested").join("crate.json");
-        save_crates_with_cache(&a, &b, &cache, &file).unwrap();
-
-        let raw = std::fs::read_to_string(&file).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(value["schema_version"].as_u64(), Some(3));
-        assert_eq!(
-            value["analysis"].as_object().map(serde_json::Map::len),
-            Some(1),
-            "the cache is a single root-level map"
-        );
-        assert!(
-            value["decks"]["a"].get("analysis").is_none(),
-            "no deck-local cache"
-        );
-        assert!(
-            value["decks"]["b"].get("analysis").is_none(),
-            "no deck-local cache"
-        );
-
-        let (restored_a, restored_b, restored_cache) =
-            load_crates_with_cache(&file).unwrap().unwrap();
-        // Both decks share the one cache that came back from the root of the file.
-        assert_eq!(restored_cache, cache);
-        assert_eq!(restored_cache.len(), 1);
-        assert_eq!(restored_cache.get(&track).unwrap().bpm, Some(128.0));
-        assert_eq!(restored_a.entries.len(), 1);
-        assert_eq!(restored_b.entries.len(), 1);
-        assert!(restored_a.virtual_crates.is_empty());
-        assert!(restored_b.virtual_crates.is_empty());
-        assert_eq!(
-            load_crates_from_path(&file)
-                .unwrap()
-                .unwrap()
-                .0
-                .entries
-                .len(),
-            1,
-            "the compatibility loader still reads the same file"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("cache-grid");
-        let variable_path = dir.join("variable.wav");
-        let constant_path = dir.join("constant.wav");
-        write_file(&variable_path);
-        write_file(&constant_path);
-
-        let mut variable = TrackAnalysis::new(FileFingerprint::from_path(&variable_path).unwrap());
-        variable.set_bpm(140.0, 0.8);
-        variable.beat_grid = Some(BeatGrid {
-            bpm: 140.0,
-            first_beat_seconds: 0.1,
-            beats: vec![0.1, 0.528, 0.957],
-            downbeats: vec![0.1, 1.385],
-            bars: vec![0.1],
-            kind: BeatGridKind::Variable,
-        });
-        variable.hot_cues.push(HotCue {
-            index: 0,
-            position_seconds: 0.1,
-            label: Some("Intro".to_owned()),
-            color: Some(0x00FF88),
-        });
-
-        let mut constant = TrackAnalysis::new(FileFingerprint::from_path(&constant_path).unwrap());
-        constant.set_bpm(120.0, 0.9);
-        constant.beat_grid = BeatGrid::constant(120.0, 0.0);
-
-        let mut cache = TrackAnalysisCache::new();
-        cache.insert_analysis(variable_path.clone(), variable.clone());
-        cache.insert_analysis(constant_path.clone(), constant.clone());
-
-        let file = dir.join("crate.json");
-        save_crates_with_cache(&CrateList::new(), &CrateList::new(), &cache, &file).unwrap();
-
-        let raw = std::fs::read_to_string(&file).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let variable_grid =
-            &value["analysis"][path_cache_key(&variable_path)]["analysis"]["beat_grid"];
-        assert!(
-            variable_grid.get("kind").is_none(),
-            "variable is the default grid kind"
-        );
-        assert_eq!(variable_grid["beats"].as_array().map(Vec::len), Some(3));
-        assert_eq!(variable_grid["downbeats"].as_array().map(Vec::len), Some(2));
-        assert_eq!(variable_grid["bars"].as_array().map(Vec::len), Some(1));
-        let constant_grid =
-            &value["analysis"][path_cache_key(&constant_path)]["analysis"]["beat_grid"];
-        assert_eq!(constant_grid["kind"], "constant");
-        assert!(constant_grid.get("beats").is_none());
-        assert!(constant_grid.get("downbeats").is_none());
-        assert!(constant_grid.get("bars").is_none());
-
-        let (_, _, restored) = load_crates_with_cache(&file).unwrap().unwrap();
-        let restored_variable = restored.get(&variable_path).unwrap();
-        assert_eq!(restored_variable, &variable);
-        assert_eq!(
-            restored_variable.hot_cues[0].label.as_deref(),
-            Some("Intro")
-        );
-        assert_eq!(restored.get(&constant_path), Some(&constant));
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("virtual-single");
-        let mut list = CrateList::new();
-        list.virtual_crates.push(VirtualCrate {
-            id: "m3u:single".to_owned(),
-            name: "Single".to_owned(),
-            source: ImportSource::M3u,
-            origin: None,
-            playlists: vec![ImportedPlaylist {
-                name: "Set".to_owned(),
-                tracks: vec![imported_track(dir.join("one.wav"), "one")],
-                children: Vec::new(),
-            }],
-        });
-        list.expanded_virtual
-            .insert(("m3u:single".to_owned(), Vec::new()));
-        list.selected_virtual = Some(virtual_track_id("m3u:single", &[0], 0));
-        list.loaded_virtual = Some(virtual_track_id("m3u:single", &[0], 0));
-
-        let json = list.to_json_pretty().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["schema_version"].as_u64(), Some(3));
-        assert_eq!(value["virtual_crates"].as_array().map(Vec::len), Some(1));
-        assert!(value.get("expanded_virtual").is_none());
-        assert!(value.get("selected_virtual").is_none());
-        assert!(value.get("loaded_virtual").is_none());
-
-        let restored = CrateList::from_json(&json).unwrap();
-        assert_eq!(restored.virtual_crates, list.virtual_crates);
-        assert!(restored.expanded_virtual.is_empty());
-        assert!(restored.selected_virtual.is_none());
-        assert!(restored.loaded_virtual.is_none());
-        assert_eq!(
-            restored
-                .visible_rows()
-                .iter()
-                .map(|row| row.label.as_str())
-                .collect::<Vec<_>>(),
-            ["Single"],
-            "saved imports start collapsed, like the local tree"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn compatibility_save_preserves_the_existing_shared_cache() {
-        let dir = temp_dir("cache-preserve");
-        let track = dir.join("keep-me.wav");
-        write_file(&track);
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(140.0, 0.8);
-        let mut cache = TrackAnalysisCache::new();
-        cache.insert_analysis(track.clone(), analysis);
-
-        let file = dir.join("crate.json");
-        save_crates_with_cache(&CrateList::new(), &CrateList::new(), &cache, &file).unwrap();
-        save_crates_to_path(&CrateList::new(), &CrateList::new(), &file).unwrap();
-
-        let (_, _, restored) = load_crates_with_cache(&file).unwrap().unwrap();
-        assert_eq!(restored, cache);
-        assert_eq!(restored.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4559,7 +3495,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_query_and_virtual_state_never_persist_and_reset_on_clear() {
+    fn clear_resets_runtime_query_and_virtual_state() {
         let dir = temp_dir("virtual-clear");
         let track = dir.join("track.wav");
         write_file(&track);
@@ -4619,25 +3555,12 @@ mod tests {
         );
         list.expanded.insert(PathBuf::from("Library"));
 
-        let before = list.to_json_pretty().unwrap();
         list.query.text = "dub".to_owned();
         list.query.key_match_only = true;
         list.query.bpm_window_pct = Some(DEFAULT_BPM_WINDOW_PCT);
         list.query.sort = CrateSort::KeyCamelot;
         list.sync_selection_with(&cache, reference("8A", 140.0));
-        let after = list.to_json_pretty().unwrap();
-        assert_eq!(before, after, "query state and runtime sync never persist");
-        let value: serde_json::Value = serde_json::from_str(&after).unwrap();
-        assert!(value.get("query").is_none());
-        assert!(value.get("key_match_only").is_none());
-        assert!(value.get("bpm_window_pct").is_none());
-        assert!(value.get("sort").is_none());
-
-        let restored = CrateList::from_json(&after).unwrap();
-        assert_eq!(restored.query, CrateQuery::default());
-        assert_eq!(restored.entries, list.entries);
-        assert_eq!(restored.virtual_crates, list.virtual_crates);
-
+        assert_ne!(list.query, CrateQuery::default());
         list.clear();
         assert_eq!(list.query, CrateQuery::default());
         assert!(list.expanded.is_empty());
@@ -4733,10 +3656,6 @@ mod tests {
         );
         assert!(!list.set_thumb_hash(Path::new("C:/Music/Missing.wav"), Some("x".to_owned())));
         assert_eq!(list.entries.len(), 1);
-
-        assert!(list.set_thumb_hash(alternate, Some("roundtrip".to_owned())));
-        let restored = CrateList::from_json(&list.to_json_pretty().unwrap()).unwrap();
-        assert_eq!(restored.entries, list.entries);
     }
 
     #[test]

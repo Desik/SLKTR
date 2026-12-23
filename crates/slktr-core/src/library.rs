@@ -3,9 +3,9 @@
 //!
 //! All query paths here are pure in-memory operations against the shared
 //! [`TrackAnalysisCache`]. Runtime-only UI state (selection, sort, search, expansion and the
-//! played set) is skipped by serde and never leaks into `crate.json`.
+//! played set) is skipped by serde and is never persisted to `library.db`.
 
-use crate::crate_list::{CrateEntry, CrateList, CrateReference, MediaKind, VirtualCrate};
+use crate::crate_list::{CrateEntry, CrateReference, MediaKind, VirtualCrate};
 use crate::smart_crate::{SmartCrate, evaluate_smart_crate, make_smart_crate_id};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, HarmonicMatch, ImportedPlaylist, KeyNotation, LibraryRowId,
@@ -27,11 +27,11 @@ pub struct CustomCrate {
     pub tracks: Vec<PathBuf>,
 }
 
-/// Complete Unified Library state. Persisted fields round-trip through schema v4; runtime-only
+/// Complete Unified Library state. Persisted fields are stored in `library.db`; runtime-only
 /// fields always start fresh after a load.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LibraryState {
-    /// Unified, deduplicated local tracks across every folder and legacy crate.
+    /// Unified, deduplicated local tracks across every folder and imported crate.
     #[serde(default)]
     pub entries: Vec<CrateEntry>,
     /// Scanned local root folders.
@@ -133,41 +133,6 @@ impl LibraryState {
         self.data_revision = self.data_revision.wrapping_add(1);
         self.indexes.get_mut().analysis = None;
         *self.view_memo.get_mut() = None;
-    }
-
-    /// Merges two legacy deck crates into one Unified Library, deduplicating entries by
-    /// normalized path, folders by normalized path and imported crates by stable id while
-    /// preserving first-seen order.
-    pub fn from_legacy_crates(a: &CrateList, b: &CrateList) -> Self {
-        let mut entries = Vec::new();
-        let mut entry_keys = HashSet::new();
-        let mut folders = Vec::new();
-        let mut folder_keys = HashSet::new();
-        let mut virtual_crates = Vec::new();
-        let mut crate_ids = HashSet::new();
-        for list in [a, b] {
-            for entry in &list.entries {
-                if entry_keys.insert(path_cache_key(&entry.path)) {
-                    entries.push(entry.clone());
-                }
-            }
-            for folder in &list.folders {
-                if folder_keys.insert(path_cache_key(folder)) {
-                    folders.push(folder.clone());
-                }
-            }
-            for virtual_crate in &list.virtual_crates {
-                if crate_ids.insert(virtual_crate.id.clone()) {
-                    virtual_crates.push(virtual_crate.clone());
-                }
-            }
-        }
-        Self {
-            entries,
-            folders,
-            virtual_crates,
-            ..Self::default()
-        }
     }
 
     pub fn create_custom_crate(&mut self, name: &str) -> bool {
@@ -2468,19 +2433,6 @@ fn fixture_bpm(genre: usize, rng: &mut FixtureRng) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crate_list::{CRATE_SCHEMA_VERSION_V4, load_library_v4, save_library_v4};
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "slktr-library-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn local_entry(
         path: &str,
@@ -2514,164 +2466,6 @@ mod tests {
             analysis.set_key(key, 0.8);
         }
         cache.insert_analysis(PathBuf::from(path), analysis);
-    }
-
-    #[test]
-    fn schema_v3_migrates_to_v4_and_omits_runtime_state() {
-        let dir = temp_dir("v3-to-v4");
-        let alpha = dir.join("alpha.wav");
-        let beta = dir.join("beta.flac");
-        let gamma = dir.join("gamma.mp3");
-        let folder_a = dir.join("music-a");
-        let folder_b = dir.join("music-b");
-
-        let mut legacy_cache = TrackAnalysisCache::new();
-        let mut cached = TrackAnalysis::default();
-        cached.set_bpm(140.0, 0.9);
-        cached.set_key(MusicalKey::minor(9), 0.8);
-        legacy_cache.insert_analysis(alpha.clone(), cached);
-
-        let legacy = serde_json::json!({
-            "schema_version": 3,
-            "decks": {
-                "a": {
-                    "entries": [
-                        {
-                            "path": alpha,
-                            "title": "Alpha",
-                            "artist": "King Tubby",
-                            "format": "WAV",
-                            "duration": 200.0
-                        },
-                        {"path": beta, "title": "Beta", "format": "FLAC"}
-                    ],
-                    "folders": [folder_a],
-                    "selected": 1,
-                    "loaded": 0,
-                    "auto_next": true,
-                    "virtual_crates": [{
-                        "id": "m3u:set",
-                        "name": "Imported Set",
-                        "playlists": [{
-                            "name": "Set",
-                            "tracks": [{"path": gamma, "title": "Gamma"}]
-                        }]
-                    }]
-                },
-                "b": {
-                    "entries": [
-                        {"path": alpha, "title": "Alpha Duplicate", "format": "WAV"},
-                        {"path": gamma, "title": "Gamma", "format": "MP3"}
-                    ],
-                    "folders": [folder_a, folder_b],
-                    "selected": 1,
-                    "loaded": null,
-                    "auto_next": false,
-                    "virtual_crates": [{
-                        "id": "m3u:set",
-                        "name": "Duplicate Import",
-                        "playlists": []
-                    }]
-                }
-            },
-            "analysis": serde_json::to_value(&legacy_cache).unwrap()
-        });
-        let legacy_path = dir.join("legacy-v3.json");
-        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
-
-        let (mut library, a, b, cache) = load_library_v4(&legacy_path).unwrap().unwrap();
-        assert_eq!(
-            library
-                .entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>(),
-            vec![alpha.clone(), beta.clone(), gamma.clone()],
-            "legacy decks merge without duplicating Alpha"
-        );
-        assert_eq!(library.entries[0].artist.as_deref(), Some("King Tubby"));
-        assert_eq!(library.folders, vec![folder_a.clone(), folder_b.clone()]);
-        assert_eq!(library.virtual_crates.len(), 1);
-        assert_eq!(library.virtual_crates[0].name, "Imported Set");
-        assert_eq!(a.selected, 1);
-        assert_eq!(a.loaded, Some(0));
-        assert!(a.auto_next);
-        assert_eq!(b.selected, 1);
-        assert_eq!(b.loaded, None);
-        assert_eq!(b.entries.len(), 2);
-        assert_eq!(b.folders, vec![folder_a.clone(), folder_b.clone()]);
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(&alpha).unwrap().bpm, Some(140.0));
-
-        assert!(library.create_custom_crate("Peak Time"));
-        assert!(!library.create_custom_crate("peak time"));
-        let peak = dir.join("peak.wav");
-        assert!(library.add_to_custom_crate("Peak Time", peak.clone()));
-        assert!(!library.add_to_custom_crate("Peak Time", peak.clone()));
-        assert!(library.toggle_prepare(&beta));
-        library.selection = LibrarySidebarSelection::Prepare;
-        library.sort_column = LibrarySortColumn::Bpm;
-        library.sort_direction = SortDirection::Desc;
-        library.search_text = "dub".to_owned();
-        library.key_match_only = true;
-        library.bpm_window_pct = Some(6.0);
-        library
-            .expanded_nodes
-            .insert(LibrarySidebarSelection::Folder(folder_a.clone()));
-        library.mark_played(&gamma);
-
-        let v4_path = dir.join("v4").join("crate.json");
-        save_library_v4(&library, &a, &b, &cache, &v4_path).unwrap();
-        let raw = std::fs::read_to_string(&v4_path).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            value["schema_version"].as_u64(),
-            Some(u64::from(CRATE_SCHEMA_VERSION_V4))
-        );
-        assert!(value["library"].is_object());
-        for runtime_key in [
-            "played_tracks",
-            "expanded_nodes",
-            "selection",
-            "sort_column",
-            "sort_direction",
-            "search_text",
-            "key_match_only",
-            "bpm_window_pct",
-        ] {
-            assert!(
-                !raw.contains(&format!("\"{runtime_key}\"")),
-                "runtime field {runtime_key} leaked into v4 JSON"
-            );
-        }
-
-        let (restored, restored_a, restored_b, restored_cache) =
-            load_library_v4(&v4_path).unwrap().unwrap();
-        assert_eq!(restored.entries, library.entries);
-        assert_eq!(restored.folders, library.folders);
-        assert_eq!(restored.virtual_crates, library.virtual_crates);
-        assert_eq!(restored.prepare, library.prepare);
-        assert_eq!(restored.custom_crates, library.custom_crates);
-        assert_eq!(restored.custom_crates[0].tracks, vec![peak]);
-        assert!(restored.played_tracks.is_empty());
-        assert!(restored.expanded_nodes.is_empty());
-        assert_eq!(restored.selection, LibrarySidebarSelection::AllTracks);
-        assert_eq!(restored.sort_column, LibrarySortColumn::Default);
-        assert_eq!(restored.sort_direction, SortDirection::Asc);
-        assert!(restored.search_text.is_empty());
-        assert!(!restored.key_match_only);
-        assert_eq!(restored.bpm_window_pct, None);
-        assert_eq!(restored_a.entries, a.entries);
-        assert_eq!(restored_a.folders, a.folders);
-        assert_eq!(restored_a.selected, a.selected);
-        assert_eq!(restored_a.loaded, a.loaded);
-        assert_eq!(restored_a.auto_next, a.auto_next);
-        assert_eq!(restored_a.virtual_crates, a.virtual_crates);
-        assert_eq!(restored_b.entries, b.entries);
-        assert_eq!(restored_b.selected, b.selected);
-        assert_eq!(restored_b.auto_next, b.auto_next);
-        assert_eq!(restored_cache, cache);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2962,88 +2756,8 @@ mod tests {
     }
 
     #[test]
-    fn v4_media_fields_load_legacy_and_round_trip() {
-        let dir = temp_dir("v4-media-fields");
-        let alpha = dir.join("alpha.wav");
-        let beta = dir.join("beta.flac");
-        let gamma = dir.join("gamma.mp3");
-
-        let mut legacy_cache = TrackAnalysisCache::new();
-        let mut cached = TrackAnalysis::default();
-        cached.set_bpm(140.0, 0.9);
-        cached.set_key(MusicalKey::minor(9), 0.8);
-        legacy_cache.insert_analysis(alpha.clone(), cached);
-
-        let legacy_path = dir.join("legacy-v4.json");
-        let legacy = serde_json::json!({
-            "schema_version": CRATE_SCHEMA_VERSION_V4,
-            "library": {
-                "entries": [
-                    {
-                        "path": alpha,
-                        "title": "Alpha",
-                        "artist": "King Tubby",
-                        "format": "WAV",
-                        "duration": 200.0
-                    },
-                    {"path": beta, "title": "Beta", "format": "FLAC"}
-                ],
-                "folders": [dir.join("music")]
-            },
-            "decks": {
-                "a": {
-                    "entries": [{
-                        "path": alpha,
-                        "title": "Alpha",
-                        "artist": "King Tubby",
-                        "format": "WAV",
-                        "duration": 200.0
-                    }],
-                    "folders": [],
-                    "selected": 0,
-                    "loaded": 0,
-                    "auto_next": true
-                },
-                "b": {
-                    "entries": [
-                        {"path": gamma, "title": "Gamma", "format": "MP3", "duration": 12.0}
-                    ],
-                    "folders": [],
-                    "selected": 0,
-                    "loaded": null,
-                    "auto_next": false
-                }
-            },
-            "analysis": serde_json::to_value(&legacy_cache).unwrap()
-        });
-        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
-
-        let (library, mut a, b, cache) = load_library_v4(&legacy_path).unwrap().unwrap();
-        assert!(
-            library
-                .entries
-                .iter()
-                .all(|entry| entry.media_kind == MediaKind::Audio && entry.thumb_hash.is_none()),
-            "legacy library entries default to audio without a thumbnail hash"
-        );
-        assert_eq!(library.entries[0].title, "Alpha");
-        assert_eq!(library.entries[0].artist.as_deref(), Some("King Tubby"));
-        assert_eq!(library.entries[0].format, "WAV");
-        assert_eq!(library.entries[0].duration, Some(200.0));
-        assert_eq!(cache.get(&alpha).unwrap().bpm, Some(140.0));
-        assert_eq!(cache.get(&alpha).unwrap().key, Some(MusicalKey::minor(9)));
-        assert_eq!(a.entries.len(), 1);
-        assert_eq!(a.entries[0].media_kind, MediaKind::Audio);
-        assert_eq!(a.entries[0].thumb_hash, None);
-        assert_eq!(a.entries[0].duration, Some(200.0));
-        assert_eq!(a.loaded, Some(0));
-        assert!(a.auto_next);
-        assert_eq!(b.entries.len(), 1);
-        assert_eq!(b.entries[0].media_kind, MediaKind::Audio);
-        assert_eq!(b.entries[0].thumb_hash, None);
-        assert_eq!(b.entries[0].title, "Gamma");
-        assert_eq!(b.entries[0].duration, Some(12.0));
-
+    fn thumb_hashes_update_for_video_and_audio_entries() {
+        let missing = PathBuf::from("Library/missing.wav");
         let video = CrateEntry {
             media_kind: MediaKind::Video,
             thumb_hash: Some("0123abcd".to_owned()),
@@ -3063,49 +2777,20 @@ mod tests {
             "WAV",
             Some(200.0),
         );
-        let mut round_trip = LibraryState::new();
-        round_trip.entries = vec![video, audio];
-        assert!(a.set_thumb_hash(&alpha, Some("deckhash".to_owned())));
-        assert!(!a.set_thumb_hash(&alpha, Some("deckhash".to_owned())));
-        assert!(!a.set_thumb_hash(&dir.join("missing.wav"), Some("x".to_owned())));
-
-        let v4_path = dir.join("v4").join("crate.json");
-        save_library_v4(&round_trip, &a, &b, &cache, &v4_path).unwrap();
-        let raw = std::fs::read_to_string(&v4_path).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let entries = value["library"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["media_kind"], "video");
-        assert_eq!(entries[0]["thumb_hash"], "0123abcd");
-        assert_eq!(entries[1]["media_kind"], "audio");
-        assert!(entries[1].get("thumb_hash").is_none());
-        assert_eq!(value["decks"]["a"]["entries"][0]["media_kind"], "audio");
-        assert_eq!(value["decks"]["a"]["entries"][0]["thumb_hash"], "deckhash");
-
-        let (mut restored, restored_a, restored_b, restored_cache) =
-            load_library_v4(&v4_path).unwrap().unwrap();
-        assert_eq!(restored.entries, round_trip.entries);
-        assert_eq!(restored_a.entries, a.entries);
-        assert_eq!(restored_b.entries, b.entries);
-        assert_eq!(
-            restored_a.entries[0].thumb_hash.as_deref(),
-            Some("deckhash")
-        );
-        assert_eq!(restored_cache, cache);
-
+        let mut library = LibraryState::new();
+        library.entries = vec![video, audio];
         let video_path = PathBuf::from("Library/Clips/intro.mp4");
-        assert_eq!(restored.thumb_hash_for_path(&video_path), Some("0123abcd"));
-        assert_eq!(restored.thumb_hash_for_path(&audio_path), None);
-        assert!(!restored.set_thumb_hash(&video_path, Some("0123abcd".to_owned())));
-        assert!(restored.set_thumb_hash(&video_path, Some("ffff0000".to_owned())));
-        assert_eq!(restored.thumb_hash_for_path(&video_path), Some("ffff0000"));
-        assert!(restored.set_thumb_hash(&video_path, None));
-        assert_eq!(restored.thumb_hash_for_path(&video_path), None);
-        assert!(restored.set_thumb_hash(&audio_path, Some("feedbeef".to_owned())));
-        assert_eq!(restored.thumb_hash_for_path(&audio_path), Some("feedbeef"));
-        assert!(!restored.set_thumb_hash(&dir.join("missing.wav"), Some("x".to_owned())));
-        assert_eq!(restored.thumb_hash_for_path(&dir.join("missing.wav")), None);
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(library.thumb_hash_for_path(&video_path), Some("0123abcd"));
+        assert_eq!(library.thumb_hash_for_path(&audio_path), None);
+        assert!(!library.set_thumb_hash(&video_path, Some("0123abcd".to_owned())));
+        assert!(library.set_thumb_hash(&video_path, Some("ffff0000".to_owned())));
+        assert_eq!(library.thumb_hash_for_path(&video_path), Some("ffff0000"));
+        assert!(library.set_thumb_hash(&video_path, None));
+        assert_eq!(library.thumb_hash_for_path(&video_path), None);
+        assert!(library.set_thumb_hash(&audio_path, Some("feedbeef".to_owned())));
+        assert_eq!(library.thumb_hash_for_path(&audio_path), Some("feedbeef"));
+        assert!(!library.set_thumb_hash(&missing, Some("x".to_owned())));
+        assert_eq!(library.thumb_hash_for_path(&missing), None);
     }
 
     #[test]
