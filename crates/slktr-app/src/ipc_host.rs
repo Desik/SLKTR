@@ -20,7 +20,8 @@ use slktr_ipc::protocol::{
     APP_TIMEOUT, AppMode, AppStatusResult, Command, ConsoleKind, DeckId, DeckSource,
     DeckStatusResult, INVALID_PARAMS, LayoutKind, PingResult, ReloadResult, Reply, RpcError,
 };
-use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer};
+use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -194,11 +195,35 @@ impl Link {
 
 // ── UI side ──────────────────────────────────────────────────────────────────────────────
 
-/// The running server and the queue its connection threads feed.
+/// The running servers and the queue their connection threads feed. The local socket and TCP
+/// are independent: either may be absent.
 struct IpcHost {
-    server: IpcServer,
+    local: Option<IpcServer>,
+    tcp: Option<IpcServer>,
+    sender: mpsc::Sender<Request>,
     queue: Option<Receiver<Request>>,
     closing: Arc<AtomicBool>,
+}
+
+impl IpcHost {
+    fn new() -> Self {
+        let (sender, queue) = mpsc::channel();
+        Self {
+            local: None,
+            tcp: None,
+            sender,
+            queue: Some(queue),
+            closing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn handler(&self) -> Arc<dyn RequestHandler> {
+        let link = Link {
+            queue: self.sender.clone(),
+            closing: self.closing.clone(),
+        };
+        Arc::new(move |command: Command| link.handle(command))
+    }
 }
 
 impl Drop for IpcHost {
@@ -209,7 +234,9 @@ impl Drop for IpcHost {
         if let Some(queue) = self.queue.take() {
             while queue.try_recv().is_ok() {}
         }
-        self.server.shutdown();
+        for server in [&mut self.local, &mut self.tcp].into_iter().flatten() {
+            server.shutdown();
+        }
     }
 }
 
@@ -265,30 +292,68 @@ impl State {
         if let Err(error) = Endpoint::resolve().and_then(|endpoint| self.start_ipc(endpoint)) {
             eprintln!("slktr ipc: not available: {error}");
         }
+        // After the local socket, which restarts the host, and whether or not it started.
+        match TcpConfig::from_env() {
+            Ok(None) => {}
+            Ok(Some(config)) => {
+                let auth = if config.token().is_some() {
+                    "token required"
+                } else {
+                    "no token"
+                };
+                match self.start_ipc_tcp(config) {
+                    Ok(addr) => eprintln!("slktr ipc: TCP on {addr} ({auth})"),
+                    Err(error) => self.report_tcp_failure(&error),
+                }
+            }
+            Err(error) => self.report_tcp_failure(&error),
+        }
+    }
+
+    /// The user opted in to TCP, so say so on screen without hiding a startup error.
+    fn report_tcp_failure(&mut self, error: &IpcError) {
+        let message = format!("TCP remote control not available: {error}");
+        eprintln!("slktr ipc: {message}");
+        self.status = if self.ipc.library_error.is_some() {
+            format!("{} {message}", self.status)
+        } else {
+            format!("{message}. {}", self.status)
+        };
     }
 
     pub(crate) fn start_ipc(&mut self, endpoint: Endpoint) -> Result<(), IpcError> {
         self.stop_ipc();
-        let (sender, queue) = mpsc::channel();
-        let closing = Arc::new(AtomicBool::new(false));
-        let link = Link {
-            queue: sender,
-            closing: closing.clone(),
-        };
-        let server = IpcServer::start(
-            endpoint,
-            Arc::new(move |command: Command| link.handle(command)),
-        )?;
-        self.ipc.host = Some(IpcHost {
-            server,
-            queue: Some(queue),
-            closing,
-        });
+        let mut host = IpcHost::new();
+        host.local = Some(IpcServer::start(endpoint, host.handler())?);
+        self.ipc.host = Some(host);
         self.sample_ipc();
         Ok(())
     }
 
-    /// Releases every waiting caller, then stops the server. Safe to call repeatedly.
+    /// Adds the TCP server, sharing the queue of a running local server, and returns the bound
+    /// address. A failure leaves the local server untouched.
+    pub(crate) fn start_ipc_tcp(&mut self, config: TcpConfig) -> Result<SocketAddr, IpcError> {
+        let mut fresh = None;
+        let host = match &mut self.ipc.host {
+            Some(host) => host,
+            None => fresh.insert(IpcHost::new()),
+        };
+        if let Some(addr) = host.tcp.as_ref().and_then(IpcServer::tcp_addr) {
+            return Err(IpcError::AddressInUse(addr));
+        }
+        let server = IpcServer::start_tcp(config, host.handler())?;
+        let addr = server
+            .tcp_addr()
+            .ok_or_else(|| IpcError::Io(std::io::Error::other("TCP server has no address")))?;
+        host.tcp = Some(server);
+        if fresh.is_some() {
+            self.ipc.host = fresh;
+        }
+        self.sample_ipc();
+        Ok(addr)
+    }
+
+    /// Releases every waiting caller, then stops the servers. Safe to call repeatedly.
     pub(crate) fn stop_ipc(&mut self) {
         if let Some(host) = &self.ipc.host {
             host.closing.store(true, Ordering::Release);

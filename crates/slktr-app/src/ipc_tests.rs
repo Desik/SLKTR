@@ -6,9 +6,9 @@ use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use slktr_ipc::protocol::{
     BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad, DeckLoadParams,
     DeckParams, DeckPause, DeckPlay, DeckSource, DeckStatus, DeckStatusResult, DeckTogglePlay,
-    InstantDoubleParams, LibraryReload, NoParams, PingResult, REJECTED,
+    InstantDoubleParams, LibraryReload, NoParams, PingResult, REJECTED, UNAUTHORIZED,
 };
-use slktr_ipc::{Endpoint, IpcClient, IpcError};
+use slktr_ipc::{Endpoint, IpcClient, IpcError, TcpConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, ScopedJoinHandle};
 
@@ -108,6 +108,72 @@ fn wait_status(
             thread::sleep(Duration::from_millis(5));
         }
     })
+}
+
+/// Silent: the tests open the real output device when there is one.
+fn silent_wav(dir: &Path) -> PathBuf {
+    let path = dir.join("tone.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for _ in 0..441_000 {
+        writer.write_sample(0_i16).unwrap();
+    }
+    writer.finalize().unwrap();
+    path
+}
+
+fn load(deck: DeckId, file: &Path) -> DeckLoadParams {
+    DeckLoadParams {
+        deck,
+        path_key_or_path: file.to_str().unwrap().to_owned(),
+    }
+}
+
+/// Without an output device nothing renders, so the published transport never moves.
+fn audio_renders(state: &State) -> bool {
+    let started = Instant::now();
+    while state.engine.rendered_seconds() == 0.0 && started.elapsed() < Duration::from_secs(1) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let renders = state.engine.rendered_seconds() > 0.0;
+    if !renders {
+        eprintln!("no audio is rendering: playhead and published transport are not checked");
+    }
+    renders
+}
+
+/// Loads `path` onto Deck A and lets the background analysis of the silent file finish.
+fn load_tone(state: &mut State, client: &mut IpcClient, path: &Path) -> DeckStatusResult {
+    drive(state, || client.call::<DeckLoad>(&load(DeckId::A, path))).unwrap();
+    let loaded = wait_status(state, client, A, |status| {
+        !status.loading && status.title.as_deref() == Some("tone")
+    });
+    let started = Instant::now();
+    while state.pending_analysis_path[0].is_some()
+        || state.persistence.pending.is_some()
+        || !state.analysis_seen.is_empty()
+    {
+        drive(state, || thread::sleep(Duration::from_millis(40)));
+        assert!(started.elapsed() < DEADLINE, "analysis never settled");
+    }
+    loaded
+}
+
+fn set_bpm_120(state: &mut State, path: &Path) {
+    state.analysis_cache.insert(
+        path.to_path_buf(),
+        FileFingerprint::from_path(path).unwrap(),
+        TrackAnalysis {
+            bpm: Some(120.0),
+            ..Default::default()
+        },
+    );
+    state.publish_deck_analysis(0, path);
 }
 
 fn track(dir: &Path, name: &str) -> CrateEntry {
@@ -244,34 +310,10 @@ fn an_edit_made_while_reload_is_in_flight_is_not_lost() {
 #[test]
 fn deck_commands_drive_the_real_deck() {
     let dir = TempDir::new();
-    let path = dir.0.join("tone.wav");
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 44_100,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    // Silent: the tests open the real output device when there is one.
-    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-    for _ in 0..441_000 {
-        writer.write_sample(0_i16).unwrap();
-    }
-    writer.finalize().unwrap();
-    let load = |deck, file: &Path| DeckLoadParams {
-        deck,
-        path_key_or_path: file.to_str().unwrap().to_owned(),
-    };
+    let path = silent_wav(&dir.0);
 
     let (mut state, mut client, _) = serve(None);
-    // Without an output device nothing renders, so the published transport never moves.
-    let started = Instant::now();
-    while state.engine.rendered_seconds() == 0.0 && started.elapsed() < Duration::from_secs(1) {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let renders = state.engine.rendered_seconds() > 0.0;
-    if !renders {
-        eprintln!("no audio is rendering: playhead and published transport are not checked");
-    }
+    let renders = audio_renders(&state);
 
     let missing = dir.0.join("missing.wav");
     let message = drive(&mut state, || {
@@ -279,13 +321,7 @@ fn deck_commands_drive_the_real_deck() {
     });
     assert!(message.contains("File not found"), "{message}");
 
-    drive(&mut state, || {
-        client.call::<DeckLoad>(&load(DeckId::A, &path))
-    })
-    .unwrap();
-    let loaded = wait_status(&mut state, &mut client, A, |status| {
-        !status.loading && status.title.as_deref() == Some("tone")
-    });
+    let loaded = load_tone(&mut state, &mut client, &path);
     assert_eq!(loaded.source, DeckSource::File);
     assert_eq!(loaded.path_key, Some(track_meta::path_cache_key(&path)));
     assert!((loaded.duration_seconds - 10.0).abs() < 0.01, "{loaded:?}");
@@ -293,15 +329,6 @@ fn deck_commands_drive_the_real_deck() {
     assert_eq!((loaded.is_playing, loaded.playhead_samples), (false, 0));
     assert!(!state.engine.is_playing_deck(0));
 
-    // Let background analysis of the silent file finish before asserting on tempo.
-    let started = Instant::now();
-    while state.pending_analysis_path[0].is_some()
-        || state.persistence.pending.is_some()
-        || !state.analysis_seen.is_empty()
-    {
-        drive(&mut state, || thread::sleep(Duration::from_millis(40)));
-        assert!(started.elapsed() < DEADLINE, "analysis never settled");
-    }
     let message = drive(&mut state, || {
         rejected(client.call::<DeckBeatJump>(&BeatJumpParams {
             deck: DeckId::A,
@@ -338,15 +365,7 @@ fn deck_commands_drive_the_real_deck() {
     if renders {
         wait_status(&mut state, &mut client, A, at(2.0));
     }
-    state.analysis_cache.insert(
-        path.clone(),
-        FileFingerprint::from_path(&path).unwrap(),
-        TrackAnalysis {
-            bpm: Some(120.0),
-            ..Default::default()
-        },
-    );
-    state.publish_deck_analysis(0, &path);
+    set_bpm_120(&mut state, &path);
     drive(&mut state, || {
         client.call::<DeckBeatJump>(&BeatJumpParams {
             deck: DeckId::A,
@@ -446,4 +465,157 @@ fn dropping_the_app_releases_waiting_clients() {
     );
     reload.join().unwrap();
     status.join().unwrap();
+}
+
+/// A method and its params.
+type Call = (&'static str, serde_json::Value);
+
+/// Queues one request per client while nothing pumps, which fixes their order, then runs all of
+/// them in a single pump. Returns Deck A's playhead from just before, and when that was.
+fn burst(state: &mut State, clients: &mut [IpcClient], requests: &[Call]) -> (f64, Instant) {
+    assert!(requests.len() <= clients.len());
+    thread::scope(|scope| {
+        let calls: Vec<_> = clients
+            .iter_mut()
+            .zip(requests)
+            .map(|(client, (method, params))| {
+                let call = scope.spawn(move || client.call_raw(method, params.clone(), DEADLINE));
+                thread::sleep(Duration::from_millis(100));
+                assert!(!call.is_finished(), "{method} did not wait for the UI");
+                call
+            })
+            .collect();
+        let before = (state.engine.position_deck_seconds(0), Instant::now());
+        state.pump_ipc();
+        // No further pumping: a request that was not queued in time fails here.
+        for call in calls {
+            call.join().unwrap().unwrap();
+        }
+        before
+    })
+}
+
+#[test]
+fn chained_seeks_over_ipc_build_on_each_other() {
+    let dir = TempDir::new();
+    let path = silent_wav(&dir.0);
+    let (mut state, mut client, endpoint) = serve(None);
+    let renders = audio_renders(&state);
+    load_tone(&mut state, &mut client, &path);
+    set_bpm_120(&mut state, &path);
+    let mut clients: Vec<_> = (0..3)
+        .map(|_| IpcClient::connect(&endpoint).unwrap())
+        .collect();
+
+    let cue = ("deck.cue", serde_json::json!({"deck": "a"}));
+    let jump = |beats: i32| {
+        let params = serde_json::json!({"deck": "a", "beats": beats});
+        ("deck.beat_jump", params)
+    };
+    // At 120 BPM a beat is half a second. `None` means relative to where the chain began.
+    let chains: [(Vec<Call>, Option<f64>, f64); 3] = [
+        (vec![cue.clone(), jump(4)], Some(1.0), 2.0),
+        (vec![jump(2), jump(4), jump(2)], None, 4.0),
+        (vec![jump(4), cue.clone()], Some(1.0), 0.0),
+    ];
+    state.params.set(ParamId::DECK_CUE_POINTS[0], 1.0);
+
+    for playing in [false, true] {
+        if playing {
+            drive(&mut state, || client.call::<DeckPlay>(&A)).unwrap();
+            if renders {
+                wait_status(&mut state, &mut client, A, |status| status.is_playing);
+            }
+        }
+        for (requests, from, offset) in &chains {
+            let (before, started) = burst(&mut state, &mut clients, requests);
+            let target = from.unwrap_or(before) + offset;
+            let check = |seconds: f64| {
+                let slack = if playing {
+                    started.elapsed().as_secs_f64() + 0.1
+                } else {
+                    0.001
+                };
+                assert!(
+                    (target - 0.001..=target + slack).contains(&seconds),
+                    "{requests:?} playing={playing}: {seconds} != {target}"
+                );
+            };
+            check(state.engine.position_deck_seconds(0));
+            if renders {
+                // Let the audio thread land the jump, then read what it published.
+                drive(&mut state, || thread::sleep(Duration::from_millis(100)));
+                let status = drive(&mut state, || client.call::<DeckStatus>(&A)).unwrap();
+                check(status.playhead_seconds);
+                check(state.engine.position_deck_seconds(0));
+            }
+        }
+    }
+
+    // CUE then PLAY on a deck that sits at its end resumes at the cue, not at 0.
+    drive(&mut state, || client.call::<DeckPause>(&A)).unwrap();
+    state.engine.seek_deck_seconds(0, 10.0);
+    if renders {
+        wait_status(&mut state, &mut client, A, |status| {
+            !status.is_playing && status.playhead_seconds > 9.99
+        });
+    }
+    let play = ("deck.play", serde_json::json!({"deck": "a"}));
+    let (_, started) = burst(&mut state, &mut clients, &[cue, play]);
+    assert!(state.engine.is_playing_deck(0));
+    let position = state.engine.position_deck_seconds(0);
+    let latest = 1.0 + started.elapsed().as_secs_f64() + 0.1;
+    assert!((0.999..=latest).contains(&position), "{position}");
+}
+
+#[test]
+fn tcp_and_local_clients_drive_the_same_app() {
+    const TOKEN: &str = "app-test-token";
+    let loopback = || TcpConfig::new(([127, 0, 0, 1], 0).into(), Some(TOKEN));
+    let dir = TempDir::new();
+    let path = silent_wav(&dir.0);
+    let (mut state, mut local, _) = serve(None);
+    let addr = state.start_ipc_tcp(loopback()).unwrap();
+    assert!(matches!(
+        state.start_ipc_tcp(loopback()),
+        Err(IpcError::AddressInUse(_))
+    ));
+
+    // Refused by the connection thread: nothing pumps.
+    let mut stranger = IpcClient::connect_tcp(addr, None).unwrap();
+    let refused = stranger.call::<DeckPlay>(&A);
+    assert!(
+        matches!(&refused, Err(IpcError::Rpc(error)) if error.code == UNAUTHORIZED),
+        "{refused:?}"
+    );
+
+    let mut remote = IpcClient::connect_tcp(addr, Some(TOKEN)).unwrap();
+    drive(&mut state, || {
+        remote.call::<DeckLoad>(&load(DeckId::A, &path))
+    })
+    .unwrap();
+    wait_status(&mut state, &mut local, A, |status| {
+        !status.loading && status.title.as_deref() == Some("tone")
+    });
+    drive(&mut state, || local.call::<DeckPlay>(&A)).unwrap();
+    drive(&mut state, || remote.call::<DeckPause>(&A)).unwrap();
+    assert!(!state.engine.is_playing_deck(0));
+
+    let (done, result) = mpsc::channel();
+    let waiting = thread::spawn(move || {
+        done.send(remote.call::<DeckStatus>(&A).map(drop)).unwrap();
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(result.try_recv().is_err(), "the caller did not wait");
+    drop(state);
+    let released = result.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(released.is_err(), "answered by a closing app");
+    waiting.join().unwrap();
+
+    // TCP works on its own, without a local server.
+    let mut state = State::with_library(None);
+    let addr = state.start_ipc_tcp(loopback()).unwrap();
+    let mut remote = IpcClient::connect_tcp(addr, Some(TOKEN)).unwrap();
+    let status = drive(&mut state, || remote.call::<DeckStatus>(&A)).unwrap();
+    assert_eq!(status.deck, DeckId::A);
 }
