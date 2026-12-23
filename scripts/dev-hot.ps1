@@ -30,7 +30,7 @@ if ($rustc) {
     }
 }
 
-Set-Location $root
+Set-Location (Join-Path $root "crates\slktr-app")
 $mode = if ($Hot) { "hot" } else { "restart" }
 $runeArgs = @("dev", "--mode", $mode)
 if ($Hot -and $Port -gt 0) { $runeArgs += @("--port", "$Port") }
@@ -40,7 +40,7 @@ Write-Host "SLKTR dev ($mode): $($rune.Source) $($runeArgs -join ' ')"
 if ($Hot) {
     Write-Host "In-place patching is opt-in: stock dx 0.7.10 corrupts __chkstk on Windows. Point RUNE_DX/RUNE_DX_UNPINNED=1 at a patched/newer dx."
 } else {
-    Write-Host "Fast watch-and-restart: edits under App/src rebuild incrementally with lld-link; Rune dev_state saves/restores UI and preset state across restarts."
+    Write-Host "Fast watch-and-restart: edits under App/crates/slktr-app/src rebuild incrementally with lld-link; Rune dev_state saves/restores UI and preset state across restarts."
 }
 & $rune.Source @runeArgs
 exit $LASTEXITCODE

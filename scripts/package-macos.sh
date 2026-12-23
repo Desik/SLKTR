@@ -30,13 +30,13 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 cargo_toml="$repo_root/Cargo.toml"
 
-# Read the package version from the [package] table, not from dependency entries.
+# Read the package version from the workspace package table, not from dependency entries.
 version=""
 in_package=0
 while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     if [[ "$line" =~ ^[[:space:]]*\[([^]]+)\][[:space:]]*$ ]]; then
-        if [[ "${BASH_REMATCH[1]}" == "package" ]]; then
+        if [[ "${BASH_REMATCH[1]}" == "package" || "${BASH_REMATCH[1]}" == "workspace.package" ]]; then
             in_package=1
         else
             in_package=0
@@ -58,7 +58,7 @@ dist_dir="$repo_root/dist"
 exe_path="$repo_root/target/release/slktr"
 
 if [[ $skip_build -eq 0 ]]; then
-    (cd "$repo_root" && cargo build --release --locked)
+    (cd "$repo_root" && cargo build --release --locked --workspace)
 else
     echo "Skipping build (--skip-build)"
 fi

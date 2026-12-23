@@ -22,15 +22,18 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check slktr-core
+        run: cargo check -p slktr-core --locked
 
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Headless UI smoke test (debug)
         shell: pwsh
         run: |
-          cargo build --locked
+          cargo build --workspace --locked
           $exe = 'target/debug/slktr.exe'
           $smoke = 'target/slktr-smoke.png'
           if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Force }

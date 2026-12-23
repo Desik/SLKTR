@@ -9,12 +9,12 @@ Set-StrictMode -Version Latest
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cargoToml = Join-Path $repoRoot 'Cargo.toml'
 
-# Read the package version from the [package] table, not from dependency entries.
+# Read the package version from the workspace package table, not from dependency entries.
 $version = $null
 $inPackage = $false
 foreach ($line in Get-Content -LiteralPath $cargoToml) {
     if ($line -match '^\s*\[([^\]]+)\]\s*$') {
-        $inPackage = $Matches[1] -eq 'package'
+        $inPackage = $Matches[1] -eq 'package' -or $Matches[1] -eq 'workspace.package'
         continue
     }
     if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*$') {
@@ -39,9 +39,9 @@ try {
     Write-Host "Packaging SLKTR $version for Windows x64"
 
     if (-not $SkipBuild) {
-        & cargo build --release --locked
+        & cargo build --release --locked --workspace
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --locked failed with exit code $LASTEXITCODE"
+            throw "cargo build --release --locked --workspace failed with exit code $LASTEXITCODE"
         }
     }
     else {
@@ -142,7 +142,7 @@ try {
     try {
         $env:APPDATA = $smokeAppData
         # Release-smoke exception: SLKTR_SAMPLE_KIT is the one staging hook kept in release
-        # builds (see apply_sample_stage_env in src/main.rs) so this proves Library/Presets load.
+        # builds (see apply_sample_stage_env in crates/slktr-app/src/main.rs) so this proves Library/Presets load.
         $env:SLKTR_SAMPLE_KIT = '1'
         $stagedExe = Join-Path $stageDir 'slktr.exe'
         $arguments = "--snap `"$smokePng`" --size 1600x960 --scale 1"
