@@ -19,13 +19,13 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// The override from [`ENDPOINT_ENV`] when set and non-empty, else the user's default.
+    /// The override from [`ENDPOINT_ENV`] when set and not blank, else the user's default.
     pub fn resolve() -> Result<Self, IpcError> {
         Self::select(std::env::var_os(ENDPOINT_ENV))
     }
 
     fn select(configured: Option<OsString>) -> Result<Self, IpcError> {
-        match configured.filter(|value| !value.is_empty()) {
+        match configured.filter(|value| !value.to_string_lossy().trim().is_empty()) {
             Some(value) => Self::new(
                 value
                     .to_str()

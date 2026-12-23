@@ -285,7 +285,8 @@ fn finite(value: f64) -> f64 {
 impl State {
     /// Starts IPC for a normal desktop run, or wherever the endpoint is set explicitly.
     pub(crate) fn start_ipc_if_enabled(&mut self) {
-        let explicit = std::env::var_os(ENDPOINT_ENV).is_some_and(|value| !value.is_empty());
+        let explicit = std::env::var_os(ENDPOINT_ENV)
+            .is_some_and(|value| !value.to_string_lossy().trim().is_empty());
         if !explicit && (rune::is_headless() || cfg!(test)) {
             return;
         }
