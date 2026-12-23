@@ -1,6 +1,6 @@
 # SLKTR
 
-**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, with an experimental Apple Silicon macOS build.
+**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, with experimental builds for Apple Silicon macOS and Linux.
 
 [Website](https://slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
@@ -25,41 +25,55 @@
 </p>
 </details>
 
-## What’s new in 0.1.7
+## What’s new in 0.1.8
 
-- **One-click deck handoff & 1-Deck AutoDJ.** Press the directional handoff button (`→◉` / `◉←`) or `F3`/`F4` for a quantized transition to the opposite deck even with **AUTO** off. **AUTO**, **MIX**, and handoff now work in **1 DECK** mode via the shadow deck, with **Smart**, **Trim Intro/Outro**, **Fade Out / Cut In**, and **Back-to-Back** modes plus **Trim Silence (-48 dB)**.
-- **Drag-and-drop & deck safety.** Drag tracks onto Deck A, Deck B, or **QUEUE**, reorder queue rows directly, and double-click to load paused onto an open deck. Playing and active **LIVE** decks confirm before replacing, and **LIVE** decks now include an explicit **ON / OFF** switch beside **MUTE**.
-- **Unified popovers & 1-Deck layout.** Split **AUTO** and **MIX** popovers share one elevated shell with **Settings**, the 5-column horizontal FX rack stays consistent in **1 DECK** and **2 DECK** layouts, and **QUEUE** opens by default with the library.
+- **Instant Double & Beat Jump.** Copy a deck onto the other one in place, or jump 4, 8 or 16 beats. Quick cue and jump presses now land where you expect.
+- **Smart Crates & riddim tags.** Build crates from BPM, key, genre, riddim and tags, and edit those from any track’s right-click menu.
+- **Scripts and AI assistants.** [`slktr-cli`](#command-line-control-slktr-cli) and [`slktr-mcp`](#ai-assistants-slktr-mcp) come with the app.
+- **Tidier layout.** Deck headers adapt to the window, and **REC** and **STOP AUDIO** now sit in the bottom bar so the window buttons stay in view.
+
+> **Upgrading?** The library format has changed. Your old `crate.json` library is not imported, so add your folders again. The old file is left untouched.
 
 [Read the full changelog](CHANGELOG.md).
 
 ## Get started on Windows
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `win-x64.zip`.
-2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**.
-3. Open **slktr.exe**. Check **OUT** at the top, turn your speakers down and press **Space**. Deck A comes with a demo riddim.
+2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp).
+3. Open **slktr.exe**. Check **OUT** at the top, turn your speakers down and press **Space**. While your library is empty, Deck A starts with a demo riddim.
 
-The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer. macOS and Linux users can build from source using the instructions at the bottom.
+The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer.
 
 ## macOS (Experimental)
 
 The experimental packaging workflow targets Apple Silicon and macOS 14 or later.
 If a release includes `SLKTR-<version>-macos-arm64-experimental.zip`, extract it
 and keep `SLKTR.app` intact. The bundle is ad hoc signed without Apple notarization.
+`slktr-cli` and `slktr-mcp` sit next to `SLKTR.app`.
 Runtime testing on macOS is still pending.
+
+## Linux (Experimental)
+
+If a release includes `SLKTR-<version>-linux-x86_64-experimental.tar.gz`, extract it
+and keep `Library` next to `slktr`. It is built on Ubuntu 24.04 for x86_64 and needs a
+comparably recent distribution, ALSA and a Vulkan driver (see [Linux](#linux) below).
+Runtime testing with real audio, MIDI and displays is still pending. You can also build
+from source.
 
 ## Try your first dub
 
 - **Make some space.** Hold **X** to take the bass out of Deck A. Release it on the first beat of the next bar. Try **Z** and **X** together to cut the sub too.
 - **Catch a snare.** Tap **B** in time with the tune, choose **SYNC** on Tape Echo, then hold **D** just for the snare hit. Let go and listen to the repeats.
 - **Answer the echo.** Choose **Reggae** in the sample player and tap **R** for melodica. Hold **S** for a short burst of dub siren.
-- **Play it back.** Press **M** to start and stop recording the master. Each take is a stereo WAV of up to three minutes.
+- **Play it back.** Press **M**, or use **REC** in the bottom bar, to start and stop recording the master. Each take is a stereo WAV of up to three minutes.
 
 ## Bring your own music
 
 **One deck or two.** Drag a track onto Deck A or choose **LIVE** for an audio input. Use **1 DECK** for a larger preamp, or switch to **2 DECK** to mix with the crossfader. Each deck has independent sub, bass, mids and tops controls. Both feed the same tape echo and spring or room reverb.
 
 **Build a crate.** Open the library, add a folder and choose a track to load onto either deck. You can play WAV, MP3, FLAC, M4A/AAC, Ogg, Opus and AIFF. Pitch changes speed and key together unless **KEY** (key-lock) is enabled. For longer sets, load individual tracks.
+
+**Sort by riddim.** Right-click a track and choose **Edit Tags / Riddim...** to set its genre, riddim and tags. A Smart Crate then gathers every track that matches your BPM, key, genre, riddim or tag rules.
 
 **Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. Choose Standard, Camelot or Open Key notation and apply `x0.5`, `x1` or `x2` per track. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
 
@@ -82,6 +96,8 @@ Runtime testing on macOS is still pending.
 | Cut a band while held | `Z X C V` | `Shift` + `Z X C V` |
 | Set cue / jump to cue | `A` / `G` | `H` / `J` |
 | Loop | `L` | `O` |
+| Beat jump back / forward | `Ctrl`/`Cmd` + `←` / `→` | `Ctrl`/`Cmd` + `Shift` + `←` / `→` |
+| Instant Double onto the other deck | `Alt` + `→` | `Alt` + `←` |
 | Nudge slower / faster | `[` / `]` | `-` / `=` |
 | Backspin | `P` | `Shift` + `P` |
 
@@ -95,6 +111,83 @@ Runtime testing on macOS is still pending.
 | Global stop / panic | `Shift` + `Backspace` |
 
 </details>
+
+<a id="command-line-control-slktr-cli"></a>
+## Command line control: slktr-cli
+
+`slktr-cli` sits in the same download as the app. Deck commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
+
+```powershell
+.\slktr-cli ping                      # is SLKTR running?
+.\slktr-cli status                    # the app and both decks
+
+.\slktr-cli library scan "D:\Music"
+.\slktr-cli library analyze           # new and changed tracks
+.\slktr-cli library search stalag --bpm-min 70 --bpm-max 80
+.\slktr-cli library tag "D:\Music\tune.flac" --riddim "Stalag" --add-tag steppers
+
+.\slktr-cli deck load a "D:\Music\tune.flac"    # loads paused
+.\slktr-cli deck play a
+.\slktr-cli deck jump a -4            # four beats back
+```
+
+Loading takes a moment, so wait until `deck status a` shows the track before pressing play from a script. Add `--json` to any command for machine-readable output. `slktr-cli --help` lists everything else, including pause, cue, Instant Double (`deck double a`), crates and Smart Crates.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | File, library, analysis or connection error |
+| `2` | Wrong arguments or connection settings |
+| `3` | SLKTR is not running, or is still starting |
+| `4` | SLKTR refused the command, timed out, was busy or rejected the token |
+
+The built-in demo riddim is not a library file, so status shows its title with `path_key: null`.
+
+<a id="ai-assistants-slktr-mcp"></a>
+## AI assistants: slktr-mcp
+
+`slktr-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Your MCP client starts it for you; there is nothing to run by hand. Add this to the client’s MCP settings, using the folder you extracted SLKTR into.
+
+Windows:
+
+```json
+{
+  "mcpServers": {
+    "slktr": {
+      "command": "C:\\Tools\\SLKTR-<version>-win-x64\\slktr-mcp.exe"
+    }
+  }
+}
+```
+
+macOS:
+
+```json
+{
+  "mcpServers": {
+    "slktr": {
+      "command": "/Users/YOUR_NAME/Applications/SLKTR-<version>-macos-arm64/slktr-mcp"
+    }
+  }
+}
+```
+
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Live deck tools need SLKTR to be open. Library tools work without it.
+
+It comes with some safeguards:
+
+- Each tool says whether it only reads or can overwrite your work, so your client can ask before it acts.
+- Analysis leaves finished tracks alone unless asked to redo named ones. It cannot redo the whole library, which would replace beat grids you corrected.
+- Misspelled or unknown arguments are refused, and long result lists are capped.
+- SLKTR refuses to load onto a playing deck or change a **LIVE** deck.
+
+An assistant with these tools can still start and stop audio, so think twice before connecting one during a live set.
+
+## TCP and tokens
+
+By default, `slktr-cli` and `slktr-mcp` talk to SLKTR over a local connection for your user account, and no network port is open. To use TCP instead (from WSL2 or another machine), set `SLKTR_IPC_TCP` to `ip:port` and `SLKTR_IPC_TOKEN` to a long secret for **both** SLKTR and the tool before starting them. A token is required for any address other than this computer’s own (`127.0.0.1` or `::1`).
+
+> **Warning:** TCP traffic is not encrypted. Anyone who can watch the network can read the token and control your decks. Use it only on a network you trust, and never expose the port to the internet.
 
 ## Credits and license
 
@@ -113,13 +206,23 @@ Rust **1.99.1** is pinned in `rust-toolchain.toml`. A released source tree build
 cargo build --release --locked
 ```
 
-The binary is `target/release/slktr.exe` on Windows and `target/release/slktr` on macOS and
-Linux. Run it directly, or:
+This builds three programs in `target/release/`: `slktr`, `slktr-cli` and `slktr-mcp`
+(with `.exe` on Windows). Run the app directly, or:
 
 ```sh
-cargo run --release --locked
-cargo run --release --locked -- --autoplay
+cargo run -p slktr --release --locked
+cargo run -p slktr --release --locked -- --autoplay
 ```
+
+The workspace has five crates in `crates/`:
+
+| Crate | Contents |
+| --- | --- |
+| `slktr-core` | Library and its database, analysis, importers, MIDI and audio DSP |
+| `slktr-ipc` | Protocol, server and client for the local and TCP connection |
+| `slktr-app` | The desktop app (`slktr`) |
+| `slktr-cli` | The command line tool |
+| `slktr-mcp` | The MCP server |
 
 ### Windows
 
@@ -135,8 +238,9 @@ with C++" workload is sufficient. SLKTR is currently QA'd on Windows 11.
 .\scripts\package-release.ps1
 ```
 
-The script reads the version from `Cargo.toml`, runs `cargo build --release --locked`, checks the
-executable’s `ProductName` and `ProductVersion` metadata, stages the binary, documentation,
+The script reads the version from `Cargo.toml`, runs `cargo build --release --locked --workspace`,
+checks the app’s `ProductName` and `ProductVersion` metadata and the version reported by
+`slktr-cli` and `slktr-mcp`, stages the three programs, documentation,
 one combined `LICENSE` and six sample presets in a temporary folder, then runs a headless
 `--snap` smoke test from the staged folder with an empty `APPDATA` to prove the package has no
 hidden dependency on the repository root. It writes `dist/SLKTR-<version>-win-x64.zip` and
@@ -157,14 +261,18 @@ testing on macOS is still pending.
 
 ### Linux
 
-Install ALSA and the Rune runtime libraries. On Debian/Ubuntu:
+Install a C toolchain, ALSA and the Rune runtime libraries. On Debian/Ubuntu:
 
 ```sh
-sudo apt install libasound2-dev libxkbcommon0 libwayland-client0 libvulkan1 mesa-vulkan-drivers
+sudo apt install build-essential pkg-config libasound2-dev libxkbcommon0 libxkbcommon-x11-0 \
+  libwayland-client0 libvulkan1 mesa-vulkan-drivers
 ```
 
-Then build with `cargo build --release --locked`. Wayland and X11 are both supported by Rune; the
-current source tree has not received the same runtime audio/MIDI QA pass as Windows.
+Then build with `cargo build --release --locked`. On x86_64, `bash scripts/package-linux.sh`
+creates the experimental archive and `SHA256SUMS-linux-x86_64.txt` in `dist/`. It runs a headless
+smoke test when a Vulkan driver is available (`--skip-smoke` turns it off). Wayland and X11 are both
+supported by Rune; the current source tree has not received the same runtime audio/MIDI QA pass as
+Windows.
 
 ### Development
 
@@ -174,8 +282,8 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-hot.ps1
 
 # Other platforms / plain CLI
 rune dev
-cargo test --locked
-cargo run -- --snap target/slktr.png --size 1600x960 --scale 1
+cargo test --workspace --locked
+cargo run -p slktr -- --snap target/slktr.png --size 1600x960 --scale 1
 ```
 
 `scripts/dev-hot.ps1` runs Rune's watch-and-restart dev loop. Windows builds use rustup's

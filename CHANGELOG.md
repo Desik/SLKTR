@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.1.8 - 2026-12-23
+
+### Before you upgrade
+
+- **The library has a new format, so your folders need adding again.** SLKTR now keeps its library in `library.db`. An older `crate.json` library is not imported: add your folders again after updating. The old file is left untouched.
+
+### Decks
+
+- **Instant Double.** Copy one deck’s track, position and play state onto the other with the two-disc button, `Alt+Right` (A to B) or `Alt+Left` (B to A).
+- **Beat Jump.** Jump 4, 8 or 16 beats from the arrows beside each deck, or with `Ctrl`/`Cmd` + `←`/`→` (add `Shift` for Deck B).
+- **Chained cue and jump accuracy.** Cue and Beat Jump presses in quick succession now add up from where the deck is heading, and the latest press wins.
+- **Clearer deck controls.** The deck header and transport adapt to the window width, long titles scroll, and Beat Jump and Auto-Loop share a consistent right-hand column. Active loops are easier to see on the waveform.
+- **REC and STOP moved to the bottom bar**, where Stop is now labelled **STOP AUDIO**. The window buttons are no longer cut off.
+
+### Library
+
+- **Smart Crates.** Build rule-based crates from BPM, key, genre, riddim and tags, with a live count of matching tracks.
+- **Genre, riddim and tags.** Right-click a track and choose **Edit Tags / Riddim...**. Genre is also read from the file’s own tags.
+- **SQLite library.** `library.db` uses write-ahead logging and saves only what changed. While SLKTR is open, copy `library.db`, `library.db-wal` and `library.db-shm` together when backing up.
+- Track times are now stored with the library. Silent tracks no longer fail analysis.
+
+### Control from outside the app
+
+- **`slktr-cli`** controls the decks and scans, analyzes, searches and tags the library from a terminal or script. Library commands work with SLKTR closed.
+- **`slktr-mcp`** lets an AI assistant do the same through the Model Context Protocol.
+- Both use a local connection on your own computer. TCP is off unless you turn it on, with a token for other machines. TCP traffic is not encrypted.
+- A second copy of SLKTR now says that the first one keeps the control connection.
+
+### Packages
+
+- The Windows and macOS downloads include `slktr-cli` and `slktr-mcp`. An experimental Linux x86_64 archive may be attached to the release.
+
 ## 0.1.7 - 2026-12-22
 
 ### AutoDJ, handoff and 1-Deck mixing
