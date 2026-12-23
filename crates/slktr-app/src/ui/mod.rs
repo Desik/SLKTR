@@ -19,6 +19,7 @@ mod panels;
 mod presets;
 mod queue_panel;
 mod sampler;
+pub(crate) mod smart_crate_modal;
 mod theme;
 mod toolbar_strip;
 
@@ -401,6 +402,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if (state.show_exit_confirm() || state.stop_pending())
         && let Some(modal) = exit_modal::exit_confirm_modal(state)
     {
+        root = root.child(modal);
+    }
+    if let Some(modal) = smart_crate_modal::smart_crate_modal(state) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = smart_crate_modal::track_tag_modal(state) {
         root = root.child(modal);
     }
     root

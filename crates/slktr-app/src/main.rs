@@ -8,7 +8,7 @@ compile_error!(
 
 pub(crate) use slktr_core::{
     analysis, art_cache, crate_list, drop_files, importers, library, midi, params, preset,
-    sample_kit, track_meta,
+    sample_kit, smart_crate, track_meta,
 };
 mod audio;
 mod autodj;
@@ -58,6 +58,7 @@ use rune::{
     AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveRev, LiveText,
     QuitResponse, TextEdit, Tx,
 };
+use smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -440,6 +441,165 @@ pub(crate) enum LibraryMenu {
     Folder(PathBuf),
     Track(PathBuf),
     AddToCrate(PathBuf),
+    SmartCrate(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmartCrateRuleField {
+    Bpm,
+    Key,
+    Genre,
+    RiddimTag,
+}
+
+impl SmartCrateRuleField {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Bpm => "BPM",
+            Self::Key => "KEY",
+            Self::Genre => "GENRE",
+            Self::RiddimTag => "RIDDIM / TAG",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Bpm => Self::Key,
+            Self::Key => Self::Genre,
+            Self::Genre => Self::RiddimTag,
+            Self::RiddimTag => Self::Bpm,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmartCrateRuleDraft {
+    pub field: SmartCrateRuleField,
+    pub bpm_min: TextEdit,
+    pub bpm_max: TextEdit,
+    pub half_double: bool,
+    pub key: TextEdit,
+    pub harmonic: bool,
+    pub op: TextMatchOp,
+    pub value: TextEdit,
+}
+
+impl Default for SmartCrateRuleDraft {
+    fn default() -> Self {
+        Self {
+            field: SmartCrateRuleField::Bpm,
+            bpm_min: TextEdit::default(),
+            bpm_max: TextEdit::default(),
+            half_double: false,
+            key: TextEdit::default(),
+            harmonic: false,
+            op: TextMatchOp::Contains,
+            value: TextEdit::default(),
+        }
+    }
+}
+
+impl SmartCrateRuleDraft {
+    pub(crate) fn from_rule(rule: &SmartCrateRule) -> Self {
+        let mut draft = Self::default();
+        match rule {
+            SmartCrateRule::Bpm {
+                min,
+                max,
+                half_double,
+            } => {
+                let min_text = min.map(|value| value.to_string()).unwrap_or_default();
+                let max_text = max.map(|value| value.to_string()).unwrap_or_default();
+                draft.field = SmartCrateRuleField::Bpm;
+                draft.bpm_min = TextEdit::new(&min_text);
+                draft.bpm_max = TextEdit::new(&max_text);
+                draft.half_double = *half_double;
+            }
+            SmartCrateRule::Key { key, harmonic } => {
+                draft.field = SmartCrateRuleField::Key;
+                draft.key = TextEdit::new(key);
+                draft.harmonic = *harmonic;
+            }
+            SmartCrateRule::Genre { op, value } => {
+                draft.field = SmartCrateRuleField::Genre;
+                draft.op = *op;
+                draft.value = TextEdit::new(value);
+            }
+            SmartCrateRule::RiddimTag { op, value } => {
+                draft.field = SmartCrateRuleField::RiddimTag;
+                draft.op = *op;
+                draft.value = TextEdit::new(value);
+            }
+        }
+        draft
+    }
+
+    pub(crate) fn to_rule(&self) -> SmartCrateRule {
+        match self.field {
+            SmartCrateRuleField::Bpm => SmartCrateRule::Bpm {
+                min: parse_bpm_bound(&self.bpm_min.text),
+                max: parse_bpm_bound(&self.bpm_max.text),
+                half_double: self.half_double,
+            },
+            SmartCrateRuleField::Key => SmartCrateRule::Key {
+                key: self.key.text.trim().to_owned(),
+                harmonic: self.harmonic,
+            },
+            SmartCrateRuleField::Genre => SmartCrateRule::Genre {
+                op: self.op,
+                value: self.value.text.trim().to_owned(),
+            },
+            SmartCrateRuleField::RiddimTag => SmartCrateRule::RiddimTag {
+                op: self.op,
+                value: self.value.text.trim().to_owned(),
+            },
+        }
+    }
+}
+
+fn parse_bpm_bound(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmartCrateModal {
+    pub id: Option<String>,
+    pub name: TextEdit,
+    pub match_mode: MatchMode,
+    pub rules: Vec<SmartCrateRuleDraft>,
+    pub error: Option<String>,
+}
+
+impl SmartCrateModal {
+    pub(crate) fn to_smart_crate(&self) -> SmartCrate {
+        SmartCrate {
+            id: self.id.clone().unwrap_or_default(),
+            name: self.name.text.trim().to_owned(),
+            match_mode: self.match_mode,
+            rules: self
+                .rules
+                .iter()
+                .map(SmartCrateRuleDraft::to_rule)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TrackTagModal {
+    pub path: PathBuf,
+    pub title: String,
+    pub genre: TextEdit,
+    pub riddim: TextEdit,
+    pub tags: TextEdit,
+    pub error: Option<String>,
 }
 struct AnalysisProgress {
     done: usize,
@@ -835,6 +995,9 @@ pub struct State {
     library_anchor: Option<PathBuf>,
     library_selected_paths: HashSet<PathBuf>,
     pub(crate) library_menu: Option<(LibraryMenu, f32, f32)>,
+    pub(crate) smart_crate_modal: Option<SmartCrateModal>,
+    pub(crate) track_tag_modal: Option<TrackTagModal>,
+    smart_crate_counts: HashMap<String, usize>,
     library_renaming: Option<String>,
     library_new_tracks: Vec<PathBuf>,
     pub library_selected_row: Option<usize>,
@@ -1274,6 +1437,9 @@ impl State {
             library_anchor: None,
             library_selected_paths: HashSet::new(),
             library_menu: None,
+            smart_crate_modal: None,
+            track_tag_modal: None,
+            smart_crate_counts: HashMap::new(),
             library_renaming: None,
             library_new_tracks: Vec::new(),
             library_selected_row: None,
@@ -1465,6 +1631,7 @@ impl State {
         {
             staging::apply_live_preview_env(&mut state);
             staging::apply_dj_stage_env(&mut state);
+            staging::apply_smart_crate_stage_env(&mut state);
         }
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.
@@ -2020,6 +2187,7 @@ impl State {
     pub fn rebuild_library_cache(&mut self) {
         self.library_search_pending = false;
         self.library_view_revision = self.library_view_revision.wrapping_add(1);
+        self.refresh_smart_crate_counts();
         self.library.selection = self.library_selection.clone();
         self.library.sort_column = self.library_sort_column;
         self.library.sort_direction = self.library_sort_direction;
@@ -2141,6 +2309,187 @@ impl State {
 
     pub fn library_folder_items(&self) -> Vec<crate::track_meta::LibrarySidebarItem> {
         self.library.sidebar_folder_items()
+    }
+
+    pub fn smart_crate_count(&self, id: &str) -> usize {
+        self.smart_crate_counts.get(id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn refresh_smart_crate_counts(&mut self) {
+        self.smart_crate_counts =
+            smart_crate::evaluate_smart_crate_counts(&self.library, &self.analysis_cache)
+                .into_iter()
+                .collect();
+    }
+
+    pub(crate) fn open_smart_crate_modal_create(&mut self) {
+        self.library_menu = None;
+        self.track_tag_modal = None;
+        self.smart_crate_modal = Some(SmartCrateModal {
+            id: None,
+            name: TextEdit::default(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartCrateRuleDraft::default()],
+            error: None,
+        });
+    }
+
+    pub(crate) fn open_smart_crate_modal_edit(&mut self, id: &str) {
+        let Some(smart_crate) = self.library.smart_crate(id).cloned() else {
+            return;
+        };
+        self.library_menu = None;
+        self.track_tag_modal = None;
+        self.smart_crate_modal = Some(SmartCrateModal {
+            id: Some(smart_crate.id.clone()),
+            name: TextEdit::new(&smart_crate.name),
+            match_mode: smart_crate.match_mode,
+            rules: smart_crate
+                .rules
+                .iter()
+                .map(SmartCrateRuleDraft::from_rule)
+                .collect(),
+            error: None,
+        });
+    }
+
+    pub(crate) fn close_smart_crate_modal(&mut self) {
+        self.smart_crate_modal = None;
+    }
+
+    pub(crate) fn close_track_tag_modal(&mut self) {
+        self.track_tag_modal = None;
+    }
+
+    pub(crate) fn close_any_editor_modal(&mut self) {
+        self.smart_crate_modal = None;
+        self.track_tag_modal = None;
+    }
+
+    pub(crate) fn save_smart_crate_modal(&mut self) {
+        let Some(modal) = self.smart_crate_modal.as_ref() else {
+            return;
+        };
+        let editing_id = modal.id.clone();
+        let draft = modal.to_smart_crate();
+        let saved_name = draft.name.clone();
+        let result = match editing_id.clone() {
+            Some(id) => self.library.update_smart_crate(draft).map(|()| id),
+            None => self.library.add_smart_crate(draft),
+        };
+        match result {
+            Ok(id) => {
+                self.smart_crate_modal = None;
+                if editing_id.is_none() {
+                    self.library_selection = track_meta::LibrarySidebarSelection::SmartCrate(id);
+                    self.clear_library_selection();
+                }
+                self.library.invalidate_indexes();
+                self.rebuild_library_cache();
+                self.schedule_library_save();
+                self.status = format!("Smart Crate saved: {saved_name}");
+            }
+            Err(error) => {
+                if let Some(modal) = self.smart_crate_modal.as_mut() {
+                    modal.error = Some(error);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn delete_smart_crate(&mut self, id: &str) -> bool {
+        let removed = self.library.remove_smart_crate(id);
+        if removed {
+            if self.library_selection
+                == track_meta::LibrarySidebarSelection::SmartCrate(id.to_owned())
+            {
+                self.library_selection = track_meta::LibrarySidebarSelection::AllTracks;
+            }
+            self.clear_library_selection();
+            self.rebuild_library_cache();
+            self.schedule_library_save();
+            self.status = "Smart Crate deleted.".into();
+        }
+        removed
+    }
+
+    pub(crate) fn delete_smart_crate_from_modal(&mut self) {
+        let Some(id) = self
+            .smart_crate_modal
+            .as_ref()
+            .and_then(|modal| modal.id.clone())
+        else {
+            return;
+        };
+        self.smart_crate_modal = None;
+        if !self.delete_smart_crate(&id) {
+            self.status = "Smart Crate no longer exists.".into();
+        }
+    }
+
+    pub(crate) fn open_track_tag_modal(&mut self, path: PathBuf) {
+        self.library_menu = None;
+        self.smart_crate_modal = None;
+        let title = self.library.title_for_path(&path);
+        let analysis = self.analysis_cache.get(&path);
+        let genre = analysis
+            .and_then(|analysis| analysis.genre.clone())
+            .unwrap_or_default();
+        let riddim = analysis
+            .and_then(|analysis| analysis.riddim.clone())
+            .unwrap_or_default();
+        let tags = analysis
+            .map(|analysis| analysis.tags.join(", "))
+            .unwrap_or_default();
+        self.track_tag_modal = Some(TrackTagModal {
+            path,
+            title,
+            genre: TextEdit::new(&genre),
+            riddim: TextEdit::new(&riddim),
+            tags: TextEdit::new(&tags),
+            error: None,
+        });
+    }
+
+    pub(crate) fn save_track_tag_modal(&mut self) {
+        let Some(modal) = self.track_tag_modal.as_ref() else {
+            return;
+        };
+        let path = modal.path.clone();
+        let genre = modal.genre.text.clone();
+        let riddim = modal.riddim.text.clone();
+        let tags = modal
+            .tags
+            .text
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.track_tag_modal = None;
+        self.save_track_tags(path, genre, riddim, tags);
+    }
+
+    pub fn save_track_tags(
+        &mut self,
+        path: PathBuf,
+        genre: String,
+        riddim: String,
+        tags: Vec<String>,
+    ) {
+        self.analysis_cache.set_track_tags(
+            &path,
+            track_meta::normalize_tag_text(&genre),
+            track_meta::normalize_tag_text(&riddim),
+            tags,
+        );
+        self.analysis_cache_dirty = true;
+        self.library.invalidate_analysis();
+        self.republish_analysis_for_path(&path);
+        self.rebuild_library_cache();
+        self.schedule_library_save();
+        let title = self.library.title_for_path(&path);
+        self.status = format!("Saved tags: {title}");
     }
 
     fn begin_crate_edit(&mut self, rename: Option<String>, paths: Vec<PathBuf>) {
@@ -2740,6 +3089,9 @@ impl State {
         self.library_key_match_only = false;
         self.library_bpm_window_active = false;
         self.library_menu = None;
+        self.smart_crate_modal = None;
+        self.track_tag_modal = None;
+        self.smart_crate_counts.clear();
         self.reset_library_confirm = false;
         self.rebuild_library_cache();
         self.flush_library_save_now();
@@ -6317,6 +6669,7 @@ impl State {
                 {
                     return false;
                 }
+                let mut invalidated = false;
                 if self.analysis_cache.get(&path).is_some()
                     && self.analysis_cache.fingerprint(&path) != fingerprint
                 {
@@ -6324,11 +6677,16 @@ impl State {
                     self.manual_analysis_edits.remove(&path_cache_key(&path));
                     self.library.invalidate_indexes();
                     self.analysis_cache_dirty = true;
+                    invalidated = true;
                 }
                 self.publish_deck_analysis(deck, &path);
                 if let Some(fingerprint) = fingerprint {
                     let pcm = self.engine.track_deck_samples(deck);
                     self.queue_analysis(path, fingerprint, pcm);
+                }
+                if invalidated {
+                    self.refresh_smart_crate_counts();
+                    self.rebuild_library_cache();
                 }
                 true
             }
@@ -6344,6 +6702,7 @@ impl State {
                 }
                 if changed {
                     self.library.invalidate_indexes();
+                    self.rebuild_library_cache();
                 }
                 self.analysis_cache_dirty |= changed;
                 changed
@@ -6816,6 +7175,7 @@ impl State {
             let added = self.crate_for_mut(deck).add_paths(batch.audio.clone());
             if added > 0 {
                 notes.push(format!("added {added} to crate {crate_name}"));
+                self.save_crate();
             }
             if let Some(index) = self
                 .crate_for(deck)
@@ -6877,6 +7237,9 @@ impl State {
                 self.crate_for_mut(deck).reveal_entry(index);
             }
             notes.push(format!("added {added} track(s)"));
+            if added > 0 {
+                self.save_crate();
+            }
         }
         let folder_count = batch.folders.len();
         for folder in batch.folders {
@@ -7303,6 +7666,8 @@ impl State {
         if std::mem::take(&mut self.library_focus_pending)
             && self.library_visible
             && !self.library_creating_crate
+            && self.smart_crate_modal.is_none()
+            && self.track_tag_modal.is_none()
         {
             tx.focus("library-search-input", true);
             changed = true;
@@ -7350,6 +7715,7 @@ impl State {
                     self.sync_crate_query_selection(deck);
                 }
             }
+            self.rebuild_library_cache();
         }
         changed |= self.poll_relink();
         changed |= self.poll_art();
@@ -8784,6 +9150,54 @@ fn meter_px(amplitude: f32) -> f32 {
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.smart_crate_modal.is_some() || state.track_tag_modal.is_some() {
+        if matches!(&event.key, Key::Escape) {
+            state.close_any_editor_modal();
+            tx.blur();
+            return true;
+        }
+        // Typed text, caret navigation, text-edit chords and focus/button activation stay
+        // with Rune so they reach the focused TextEdit and modal controls. Every other
+        // chord or function key is swallowed so no app shortcut fires behind the modal.
+        let command_edit = match &event.key {
+            Key::Command(character) => matches!(
+                character.to_ascii_lowercase(),
+                'a' | 'c' | 'v' | 'x' | 'z' | 'y'
+            ),
+            _ => false,
+        };
+        let passes_to_rune = command_edit
+            || matches!(
+                &event.key,
+                Key::Tab
+                    | Key::Enter
+                    | Key::Left
+                    | Key::Right
+                    | Key::Up
+                    | Key::Down
+                    | Key::Home
+                    | Key::End
+                    | Key::Backspace
+                    | Key::Delete
+            );
+        if passes_to_rune {
+            return false;
+        }
+        if let Key::Text(text) = &event.key {
+            let has_shortcut_mod = event.mods.ctrl || event.mods.cmd || event.mods.alt;
+            let editing_chord = (event.mods.ctrl || event.mods.cmd)
+                && !event.mods.alt
+                && text.len() == 1
+                && matches!(
+                    text.chars().next().unwrap_or(' ').to_ascii_lowercase(),
+                    'a' | 'c' | 'v' | 'x' | 'z' | 'y'
+                );
+            if !has_shortcut_mod || editing_chord {
+                return false;
+            }
+        }
+        return true;
+    }
     if let Some(modal) = state.pending_modal.clone() {
         // Confirmation modals own the entire keyboard (including F11 and Ctrl+F):
         // Escape cancels; Tab, Enter, and Space pass through to Rune so whichever
@@ -8903,6 +9317,14 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.smart_crate_modal.is_some() || state.track_tag_modal.is_some() {
+        if matches!(&event.key, Key::Escape) {
+            state.close_any_editor_modal();
+            tx.blur();
+            return true;
+        }
+        return false;
+    }
     if tx.text_focused() {
         return false;
     }
@@ -11982,6 +12404,292 @@ mod tests {
             assert_eq!(state.deck_track_paths[0], original_deck);
             assert!(state.deck_source_live(0));
         }
+    }
+
+    fn run_isolated_smart_crate_test(name: &str, env_key: &str) -> bool {
+        if std::env::var_os(env_key).is_some() {
+            return false;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("slktr-{name}-{}-{nanos}", std::process::id()));
+        let appdata = root.join("appdata");
+        std::fs::create_dir_all(&appdata).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("tests::{name}"), "--nocapture"])
+            .env(env_key, "1")
+            .env("APPDATA", &appdata)
+            .env("LOCALAPPDATA", &appdata)
+            .env("XDG_CONFIG_HOME", &appdata)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[test]
+    fn smart_crate_modal_isolates_keyboard_from_deck_transport() {
+        if run_isolated_smart_crate_test(
+            "smart_crate_modal_isolates_keyboard_from_deck_transport",
+            "SLKTR_SMART_CRATE_MODAL_CHILD",
+        ) {
+            return;
+        }
+        let mut state = State::new();
+        state.settings.layout = LayoutMode::DualDeck;
+        state.visible_single_deck = 0;
+        state.crate_deck = 0;
+        state.sync_single_deck_audio();
+        let event = |key: Key, mods: rune::Mods| KeyEvent { key, mods };
+
+        for open_tag_modal in [false, true] {
+            state.params.set(ParamId::DECK_A_SOURCE, 0.0);
+            state.params.set(ParamId::DECK_B_SOURCE, 0.0);
+            state.params.set_bool(ParamId::BAND_KILLS[0][0], false);
+            state.engine.pause_deck(0);
+            state.engine.pause_deck(1);
+            state.deck_playing = [false, false];
+            state.deck_positions = [12.0, 12.0];
+            state.deck_durations = [100.0, 100.0];
+            state.sample_names[0] = "Test sample".into();
+            state.last_hit_pad = None;
+            state.status = "sentinel status".into();
+            if open_tag_modal {
+                state.open_track_tag_modal(PathBuf::from("staged://modal-test.wav"));
+                assert!(state.track_tag_modal.is_some());
+            } else {
+                state.open_smart_crate_modal_create();
+                assert!(state.smart_crate_modal.is_some());
+            }
+
+            for key in [
+                Key::Text(" ".into()),
+                Key::Left,
+                Key::Text("1".into()),
+                Key::Text("Q".into()),
+            ] {
+                let mut tx = Tx::default();
+                let captured = on_key_capture(
+                    &mut state,
+                    &event(key.clone(), rune::Mods::default()),
+                    &mut tx,
+                );
+                if !captured {
+                    let handled = on_key(
+                        &mut state,
+                        &event(key.clone(), rune::Mods::default()),
+                        &mut tx,
+                    );
+                    assert!(
+                        !handled,
+                        "open editor modal must not leak {key:?} to app shortcuts"
+                    );
+                }
+            }
+            assert_eq!(
+                state.status, "sentinel status",
+                "modal key press must not run a deck transport or pad action"
+            );
+            assert!(!state.engine.is_playing_deck(0) && !state.deck_playing[0]);
+            assert!(!state.engine.is_playing_deck(1) && !state.deck_playing[1]);
+            assert_eq!(state.deck_positions, [12.0, 12.0]);
+            assert!(!state.params.get_bool(ParamId::BAND_KILLS[0][0]));
+            assert_eq!(state.last_hit_pad, None);
+            assert!(
+                state.smart_crate_modal.is_some() || state.track_tag_modal.is_some(),
+                "non-Escape modal keys must leave the modal open"
+            );
+
+            let mut tx = Tx::default();
+            assert!(on_key_capture(
+                &mut state,
+                &event(Key::Escape, rune::Mods::default()),
+                &mut tx
+            ));
+            assert!(state.smart_crate_modal.is_none() && state.track_tag_modal.is_none());
+        }
+
+        state.open_smart_crate_modal_create();
+        let mut tx = Tx::default();
+        assert!(on_key(
+            &mut state,
+            &event(Key::Escape, rune::Mods::default()),
+            &mut tx
+        ));
+        assert!(state.smart_crate_modal.is_none());
+    }
+
+    #[test]
+    fn smart_crate_selection_composes_with_search_and_quick_filters() {
+        if run_isolated_smart_crate_test(
+            "smart_crate_selection_composes_with_search_and_quick_filters",
+            "SLKTR_SMART_CRATE_FILTER_CHILD",
+        ) {
+            return;
+        }
+        use crate::crate_list::MediaKind;
+        use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
+        use crate::track_meta::MusicalKey;
+
+        let mut state = State::new();
+        state.settings.layout = LayoutMode::DualDeck;
+        state.visible_single_deck = 0;
+        state.crate_deck = 0;
+        state.sync_single_deck_audio();
+        state.params.set(ParamId::DECK_A_SOURCE, 0.0);
+        state.params.set(ParamId::DECK_B_SOURCE, 0.0);
+        state.staged_clock = Some(ClockFrame {
+            active_master: 0,
+            ..ClockFrame::default()
+        });
+        state.deck_track_paths = [Some(PathBuf::from("staged://reference.wav")), None];
+        state.analysis_cache = TrackAnalysisCache::new();
+        let mut reference = TrackAnalysis::default();
+        reference.set_bpm(174.0, 0.92);
+        if let Some(key) = MusicalKey::parse("F#m") {
+            reference.set_key(key, 0.90);
+        }
+        state
+            .analysis_cache
+            .insert_analysis(PathBuf::from("staged://reference.wav"), reference);
+
+        state.library = library::LibraryState::new();
+        struct TrackFixture {
+            title: &'static str,
+            path: &'static str,
+            bpm: f64,
+            key: &'static str,
+            genre: &'static str,
+            riddim: &'static str,
+            tags: &'static [&'static str],
+        }
+        let tracks = [
+            TrackFixture {
+                title: "Track A",
+                path: "Library/Dub/Track A.wav",
+                bpm: 140.0,
+                key: "Am",
+                genre: "Dub / Steppers",
+                riddim: "Steppers",
+                tags: &["Dub", "Roots"],
+            },
+            TrackFixture {
+                title: "Track B",
+                path: "Library/Dub/Track B.wav",
+                bpm: 70.0,
+                key: "F#m",
+                genre: "Dub / Roots",
+                riddim: "Roots",
+                tags: &["Dub"],
+            },
+            TrackFixture {
+                title: "Track C",
+                path: "Library/Dub/Track C.wav",
+                bpm: 141.0,
+                key: "F#m",
+                genre: "Dub",
+                riddim: "Sleng Teng",
+                tags: &["Dub"],
+            },
+            TrackFixture {
+                title: "Track D",
+                path: "Library/Dub/Track D.wav",
+                bpm: 174.0,
+                key: "F#m",
+                genre: "Dub",
+                riddim: "Rockers",
+                tags: &["Dub"],
+            },
+            TrackFixture {
+                title: "Track E",
+                path: "Library/Jungle/Track E.wav",
+                bpm: 174.0,
+                key: "F#m",
+                genre: "Jungle",
+                riddim: "Amen",
+                tags: &["Jungle"],
+            },
+        ];
+        for track in tracks {
+            let path = PathBuf::from(track.path);
+            state.library.entries.push(CrateEntry {
+                path: path.clone(),
+                title: track.title.to_owned(),
+                artist: Some("Artist".to_owned()),
+                format: "WAV".to_owned(),
+                duration: Some(180.0),
+                media_kind: MediaKind::Audio,
+                thumb_hash: None,
+            });
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(track.bpm, 0.92);
+            if let Some(key) = MusicalKey::parse(track.key) {
+                analysis.set_key(key, 0.90);
+            }
+            state.analysis_cache.insert_analysis(path.clone(), analysis);
+            state.analysis_cache.set_track_tags(
+                &path,
+                Some(track.genre.to_owned()),
+                Some(track.riddim.to_owned()),
+                track.tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            );
+        }
+        state.library.invalidate_indexes();
+        let id = state
+            .library
+            .add_smart_crate(SmartCrate {
+                id: String::new(),
+                name: "Dub Set".into(),
+                match_mode: MatchMode::All,
+                rules: vec![
+                    SmartCrateRule::Bpm {
+                        min: Some(60.0),
+                        max: Some(190.0),
+                        half_double: true,
+                    },
+                    SmartCrateRule::Genre {
+                        op: TextMatchOp::Contains,
+                        value: "dub".into(),
+                    },
+                ],
+            })
+            .unwrap();
+        state.library_select_sidebar(track_meta::LibrarySidebarSelection::SmartCrate(id.clone()));
+        let titles = |state: &State| -> Vec<String> {
+            (0..state.library_view_cache.rows.len())
+                .filter_map(|index| state.library_row_view(index).map(|row| row.title))
+                .collect()
+        };
+        assert_eq!(
+            state.library_selection,
+            track_meta::LibrarySidebarSelection::SmartCrate(id.clone())
+        );
+        assert_eq!(state.smart_crate_count(&id), 4);
+        assert_eq!(titles(&state), ["Track A", "Track B", "Track C", "Track D"]);
+
+        state.set_library_search_text("track c".into());
+        state.rebuild_library_cache();
+        assert_eq!(titles(&state), ["Track C"]);
+        state.set_library_search_text(String::new());
+        state.rebuild_library_cache();
+        assert_eq!(titles(&state).len(), 4);
+
+        state.library_toggle_key_match();
+        assert!(state.library_key_match_only);
+        assert_eq!(titles(&state), ["Track B", "Track C", "Track D"]);
+        state.library_toggle_key_match();
+        assert!(!state.library_key_match_only);
+        state.library_toggle_bpm_window();
+        assert!(state.library_bpm_window_active);
+        assert_eq!(titles(&state), ["Track D"]);
     }
 
     #[test]

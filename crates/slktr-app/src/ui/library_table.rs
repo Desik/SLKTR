@@ -778,6 +778,17 @@ fn track_menu(
             state.library_action(LibraryAction::AnalyzeSelection(AnalysisScope::Paths(paths)));
         },
     ));
+    let tag_path = path.to_path_buf();
+    rows.push(menu_item(
+        p,
+        "library-menu-edit-tags".to_owned(),
+        "Edit Tags / Riddim...",
+        false,
+        move |state, tx| {
+            state.open_track_tag_modal(tag_path.clone());
+            tx.focus(super::smart_crate_modal::TRACK_TAG_GENRE_KEY, true);
+        },
+    ));
     if let LibrarySidebarSelection::CustomCrate(crate_name) = &state.library_selection {
         let crate_name = crate_name.clone();
         let remove_path = path.to_path_buf();
@@ -795,6 +806,30 @@ fn track_menu(
             },
         ));
     }
+}
+
+fn smart_crate_menu(p: &Palette, id: &str, rows: &mut Vec<El>) {
+    let edit_id = id.to_owned();
+    rows.push(menu_item(
+        p,
+        "library-menu-edit-smart-crate".to_owned(),
+        "Edit Smart Crate...",
+        false,
+        move |state, tx| {
+            state.open_smart_crate_modal_edit(&edit_id);
+            tx.focus(super::smart_crate_modal::SMART_CRATE_NAME_KEY, true);
+        },
+    ));
+    let delete_id = id.to_owned();
+    rows.push(menu_item(
+        p,
+        "library-menu-delete-smart-crate".to_owned(),
+        "Delete Smart Crate",
+        true,
+        move |state, _| {
+            state.delete_smart_crate(&delete_id);
+        },
+    ));
 }
 
 fn add_to_crate_menu(state: &State, p: &Palette, path: &std::path::Path, rows: &mut Vec<El>) -> El {
@@ -857,6 +892,7 @@ pub(crate) fn library_menu(state: &State) -> El {
         LibraryMenu::AddToCrate(path) => {
             header = Some(add_to_crate_menu(state, p, path, &mut rows));
         }
+        LibraryMenu::SmartCrate(id) => smart_crate_menu(p, id, &mut rows),
     }
 
     let header_h = if header.is_some() { MENU_HEADER_H } else { 0.0 };

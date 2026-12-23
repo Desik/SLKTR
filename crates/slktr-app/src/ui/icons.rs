@@ -258,6 +258,13 @@ pub(super) static QUEUE: Icon = Icon {
     body: r#"<path fill="currentColor" d="M1 2H10V4H1ZM1 7H10V9H1ZM1 12H7V14H1ZM12 2H15V4H13V11A2 2 0 1 1 11 9H12Z"/>"#,
 };
 
+/// Rule-based Smart Crate: a slatted crate body with a crisp filter/sparkle star above.
+pub(super) static SMART_CRATE: Icon = Icon {
+    name: "slktr-smart-crate",
+    view: 16.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 6H15V15H1ZM2 7V14H14V7ZM3 9H13V10H3ZM3 12H8V13H3Z"/><path fill="currentColor" d="M12 1L12.6 2.4L14 3L12.6 3.6L12 5L11.4 3.6L10 3L11.4 2.4Z"/>"#,
+};
+
 // ── Custom domain marks ─────────────────────────────────────────────────────
 
 // Cue uses the waveform's tick.

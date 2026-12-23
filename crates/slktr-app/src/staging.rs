@@ -13,7 +13,10 @@ use crate::midi::MidiEvent;
 use crate::midi::mapping::MidiAction;
 use crate::params::{ParamId, ParamStore};
 use crate::preset::{self, ConsoleMode, LayoutMode};
-use crate::track_meta::{BeatGrid, FileFingerprint, HotCue, MusicalKey, TrackAnalysis};
+use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
+use crate::track_meta::{
+    BeatGrid, FileFingerprint, HotCue, LibrarySidebarSelection, MusicalKey, TrackAnalysis,
+};
 use crate::{BulkAnalysisJob, LibraryMenu, MasterSideMode, State};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -457,4 +460,144 @@ pub(crate) fn apply_crate_stage_env(state: &mut State) {
         "Crate {} staged: {added} track(s) from {root}",
         if deck == 0 { "A" } else { "B" }
     );
+}
+
+/// Snapshot / verification hook: `SLKTR_STAGE_SMART_CRATES=sidebar|modal` seeds genre, riddim
+/// and tag metadata on the staged DJ fixture tracks, adds three representative Smart Crates and
+/// selects "140 Dub / Steppers". `modal` also opens its Rule Builder. Headless and debug only.
+pub(crate) fn apply_smart_crate_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_STAGE_SMART_CRATES") else {
+        return;
+    };
+    let stage = stage.trim().to_ascii_lowercase();
+    if !matches!(stage.as_str(), "sidebar" | "modal") {
+        return;
+    }
+
+    let entries: Vec<PathBuf> = state
+        .library
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    for (index, path) in entries.iter().enumerate() {
+        let (genre, riddim, tags): (&str, &str, &[&str]) = match index {
+            0 => (
+                "Dub / Steppers",
+                "Steppers",
+                &["Roots", "Dub", "Steppers", "140"],
+            ),
+            1 => ("Dub / Roots", "Roots", &["Roots", "Dub", "Vocal"]),
+            _ => match index % 4 {
+                0 => ("Dub / Steppers", "Steppers", &["Roots", "Dub", "Steppers"]),
+                1 => ("Dub / Roots", "Roots", &["Roots", "Dub"]),
+                2 => ("Reggae / Roots", "Rockers", &["Roots", "Vocal", "Dub"]),
+                _ => ("Jungle", "Amen", &["Jungle", "Riddim"]),
+            },
+        };
+        state.analysis_cache.set_track_tags(
+            path,
+            Some(genre.to_owned()),
+            Some(riddim.to_owned()),
+            tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        );
+        if (index == 0 || (index >= 2 && index.is_multiple_of(4)))
+            && let Some(analysis) = state.analysis_cache.get_mut(path)
+        {
+            analysis.set_bpm(140.0, 0.94);
+            if let Some(key) = MusicalKey::parse("8A") {
+                analysis.set_key(key, 0.90);
+            }
+        }
+    }
+    state.library.invalidate_analysis();
+
+    let definitions = [
+        SmartCrate {
+            id: String::new(),
+            name: "140 Dub / Steppers".to_owned(),
+            match_mode: MatchMode::All,
+            rules: vec![
+                SmartCrateRule::Bpm {
+                    min: Some(138.0),
+                    max: Some(142.0),
+                    half_double: true,
+                },
+                SmartCrateRule::Key {
+                    key: "8A".to_owned(),
+                    harmonic: true,
+                },
+                SmartCrateRule::RiddimTag {
+                    op: TextMatchOp::Contains,
+                    value: "dub".to_owned(),
+                },
+            ],
+        },
+        SmartCrate {
+            id: String::new(),
+            name: "Roots 8A Harmonic".to_owned(),
+            match_mode: MatchMode::All,
+            rules: vec![
+                SmartCrateRule::Key {
+                    key: "8A".to_owned(),
+                    harmonic: true,
+                },
+                SmartCrateRule::RiddimTag {
+                    op: TextMatchOp::Contains,
+                    value: "roots".to_owned(),
+                },
+            ],
+        },
+        SmartCrate {
+            id: String::new(),
+            name: "Dub Weapons".to_owned(),
+            match_mode: MatchMode::Any,
+            rules: vec![
+                SmartCrateRule::Genre {
+                    op: TextMatchOp::Contains,
+                    value: "dub".to_owned(),
+                },
+                SmartCrateRule::RiddimTag {
+                    op: TextMatchOp::Contains,
+                    value: "steppers".to_owned(),
+                },
+            ],
+        },
+    ];
+    for smart_crate in definitions {
+        let name = smart_crate.name.clone();
+        if state
+            .library
+            .smart_crates
+            .iter()
+            .any(|existing| existing.name.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let _ = state.library.add_smart_crate(smart_crate);
+    }
+
+    let Some(id) = state
+        .library
+        .smart_crates
+        .iter()
+        .find(|smart_crate| smart_crate.name == "140 Dub / Steppers")
+        .map(|smart_crate| smart_crate.id.clone())
+    else {
+        return;
+    };
+    state.library_selection = LibrarySidebarSelection::SmartCrate(id.clone());
+    if stage == "sidebar" {
+        state.settings.sampler_hidden = true;
+    }
+    state.library.invalidate_indexes();
+    state.rebuild_library_cache();
+    if stage == "modal" {
+        state.open_smart_crate_modal_edit(&id);
+    }
+    let count = state.smart_crate_count(&id);
+    state.status = format!("Smart Crate staged: 140 Dub / Steppers ({count} tracks).");
 }

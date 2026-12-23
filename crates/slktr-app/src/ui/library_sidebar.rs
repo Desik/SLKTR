@@ -1,7 +1,9 @@
 //! Unified Library left sidebar: collection, crates, imported trees, folders and drop targets.
 
 use super::actions::choose_crate_folder;
-use super::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_PLUS, NEW_CRATE};
+use super::icons::{
+    CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_PLUS, NEW_CRATE, PLUS, SMART_CRATE,
+};
 use super::theme::{
     HARDWARE_RADIUS, ICON_MD, ICON_SM, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono,
     palette, panel_col,
@@ -97,6 +99,7 @@ fn count_text(p: &Palette, count: usize, selected: bool) -> El {
 fn selection_menu(selection: &LibrarySidebarSelection) -> Option<LibraryMenu> {
     match selection {
         LibrarySidebarSelection::CustomCrate(name) => Some(LibraryMenu::Crate(name.clone())),
+        LibrarySidebarSelection::SmartCrate(id) => Some(LibraryMenu::SmartCrate(id.clone())),
         LibrarySidebarSelection::Folder(path) => Some(LibraryMenu::Folder(path.clone())),
         _ => None,
     }
@@ -322,6 +325,70 @@ fn crates_section(state: &State, p: &Palette) -> El {
     section
 }
 
+fn smart_crates_section(state: &State, p: &Palette) -> El {
+    let mut section = col().w_full().gap(2.0).child(
+        row()
+            .key("library-sidebar-smart-crates-header")
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .child(section_header(p, "SMART CRATES").grow(1.0).min_w(0.0))
+            .child(header_icon_button(
+                p,
+                "library-sidebar-new-smart-crate",
+                &PLUS,
+                "Create new Smart Crate",
+                "New Smart Crate",
+                |state, tx| {
+                    state.open_smart_crate_modal_create();
+                    tx.focus(super::smart_crate_modal::SMART_CRATE_NAME_KEY, true);
+                },
+            )),
+    );
+    if state.library.smart_crates.is_empty() {
+        section = section.child(empty_hint(p, "No Smart Crates yet"));
+    } else {
+        for smart_crate in &state.library.smart_crates {
+            let selection = LibrarySidebarSelection::SmartCrate(smart_crate.id.clone());
+            let selected = state.library_selection == selection;
+            let key = sidebar_key(&selection);
+            let count = state.smart_crate_count(&smart_crate.id);
+            let accessible = format!("{}, {count} tracks", smart_crate.name);
+            let selection_for_press = selection.clone();
+            let menu = LibraryMenu::SmartCrate(smart_crate.id.clone());
+            section = section.child(
+                sidebar_row_shell(p, key, accessible, selected)
+                    .on_press(move |state: &mut State| {
+                        state.library_select_sidebar(selection_for_press.clone());
+                    })
+                    .on_secondary_press(
+                        move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
+                            state.library_menu = Some((menu.clone(), press.x, press.y));
+                        },
+                    )
+                    .child(
+                        icon(&SMART_CRATE, ICON_SM)
+                            .color(if selected { p.deck_a } else { p.muted })
+                            .shrink_by(0.0),
+                    )
+                    .child(
+                        label(
+                            &smart_crate.name,
+                            TYPE_BUTTON_SMALL,
+                            if selected { 750.0 } else { 600.0 },
+                            if selected { p.ink } else { p.muted },
+                        )
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(count_text(p, count, selected)),
+            );
+        }
+    }
+    section
+}
+
 fn imported_section(state: &State, p: &Palette) -> El {
     let items = state.library_imported_items();
     let mut section = col().w_full().gap(2.0).child(section_header(p, "IMPORTED"));
@@ -456,6 +523,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
                 .gap(10.0)
                 .scroll(ScrollSpec::default())
                 .child(collection_section(state, p))
+                .child(smart_crates_section(state, p))
                 .child(crates_section(state, p))
                 .child(imported_section(state, p))
                 .child(folders_section(state, p)),
