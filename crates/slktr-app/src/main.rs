@@ -12,6 +12,9 @@ pub(crate) use slktr_core::{
 };
 mod audio;
 mod autodj;
+mod ipc_host;
+#[cfg(test)]
+mod ipc_tests;
 #[cfg(debug_assertions)]
 mod staging;
 mod ui;
@@ -677,6 +680,10 @@ enum LibraryJob {
     Loaded(usize, u64, PathBuf),
     Validate(ValidationBatch),
     Save(u64, Box<LibrarySnapshot>),
+    /// Save this state, then re-read the database. The result stays a candidate baseline.
+    Reload(u64, Box<LibrarySnapshot>),
+    /// The UI applied that candidate.
+    AdoptReload(u64),
     Barrier,
 }
 
@@ -684,6 +691,7 @@ enum LibraryResult {
     Loaded(usize, u64, PathBuf, Option<FileFingerprint>),
     Invalid(ValidationBatch),
     Saved(u64, Result<(), String>),
+    Reloaded(u64, Result<Box<LibrarySnapshot>, String>),
     Barrier,
 }
 
@@ -700,6 +708,7 @@ impl LibraryWorker {
         let handle = std::thread::Builder::new()
             .name("slktr-library".into())
             .spawn(move || {
+                let mut candidate: Option<(u64, LibrarySnapshot)> = None;
                 while let Ok(job) = incoming.recv() {
                     let result = match job {
                         LibraryJob::Loaded(deck, id, path) => {
@@ -712,13 +721,41 @@ impl LibraryWorker {
                             });
                             LibraryResult::Invalid(paths)
                         }
-                        LibraryJob::Save(version, snapshot) => LibraryResult::Saved(
-                            version,
-                            store.as_mut().map_or_else(
+                        LibraryJob::Save(version, snapshot) => {
+                            candidate = None;
+                            LibraryResult::Saved(
+                                version,
+                                store.as_mut().map_or_else(
+                                    || Err("library database is unavailable".into()),
+                                    |store| store.save(*snapshot),
+                                ),
+                            )
+                        }
+                        LibraryJob::Reload(token, snapshot) => {
+                            candidate = None;
+                            let loaded = store.as_mut().map_or_else(
                                 || Err("library database is unavailable".into()),
-                                |store| store.save(*snapshot),
-                            ),
-                        ),
+                                |store| {
+                                    store.save(*snapshot)?;
+                                    store.db.load()
+                                },
+                            );
+                            LibraryResult::Reloaded(
+                                token,
+                                loaded.map(|loaded| {
+                                    candidate = Some((token, loaded.clone()));
+                                    Box::new(loaded)
+                                }),
+                            )
+                        }
+                        LibraryJob::AdoptReload(token) => {
+                            if let Some((_, loaded)) = candidate.take_if(|(id, _)| *id == token)
+                                && let Some(store) = store.as_mut()
+                            {
+                                store.baseline = loaded;
+                            }
+                            continue;
+                        }
                         LibraryJob::Barrier => LibraryResult::Barrier,
                     };
                     if outgoing.send(result).is_err() {
@@ -1042,6 +1079,7 @@ pub struct State {
     /// Lazy background album-art extractor and disk-cache owner.
     art_worker: Option<ArtWorker>,
     persistence: LibraryIo,
+    ipc: ipc_host::IpcSlot,
     /// Normalized path keys currently queued or resolving in the art worker.
     art_pending: HashSet<String>,
     /// Normalized path keys already known to have no usable embedded art this session.
@@ -1256,7 +1294,9 @@ pub struct QueuePanelItem {
 
 impl State {
     fn new() -> Self {
-        Self::with_library(library_target())
+        let mut state = Self::with_library(library_target());
+        state.start_ipc_if_enabled();
+        state
     }
 
     /// `target` is the library database file, or `None` for a private in-memory one.
@@ -1402,6 +1442,7 @@ impl State {
         // until this session has actually loaded that row.
         clear_session_crate_markers(&mut crate_a, &mut crate_b);
         let crate_load_failed = crate_error.is_some();
+        let ipc = ipc_host::IpcSlot::new(crate_error.clone());
         let status = crate_error.map_or_else(
             || {
                 if !demo_loaded {
@@ -1490,6 +1531,7 @@ impl State {
                 store,
                 ..LibraryIo::default()
             },
+            ipc,
             art_pending: HashSet::new(),
             art_negative: HashSet::new(),
             analysis_seen: HashMap::new(),
@@ -6751,6 +6793,7 @@ impl State {
                 }
                 false
             }
+            LibraryResult::Reloaded(token, result) => self.ipc_reload_finished(token, result),
             LibraryResult::Barrier => false,
         }
     }
@@ -7660,8 +7703,10 @@ impl State {
         // A shown window only runs `poll` again when a wake is armed. Re-arm at ~30 Hz to match
         // the meter/housekeeping cadence without spinning at full display refresh rate.
         tx.wake_after(Duration::from_millis(33));
+        // Before the gate so a wake from an IPC client is answered at once.
+        let ipc_changed = self.drain_ipc();
         if !poll_due(time, self.last_poll) {
-            return false;
+            return ipc_changed;
         }
         let elapsed = if self.last_poll < 0.0 {
             0.0
@@ -7679,7 +7724,7 @@ impl State {
             midi_changed |= self.handle_midi(event, tx);
         }
         // A handled CC requests a redraw, but must not consume the housekeeping tick.
-        let mut changed = midi_health_changed || midi_changed;
+        let mut changed = ipc_changed || midi_health_changed || midi_changed;
         for flash in &mut self.instant_double_flash {
             if *flash > 0.0 {
                 *flash = (*flash - elapsed).max(0.0);
@@ -7741,7 +7786,7 @@ impl State {
         }
 
         changed |= self.poll_import();
-        let analysis_changed = self.poll_analysis(time);
+        let analysis_changed = !self.ipc_reload_in_flight() && self.poll_analysis(time);
         changed |= analysis_changed;
         if analysis_changed {
             for deck in 0..2 {
@@ -7752,7 +7797,7 @@ impl State {
             self.rebuild_library_cache();
         }
         changed |= self.poll_relink();
-        changed |= self.poll_art();
+        changed |= !self.ipc_reload_in_flight() && self.poll_art();
 
         for deck in 0..2 {
             let scan_event =
@@ -8477,6 +8522,8 @@ impl State {
     // Native shutdown can end the process before Drop. Run the barrier from
     // Rune's close hook and keep Drop as a fallback without saving twice.
     fn finish_library_save(&mut self) {
+        // Release IPC callers before the state they read is moved into the final save.
+        self.stop_ipc();
         if self.persistence.finalized || self.crate_load_failed {
             return;
         }
@@ -9690,6 +9737,8 @@ fn main() {
         .on_quit_request(on_quit_request);
     #[cfg(debug_assertions)]
     let app = app.dev_state(State::save_dev_state, State::restore_dev_state);
+    let handle = app.handle();
+    ipc_host::set_waker(move || handle.wake());
     app.run();
 }
 
