@@ -17,7 +17,7 @@ use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use crate::track_meta::{
     BeatGrid, FileFingerprint, HotCue, LibrarySidebarSelection, MusicalKey, TrackAnalysis,
 };
-use crate::{BulkAnalysisJob, LibraryMenu, MasterSideMode, State};
+use crate::{BulkAnalysisJob, LibraryMenu, MasterSideMode, RecordingUi, State};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -356,6 +356,41 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
         format!("Phase 3 stress fixture active ({n} virtualized tracks, 140.0 BPM / 8A).")
     } else {
         "Library ready.".into()
+    };
+}
+
+/// Snapshot / verification hook for the bottom utility bar: `SLKTR_STAGE_FOOTER=recording`,
+/// `pending` or `crowded` (recording near its limit, blocked AutoDJ, a running analysis and a very
+/// long status at once). Headless only.
+pub(crate) fn apply_footer_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_STAGE_FOOTER") else {
+        return;
+    };
+    state.recording = match stage.trim() {
+        "pending" => RecordingUi::Pending(1),
+        "recording" => RecordingUi::Capturing(754),
+        "crowded" => {
+            state.autodj.config.auto_enabled = true;
+            state.params.set_bool(ParamId::DECK_LOOPS[0], true);
+            state.bulk_analysis = Some(BulkAnalysisJob {
+                deck: 0,
+                receiver: None,
+                total_hint: 5_142,
+                total: 5_142,
+                completed: 1_309,
+                collector_done: true,
+            });
+            state.status = concat!(
+                "Crate A scan complete: 5142 new track(s). Folder is very large; results were ",
+                "capped. Skipped 12 unreadable entries. Next: Roots And Culture Selection Three"
+            )
+            .into();
+            RecordingUi::Capturing(171)
+        }
+        _ => return,
     };
 }
 

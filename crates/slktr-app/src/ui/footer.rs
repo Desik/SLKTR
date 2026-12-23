@@ -1,20 +1,98 @@
-//! Thin status footer.
+//! Bottom utility bar: activity chips, the status line, MIDI/audio telemetry, then recording and
+//! Global Stop at the right edge. Only the status line gives way when space runs out.
 
-use super::theme::{FOOTER_H, HARDWARE_RADIUS, TYPE_FOOTER, TYPE_META, label, mono, palette};
+use super::controls::tiny_button_tx;
+use super::header::{header_button, keycap};
+use super::icons::{CLOSE, RECORD, STOP};
+use super::learn::LearnControl;
+use super::theme::{
+    FOOTER_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_FOOTER, TYPE_META, label, mono, palette,
+};
 use crate::audio::engine::RECORD_MAX_SECONDS;
+use crate::midi::mapping::MidiAction;
 use crate::{RecordingUi, State};
-use rune::{El, TextStyle, el, row, text};
+use rune::{Cursor, El, TextStyle, el, icon, row, text};
 
-pub(crate) fn footer(state: &State, short: bool) -> El {
+/// Height of the chips inside the bar.
+const CHIP_H: f32 = 18.0;
+
+fn recording_controls(state: &State, p: &Palette) -> El {
+    let active = match state.recording {
+        RecordingUi::Pending(id) => {
+            let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
+                .label("Save recording");
+            let discard = el()
+                .key("record-discard")
+                .role("button")
+                .label("Discard recording")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.panel_hi)
+                .border(1.0, p.line)
+                .hover_fill(p.control_hover)
+                .hover_border(p.red)
+                .child(icon(&CLOSE, ICON_SM).color(p.muted))
+                .on_press(move |state: &mut State| state.discard_take(id));
+            return row()
+                .key("pending-recording")
+                .gap(2.0)
+                .items_center()
+                .shrink_by(0.0)
+                .child(header_button(save, 44.0))
+                .child(header_button(discard, 22.0));
+        }
+        RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
+            return label("Saving…", TYPE_META, 700.0, p.amber)
+                .key("saving-recording")
+                .shrink_by(0.0);
+        }
+        RecordingUi::Capturing(_) => true,
+        RecordingUi::Idle => false,
+    };
+    keycap(
+        p,
+        "record",
+        if active { "END" } else { "REC" },
+        Some(if active { &STOP } else { &RECORD }),
+        active,
+        p.red,
+        56.0,
+    )
+    .help(if active {
+        "Stop recording (M)"
+    } else {
+        "Record audio (M)"
+    })
+    .on_press(State::toggle_recording)
+    .learn_press(state, MidiAction::ToggleRecord)
+}
+
+/// Stops all audio, not the recording. Named apart from the sampler's STOP ALL, which only stops
+/// samples, and outlined apart from the REC group.
+fn global_stop(state: &State, p: &Palette) -> El {
+    keycap(p, "global-stop", "STOP AUDIO", None, false, p.amber, 78.0)
+        .fill(p.amber.alpha(0.14))
+        .border(1.0, p.amber)
+        .help(format!("Stop all audio ({})", crate::GLOBAL_STOP_SHORTCUT))
+        .on_press(State::request_stop)
+        .learn_press(state, MidiAction::GlobalStop)
+}
+
+pub(crate) fn footer(state: &State) -> El {
     let p = palette(state.settings.theme);
-    let height = if short { 12. } else { FOOTER_H };
+    let narrow = state.window_size()[0] < 1500.0;
+    let mut recording = row()
+        .key("record-group")
+        .shrink_by(0.0)
+        .items_center()
+        .gap(4.0);
     let mut bar = row()
         .key("status-footer")
         .shrink_by(0.)
         .w_full()
-        .h(height)
+        .h(FOOTER_H)
         .items_center()
-        .justify_between()
         .gap(10.0);
     if let RecordingUi::Capturing(seconds) = state.recording {
         let remaining = RECORD_MAX_SECONDS.saturating_sub(seconds);
@@ -29,15 +107,18 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
         if remaining <= 15 {
             progress.push_str(&format!("   ·   {remaining}s LEFT"));
         }
-        bar = bar.child(
+        // Ahead of the button, so REC and STOP AUDIO stay put when a take starts.
+        recording = recording.child(
             el().key("record-progress")
                 .px(7.0)
-                .h(height)
+                .h(CHIP_H)
+                .shrink_by(0.0)
                 .center()
                 .fill(colour.alpha(0.12))
                 .child(label(&progress, TYPE_META, 700.0, colour)),
         );
     }
+    recording = recording.child(recording_controls(state, p));
     let autodj_status = state.autodj.footer_status(state);
     let duplicate_status = autodj_status.as_ref().is_some_and(|(autodj_text, _)| {
         autodj_text.trim().eq_ignore_ascii_case(state.status.trim())
@@ -47,7 +128,7 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
         bar = bar.child(
             el().key("autodj-footer-status")
                 .px(7.0)
-                .h(height)
+                .h(CHIP_H)
                 .shrink_by(0.0)
                 .center()
                 .radius(HARDWARE_RADIUS)
@@ -69,7 +150,8 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
         bar = bar.child(
             row()
                 .key("analysis-progress")
-                .h(height)
+                .h(CHIP_H)
+                .shrink_by(0.0)
                 .gap(6.0)
                 .items_center()
                 .child(
@@ -109,6 +191,8 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
     )
     .child(
         row()
+            .key("telemetry")
+            .shrink_by(0.0)
             .gap(7.0)
             .items_center()
             .child(
@@ -116,12 +200,14 @@ pub(crate) fn footer(state: &State, short: bool) -> El {
                     .font(TextStyle::new(TYPE_META, 500.0))
                     .color(p.dim)
                     .truncate()
-                    .max_w(230.0),
+                    .max_w(if narrow { 170.0 } else { 230.0 }),
             )
             .child(
                 label(&state.output_status, TYPE_META, 500.0, p.dim)
                     .truncate()
-                    .max_w(430.0),
+                    .max_w(if narrow { 270.0 } else { 430.0 }),
             ),
     )
+    .child(recording)
+    .child(global_stop(state, p).ml(4.0))
 }

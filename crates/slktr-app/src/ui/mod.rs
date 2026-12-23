@@ -112,6 +112,9 @@ pub(crate) fn single_master_width(width: f32) -> f32 {
 
 const FULL_HEADER_WIDTH: f32 = 1580.;
 
+/// Margin under the utility bar; still clear of the 5 px resize edge.
+const BOTTOM_PAD: f32 = 6.0;
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let (width, height) = cx.window_size();
@@ -129,7 +132,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let drawer = short && state.sampler_drawer;
     let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
     let gap = if short { 4. } else { 6. };
-    let footer_h = if short { 12. } else { theme::FOOTER_H };
+    let footer_h = theme::FOOTER_H;
+    // The MIDI learn row, when open, takes its height from the console above it.
+    let learn_h = match (state.learn.active(), short) {
+        (false, _) => 0.0,
+        (true, true) => 24.0,
+        (true, false) => 28.0,
+    };
     let sampler_extra = sampler::FIXED_HEIGHT - sampler::SAMPLER_HEIGHT;
     let sampler_shown = show_sampler || drawer;
     let sampler_h = if sampler_shown {
@@ -137,15 +146,21 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         0.0
     };
-    let body_h =
-        (height - 20.0 - footer_h - gap - if sampler_shown { sampler_h + gap } else { 0.0 })
-            .max(0.0);
+    let body_h = (height
+        - 10.0
+        - BOTTOM_PAD
+        - footer_h
+        - gap
+        - if sampler_shown { sampler_h + gap } else { 0.0 }
+        - if learn_h > 0.0 { learn_h + gap } else { 0.0 })
+    .max(0.0);
     let body_baseline = if show_sampler {
         INLINE_SAMPLER_HEIGHT
     } else {
         INLINE_SAMPLER_HEIGHT - sampler::SAMPLER_HEIGHT - 8.0
     };
-    let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra).max(0.0);
+    // The utility bar and its margin are 6 px taller than the baselines allow for.
+    let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra - 6.0).max(0.0);
     let top_h = if short { 304.0 } else { 314.0 };
     let rack_extra = 0.;
     let library_active = state.library_visible;
@@ -322,7 +337,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         body.h(body_h).max_h(body_h).min_h(0.0).clip_y()
     };
-    let mut content = col().w_full().h_full().padding(10.0).gap(gap).child(body);
+    let mut content = col()
+        .w_full()
+        .h_full()
+        .px(10.0)
+        .pt(10.0)
+        .pb(BOTTOM_PAD)
+        .gap(gap)
+        .child(body);
     if show_sampler || drawer {
         content = content.child(
             probe(
@@ -337,13 +359,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             row()
                 .key("midi-mapping-tools")
                 .w_full()
+                .h(learn_h)
+                .shrink_by(0.)
                 .items_center()
                 .gap(8.)
                 .child(learn::feedback(state, short).unwrap_or_else(|| el().grow(1.)))
                 .child(learn::learn_bar(state)),
         );
     }
-    let content = content.child(probe(footer::footer(state, short), "footer"));
+    let content = content.child(probe(footer::footer(state), "footer"));
 
     let mut root = col()
         .w_full()

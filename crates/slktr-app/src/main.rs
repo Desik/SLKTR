@@ -1703,6 +1703,7 @@ impl State {
             staging::apply_live_preview_env(&mut state);
             staging::apply_dj_stage_env(&mut state);
             staging::apply_smart_crate_stage_env(&mut state);
+            staging::apply_footer_stage_env(&mut state);
         }
         // A missing device or an unavailable phone route is normalised to a valid fallback at
         // boot; write that back only when normalisation changed the persisted selection.

@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::controls::{dropdown_trigger, tiny_button, tiny_button_tx};
+use super::controls::{dropdown_trigger, tiny_button};
 use super::icons;
 use super::icons::{CLOSE, MENU, RECORD, STOP, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
 use super::learn::LearnControl;
@@ -12,10 +12,9 @@ use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
     TYPE_BUTTON, TYPE_META, label, mono, palette, panel_col,
 };
-use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
-use crate::{DropdownId, HeaderPopover, MasterSideMode, RecordingUi, State};
+use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
 
 static SLKTR_MARK: Icon = Icon::svg(
@@ -516,6 +515,9 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     }
 }
 
+/// Three 22 px buttons with 2 px between them.
+const WINDOW_CONTROLS_W: f32 = 70.0;
+
 pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) -> El {
     let button = |glyph: &'static Icon, caption: &'static str| {
         header_button(
@@ -569,65 +571,15 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
         )
 }
 
-fn recording_controls(state: &State, p: &Palette, c: bool) -> El {
-    let (rec_w, save_w, discard_w, gap) = (if c { 26. } else { 53. }, 40., 18., 2.);
-    let active = match state.recording {
-        RecordingUi::Pending(id) => {
-            let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
-                .label("Save recording");
-            let discard = el()
-                .key("record-discard")
-                .role("button")
-                .label("Discard recording")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.panel_hi)
-                .border(1.0, p.line)
-                .hover_fill(p.control_hover)
-                .hover_border(p.red)
-                .child(icon(&CLOSE, ICON_SM).color(p.muted))
-                .on_press(move |state: &mut State| state.discard_take(id));
-            return row()
-                .key("pending-recording")
-                .gap(gap)
-                .items_center()
-                .child(header_button(save, save_w))
-                .child(header_button(discard, discard_w));
-        }
-        RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
-            return label("Saving…", TYPE_META, 700.0, p.amber)
-                .key("saving-recording")
-                .w(rec_w);
-        }
-        RecordingUi::Capturing(_) => true,
-        RecordingUi::Idle => false,
-    };
-    keycap(
-        p,
-        "record",
-        if active { "END" } else { "REC" },
-        Some(if active { &STOP } else { &RECORD }),
-        active,
-        p.red,
-        rec_w,
-    )
-    .help(if active {
-        "Stop recording (M)"
-    } else {
-        "Record audio (M)"
-    })
-    .on_press(State::toggle_recording)
-    .learn_press(state, MidiAction::ToggleRecord)
-}
-fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
+/// Workspace toggles, presets, skin and MIDI. The window buttons are not part of it, so it is
+/// what gives way if the wing is ever too narrow.
+fn right_group(state: &State, p: &Palette, c: bool) -> El {
     let short = state.window_size()[1] < super::INLINE_SAMPLER_HEIGHT;
     let sampler = if short {
         state.sampler_drawer
     } else {
         state.sampler_visible()
     };
-    let wide = !c && state.window_size()[0] >= 1580.0;
     let workspace_key = |id, name, glyph, active, accent, w| {
         accent_keycap(
             p,
@@ -636,7 +588,7 @@ fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
             Some(glyph),
             active,
             accent,
-            if wide { w } else { 26.0 },
+            if c { 26.0 } else { w },
         )
     };
     let workspace = row()
@@ -692,48 +644,31 @@ fn right_group(state: &State, p: &Palette, c: bool, controls: El) -> El {
     )
     .help("MIDI learn (F6)")
     .on_press(State::toggle_midi_learn);
-    let record_stop = row()
-        .items_center()
-        .gap(2.0)
-        .shrink_by(0.0)
-        .child(recording_controls(state, p, c))
-        .child(
-            keycap(
-                p,
-                "global-stop",
-                "STOP",
-                Some(&STOP),
-                false,
-                p.control_hover_line,
-                if c { 26. } else { 56. },
-            )
-            .help(format!("Stop all audio ({})", crate::GLOBAL_STOP_SHORTCUT))
-            .on_press(State::request_stop)
-            .learn_press(state, MidiAction::GlobalStop),
-        );
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let mut end = row().items_center().shrink_by(0.).gap(8.).child(skin);
     if single {
+        // Together with the window buttons, as wide as the master column below.
         end = end
-            .w(super::single_master_width(state.window_size()[0]) - 3.)
+            .w(super::single_master_width(state.window_size()[0]) - 3. - WINDOW_CONTROLS_W - 2.)
             .justify_between()
             .gap(2.);
     }
     row()
         .items_center()
+        .justify_end()
+        .grow(1.)
+        .min_w(0.)
+        .h_full()
+        .clip_x()
         .gap(8.)
-        .shrink_by(0.)
         .child(workspace)
         .child(
             row()
                 .items_center()
+                .shrink_by(0.)
                 .gap(if single { 6. } else { 2. })
                 .child(preset)
-                .child(
-                    end.child(midi)
-                        .child(record_stop)
-                        .child(controls.ml(if single { 0. } else { 4. })),
-                ),
+                .child(end.child(midi)),
         )
 }
 fn wing(p: &Palette, key: &'static str, content: El) -> El {
@@ -770,8 +705,8 @@ pub(crate) fn right_header_wing(state: &State, c: bool, controls: El) -> El {
         "header-right-wing",
         line(8.0)
             .child(recessed_side_toggle(p, state, 1))
-            .child(el().grow(1.))
-            .child(right_group(state, p, c, controls)),
+            .child(right_group(state, p, c))
+            .child(controls.ml(-2.)),
     )
 }
 pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> El {
@@ -783,7 +718,8 @@ pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> E
             .child(left_group(p, state, c))
             .child(el().grow(1.))
             .child(recessed_side_toggle(p, state, state.visible_single_deck))
-            .child(right_group(state, p, c, controls)),
+            .child(right_group(state, p, c).grow(0.))
+            .child(controls.ml(-6.)),
     )
 }
 /// Popover card width matching the `AUTO` / `MIX` popovers (`336 px`) so device names have

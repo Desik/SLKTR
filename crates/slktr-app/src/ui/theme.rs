@@ -49,8 +49,8 @@ pub(crate) const ICON_LG: f32 = 16.0;
 
 /// Global header band height.
 pub(crate) const HEADER_H: f32 = 34.0;
-/// Global footer band height.
-pub(crate) const FOOTER_H: f32 = 14.0;
+/// Height of the bottom utility bar, which holds 22 px buttons.
+pub(crate) const FOOTER_H: f32 = 24.0;
 /// Standard control height.
 pub(crate) const CONTROL_H: f32 = 28.0;
 /// Dense control height.
