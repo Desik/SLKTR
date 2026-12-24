@@ -3,8 +3,8 @@
 //! columns on both decks.
 
 use super::controls::{
-    custom_stacked_compact_knob, deck_button_colors, deck_state_button, stacked_compact_knob,
-    tiny_button,
+    WheelControl, custom_stacked_compact_knob, deck_button_colors, deck_state_button,
+    stacked_compact_knob, tiny_button, wheel_moved,
 };
 use super::deck::{self, ResolvedGrid};
 use super::learn::LearnControl;
@@ -1859,6 +1859,10 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         RIGHT_KNOB_SLOT_W,
         move |s: &mut State, f| s.set_deck_wave_zoom_fraction(deck, f),
         move |s: &mut State| s.reset_deck_wave_zoom(deck),
+    )
+    .wheel_position(
+        move |s| s.deck_wave_zoom_fraction(deck),
+        move |s, f| s.set_deck_wave_zoom_fraction(deck, f),
     );
     col()
         .w(RIGHT_COLUMN_W)
@@ -1921,6 +1925,23 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         )
 }
 
+/// Pitch moves by percentage rather than fader travel: one notch is one press of the +/- buttons.
+fn wheel_pitch(state: &mut State, deck: usize, notches: f32) -> bool {
+    const PERCENT_PER_NOTCH: f32 = 0.1;
+    let id = ParamId::DECK_PITCHES[deck];
+    let pitch = state.param(id);
+    let wide = state.wide_pitch[deck] || pitch.abs() > 8.0;
+    let range = if wide { 12.0 } else { 8.0 };
+    let next = wheel_moved(pitch, notches * PERCENT_PER_NOTCH, -range, range);
+    if next == pitch {
+        return false;
+    }
+    // As with a drag, passing back under 8% must not change the fader's scale mid-gesture.
+    state.wide_pitch[deck] = wide;
+    state.set_param(id, next);
+    true
+}
+
 fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
     let id = ParamId::DECK_PITCHES[deck];
     let pitch = state.param(id);
@@ -1944,6 +1965,7 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
                 (drag.data - 2.0 * range * drag.dy / (drag.h - 10.0).max(1.0)).clamp(-range, range),
             );
         })
+        .wheel_edit(move |state, notches| wheel_pitch(state, deck, notches))
         .on_double_press(move |state: &mut State| state.set_param(id, 0.0))
         .child(
             el().absolute(10.0, 0.0)

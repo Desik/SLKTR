@@ -1,5 +1,5 @@
 //! Reusable rack controls. These are intentionally local to SLKTR rather than generic
-//! rune-kit widgets: the fader and knob gestures are part of the instrument's feel.
+//! toolkit widgets: the fader and knob gestures are part of the instrument's feel.
 //!
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
@@ -24,8 +24,8 @@ use crate::params::{
 use crate::preset::{ModuleKind, Theme};
 use crate::{DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS, SoundPresetChoice};
 use rune::{
-    Color, Cursor, Drag, El, Icon, Live, LiveText, Phase, ScrollSpec, TextStyle, col, el, icon,
-    row, text,
+    Color, Cursor, Drag, El, Icon, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col,
+    el, icon, row, text,
 };
 
 static KNOB_SCALE: Icon = Icon {
@@ -443,6 +443,97 @@ where
         .child(icon(glyph, ICON_MD).color(if active { p.bg } else { p.muted }))
 }
 
+/// Control travel per wheel notch: 50 notches cover the full range.
+const WHEEL_STEP: f32 = 0.02;
+/// Shift makes each notch this much smaller.
+const WHEEL_FINE: f32 = 0.1;
+/// Touchpad scroll distance that counts as one wheel notch.
+const WHEEL_NOTCH_POINTS: f32 = 100.0;
+
+/// Notches the wheel turned, positive for up, already scaled for Shift.
+fn wheel_notches(event: &WheelEvent) -> f32 {
+    // Windows turns Shift + wheel sideways; `ticks` and `unrouted_dy` keep the vertical turn.
+    let notches = event
+        .ticks
+        .unwrap_or_else(|| event.unrouted_dy.unwrap_or(event.dy) / WHEEL_NOTCH_POINTS);
+    if !notches.is_finite() {
+        0.0
+    } else if event.mods.shift {
+        notches * WHEEL_FINE
+    } else {
+        notches
+    }
+}
+
+/// Moves `value` by `delta` inside `min..=max`. The result sits on a fine decimal grid, so
+/// stepping away from a centre or unity mark and back lands on it exactly.
+pub(super) fn wheel_moved(value: f32, delta: f32, min: f32, max: f32) -> f32 {
+    const GRID: f32 = 1.0e5;
+    // Adding zero turns a rounded -0.0 into 0.0, which would otherwise read "-0.00".
+    (((value + delta) * GRID).round() / GRID + 0.0).clamp(min, max)
+}
+
+/// Mouse-wheel editing for knobs and faders.
+pub(super) trait WheelControl: Sized {
+    /// Calls `edit` with the notches turned; it returns whether anything changed. The control
+    /// takes every wheel over it, so a scrolling panel around it stays still even when the edit
+    /// is blocked or the value is at its limit.
+    fn wheel_edit(self, edit: impl Fn(&mut State, f32) -> bool + 'static) -> El;
+
+    /// Steps a 0..1 control position, read fresh for each event.
+    fn wheel_position(
+        self,
+        read: impl Fn(&State) -> f32 + 'static,
+        write: impl Fn(&mut State, f32) + 'static,
+    ) -> El {
+        self.wheel_edit(move |state, notches| {
+            let position = read(state);
+            let next = wheel_moved(position, notches * WHEEL_STEP, 0.0, 1.0);
+            let changed = next != position;
+            if changed {
+                write(state, next);
+            }
+            changed
+        })
+    }
+
+    /// Steps a parameter along its own curve.
+    fn wheel_param(self, id: ParamId) -> El {
+        self.wheel_position(
+            move |state| id.spec().normalize(state.param(id)),
+            move |state, position| state.set_param(id, id.spec().denormalize(position)),
+        )
+    }
+
+    /// Steps a gain along the fader law used by the volume and isolator faders.
+    fn wheel_gain(self, id: ParamId) -> El {
+        self.wheel_position(
+            move |state| gain_db_to_fader(state.param(id)),
+            move |state, position| state.set_param(id, gain_db_from_fader(position)),
+        )
+    }
+}
+
+impl WheelControl for El {
+    fn wheel_edit(self, edit: impl Fn(&mut State, f32) -> bool + 'static) -> El {
+        self.on_wheel(move |state: &mut State, event: WheelEvent, tx| {
+            if event.touch {
+                return false;
+            }
+            // Coasting after the fingers lift must not keep turning a control.
+            let notches = if event.momentum || state.wheel_edits_blocked() {
+                0.0
+            } else {
+                wheel_notches(&event)
+            };
+            if notches == 0.0 || !edit(state, notches) {
+                tx.live_only();
+            }
+            true
+        })
+    }
+}
+
 /// The one vertical gap every knob uses between its ring, silkscreen caption and value
 /// readout. Keeping this in one place makes every knob size share the same rhythm.
 const KNOB_LABEL_GAP: f32 = 3.0;
@@ -615,6 +706,7 @@ where
             let next = (drag.data - drag.dy / 150.0).clamp(0.0, 1.0);
             state.set_param(id, spec.denormalize(next));
         })
+        .wheel_param(id)
         .on_double_press(move |state: &mut State| {
             state.set_param(id, spec.default);
         })
@@ -706,7 +798,8 @@ pub(super) fn stacked_compact_knob(
 }
 
 /// A compact stacked knob for controls not backed by a `ParamId` (such as the deck zoom dial),
-/// using the shared compact stack with caller-owned drag and reset handlers.
+/// using the shared compact stack with caller-owned drag and reset handlers. The caller adds the
+/// wheel with [`WheelControl::wheel_position`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn custom_stacked_compact_knob(
     p: &Palette,
@@ -1064,6 +1157,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
             let next_position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
             state.set_param(id, gain_db_from_fader(next_position));
         })
+        .wheel_gain(id)
         .on_double_press(move |state: &mut State| {
             state.set_param(id, 0.0);
         })
@@ -1376,6 +1470,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
                 state.set_param(ParamId::CROSSFADER, position);
             }
         })
+        .wheel_param(ParamId::CROSSFADER)
         .on_double_press(State::reset_crossfader)
         .child(
             el().absolute(0.0, track_y)
@@ -2059,4 +2154,239 @@ pub(crate) fn dropdown_menu(state: &State) -> Option<DropdownMenu> {
         .child(list);
 
     Some(DropdownMenu { el, width, height })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PendingModal;
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    /// One mouse-wheel notch as Windows delivers it: Shift turns the points sideways.
+    fn notch(up: f32, shift: bool) -> WheelEvent {
+        let mods = rune::Mods {
+            shift,
+            ..Default::default()
+        };
+        let points = up * 100.0;
+        if shift {
+            WheelEvent::new(points, 0.0).unrouted_dy(Some(points))
+        } else {
+            WheelEvent::new(0.0, points)
+        }
+        .ticks(Some(up))
+        .notch(true)
+        .mods(mods)
+    }
+
+    #[test]
+    fn wheel_steps_scale_with_shift_and_clamp() {
+        assert_eq!(wheel_notches(&notch(1.0, false)), 1.0);
+        assert_eq!(wheel_notches(&notch(-2.0, false)), -2.0);
+        assert_eq!(wheel_notches(&notch(1.0, true)), WHEEL_FINE);
+        assert_eq!(wheel_notches(&notch(-1.0, true)), -WHEEL_FINE);
+        // A touchpad reports points only, and a sideways tilt is not a vertical turn.
+        let touchpad = WheelEvent::new(0.0, 50.0).precise(true);
+        assert_eq!(wheel_notches(&touchpad), 0.5);
+        assert_eq!(wheel_notches(&WheelEvent::new(100.0, 0.0)), 0.0);
+        assert_eq!(wheel_notches(&WheelEvent::new(0.0, f32::NAN)), 0.0);
+
+        assert_eq!(wheel_moved(0.99, 0.02, 0.0, 1.0), 1.0);
+        assert_eq!(wheel_moved(0.01, -0.02, 0.0, 1.0), 0.0);
+        // Away from unity and back lands on 0 dB exactly, not near it.
+        let mut position = GAIN_UNITY_FADER;
+        for _ in 0..7 {
+            position = wheel_moved(position, WHEEL_STEP, 0.0, 1.0);
+        }
+        for _ in 0..7 {
+            position = wheel_moved(position, -WHEEL_STEP, 0.0, 1.0);
+        }
+        assert_eq!(gain_db_from_fader(position), 0.0);
+        assert!(wheel_moved(0.1, -0.1, -8.0, 8.0).is_sign_positive());
+    }
+
+    struct Rig(rune::Runtime<State>);
+
+    impl Rig {
+        fn new(size: (f32, f32), setup: impl FnOnce(&mut State)) -> Self {
+            let mut rt = crate::app().headless_runtime(size, rune::Env::default());
+            rt.update(|state, _| setup(state));
+            rt.frame(FRAME);
+            rt.frame(FRAME);
+            Self(rt)
+        }
+
+        fn rect(&self, key: &str) -> [f32; 4] {
+            self.0
+                .elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("no {key}"))
+                .rect
+        }
+
+        fn wheel(&mut self, key: &str, event: WheelEvent) {
+            let [x, y, w, h] = self.rect(key);
+            let (x, y) = (x + w * 0.5, y + h * 0.5);
+            self.0.pointer_move(x, y);
+            self.0.wheel_event(event.at(x, y));
+            self.0.frame(FRAME);
+            // Long enough for the next event to start a new gesture.
+            self.0.frame(0.11);
+        }
+    }
+
+    #[test]
+    fn wheel_moves_each_kind_of_control_through_its_own_law() {
+        type Read = fn(&State) -> f32;
+        type Law = fn(f32) -> f32;
+        let fader: Law = gain_db_to_fader;
+        let same: Law = |value| value;
+        // key, stored value, value to control position, position moved by one notch
+        let controls: [(&str, Read, Law, f32); 6] = [
+            (
+                "dj-deck-0-gain",
+                |s| s.param(ParamId::DECK_GAINS[0]),
+                |v| ParamId::DECK_GAINS[0].spec().normalize(v),
+                WHEEL_STEP,
+            ),
+            (
+                "fader-0-1",
+                |s| s.param(ParamId::BAND_GAINS[0][1]),
+                fader,
+                WHEEL_STEP,
+            ),
+            (
+                "center-bay-deck-1-volume",
+                |s| s.param(ParamId::DECK_GAINS[1]),
+                fader,
+                WHEEL_STEP,
+            ),
+            (
+                "crossfader",
+                |s| s.param(ParamId::CROSSFADER),
+                same,
+                WHEEL_STEP * 2.0,
+            ),
+            (
+                "dj-deck-1-pitch",
+                |s| s.param(ParamId::DECK_PITCHES[1]),
+                same,
+                0.1,
+            ),
+            (
+                "dj-deck-0-zoom",
+                |s| s.deck_wave_zoom_fraction(0),
+                same,
+                WHEEL_STEP,
+            ),
+        ];
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.library_visible = false;
+        });
+        for (key, read, position, step) in controls {
+            let at = |rig: &Rig| position(read(&rig.0.state));
+            let start = at(&rig);
+            rig.wheel(key, notch(1.0, false));
+            let up = at(&rig);
+            assert!((up - start - step).abs() < 1.0e-4, "{key}: {start} {up}");
+            rig.wheel(key, notch(-1.0, true));
+            let fine = at(&rig);
+            assert!(
+                (up - fine - step * WHEEL_FINE).abs() < 1.0e-4,
+                "{key}: {up} {fine}"
+            );
+            // Events in one frame each build on the one before.
+            let [x, y, w, h] = rig.rect(key);
+            let at_centre = |up| notch(up, false).at(x + w * 0.5, y + h * 0.5);
+            rig.0.wheel_event(at_centre(-1.0));
+            rig.0.wheel_event(at_centre(-1.0));
+            rig.0.frame(FRAME);
+            rig.0.frame(0.11);
+            assert!((fine - at(&rig) - step * 2.0).abs() < 1.0e-4, "{key}");
+            rig.wheel(key, notch(500.0, false));
+            let top = at(&rig);
+            rig.wheel(key, notch(1.0, false));
+            assert_eq!(at(&rig), top, "{key} stops at its limit");
+            rig.wheel(key, notch(-1.0, false));
+            assert!((top - at(&rig) - step).abs() < 1.0e-4, "{key} comes back");
+        }
+    }
+
+    #[test]
+    fn wheel_is_ignored_behind_a_modal_and_during_midi_learn() {
+        let blocks: [fn(&mut State); 4] = [
+            |state| state.ask(PendingModal::Stop),
+            State::open_smart_crate_modal_create,
+            State::toggle_midi_learn,
+            |state| {
+                state.toggle_hamburger();
+                state.arm_library_reset(true);
+            },
+        ];
+        for (index, block) in blocks.into_iter().enumerate() {
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+            });
+            let id = ParamId::DECK_GAINS[0];
+            let before = rig.0.state.param(id);
+            rig.0.update(|state, _| block(state));
+            assert!(rig.0.state.wheel_edits_blocked(), "block {index}");
+            rig.0.frame(FRAME);
+            rig.wheel("dj-deck-0-gain", notch(1.0, false));
+            assert_eq!(rig.0.state.param(id), before, "block {index}");
+            assert_eq!(rig.0.state.learn.armed(), None, "the wheel never arms");
+        }
+    }
+
+    #[test]
+    fn wheel_over_a_knob_never_scrolls_the_console() {
+        let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+            state.library_visible = false;
+            state.fx_visible = true;
+            state.sampler_drawer = true;
+        });
+        let id = ParamId::DECK_GAINS[0];
+        let key = "dj-deck-0-gain";
+        let resting = rig.rect(key);
+        rig.wheel(key, notch(-1.0, false));
+        let lowered = rig.0.state.param(id);
+        assert!(lowered < 0.0);
+        // At its lowest value, or blocked by Learn, the knob still takes the wheel.
+        rig.0.update(|state, _| state.params.set(id, id.spec().min));
+        rig.wheel(key, notch(-1.0, false));
+        assert_eq!(rig.rect(key), resting);
+        rig.0.update(|state, _| state.toggle_midi_learn());
+        rig.0.frame(FRAME);
+        let learning = rig.rect(key);
+        rig.wheel(key, notch(-1.0, false));
+        assert_eq!(rig.rect(key), learning);
+        rig.0.update(|state, _| state.toggle_midi_learn());
+        rig.0.frame(FRAME);
+        // The same wheel beside the knob does scroll, so the check above means something.
+        let [x, y, ..] = rig.rect("console-scroll");
+        let at = (x + 2.0, y + 2.0);
+        rig.0.pointer_move(at.0, at.1);
+        rig.0
+            .wheel_event(WheelEvent::new(0.0, -100.0).precise(true).at(at.0, at.1));
+        rig.0.frame(FRAME);
+        assert!(rig.rect(key)[1] < resting[1]);
+    }
+
+    #[test]
+    fn wheel_brings_the_live_high_pass_out_of_off() {
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.params.set(ParamId::DECK_SOURCES[0], 1.0);
+        });
+        let key = "deck-0-live-hpf";
+        assert_eq!(rig.0.state.live_hpf_hz[0], 0.0);
+        rig.wheel(key, notch(1.0, true));
+        assert_eq!(rig.0.state.live_hpf_hz[0], 20.0);
+        rig.wheel(key, notch(1.0, false));
+        assert!(rig.0.state.live_hpf_hz[0] > 20.0);
+        rig.wheel(key, notch(-1.0, false));
+        rig.wheel(key, notch(-1.0, false));
+        assert_eq!(rig.0.state.live_hpf_hz[0], 0.0);
+    }
 }

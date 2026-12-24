@@ -1,7 +1,7 @@
 //! Deck transport strips and shared deck widgets.
 
 use super::controls::{
-    deck_button_colors, dense_chip, dropdown_trigger, labeled_icon_button,
+    WheelControl, deck_button_colors, dense_chip, dropdown_trigger, labeled_icon_button,
     labeled_icon_button_trailing, segmented_horizontal_flex, tiny_button,
 };
 use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, REWIND};
@@ -1774,6 +1774,26 @@ fn live_gain_text(db: f32) -> String {
     format!("{db:+.1} dB")
 }
 
+fn live_knob_fraction(state: &State, deck: usize, kind: LiveKnobKind) -> f32 {
+    match kind {
+        LiveKnobKind::Gain => live_gain_fraction(state.param(ParamId::DECK_GAINS[deck])),
+        LiveKnobKind::Hpf => live_hpf_fraction(state.live_hpf_hz[deck]),
+        LiveKnobKind::Width => live_width_fraction(state.live_width_pct[deck]),
+        LiveKnobKind::Buf => live_buf_fraction(state.live_buf_ms[deck]),
+    }
+}
+
+fn set_live_knob(state: &mut State, deck: usize, kind: LiveKnobKind, fraction: f32) {
+    match kind {
+        LiveKnobKind::Gain => {
+            state.set_param(ParamId::DECK_GAINS[deck], live_gain_from_fraction(fraction));
+        }
+        LiveKnobKind::Hpf => state.set_live_hpf_hz(deck, live_hpf_from_fraction(fraction)),
+        LiveKnobKind::Width => state.set_live_width_pct(deck, live_width_from_fraction(fraction)),
+        LiveKnobKind::Buf => state.set_live_buf_ms(deck, live_buf_from_fraction(fraction)),
+    }
+}
+
 /// Self-contained runtime live knob: local dial icons, drag saved in drag.data with dy/150 like
 /// the ParamId-bound controls, and double-click reset to the locked default.
 #[allow(clippy::too_many_arguments)]
@@ -1851,17 +1871,23 @@ fn live_knob(
                 drag.data = fraction;
             }
             let next = (drag.data - drag.dy / LIVE_KNOB_TRAVEL).clamp(0.0, 1.0);
-            match kind {
-                LiveKnobKind::Gain => {
-                    state.set_param(ParamId::DECK_GAINS[deck], live_gain_from_fraction(next))
-                }
-                LiveKnobKind::Hpf => state.set_live_hpf_hz(deck, live_hpf_from_fraction(next)),
-                LiveKnobKind::Width => {
-                    state.set_live_width_pct(deck, live_width_from_fraction(next))
-                }
-                LiveKnobKind::Buf => state.set_live_buf_ms(deck, live_buf_from_fraction(next)),
-            }
+            set_live_knob(state, deck, kind, next);
         })
+        .wheel_position(
+            move |state| live_knob_fraction(state, deck, kind),
+            move |state, next| {
+                // OFF is a stretch of travel that always reads back as 0, so a small step up
+                // from it would never get out. Go straight to the lowest cutoff instead.
+                let leaving_off =
+                    matches!(kind, LiveKnobKind::Hpf) && state.live_hpf_hz[deck] <= 0.0;
+                let next = if leaving_off {
+                    next.max(LIVE_HPF_OFF_FRACTION)
+                } else {
+                    next
+                };
+                set_live_knob(state, deck, kind, next);
+            },
+        )
         .on_double_press(move |state: &mut State| match kind {
             LiveKnobKind::Gain => state.set_param(ParamId::DECK_GAINS[deck], 0.0),
             LiveKnobKind::Hpf => state.set_live_hpf_hz(deck, 0.0),

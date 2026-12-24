@@ -1,9 +1,9 @@
 //! Rack sections: deck isolators and the FX modules.
 
 use super::controls::{
-    ChevronDirection, band_fader, compact_knob, crossfader_widget, dropdown_trigger_ghost,
-    momentary_button, power_button, preset_step_button, segmented_horizontal, stacked_compact_knob,
-    stacked_knob, tiny_button,
+    ChevronDirection, WheelControl, band_fader, compact_knob, crossfader_widget,
+    dropdown_trigger_ghost, momentary_button, power_button, preset_step_button,
+    segmented_horizontal, stacked_compact_knob, stacked_knob, tiny_button,
 };
 use super::learn::LearnControl;
 use super::theme::{
@@ -303,6 +303,7 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
             let position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
             state.set_param(id, gain_db_from_fader(position));
         })
+        .wheel_gain(id)
         .on_double_press(move |state: &mut State| {
             state.set_param(id, id.spec().default);
         })

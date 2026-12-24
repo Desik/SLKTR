@@ -91,6 +91,14 @@ impl State {
         }
     }
 
+    /// Whether a mouse wheel over a knob or fader must leave its value alone: something is asking
+    /// for an answer, or MIDI Learn is choosing a control.
+    pub(crate) fn wheel_edits_blocked(&self) -> bool {
+        self.modal.is_some()
+            || self.hamburger_pane() == Some(HamburgerPane::ResetArmed)
+            || self.learn.active()
+    }
+
     pub(crate) fn open_editor(&mut self, editor: Editor) {
         self.close_library_menu();
         match &mut self.modal {

@@ -3,7 +3,7 @@
 //! limiter status and the crossfader.
 
 use super::controls::{
-    KnobLayout, dense_chip, knob, param_knob, power_button, segmented_horizontal,
+    KnobLayout, WheelControl, dense_chip, knob, param_knob, power_button, segmented_horizontal,
     segmented_vertical, stacked_knob, tiny_button,
 };
 use super::learn::LearnControl;
@@ -684,6 +684,7 @@ fn deck_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
             let position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
             state.set_param(id, gain_db_from_fader(position));
         })
+        .wheel_gain(id)
         .on_double_press(move |state: &mut State| {
             state.set_param(id, id.spec().default);
         })
@@ -1086,6 +1087,7 @@ fn crossfader(p: &Palette, state: &State, bridge_extra_width: f32) -> El {
                 state.set_param(ParamId::CROSSFADER, position);
             }
         })
+        .wheel_param(ParamId::CROSSFADER)
         .on_double_press(|state: &mut State| state.reset_crossfader())
         .child(
             el().absolute(0.0, track_y)
