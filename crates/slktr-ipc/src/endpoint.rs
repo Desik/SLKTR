@@ -140,14 +140,19 @@ fn in_default_dir(file: &str) -> Result<String, IpcError> {
 fn private_temp_dir() -> Result<std::path::PathBuf, IpcError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
 
     let temp = std::env::temp_dir();
     // The owner of a file we create is our uid, which std does not otherwise expose.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let probe = temp.join(format!("slktr-uid-{}-{nanos}", std::process::id()));
+    // Threads can read the same time: macOS clocks tick in microseconds.
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let probe = temp.join(format!("slktr-uid-{}-{nanos}-{n}", std::process::id()));
     let uid = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -196,5 +201,15 @@ mod tests {
             assert!(Endpoint::new("relative/path").is_err());
             assert!(Endpoint::new(&"/x".repeat(80)).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_can_look_up_the_private_directory_at_once() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..200).for_each(|_| drop(private_temp_dir().unwrap())));
+            }
+        });
     }
 }
