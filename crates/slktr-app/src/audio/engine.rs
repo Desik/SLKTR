@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
+use super::capture::{CaptureHost, CaptureState};
 use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
 use super::deck::Deck;
 use super::deck_load::{DeckLoad, DeckLoadSlot, LandedDeckLoad};
@@ -657,8 +658,6 @@ pub struct Shared {
     sampler_loop_mask: AtomicU16,
     sampler_selected_pad: AtomicU8,
     sampler_playhead: AtomicU32,
-    /// Runtime-only per-deck live-input silence. Does not touch ParamStore or presets.
-    live_mute: [AtomicBool; DECK_COUNT],
     /// Runtime-only per-deck LIVE conditioning: buffer target ms, HPF cutoff Hz (0 = OFF) and
     /// stereo width percent. Never serialized and never a `ParamId`.
     live_buf_ms: [AtomicU32; DECK_COUNT],
@@ -696,7 +695,6 @@ impl Shared {
             sampler_loop_mask: AtomicU16::new(0),
             sampler_selected_pad: AtomicU8::new(0),
             sampler_playhead: AtomicU32::new((-1.0f32).to_bits()),
-            live_mute: std::array::from_fn(|_| AtomicBool::new(false)),
             live_buf_ms: std::array::from_fn(|_| AtomicU32::new(DEFAULT_LIVE_BUFFER_MS.to_bits())),
             live_hpf_hz: std::array::from_fn(|_| AtomicU32::new(DEFAULT_LIVE_HPF_HZ.to_bits())),
             live_width_pct: std::array::from_fn(|_| {
@@ -1068,6 +1066,7 @@ impl Engine {
         let input = Arc::new(Mutex::new(LiveInputController::new(
             [producer_a, producer_b],
             [stats_a.clone(), stats_b.clone()],
+            CaptureHost::system(),
         )));
         let dsp = Dsp::new([
             InputBus::new(consumer_a, stats_a),
@@ -1132,7 +1131,9 @@ impl Engine {
         let autoplay = load
             .current(request)
             .ok_or_else(|| "Superseded deck load".to_owned())?
-            .autoplay;
+            .autoplay
+            // A LIVE deck never plays its file, so it cannot start by itself back in FILE.
+            && !shared.params.get_bool(ParamId::DECK_SOURCES[deck]);
         let summary = Self::replace_track(shared, deck, track, keylock, autoplay)?;
         load.land(request, summary.clone());
         Ok(summary)
@@ -1645,21 +1646,28 @@ impl Engine {
         input.sync();
     }
 
-    pub fn set_deck_input_device(&self, deck: usize, name: Option<String>) -> Result<(), String> {
+    pub fn set_deck_input_device(
+        &self,
+        deck: usize,
+        name: Option<String>,
+    ) -> Result<(), CaptureState> {
         if deck >= DECK_COUNT {
-            return Err(format!("deck {deck} is out of range"));
+            return Err(CaptureState::NoDevice);
         }
-        let mut input = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut input = self.lock_input();
         input.set_device(deck, name);
         input.sync();
-        let status = input.status(deck).to_owned();
-        if status.starts_with("Input error") || status.starts_with("No audio") {
-            return Err(status);
+        let state = input.state(deck);
+        if state.is_failure() {
+            return Err(state.clone());
         }
         Ok(())
+    }
+
+    fn lock_input(&self) -> MutexGuard<'_, LiveInputController> {
+        self.input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn deck_input_device(&self, deck: usize) -> Option<String> {
@@ -1670,34 +1678,19 @@ impl Engine {
             .map(str::to_owned)
     }
 
-    /// Switches one deck between FILE and LIVE and opens/releases its capture stream.
-    pub fn set_deck_source(&self, deck: usize, live: bool) -> Result<(), String> {
+    /// Switches one deck between FILE and LIVE and opens/releases its capture stream. A deck
+    /// whose stream does not open stays in FILE.
+    pub fn set_deck_source(&self, deck: usize, live: bool) -> Result<(), CaptureState> {
         if deck >= DECK_COUNT {
-            return Err(format!("deck {deck} is out of range"));
+            return Err(CaptureState::NoDevice);
         }
         self.shared
             .params
-            .set(ParamId::DECK_SOURCES[deck], if live { 1.0 } else { 0.0 });
-        if !live {
-            self.shared.live_mute[deck].store(false, ORDER);
+            .set_bool(ParamId::DECK_SOURCES[deck], live);
+        match self.sync_deck_sources()[deck].take() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
         }
-        let mut input = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        input.set_live(deck, live);
-        input.sync();
-        if live {
-            let status = input.status(deck).to_owned();
-            if status.starts_with("Input error") || status.starts_with("No audio") {
-                input.set_live(deck, false);
-                input.sync();
-                self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
-                self.shared.live_mute[deck].store(false, ORDER);
-                return Err(status);
-            }
-        }
-        Ok(())
     }
 
     pub fn deck_source_live(&self, deck: usize) -> bool {
@@ -1711,94 +1704,67 @@ impl Engine {
         self.shared.set_deck_fx_hold(deck, held);
     }
 
-    /// Reconciles capture streams after a preset or MIDI mapping writes the source parameters.
-    pub fn sync_deck_sources(&self) {
-        let live = [
-            self.shared.params.get_bool(ParamId::DECK_A_SOURCE),
-            self.shared.params.get_bool(ParamId::DECK_B_SOURCE),
-        ];
-        let mut input = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// Follows the source parameters, whoever wrote them: the UI, a preset or MIDI. A deck
+    /// entering LIVE is paused; one whose stream does not open returns to FILE as it was.
+    pub fn sync_deck_sources(&self) -> [Option<CaptureState>; 2] {
+        self.follow_sources(&mut self.lock_input())
+    }
+
+    fn follow_sources(&self, input: &mut LiveInputController) -> [Option<CaptureState>; 2] {
+        let live = ParamId::DECK_SOURCES.map(|source| self.shared.params.get_bool(source));
+        let entered: [bool; 2] = std::array::from_fn(|deck| live[deck] && !input.is_live(deck));
         for (deck, live) in live.into_iter().enumerate() {
             input.set_live(deck, live);
-            if !live {
-                self.shared.live_mute[deck].store(false, ORDER);
+        }
+        input.sync();
+        let failures = [0, 1].map(|deck| {
+            let state = input.state(deck);
+            state.is_failure().then(|| state.clone())
+        });
+        for deck in 0..DECK_COUNT {
+            if failures[deck].is_some() {
+                self.return_to_file(input, deck);
+            } else if entered[deck] {
+                self.cancel_load_autoplay(deck);
+                self.pause_deck(deck);
             }
         }
         input.sync();
+        failures
+    }
+
+    fn return_to_file(&self, input: &mut LiveInputController, deck: usize) {
+        self.shared
+            .params
+            .set_bool(ParamId::DECK_SOURCES[deck], false);
+        input.set_live(deck, false);
     }
 
     /// Polls stream health. A lost deck is returned to FILE without touching the other deck.
-    pub fn poll_live_inputs(&self) -> [Option<String>; 2] {
-        let live = [
-            self.shared.params.get_bool(ParamId::DECK_A_SOURCE),
-            self.shared.params.get_bool(ParamId::DECK_B_SOURCE),
-        ];
-        let mut input = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (deck, live) in live.into_iter().enumerate() {
-            input.set_live(deck, live);
-            if !live {
-                self.shared.live_mute[deck].store(false, ORDER);
+    pub fn poll_live_inputs(&self) -> [Option<CaptureState>; 2] {
+        let mut input = self.lock_input();
+        let mut ended = self.follow_sources(&mut input);
+        for (deck, lost) in input.poll().into_iter().enumerate() {
+            if lost.is_some() {
+                self.return_to_file(&mut input, deck);
+                ended[deck] = lost;
             }
         }
-        input.sync();
-        let mut open_errors = [None, None];
-        for deck in 0..DECK_COUNT {
-            if !live[deck] {
-                continue;
-            }
-            let status = input.status(deck).to_owned();
-            if status.starts_with("Input error") || status.starts_with("No audio") {
-                self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
-                input.set_live(deck, false);
-                open_errors[deck] = Some(status);
-            }
-        }
-        if open_errors.iter().any(Option::is_some) {
-            input.sync();
-        }
-        let mut messages = input.poll();
-        for (deck, message) in messages.iter_mut().enumerate() {
-            if message.is_none() {
-                *message = open_errors[deck].take();
-            }
-        }
-        let mut changed = false;
-        for (deck, message) in messages.iter().enumerate() {
-            if message.is_some() && live[deck] {
-                self.shared.params.set(ParamId::DECK_SOURCES[deck], 0.0);
-                input.set_live(deck, false);
-                self.shared.live_mute[deck].store(false, ORDER);
-                changed = true;
-            }
-        }
+        ended
+    }
+
+    pub fn deck_input_state(&self, deck: usize) -> CaptureState {
+        self.lock_input().state(deck).clone()
+    }
+
+    pub fn refresh_input_state(&self, deck: usize, current: &mut CaptureState) -> bool {
+        let input = self.lock_input();
+        let state = input.state(deck);
+        let changed = state != current;
         if changed {
-            input.sync();
+            state.clone_into(current);
         }
-        messages
-    }
-
-    pub fn deck_input_status(&self, deck: usize) -> String {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .status(deck)
-            .to_owned()
-    }
-
-    pub fn refresh_input_status(&self, deck: usize, text: &mut String) -> bool {
-        let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
-        let status = input.status(deck);
-        if status == text {
-            return false;
-        }
-        status.clone_into(text);
-        true
+        changed
     }
 
     pub fn deck_input_stats(&self, deck: usize) -> (u64, u64) {
@@ -1810,26 +1776,18 @@ impl Engine {
         stats.map_or((0, 0), |stats| (stats.underruns(), stats.overruns()))
     }
 
-    /// Runtime-only live-input silence. The capture stream stays warm for instant unmute.
+    /// The deck's effective live-input silence. The capture stream stays warm for instant unmute.
     pub fn set_deck_live_muted(&self, deck: usize, muted: bool) {
-        if let Some(flag) = self.shared.live_mute.get(deck) {
-            flag.store(muted, ORDER);
-        }
-        let stats = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stats(deck);
-        if let Some(stats) = stats {
+        if let Some(stats) = self.lock_input().stats(deck) {
             stats.set_muted(muted);
         }
     }
 
+    #[cfg(test)]
     pub fn deck_input_muted(&self, deck: usize) -> bool {
-        self.shared
-            .live_mute
-            .get(deck)
-            .is_some_and(|flag| flag.load(ORDER))
+        self.lock_input()
+            .stats(deck)
+            .is_some_and(|stats| stats.is_muted())
     }
 
     /// Drains peaks accumulated since the previous poll plus the latched clip flag.
@@ -2960,7 +2918,6 @@ impl Dsp {
             bus.set_buffer_target_ms(f32::from_bits(shared.live_buf_ms[deck].load(ORDER)));
             bus.set_hpf_hz(f32::from_bits(shared.live_hpf_hz[deck].load(ORDER)));
             bus.set_width_pct(f32::from_bits(shared.live_width_pct[deck].load(ORDER)));
-            bus.set_muted(shared.live_mute[deck].load(ORDER));
             bus.read_block(frames, live);
         }
 

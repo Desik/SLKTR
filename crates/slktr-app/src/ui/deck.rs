@@ -1442,7 +1442,7 @@ fn live_health_badge(state: &State, deck: usize) -> El {
             .center()
             .child(label("STANDBY", TYPE_META, 800.0, p.dim));
     }
-    if crate::live_input_identity_from_status(&state.deck_input_status[deck]).is_none() {
+    if state.deck_input_status[deck].device().is_none() {
         return el().key(format!("deck-{deck}-input-health")).inert();
     }
     let healthy = underruns == 0 && overruns == 0;
@@ -1524,7 +1524,7 @@ fn live_wave_bar_half(peak: f32, max_half: f32) -> f32 {
 /// the stereo L/R meters and CLIP pill docked along its bottom edge.
 fn live_canvas(state: &State, deck: usize, accent: Color) -> El {
     let live_on = state.deck_live_is_on(deck);
-    let muted = state.deck_input_muted[deck];
+    let muted = state.deck_live_is_muted(deck);
     let wave_color = if !live_on {
         accent.alpha(0.18)
     } else if muted {
@@ -1589,7 +1589,7 @@ pub(super) fn live_meters(state: &State, deck: usize) -> El {
 pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El {
     let p = palette(state.settings.theme);
     let live_on = state.deck_live_is_on(deck);
-    let muted = state.deck_input_muted[deck];
+    let muted = state.deck_live_is_muted(deck);
     let power = tiny_button(
         p,
         format!("deck-{deck}-live-power"),

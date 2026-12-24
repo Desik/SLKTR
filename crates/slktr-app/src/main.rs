@@ -14,6 +14,9 @@ mod audio;
 mod autodj;
 #[cfg(test)]
 mod deck_load_tests;
+mod deck_source;
+#[cfg(test)]
+mod deck_source_tests;
 mod held;
 #[cfg(test)]
 mod held_tests;
@@ -47,6 +50,7 @@ use crate::track_meta::{
 };
 #[cfg(test)]
 use crate::track_meta::{BeatGrid, ImportSource, ImportedTrack};
+use audio::capture::CaptureState;
 use audio::clock::{ClockFrame, MASTER_NONE};
 use audio::deck_load::{DeckLoad, DeckLoadSource};
 use audio::input::{
@@ -57,6 +61,7 @@ use audio::meter::MeterFrame;
 use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, InputDeviceInfo, OutputDevice};
+use deck_source::DeckInput;
 use held::{HeldControl, HeldControls};
 use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
@@ -1118,14 +1123,12 @@ pub struct State {
     /// Momentary controls held by a key, the pointer or MIDI.
     held: HeldControls,
     pub input_devices: Vec<InputDeviceInfo>,
-    pub deck_input_status: [String; 2],
+    pub deck_input_status: [CaptureState; 2],
     pub deck_input_underruns: [u64; 2],
     pub deck_input_overruns: [u64; 2],
     pub live_input_stats: [LiveText; 2],
-    /// Runtime-only live input power state per deck (true = ON/active, false = OFF/standby).
-    pub deck_live_enabled: [bool; 2],
-    /// Runtime-only live input silence per deck. The capture stream stays warm while muted.
-    pub deck_input_muted: [bool; 2],
+    /// Each deck's source. Read it through [`State::deck_input`].
+    deck_inputs: [DeckInput; 2],
     /// Per-deck [L, R] live input meter levels, normalized 0..=1 and smoothed at the poll rate.
     pub live_input_meters: [[Live<f32>; 2]; 2],
     /// Segmented LED ballistics for the LIVE waveform dock's L/R meters.
@@ -1405,7 +1408,7 @@ impl State {
         let deck_playing = std::array::from_fn(|deck| engine.is_playing_deck(deck));
         let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
         let input_devices = engine.cached_live_input_devices();
-        let deck_input_status = std::array::from_fn(|deck| engine.deck_input_status(deck));
+        let deck_input_status = std::array::from_fn(|deck| engine.deck_input_state(deck));
         let live_buf_ms =
             std::array::from_fn(|deck| sanitize_live_buf_ms(engine.deck_live_buffer_ms(deck)));
         let live_hpf_hz =
@@ -1547,8 +1550,7 @@ impl State {
             deck_input_underruns: [0; 2],
             deck_input_overruns: [0; 2],
             live_input_stats: std::array::from_fn(|_| LiveText::new("UR 0 · OR 0")),
-            deck_live_enabled: [true; 2],
-            deck_input_muted: [false; 2],
+            deck_inputs: [DeckInput::File; 2],
             live_input_meters: std::array::from_fn(|_| std::array::from_fn(|_| Live::new(0.0))),
             live_input_segments: std::array::from_fn(|_| {
                 std::array::from_fn(|_| SegmentMeter::new())
@@ -1825,6 +1827,13 @@ impl State {
     }
 
     pub fn toggle_play(&mut self, deck: usize) {
+        if self.deck_source_live(deck) {
+            self.status = format!(
+                "{} is in LIVE mode; play and pause are FILE actions.",
+                deck_label(deck)
+            );
+            return;
+        }
         self.disengage_manual_override();
         if self.engine.is_playing_deck(deck) {
             // Pausing means silence: a load in progress must not start the deck again.
@@ -1897,16 +1906,9 @@ impl State {
         self.pad_cue_active = None;
         self.pad_loop_mask = 0;
         self.last_hit_pad = None;
-        let live = [
-            self.deck_source_live(0) || self.engine.deck_source_live(0),
-            self.deck_source_live(1) || self.engine.deck_source_live(1),
-        ];
-        let next_muted = global_stop_params_and_mutes(&self.params, live, self.deck_input_muted);
+        stop_latched_fx(&self.params);
         for deck in 0..2 {
-            if next_muted[deck] != self.deck_input_muted[deck] || live[deck] {
-                self.deck_input_muted[deck] = next_muted[deck];
-                self.engine.set_deck_live_muted(deck, next_muted[deck]);
-            }
+            self.set_deck_input(deck, self.deck_input(deck).with_mute());
         }
         self.engine.clear_fx_tails();
         self.status =
@@ -4371,17 +4373,13 @@ impl State {
                     ),
                     Err(error) => format!("Input changed; could not save settings: {error}"),
                 };
-                self.deck_input_status[deck] = self.engine.deck_input_status(deck);
+                self.deck_input_status[deck] = self.engine.deck_input_state(deck);
             }
-            Err(error) => {
-                self.deck_input_status[deck] = error.clone();
-                self.status = error;
+            Err(failure) => {
+                self.status = failure.to_string();
+                self.deck_input_status[deck] = failure;
             }
         }
-    }
-
-    pub fn deck_source_live(&self, deck: usize) -> bool {
-        self.params.get_bool(ParamId::DECK_SOURCES[deck.min(1)])
     }
 
     /// The decoded peak envelope for the deck waveform, shared with zero audio-thread work.
@@ -4389,27 +4387,18 @@ impl State {
         self.engine.track_deck_overview(deck)
     }
 
-    /// Returns true when the deck is in LIVE mode and its LIVE ON/OFF power switch is ON.
-    pub fn deck_live_is_on(&self, deck: usize) -> bool {
-        let deck = deck.min(1);
-        self.deck_source_live(deck) && self.deck_live_enabled[deck]
-    }
-
     /// Toggles a LIVE deck between active (`ON`) and standby (`OFF`). Distinct from `MUTE`,
     /// which only silences an active `ON` stream.
     pub fn toggle_live_enabled(&mut self, deck: usize) {
         let deck = deck.min(1);
-        if !self.deck_source_live(deck) {
+        let DeckInput::Live { power, muted } = self.deck_input(deck) else {
             return;
-        }
-        let next = !self.deck_live_enabled[deck];
-        self.deck_live_enabled[deck] = next;
-        if next {
-            self.engine
-                .set_deck_live_muted(deck, self.deck_input_muted[deck]);
+        };
+        let power = !power;
+        self.set_deck_input(deck, DeckInput::Live { power, muted });
+        if power {
             self.status = format!("{} live input ON.", deck_label(deck));
         } else {
-            self.engine.set_deck_live_muted(deck, true);
             self.live_input_waveform[deck].fill(0.0);
             if let Ok(mut shared) = self.live_input_waveform_shared[deck].lock() {
                 shared.fill(0.0);
@@ -4460,25 +4449,28 @@ impl State {
         self.close_dropdown();
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
         let result = self.engine.set_deck_source(deck, live);
-        // Switching source always starts from an unmuted, powered-on runtime state: LIVE begins
-        // audible, and leaving LIVE clears any silence that belonged to the closed capture stream.
+        // Always from the start: LIVE begins audible, and FILE keeps nothing of the closed input.
         if deck < 2 {
-            self.deck_live_enabled[deck] = true;
-            self.deck_input_muted[deck] = false;
-            self.engine.set_deck_live_muted(deck, false);
+            let input = if self.deck_source_live(deck) {
+                DeckInput::LIVE
+            } else {
+                DeckInput::File
+            };
+            self.set_deck_input(deck, input);
+            self.deck_playing[deck] = self.engine.is_playing_deck(deck);
         }
         match result {
             Ok(()) => {
-                self.deck_input_status[deck] = self.engine.deck_input_status(deck);
+                self.deck_input_status[deck] = self.engine.deck_input_state(deck);
                 self.status = format!(
                     "{} source: {}",
                     deck_label(deck),
                     if live { "LIVE" } else { "FILE" }
                 );
             }
-            Err(error) => {
-                self.deck_input_status[deck] = error.clone();
-                self.status = error;
+            Err(failure) => {
+                self.status = failure.to_string();
+                self.deck_input_status[deck] = failure;
             }
         }
         if deck < 2 {
@@ -4494,29 +4486,25 @@ impl State {
     /// FILE decks and standby (OFF) LIVE decks are left untouched.
     pub fn toggle_live_mute(&mut self, deck: usize) {
         let deck = deck.min(1);
-        if self.deck_source_live(deck) && !self.deck_live_enabled[deck] {
-            self.status = format!("{} live input is OFF.", deck_label(deck));
-            return;
-        }
-        let is_live = self.deck_live_is_on(deck);
-        let mut muted = self.deck_input_muted[deck];
-        match toggle_live_mute_state(is_live, &mut muted) {
-            Ok(now_muted) => {
-                self.deck_input_muted[deck] = now_muted;
-                self.engine.set_deck_live_muted(deck, now_muted);
-                self.status = if now_muted {
+        self.status = match self.deck_input(deck) {
+            // FILE decks reject it, so playback is never confused with live-input silence.
+            DeckInput::File => "LIVE input only.".to_owned(),
+            DeckInput::Live { power: false, .. } => {
+                format!("{} live input is OFF.", deck_label(deck))
+            }
+            DeckInput::Live { power, muted } => {
+                let muted = !muted;
+                self.set_deck_input(deck, DeckInput::Live { power, muted });
+                if muted {
                     format!(
                         "{} live input SILENCED (stream stays warm).",
                         deck_label(deck)
                     )
                 } else {
                     format!("{} live input unmuted.", deck_label(deck))
-                };
+                }
             }
-            Err(message) => {
-                self.status = message.to_owned();
-            }
-        }
+        };
     }
 
     /// Clears live input dropouts, overruns and the latched clip flag for one deck.
@@ -4535,7 +4523,8 @@ impl State {
     /// Active LIVE device label for the deck header: "IN: <device>" or "IN: NO INPUT".
     pub fn live_input_identity(&self, deck: usize) -> String {
         let deck = deck.min(1);
-        live_input_identity_from_status(&self.deck_input_status[deck])
+        self.deck_input_status[deck]
+            .device()
             .map_or_else(|| "IN: NO INPUT".to_owned(), |name| format!("IN: {name}"))
     }
 
@@ -4706,16 +4695,25 @@ impl State {
         self.status = format!("{} live controls reset to flat defaults.", deck_label(deck));
     }
 
-    /// Reconciles runtime live mutes with the source parameters after a preset or snapshot
-    /// restore. Decks that are no longer LIVE are always unmuted so no stale mute survives.
+    /// Re-applies each deck's source to the engine after a preset or snapshot restore: OFF and
+    /// MUTE survive for LIVE decks, and nothing survives for the others.
     fn sync_live_input_mutes(&mut self) {
         for deck in 0..2 {
-            if !self.deck_source_live(deck) {
-                self.deck_input_muted[deck] = false;
+            let input = self.deck_input(deck);
+            self.set_deck_input(deck, input);
+            if input == DeckInput::File {
                 self.live_preset_save_armed[deck] = false;
             }
-            self.engine
-                .set_deck_live_muted(deck, self.deck_input_muted[deck]);
+        }
+    }
+
+    /// Follows source parameters that a preset has just written.
+    fn sync_preset_sources(&mut self) {
+        let failures = self.engine.sync_deck_sources();
+        self.sync_live_input_mutes();
+        for (deck, failure) in failures.into_iter().enumerate() {
+            self.deck_input_status[deck] =
+                failure.unwrap_or_else(|| self.engine.deck_input_state(deck));
         }
     }
 
@@ -5203,11 +5201,7 @@ impl State {
                 self.module_presets = [None; 4];
                 // The persisted layout owns the unseen-crossfader override.
                 self.sync_single_deck_audio();
-                self.engine.sync_deck_sources();
-                self.sync_live_input_mutes();
-                for deck in 0..2 {
-                    self.deck_input_status[deck] = self.engine.deck_input_status(deck);
-                }
+                self.sync_preset_sources();
                 self.status = format!("Preset loaded: {}", snapshot.preset.name);
             }
             Err(error) => self.status = format!("Could not apply preset: {error}"),
@@ -5225,11 +5219,7 @@ impl State {
                 self.module_presets = [None; 4];
                 // The persisted layout owns the unseen-crossfader override.
                 self.sync_single_deck_audio();
-                self.engine.sync_deck_sources();
-                self.sync_live_input_mutes();
-                for deck in 0..2 {
-                    self.deck_input_status[deck] = self.engine.deck_input_status(deck);
-                }
+                self.sync_preset_sources();
                 self.status = format!("Preset loaded: {}", preset.name);
             }
             Err(error) => self.status = format!("Could not apply preset: {error}"),
@@ -8091,32 +8081,20 @@ impl State {
         } else {
             self.engine.poll_live_inputs()
         };
-        for (deck, message) in lost_inputs.into_iter().enumerate() {
-            let lost = message.is_some();
+        for (deck, failure) in lost_inputs.into_iter().enumerate() {
             if !(preview_deck0 && deck == 0) {
-                if let Some(message) = message {
-                    self.status = format!("{} {message}; switched to FILE.", deck_label(deck));
-                    self.deck_input_status[deck] = message;
+                if let Some(failure) = failure {
+                    self.status = format!("{} {failure}; switched to FILE.", deck_label(deck));
+                    self.deck_input_status[deck] = failure;
                     changed = true;
                 } else {
                     changed |= self
                         .engine
-                        .refresh_input_status(deck, &mut self.deck_input_status[deck]);
+                        .refresh_input_state(deck, &mut self.deck_input_status[deck]);
                 }
-                let live = self.deck_source_live(deck) && !lost;
-                let live_on = live && self.deck_live_enabled[deck];
-                if !live {
-                    if !self.deck_live_enabled[deck] {
-                        self.deck_live_enabled[deck] = true;
-                        changed = true;
-                    }
-                    if self.deck_input_muted[deck] {
-                        // Leaving LIVE or losing the stream must not leave a stale runtime mute.
-                        self.deck_input_muted[deck] = false;
-                        self.engine.set_deck_live_muted(deck, false);
-                        changed = true;
-                    }
-                }
+                changed |= self.follow_deck_source(deck);
+                let live = self.deck_source_live(deck);
+                let live_on = self.deck_live_is_on(deck);
                 let (underruns, overruns) = self.engine.deck_input_stats(deck);
                 if underruns != self.deck_input_underruns[deck]
                     || overruns != self.deck_input_overruns[deck]
@@ -8716,16 +8694,6 @@ fn apply_module_preset_to_store(
     Some(preset.name)
 }
 
-/// Toggles runtime live-input silence for one deck. FILE decks reject the action so their
-/// normal playback mute rules are never confused with live-input silence.
-fn toggle_live_mute_state(is_live: bool, muted: &mut bool) -> Result<bool, &'static str> {
-    if !is_live {
-        return Err("LIVE input only.");
-    }
-    *muted = !*muted;
-    Ok(*muted)
-}
-
 fn reset_live_input_counters(underruns: &mut u64, overruns: &mut u64, clip: &mut bool) {
     *underruns = 0;
     *overruns = 0;
@@ -8782,22 +8750,6 @@ pub(crate) fn live_preset_values_text(buf_ms: f32, hpf_hz: f32, width_pct: f32) 
         live_hpf_text(hpf_hz),
         sanitize_live_width_pct(width_pct)
     )
-}
-
-/// Extracts the active device name from a live input status line. Non-active statuses
-/// ("Input off", errors, lost/stopped/no-device states) return None.
-pub(crate) fn live_input_identity_from_status(status: &str) -> Option<&str> {
-    let mut name = status.strip_prefix("Input: ")?.trim();
-    loop {
-        if let Some(stripped) = name.strip_suffix(" (shared)") {
-            name = stripped;
-        } else if let Some(stripped) = name.strip_suffix(" (fallback)") {
-            name = stripped;
-        } else {
-            break;
-        }
-    }
-    (!name.is_empty()).then_some(name)
 }
 
 /// Index of the preset slot matching the current live values, if any.
@@ -8947,18 +8899,12 @@ fn live_input_info_text(
     text
 }
 
-/// Applies the parameter and mute part of Global Stop. Returns the next runtime mute flags:
-/// live decks become muted; FILE decks keep whatever flag they already had.
-fn global_stop_params_and_mutes(
-    params: &ParamStore,
-    live: [bool; 2],
-    muted: [bool; 2],
-) -> [bool; 2] {
+/// Global Stop for FX a control may have left on without holding it.
+fn stop_latched_fx(params: &ParamStore) {
     params.set_bool(ParamId::SIREN_TRIGGER, false);
     params.set_bool(ParamId::SIREN_LATCH, false);
     params.set_bool(ParamId::ECHO_PUNCH, false);
     params.set_bool(ParamId::REVERB_PUNCH, false);
-    [muted[0] || live[0], muted[1] || live[1]]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10307,7 +10253,7 @@ mod tests {
     }
 
     #[test]
-    fn global_stop_clears_runaway_fx_and_mutes_only_live_decks() {
+    fn global_stop_clears_runaway_fx_and_keeps_user_settings() {
         let store = ParamStore::new();
         for id in [
             ParamId::SIREN_TRIGGER,
@@ -10323,9 +10269,7 @@ mod tests {
         store.set(ParamId::SIREN_PITCH_HZ, 640.0);
         let pitch = store.get(ParamId::SIREN_PITCH_HZ);
 
-        // Only the LIVE deck is muted; the FILE deck stays untouched.
-        let muted = global_stop_params_and_mutes(&store, [false, true], [false, false]);
-        assert_eq!(muted, [false, true]);
+        stop_latched_fx(&store);
         for id in [
             ParamId::SIREN_TRIGGER,
             ParamId::SIREN_LATCH,
@@ -10339,25 +10283,6 @@ mod tests {
         assert_eq!(store.get(ParamId::MASTER_GAIN), 3.5);
         assert_eq!(store.get(ParamId::DECK_B_GAIN), -4.0);
         assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), pitch);
-
-        // Idempotent: a second Global Stop keeps the same mute mask and leaves everything off.
-        let again = global_stop_params_and_mutes(&store, [false, true], muted);
-        assert_eq!(again, [false, true]);
-        for id in [
-            ParamId::SIREN_TRIGGER,
-            ParamId::SIREN_LATCH,
-            ParamId::ECHO_PUNCH,
-            ParamId::REVERB_PUNCH,
-        ] {
-            assert!(!store.get_bool(id));
-        }
-        assert_eq!(store.get(ParamId::CROSSFADER), 0.25);
-
-        // With no LIVE decks, Global Stop never mutes a FILE deck.
-        assert_eq!(
-            global_stop_params_and_mutes(&store, [false, false], [false, false]),
-            [false, false]
-        );
     }
 
     #[test]
@@ -10517,74 +10442,12 @@ mod tests {
     }
 
     #[test]
-    fn live_input_toggle_requires_live_source_and_reset_zeroes_health() {
-        let mut muted = false;
-        assert_eq!(
-            toggle_live_mute_state(false, &mut muted),
-            Err("LIVE input only.")
-        );
-        assert!(!muted, "FILE decks must not flip the runtime mute flag");
-
-        assert_eq!(toggle_live_mute_state(true, &mut muted), Ok(true));
-        assert!(muted);
-        assert_eq!(toggle_live_mute_state(true, &mut muted), Ok(false));
-        assert!(!muted);
-
+    fn resetting_live_input_health_zeroes_it() {
         let mut underruns = 7;
         let mut overruns = 3;
         let mut clip = true;
         reset_live_input_counters(&mut underruns, &mut overruns, &mut clip);
         assert_eq!((underruns, overruns, clip), (0, 0, false));
-    }
-
-    #[test]
-    fn live_input_identity_strips_shared_fallback_and_hides_inactive_statuses() {
-        assert_eq!(
-            live_input_identity_from_status("Input: CABLE-B Output (VB-Audio Cable B)"),
-            Some("CABLE-B Output (VB-Audio Cable B)")
-        );
-        assert_eq!(
-            live_input_identity_from_status("Input: Mic (shared)"),
-            Some("Mic")
-        );
-        assert_eq!(
-            live_input_identity_from_status("Input: Mic (fallback)"),
-            Some("Mic")
-        );
-        assert_eq!(
-            live_input_identity_from_status("Input: Mic (shared) (fallback)"),
-            Some("Mic")
-        );
-        assert_eq!(
-            live_input_identity_from_status("Input: Mic (fallback) (shared)"),
-            Some("Mic")
-        );
-        for inactive in [
-            "Input off",
-            "Input error: denied",
-            "Input lost: unplugged",
-            "Input stopped",
-            "Input unavailable",
-            "No audio input devices",
-            "Input: ",
-            "",
-        ] {
-            assert_eq!(
-                live_input_identity_from_status(inactive),
-                None,
-                "{inactive}"
-            );
-        }
-        assert_eq!(
-            live_input_identity_from_status("Input off")
-                .map_or_else(|| "IN: NO INPUT".to_owned(), |name| format!("IN: {name}")),
-            "IN: NO INPUT"
-        );
-        assert_eq!(
-            live_input_identity_from_status("Input: Line In (shared)")
-                .map_or_else(|| "IN: NO INPUT".to_owned(), |name| format!("IN: {name}")),
-            "IN: Line In"
-        );
     }
 
     #[test]
@@ -12248,7 +12111,6 @@ mod tests {
 
         // Standby LIVE deck (OFF) -> FILE switches immediately with no confirmation modal.
         state.params.set(ParamId::DECK_A_SOURCE, 1.0);
-        state.deck_live_enabled[0] = true;
         state.toggle_live_enabled(0);
         assert!(state.deck_source_live(0));
         assert!(!state.deck_live_is_on(0));

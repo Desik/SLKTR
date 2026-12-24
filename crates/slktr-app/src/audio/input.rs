@@ -2,17 +2,17 @@
 //!
 //! Each deck owns an SPSC ring and an `InputBus`. Capture streams are opened only for decks whose
 //! source is `LIVE`; when both decks point at the same endpoint, one stream fans the resampled
-//! frames into both rings so WASAPI/CoreAudio never sees a duplicate capture open.
+//! frames into both rings so WASAPI/CoreAudio never sees a duplicate capture open. A deck joins and
+//! leaves a stream by itself, so changing one deck never interrupts the other.
 
 use rtrb::{Consumer, Producer, RingBuffer};
-use rune::{
-    AudioInputConfig, AudioInputDevice, AudioInputState, AudioInputStream, list_audio_input_devices,
-};
+use rune::{AudioInputConfig, AudioInputDevice, AudioInputState, AudioInputStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::biquad::Biquad;
+use super::capture::{CaptureHost, CaptureState};
 use super::track::ENGINE_RATE;
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -176,7 +176,8 @@ pub struct InputStats {
     /// Last generation the render-side InputBus actually drained/reset, used to suppress false
     /// startup overruns before the new session is ready.
     render_generation: AtomicU64,
-    /// Mirror of the runtime mute flag for callback-side overrun/health gating.
+    /// The deck's effective input mute. Written by control code; read by the render bus and by
+    /// the capture callback, which reports no drops for a silenced deck.
     muted: AtomicBool,
 }
 
@@ -397,6 +398,8 @@ pub struct InputBus {
     drift: f32,
     fade: FadeState,
     last_out: [f32; 2],
+    /// This block's mute target, from [`InputStats`]. Applied with a short click-free ramp while
+    /// the ring, prefill and resampler keep running, so unmuting is instant.
     muted: bool,
     muted_gain: f32,
     hpf_left: Biquad,
@@ -444,10 +447,8 @@ impl InputBus {
         }
     }
 
-    /// Sets the runtime mute target. Muting is applied with a short click-free ramp while the
-    /// capture ring, prefill state and resampler keep running so unmuting is instant.
+    #[cfg(test)]
     pub fn set_muted(&mut self, muted: bool) {
-        self.muted = muted;
         self.stats.set_muted(muted);
     }
 
@@ -601,6 +602,7 @@ impl InputBus {
     /// drained, output is silenced and the prefill/resampler/fade state is reset without counting
     /// an underrun.
     pub fn read_block(&mut self, frames: usize, enabled: bool) {
+        self.muted = self.stats.is_muted();
         // A new controller session always gets a fresh logical ring and DSP state. This also
         // covers rapid LIVE -> FILE -> LIVE toggles where the render thread never observed the
         // intermediate disabled block. Stale ring samples are drained with a strict per-block
@@ -934,6 +936,19 @@ fn unpack_stream_format(packed: u64) -> Option<(u32, u16)> {
 }
 
 impl FeedState {
+    fn new(producer: Producer<f32>, stats: Arc<InputStats>) -> Self {
+        Self {
+            producer,
+            stats,
+            phase: 0.0,
+            last: [0.0, 0.0],
+            primed: false,
+            session_gen: 0,
+            source_rate: 0,
+            channels: 0,
+        }
+    }
+
     fn reset_for_session(&mut self, session_gen: u64) {
         self.reset_resampler();
         self.session_gen = session_gen;
@@ -1020,75 +1035,66 @@ impl FeedState {
     }
 }
 
-struct LiveStream {
+/// The session each deck listens to a stream under, or zero while it does not.
+type Listeners = [AtomicU64; 2];
+
+struct CaptureStream {
     stream: AudioInputStream,
-    /// Callback gate: cleared before stop/drop so no in-flight or late callback can push into
-    /// the ring while it is being reset for the next session.
-    active: Arc<AtomicBool>,
-    decks: Vec<usize>,
     id: String,
-    name: String,
+    listeners: Arc<Listeners>,
 }
 
-#[derive(Default)]
-struct CaptureSignature {
-    deck_ids: Vec<(usize, String)>,
-}
-
-impl CaptureSignature {
-    fn same_as(&self, other: &Self) -> bool {
-        self.deck_ids == other.deck_ids
+impl CaptureStream {
+    fn is_heard_by(&self, deck: usize) -> bool {
+        self.listeners[deck].load(Ordering::Acquire) != 0
     }
 }
 
+/// The device a deck's settings resolve to right now.
+struct ResolvedDevice {
+    id: String,
+    name: String,
+    fallback: bool,
+}
+
 pub struct LiveInputController {
+    host: CaptureHost,
     feeds: [Arc<Mutex<FeedState>>; 2],
     feed_formats: [Arc<AtomicU64>; 2],
     stats: [Arc<InputStats>; 2],
     devices: Vec<AudioInputDevice>,
     desired: [Option<String>; 2],
     live: [bool; 2],
-    streams: Vec<LiveStream>,
-    applied: Option<CaptureSignature>,
-    status: [String; 2],
+    /// One per device in use.
+    streams: Vec<CaptureStream>,
+    /// The device id each deck was last connected to. Kept when that failed, so a broken device
+    /// is not retried on every poll.
+    connected: [Option<String>; 2],
+    state: [CaptureState; 2],
 }
 
 impl LiveInputController {
-    pub fn new(producers: [Producer<f32>; 2], stats: [Arc<InputStats>; 2]) -> Self {
+    pub fn new(
+        producers: [Producer<f32>; 2],
+        stats: [Arc<InputStats>; 2],
+        host: CaptureHost,
+    ) -> Self {
         let [producer_a, producer_b] = producers;
-        let [stats_a, stats_b] = stats;
         let feeds = [
-            Arc::new(Mutex::new(FeedState {
-                producer: producer_a,
-                stats: stats_a.clone(),
-                phase: 0.0,
-                last: [0.0, 0.0],
-                primed: false,
-                session_gen: 0,
-                source_rate: 0,
-                channels: 0,
-            })),
-            Arc::new(Mutex::new(FeedState {
-                producer: producer_b,
-                stats: stats_b.clone(),
-                phase: 0.0,
-                last: [0.0, 0.0],
-                primed: false,
-                session_gen: 0,
-                source_rate: 0,
-                channels: 0,
-            })),
+            Arc::new(Mutex::new(FeedState::new(producer_a, stats[0].clone()))),
+            Arc::new(Mutex::new(FeedState::new(producer_b, stats[1].clone()))),
         ];
         Self {
+            devices: (host.list)(),
+            host,
             feeds,
             feed_formats: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
-            stats: [stats_a, stats_b],
-            devices: list_audio_input_devices(),
+            stats,
             desired: [None, None],
             live: [false, false],
             streams: Vec::new(),
-            applied: None,
-            status: ["Input off".to_owned(), "Input off".to_owned()],
+            connected: [None, None],
+            state: Default::default(),
         }
     }
 
@@ -1097,14 +1103,12 @@ impl LiveInputController {
     }
 
     pub fn refresh_devices(&mut self) {
-        self.devices = list_audio_input_devices();
-        self.applied = None;
+        self.devices = (self.host.list)();
     }
 
     pub fn set_device(&mut self, deck: usize, name: Option<String>) {
-        if deck < 2 && self.desired[deck] != name {
-            self.desired[deck] = name;
-            self.applied = None;
+        if let Some(desired) = self.desired.get_mut(deck) {
+            *desired = name;
         }
     }
 
@@ -1113,20 +1117,17 @@ impl LiveInputController {
     }
 
     pub fn set_live(&mut self, deck: usize, live: bool) {
-        if deck < 2 {
-            if self.live[deck] == live {
-                return;
-            }
-            self.live[deck] = live;
-            self.applied = None;
-            if !live {
-                self.status[deck] = "Input off".to_owned();
-            }
+        if let Some(current) = self.live.get_mut(deck) {
+            *current = live;
         }
     }
 
-    pub fn status(&self, deck: usize) -> &str {
-        self.status.get(deck).map_or("Input off", String::as_str)
+    pub fn is_live(&self, deck: usize) -> bool {
+        self.live.get(deck).copied().unwrap_or(false)
+    }
+
+    pub fn state(&self, deck: usize) -> &CaptureState {
+        self.state.get(deck).unwrap_or(&CaptureState::Off)
     }
 
     pub fn stats(&self, deck: usize) -> Option<Arc<InputStats>> {
@@ -1140,230 +1141,184 @@ impl LiveInputController {
             .and_then(|format| unpack_stream_format(format.load(Ordering::Acquire)))
     }
 
-    /// Opens exactly one stream per physical endpoint. Decks sharing an endpoint fan out from the
-    /// same capture callback into their independent rings.
-    /// Stops and drops every existing capture stream before any state reset or reopen. The
-    /// callback gate is cleared first so even a late/in-flight backend callback cannot write
-    /// another frame into the shared ring.
-    fn close_streams(&mut self) {
-        for live in self.streams.drain(..) {
-            live.active.store(false, Ordering::Release);
-            live.stream.stop();
-            drop(live.stream);
-        }
-    }
-
+    /// Brings the streams in line with each deck's LIVE switch and device. Only decks whose
+    /// device changed are touched; the other deck's stream and session carry on.
     pub fn sync(&mut self) {
-        let mut groups: Vec<(String, String, Vec<usize>, bool)> = Vec::new();
-        let mut signature = CaptureSignature::default();
+        let wanted: [Option<ResolvedDevice>; 2] =
+            std::array::from_fn(|deck| self.live[deck].then(|| self.resolve(deck)).flatten());
+        let changed: [bool; 2] = std::array::from_fn(|deck| {
+            self.connected[deck].as_deref() != wanted[deck].as_ref().map(|device| &*device.id)
+        });
 
+        // Leave and close first: a device may allow only one capture at a time.
+        for (deck, changed) in changed.into_iter().enumerate() {
+            if changed {
+                self.disconnect(deck);
+            }
+        }
+        self.close_unheard_streams();
+
+        let mut failed = [None, None];
         for deck in 0..2 {
-            if !self.live[deck] {
-                self.status[deck] = "Input off".to_owned();
-                continue;
+            if changed[deck]
+                && let Some(device) = &wanted[deck]
+            {
+                self.connected[deck] = Some(device.id.clone());
+                failed[deck] = self.connect(deck, &device.id).err();
             }
-            let Some((id, name, fallback)) = self.resolve(deck) else {
-                self.status[deck] = "No audio input devices".to_owned();
-                continue;
+        }
+
+        let same_device = self.connected[0].is_some() && self.connected[0] == self.connected[1];
+        for (deck, device) in wanted.into_iter().enumerate() {
+            let next = match device {
+                None if self.live[deck] => CaptureState::NoDevice,
+                None => CaptureState::Off,
+                Some(device) if self.streams.iter().any(|s| s.is_heard_by(deck)) => {
+                    CaptureState::Open {
+                        device: device.name,
+                        shared: same_device,
+                        fallback: device.fallback,
+                    }
+                }
+                // Not listening: this attempt failed, or an earlier one did and stands.
+                Some(_) => match failed[deck].take() {
+                    Some(error) => CaptureState::Failed(error),
+                    None => continue,
+                },
             };
-            signature.deck_ids.push((deck, id.clone()));
-            if let Some((_, _, decks, _)) = groups.iter_mut().find(|group| group.0 == id) {
-                decks.push(deck);
-            } else {
-                groups.push((id, name, vec![deck], fallback));
-            }
+            self.state[deck] = next;
         }
-
-        if self
-            .applied
-            .as_ref()
-            .is_some_and(|applied| applied.same_as(&signature))
-        {
-            return;
-        }
-
-        // 1. Strictly stop and drop old capture streams before touching session state.
-        self.close_streams();
-
-        // 2. Reset every feed and start a brand-new InputStats session generation so the render
-        //    bus drains the old ring and resets all DSP state on its next block.
-        let mut generations = [0u64; 2];
-        for (deck, generation) in generations.iter_mut().enumerate() {
-            *generation = self.stats[deck].begin_session();
-            self.feed_formats[deck].store(0, Ordering::Release);
-            if let Some(feed) = self.feeds.get(deck) {
-                let mut feed = feed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                feed.reset_for_session(*generation);
-            }
-        }
-
-        // 3. Open one fresh stream per resolved device. Callbacks stay gated off until the real
-        //    stream format is published, and must still match the deck's session generation.
-        for (id, name, decks, fallback) in groups {
-            let deck_count = decks.len();
-            let stream_id = id.clone();
-            let callback_feeds = decks
-                .iter()
-                .map(|&deck| {
-                    (
-                        self.feeds[deck].clone(),
-                        self.feed_formats[deck].clone(),
-                        generations[deck],
-                    )
-                })
-                .collect::<Vec<_>>();
-            let active = Arc::new(AtomicBool::new(false));
-            let callback_active = active.clone();
-            let config = AudioInputConfig::new(ENGINE_RATE, 2)
-                .device_id(id)
-                .buffer_duration(Duration::from_millis(80))
-                .on_samples(move |samples| {
-                    if !callback_active.load(Ordering::Acquire) {
-                        return;
-                    }
-                    for (feed, format_atomic, expected_gen) in &callback_feeds {
-                        if !callback_active.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let Some((source_rate, channels)) =
-                            unpack_stream_format(format_atomic.load(Ordering::Acquire))
-                        else {
-                            continue;
-                        };
-                        let Ok(mut feed) = feed.try_lock() else {
-                            continue;
-                        };
-                        if !callback_active.load(Ordering::Acquire)
-                            || feed.session_gen != *expected_gen
-                        {
-                            continue;
-                        }
-                        feed.push_samples(samples, source_rate, channels);
-                    }
-                });
-
-            match AudioInputStream::open(config) {
-                Ok(stream) => {
-                    let packed = pack_stream_format(stream.sample_rate(), stream.channels());
-                    for &deck in &decks {
-                        self.feed_formats[deck].store(packed, Ordering::Release);
-                        self.status[deck] = status_for(&name, deck_count, fallback);
-                    }
-                    active.store(true, Ordering::Release);
-                    self.streams.push(LiveStream {
-                        stream,
-                        active,
-                        decks,
-                        id: stream_id,
-                        name,
-                    });
-                }
-                Err(error) => {
-                    for deck in &decks {
-                        self.status[*deck] = format!("Input error: {error}");
-                    }
-                }
-            }
-        }
-
-        self.applied = Some(signature);
     }
 
-    fn resolve(&self, deck: usize) -> Option<(String, String, bool)> {
-        let requested = self.desired.get(deck).cloned().flatten();
-        if let Some(name) = requested.as_deref()
+    /// Takes a deck off its stream. Its new session makes a callback already under way drop the
+    /// deck's samples, and the render bus drain what is left in the ring.
+    fn disconnect(&mut self, deck: usize) {
+        for stream in &self.streams {
+            stream.listeners[deck].store(0, Ordering::Release);
+        }
+        self.connected[deck] = None;
+        self.feed_formats[deck].store(0, Ordering::Release);
+        let session = self.stats[deck].begin_session();
+        self.feeds[deck]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset_for_session(session);
+    }
+
+    fn close_unheard_streams(&mut self) {
+        self.streams.retain(|stream| {
+            let heard = (0..2).any(|deck| stream.is_heard_by(deck));
+            if !heard {
+                stream.stream.stop();
+            }
+            heard
+        });
+    }
+
+    /// Puts a disconnected deck on the device's stream, opening it if no deck uses it yet.
+    fn connect(&mut self, deck: usize, id: &str) -> Result<(), String> {
+        let index = match self.streams.iter().position(|stream| stream.id == id) {
+            Some(index) => index,
+            None => {
+                let listeners = Arc::new(Listeners::default());
+                let config = AudioInputConfig::new(ENGINE_RATE, 2)
+                    .device_id(id)
+                    .buffer_duration(Duration::from_millis(80))
+                    .on_samples(self.capture_callback(listeners.clone()));
+                self.streams.push(CaptureStream {
+                    stream: (self.host.open)(config)?,
+                    id: id.to_owned(),
+                    listeners,
+                });
+                self.streams.len() - 1
+            }
+        };
+        let CaptureStream {
+            stream, listeners, ..
+        } = &self.streams[index];
+        let format = pack_stream_format(stream.sample_rate(), stream.channels());
+        self.feed_formats[deck].store(format, Ordering::Release);
+        // Last: from here on the callback feeds the deck.
+        listeners[deck].store(self.stats[deck].session_generation(), Ordering::Release);
+        Ok(())
+    }
+
+    fn capture_callback(
+        &self,
+        listeners: Arc<Listeners>,
+    ) -> impl Fn(&[f32]) + Send + Sync + 'static {
+        let feeds = self.feeds.clone();
+        let formats = self.feed_formats.clone();
+        move |samples| {
+            for deck in 0..2 {
+                let session = listeners[deck].load(Ordering::Acquire);
+                if session == 0 {
+                    continue;
+                }
+                let Some((source_rate, channels)) =
+                    unpack_stream_format(formats[deck].load(Ordering::Acquire))
+                else {
+                    continue;
+                };
+                let Ok(mut feed) = feeds[deck].try_lock() else {
+                    continue;
+                };
+                // Checked under the lock: the deck may have left this stream meanwhile.
+                if feed.session_gen == session {
+                    feed.push_samples(samples, source_rate, channels);
+                }
+            }
+        }
+    }
+
+    fn resolve(&self, deck: usize) -> Option<ResolvedDevice> {
+        let requested = self.desired[deck].as_deref();
+        let resolved = |device: &AudioInputDevice, fallback| ResolvedDevice {
+            id: device.id.clone(),
+            name: device.name.clone(),
+            fallback,
+        };
+        if let Some(name) = requested
             && let Some(device) = self
                 .devices
                 .iter()
                 .find(|device| device.name() == name || device.id() == name)
         {
-            return Some((device.id.clone(), device.name.clone(), false));
+            return Some(resolved(device, false));
         }
         self.devices
             .iter()
             .find(|device| device.is_default())
             .or_else(|| self.devices.first())
-            .map(|device| (device.id.clone(), device.name.clone(), requested.is_some()))
+            .map(|device| resolved(device, requested.is_some()))
     }
 
-    /// Reports streams that stopped or lost their device. The affected deck is taken out of LIVE
-    /// mode; a separate stream for the other deck remains untouched.
-    pub fn poll(&mut self) -> [Option<String>; 2] {
-        let mut messages = [None, None];
-        let mut dead = Vec::new();
-        for (index, live) in self.streams.iter().enumerate() {
-            if live.stream.is_running() {
-                continue;
-            }
-            let status = match live.stream.state() {
-                AudioInputState::Stopped => "Input stopped".to_owned(),
-                AudioInputState::DeviceLost(reason) => format!("Input lost: {reason}"),
-                AudioInputState::Running => continue,
-                _ => "Input unavailable".to_owned(),
+    /// Reports streams that ended by themselves. Their decks leave LIVE; a separate stream for
+    /// the other deck is untouched.
+    pub fn poll(&mut self) -> [Option<CaptureState>; 2] {
+        let mut ended = [None, None];
+        for index in (0..self.streams.len()).rev() {
+            let reason = match self.streams[index].stream.state() {
+                _ if self.streams[index].stream.is_running() => continue,
+                AudioInputState::DeviceLost(reason) => reason,
+                _ => "the stream stopped".to_owned(),
             };
-            dead.push((index, status));
-        }
-
-        for (index, status) in dead.into_iter().rev() {
-            let stream = self.streams.remove(index);
-            // Gate and stop/drop the dead stream before resetting the affected deck sessions.
-            stream.active.store(false, Ordering::Release);
-            stream.stream.stop();
-            let name = stream.name.clone();
-            let decks = stream.decks;
-            drop(stream.stream);
-            for deck in decks {
+            let dead = self.streams.remove(index);
+            dead.stream.stop();
+            for deck in (0..2).filter(|&deck| dead.is_heard_by(deck)) {
                 self.live[deck] = false;
-                self.status[deck] = status.clone();
-                messages[deck] = Some(status.clone());
-                let generation = self.stats[deck].begin_session();
-                if let Some(feed) = self.feeds.get(deck) {
-                    let mut feed = feed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    feed.reset_for_session(generation);
-                }
-                eprintln!("slktr input: Deck {} {} ({})", deck + 1, status, name);
+                self.disconnect(deck);
+                self.state[deck] = CaptureState::Lost(reason.clone());
+                ended[deck] = Some(self.state[deck].clone());
+                eprintln!("slktr input: Deck {} {}", deck + 1, self.state[deck]);
             }
         }
-
-        if messages.iter().any(Option::is_some) {
-            // Remember the remaining healthy groups so the next 30 Hz sync does not tear down
-            // and reopen the deck that is still capturing.
-            let mut applied = CaptureSignature::default();
-            for stream in &self.streams {
-                for &deck in &stream.decks {
-                    if self.live[deck] {
-                        applied.deck_ids.push((deck, stream.id.clone()));
-                    }
-                }
-            }
-            applied.deck_ids.sort();
-            self.applied = Some(applied);
-        }
-        messages
+        ended
     }
 
     pub fn disable_all(&mut self) {
         self.live = [false, false];
-        self.close_streams();
-        self.applied = None;
-        self.status = ["Input off".to_owned(), "Input off".to_owned()];
-        for deck in 0..2 {
-            let generation = self.stats[deck].begin_session();
-            self.feed_formats[deck].store(0, Ordering::Release);
-            if let Some(feed) = self.feeds.get(deck) {
-                let mut feed = feed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                feed.reset_for_session(generation);
-            }
-        }
-    }
-}
-
-fn status_for(name: &str, deck_count: usize, fallback: bool) -> String {
-    let suffix = if fallback { " (fallback)" } else { "" };
-    if deck_count > 1 {
-        format!("Input: {name} (shared){suffix}")
-    } else {
-        format!("Input: {name}{suffix}")
+        self.sync();
     }
 }
 
@@ -1375,6 +1330,125 @@ pub fn input_ring() -> (Producer<f32>, Consumer<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Opened = Arc<Mutex<Vec<(String, rune::AudioInputFeeder)>>>;
+
+    /// A controller over two code-driven devices, plus one that refuses to open.
+    fn test_controller() -> (LiveInputController, [Consumer<f32>; 2], Opened) {
+        let opened = Opened::default();
+        let log = opened.clone();
+        let host = CaptureHost {
+            list: Box::new(|| {
+                [("one", true), ("two", false), ("broken", false)]
+                    .map(|(id, default)| AudioInputDevice::new(id, id, default, 2, ENGINE_RATE))
+                    .to_vec()
+            }),
+            open: Box::new(move |config| {
+                let (stream, feeder) =
+                    AudioInputStream::open_synthetic(config).map_err(|e| e.to_string())?;
+                let id = stream.device_id().unwrap_or_default();
+                if id == "broken" {
+                    return Err("access denied".into());
+                }
+                log.lock().unwrap().push((id, feeder));
+                Ok(stream)
+            }),
+        };
+        let (producer_a, consumer_a) = input_ring();
+        let (producer_b, consumer_b) = input_ring();
+        let controller =
+            LiveInputController::new([producer_a, producer_b], Default::default(), host);
+        (controller, [consumer_a, consumer_b], opened)
+    }
+
+    fn open_state(device: &str, shared: bool, fallback: bool) -> CaptureState {
+        CaptureState::Open {
+            device: device.into(),
+            shared,
+            fallback,
+        }
+    }
+
+    #[test]
+    fn changing_one_deck_never_interrupts_the_others_stream() {
+        let (mut input, rings, opened) = test_controller();
+        let opens = || opened.lock().unwrap().len();
+        let feed = |stream: usize| {
+            let samples = [0.5_f32; 64];
+            opened.lock().unwrap()[stream].1.push_samples(&samples);
+        };
+        input.set_live(1, true);
+        input.sync();
+        assert_eq!(input.state(1), &open_state("one", false, false));
+        let session = input.stats[1].session_generation();
+        feed(0);
+        let mut heard = rings[1].slots();
+        assert!(heard > 0);
+
+        // Deck A joins Deck B's device, moves away, and leaves LIVE. Deck B hears every block.
+        type Change = fn(&mut LiveInputController);
+        let changes: [(Change, [bool; 2]); 3] = [
+            (|input| input.set_live(0, true), [true, true]),
+            (
+                |input| input.set_device(0, Some("two".into())),
+                [true, false],
+            ),
+            (|input| input.set_live(0, false), [false, false]),
+        ];
+        for (change, [live, shared]) in changes {
+            change(&mut input);
+            input.refresh_devices();
+            input.sync();
+            assert_eq!(input.state(0).device().is_some(), live);
+            assert_eq!(input.state(1), &open_state("one", shared, false));
+            assert_eq!(input.stats[1].session_generation(), session);
+            let before = rings[0].slots();
+            feed(0);
+            assert!(rings[1].slots() > heard);
+            heard = rings[1].slots();
+            assert_eq!(
+                rings[0].slots() > before,
+                shared,
+                "Deck A hears its own device only"
+            );
+        }
+        assert_eq!(opens(), 2, "each device opened once");
+        assert_eq!(input.streams.len(), 1, "the device nobody uses is closed");
+    }
+
+    #[test]
+    fn capture_failures_are_typed_and_stay_on_their_own_deck() {
+        let (mut input, _rings, opened) = test_controller();
+        input.set_live(1, true);
+        input.set_device(0, Some("broken".into()));
+        input.set_live(0, true);
+        input.sync();
+        let denied = CaptureState::Failed("access denied".into());
+        assert_eq!(input.state(0), &denied);
+        assert!(denied.is_failure() && denied.device().is_none());
+        assert_eq!(denied.to_string(), "Input error: access denied");
+        input.sync();
+        assert_eq!(input.state(0), &denied, "stands until something changes");
+
+        input.set_device(0, Some("unplugged".into()));
+        input.sync();
+        assert_eq!(input.state(0), &open_state("one", true, true));
+        input.set_device(0, Some("two".into()));
+        input.sync();
+
+        // Losing Deck A's device leaves Deck B capturing.
+        opened.lock().unwrap()[1].1.disconnect("unplugged");
+        let lost = CaptureState::Lost("unplugged".into());
+        assert_eq!(input.poll(), [Some(lost), None]);
+        input.sync();
+        assert_eq!(input.state(0), &CaptureState::Off);
+        assert_eq!(input.state(1), &open_state("one", false, false));
+
+        input.devices.clear();
+        input.sync();
+        assert_eq!(input.state(1), &CaptureState::NoDevice);
+        assert!(input.state(1).is_failure());
+    }
 
     const RATE: f32 = ENGINE_RATE as f32;
     const TAU: f32 = std::f32::consts::TAU;

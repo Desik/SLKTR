@@ -4,6 +4,7 @@
 //! environment variable is set, so a normal window never executes them. Release builds do not
 //! compile this module at all.
 
+use crate::audio::capture::CaptureState;
 use crate::audio::clock::ClockFrame;
 use crate::audio::input::INPUT_WAVEFORM_BINS;
 use crate::audio::meter::MeterFrame;
@@ -51,7 +52,11 @@ pub(crate) fn apply_live_preview_env(state: &mut State) {
     state.source_override = true;
     state.params.set(ParamId::DECK_A_SOURCE, 1.0);
     state.settings.deck_a_input_device = Some("CABLE-B Output (VB-Audio Cable B)".into());
-    state.deck_input_status[0] = "Input: CABLE-B Output (VB-Audio Cable B)".into();
+    state.deck_input_status[0] = CaptureState::Open {
+        device: "CABLE-B Output (VB-Audio Cable B)".into(),
+        shared: false,
+        fallback: false,
+    };
     state.live_input_info[0].set("48 kHz · STEREO · 25 ms");
     state.live_input_meter_hold[0] = [0.72, 0.58];
     state.live_input_meters[0][0].set(0.72);
