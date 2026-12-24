@@ -390,7 +390,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = dropdown_overlay(state) {
         root = root.child(overlay);
     }
-    if state.library_menu.is_some() {
+    if state.library_menu().is_some() {
         root = root.child(library_table::library_menu(state));
     }
     if !maximized && !is_full_screen {
@@ -413,6 +413,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
         );
     }
+    // Editors first: a confirmation is always drawn above them.
+    if let Some(modal) = smart_crate_modal::smart_crate_modal(state) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = smart_crate_modal::track_tag_modal(state) {
+        root = root.child(modal);
+    }
     if state.pending_source_switch().is_some()
         && let Some(modal) = dj_deck::pending_source_switch_modal(state)
     {
@@ -426,12 +433,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if (state.show_exit_confirm() || state.stop_pending())
         && let Some(modal) = exit_modal::exit_confirm_modal(state)
     {
-        root = root.child(modal);
-    }
-    if let Some(modal) = smart_crate_modal::smart_crate_modal(state) {
-        root = root.child(modal);
-    }
-    if let Some(modal) = smart_crate_modal::track_tag_modal(state) {
         root = root.child(modal);
     }
     root

@@ -525,8 +525,7 @@ fn render_row(state: &State, index: usize) -> El {
                 if !state.library_selected_paths.contains(&press_path) {
                     state.select_library_row(index, false, false);
                 }
-                state.library_menu =
-                    Some((LibraryMenu::Track(press_path.clone()), press.x, press.y));
+                state.open_library_menu(LibraryMenu::Track(press_path.clone()), press.x, press.y);
             },
         )
         .on_double_press(move |state: &mut State| {
@@ -754,11 +753,11 @@ fn track_menu(
             "Add to Crate",
             false,
             move |state, _| {
-                state.library_menu = Some((
+                state.open_library_menu(
                     LibraryMenu::AddToCrate(submenu.clone()),
                     anchor[0],
                     anchor[1],
-                ));
+                );
             },
         )
         .child(
@@ -867,19 +866,19 @@ fn add_to_crate_menu(state: &State, p: &Palette, path: &std::path::Path, rows: &
 }
 
 /// Full-window context menu overlay for the Unified Library. The root UI mounts this whenever
-/// `state.library_menu` is set; the transparent scrim closes the menu on an outside click.
+/// a library menu is open; the transparent scrim closes the menu on an outside click.
 pub(crate) fn library_menu(state: &State) -> El {
-    let Some((menu, anchor_x, anchor_y)) = state.library_menu.as_ref() else {
+    let Some((menu, anchor_x, anchor_y)) = state.library_menu() else {
         return el();
     };
     let p = palette(state.settings.theme);
     let anchor_x = if anchor_x.is_finite() {
-        *anchor_x
+        anchor_x
     } else {
         MENU_MARGIN
     };
     let anchor_y = if anchor_y.is_finite() {
-        *anchor_y
+        anchor_y
     } else {
         MENU_MARGIN
     };
@@ -932,10 +931,10 @@ pub(crate) fn library_menu(state: &State) -> El {
         .key("library-menu-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::TRANSPARENT)
-        .on_background_press(|state: &mut State| state.library_menu = None)
+        .on_background_press(|state: &mut State| state.close_library_menu())
         .on_secondary_press(
             |state: &mut State, _press: rune::PointerPress, _tx: &mut Tx| {
-                state.library_menu = None;
+                state.close_library_menu();
             },
         );
 

@@ -206,8 +206,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
             .min_w(64.0)
             .on_edit(move |state: &mut State| -> &mut TextEdit {
                 &mut state
-                    .smart_crate_modal
-                    .as_mut()
+                    .smart_crate_editor_mut()
                     .expect("smart crate modal open")
                     .rules[index]
                     .bpm_min
@@ -223,8 +222,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
             .min_w(64.0)
             .on_edit(move |state: &mut State| -> &mut TextEdit {
                 &mut state
-                    .smart_crate_modal
-                    .as_mut()
+                    .smart_crate_editor_mut()
                     .expect("smart crate modal open")
                     .rules[index]
                     .bpm_max
@@ -237,7 +235,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 rule.half_double,
                 p.amber,
                 move |state: &mut State| {
-                    if let Some(modal) = state.smart_crate_modal.as_mut()
+                    if let Some(modal) = state.smart_crate_editor_mut()
                         && let Some(draft) = modal.rules.get_mut(index)
                     {
                         draft.half_double = !draft.half_double;
@@ -267,8 +265,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
             .min_w(74.0)
             .on_edit(move |state: &mut State| -> &mut TextEdit {
                 &mut state
-                    .smart_crate_modal
-                    .as_mut()
+                    .smart_crate_editor_mut()
                     .expect("smart crate modal open")
                     .rules[index]
                     .key
@@ -281,7 +278,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 rule.harmonic,
                 p.green,
                 move |state: &mut State| {
-                    if let Some(modal) = state.smart_crate_modal.as_mut()
+                    if let Some(modal) = state.smart_crate_editor_mut()
                         && let Some(draft) = modal.rules.get_mut(index)
                     {
                         draft.harmonic = !draft.harmonic;
@@ -310,7 +307,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 116.0,
                 p.amber,
                 move |state: &mut State| {
-                    if let Some(modal) = state.smart_crate_modal.as_mut()
+                    if let Some(modal) = state.smart_crate_editor_mut()
                         && let Some(draft) = modal.rules.get_mut(index)
                     {
                         draft.op = next_text_match_op(draft.op);
@@ -334,8 +331,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
             .min_w(0.0)
             .on_edit(move |state: &mut State| -> &mut TextEdit {
                 &mut state
-                    .smart_crate_modal
-                    .as_mut()
+                    .smart_crate_editor_mut()
                     .expect("smart crate modal open")
                     .rules[index]
                     .value
@@ -365,7 +361,7 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
         132.0,
         p.ink,
         move |state: &mut State| {
-            if let Some(modal) = state.smart_crate_modal.as_mut()
+            if let Some(modal) = state.smart_crate_editor_mut()
                 && let Some(draft) = modal.rules.get_mut(index)
             {
                 draft.field = draft.field.next();
@@ -388,7 +384,7 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
         .hover_fill(p.red.alpha(0.14))
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| {
-            if let Some(modal) = state.smart_crate_modal.as_mut()
+            if let Some(modal) = state.smart_crate_editor_mut()
                 && index < modal.rules.len()
             {
                 modal.rules.remove(index);
@@ -417,7 +413,7 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
 
 pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
     let p = palette(state.settings.theme);
-    let modal = state.smart_crate_modal.as_ref()?;
+    let modal = state.smart_crate_editor()?;
     let preview_crate = modal.to_smart_crate();
     let match_count =
         evaluate_smart_crate(&state.library, &state.analysis_cache, &preview_crate).len();
@@ -452,13 +448,12 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
     .min_w(0.0)
     .on_edit(|state: &mut State| -> &mut TextEdit {
         &mut state
-            .smart_crate_modal
-            .as_mut()
+            .smart_crate_editor_mut()
             .expect("smart crate modal open")
             .name
     })
     .on_input_change(|state: &mut State, _| {
-        if let Some(modal) = state.smart_crate_modal.as_mut() {
+        if let Some(modal) = state.smart_crate_editor_mut() {
             modal.error = None;
         }
     });
@@ -490,7 +485,7 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
             all_active,
             p.deck_a,
             |state: &mut State| {
-                if let Some(modal) = state.smart_crate_modal.as_mut() {
+                if let Some(modal) = state.smart_crate_editor_mut() {
                     modal.match_mode = MatchMode::All;
                     modal.error = None;
                 }
@@ -504,7 +499,7 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
             !all_active,
             p.amber,
             |state: &mut State| {
-                if let Some(modal) = state.smart_crate_modal.as_mut() {
+                if let Some(modal) = state.smart_crate_editor_mut() {
                     modal.match_mode = MatchMode::Any;
                     modal.error = None;
                 }
@@ -605,7 +600,7 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
         .hover_border(p.control_hover_line)
         .cursor(Cursor::Pointer)
         .on_press(|state: &mut State| {
-            if let Some(modal) = state.smart_crate_modal.as_mut() {
+            if let Some(modal) = state.smart_crate_editor_mut() {
                 modal.rules.push(SmartCrateRuleDraft::default());
                 modal.error = None;
             }
@@ -637,7 +632,7 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
             "smart-crate-cancel",
             "CANCEL",
             ModalButtonKind::Neutral,
-            State::close_smart_crate_modal,
+            State::close_editor,
         ))
         .child(modal_button(
             p,
@@ -661,7 +656,7 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
         .fill(p.panel)
         .border(1.0, p.line)
         .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
-        .modal(false, |state: &mut State| state.close_smart_crate_modal())
+        .modal(false, |state: &mut State| state.close_editor())
         .child(header)
         .child(name_row)
         .child(match_row)
@@ -709,7 +704,7 @@ fn tag_field_row(p: &Palette, caption: &'static str, input: El) -> El {
 
 pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
     let p = palette(state.settings.theme);
-    let modal = state.track_tag_modal.as_ref()?;
+    let modal = state.track_tag_editor()?;
     let title = "EDIT TAGS / RIDDIM";
 
     let header = row()
@@ -734,13 +729,12 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
     .min_w(0.0)
     .on_edit(|state: &mut State| -> &mut TextEdit {
         &mut state
-            .track_tag_modal
-            .as_mut()
+            .track_tag_editor_mut()
             .expect("track tag modal open")
             .genre
     })
     .on_input_change(|state: &mut State, _| {
-        if let Some(modal) = state.track_tag_modal.as_mut() {
+        if let Some(modal) = state.track_tag_editor_mut() {
             modal.error = None;
         }
     });
@@ -755,13 +749,12 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
     .min_w(0.0)
     .on_edit(|state: &mut State| -> &mut TextEdit {
         &mut state
-            .track_tag_modal
-            .as_mut()
+            .track_tag_editor_mut()
             .expect("track tag modal open")
             .riddim
     })
     .on_input_change(|state: &mut State, _| {
-        if let Some(modal) = state.track_tag_modal.as_mut() {
+        if let Some(modal) = state.track_tag_editor_mut() {
             modal.error = None;
         }
     });
@@ -776,13 +769,12 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
     .min_w(0.0)
     .on_edit(|state: &mut State| -> &mut TextEdit {
         &mut state
-            .track_tag_modal
-            .as_mut()
+            .track_tag_editor_mut()
             .expect("track tag modal open")
             .tags
     })
     .on_input_change(|state: &mut State, _| {
-        if let Some(modal) = state.track_tag_modal.as_mut() {
+        if let Some(modal) = state.track_tag_editor_mut() {
             modal.error = None;
         }
     });
@@ -797,7 +789,7 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
             "track-tag-cancel",
             "CANCEL",
             ModalButtonKind::Neutral,
-            State::close_track_tag_modal,
+            State::close_editor,
         ))
         .child(modal_button(
             p,
@@ -821,7 +813,7 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
         .fill(p.panel)
         .border(1.0, p.line)
         .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
-        .modal(false, |state: &mut State| state.close_track_tag_modal())
+        .modal(false, |state: &mut State| state.close_editor())
         .child(header)
         .child(subtitle)
         .child(tag_field_row(p, "GENRE", genre))

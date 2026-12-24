@@ -123,7 +123,7 @@ fn nav_row(
     if let Some(menu) = selection_menu(&selection) {
         shell = shell.on_secondary_press(
             move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
-                state.library_menu = Some((menu.clone(), press.x, press.y));
+                state.open_library_menu(menu.clone(), press.x, press.y);
             },
         );
     }
@@ -189,7 +189,7 @@ fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRow
     if let Some(menu) = selection_menu(&item.selection) {
         row_el = row_el.on_secondary_press(
             move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
-                state.library_menu = Some((menu.clone(), press.x, press.y));
+                state.open_library_menu(menu.clone(), press.x, press.y);
             },
         );
     }
@@ -363,7 +363,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
                     })
                     .on_secondary_press(
                         move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
-                            state.library_menu = Some((menu.clone(), press.x, press.y));
+                            state.open_library_menu(menu.clone(), press.x, press.y);
                         },
                     )
                     .child(

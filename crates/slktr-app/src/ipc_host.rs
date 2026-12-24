@@ -560,7 +560,7 @@ impl State {
 
     /// An open confirmation that would later replace this deck's content.
     fn ipc_modal_guard(&self, deck: usize) -> Result<(), RpcError> {
-        let pending = match &self.pending_modal {
+        let pending = match self.confirmation() {
             Some(PendingModal::DeckDrop(drop)) => drop.deck == deck,
             Some(PendingModal::SourceSwitch(switch)) => switch.deck == deck,
             _ => false,
@@ -879,7 +879,7 @@ impl State {
         if !selection_exists {
             self.library_selection = LibrarySidebarSelection::AllTracks;
         }
-        self.library_menu = None;
+        self.close_library_menu();
 
         for deck in 0..2 {
             if let Some(path) = self.deck_track_paths[deck].as_deref() {

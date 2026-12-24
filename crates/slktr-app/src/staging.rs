@@ -12,6 +12,7 @@ use crate::crate_list::{CrateEntry, MediaKind, scan_folder};
 use crate::library::LibraryState;
 use crate::midi::MidiEvent;
 use crate::midi::mapping::MidiAction;
+use crate::overlays::{HamburgerPane, Popover};
 use crate::params::{ParamId, ParamStore};
 use crate::preset::{self, ConsoleMode, LayoutMode};
 use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
@@ -104,10 +105,11 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
         );
     }
     if let Ok(menu) = std::env::var("SLKTR_HAMBURGER_OPEN") {
-        state.hamburger_open = !matches!(
+        let open = !matches!(
             menu.trim().to_ascii_lowercase().as_str(),
             "" | "0" | "false" | "off" | "no"
         );
+        state.popover = open.then_some(Popover::Hamburger(HamburgerPane::Main));
     }
     if let Ok(queue) = std::env::var("SLKTR_STAGE_QUEUE") {
         state.queue_panel_open = !matches!(
@@ -314,9 +316,9 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
 
     if stage == "analysis" {
         state.select_library_row(2, false, false);
-        state.library_menu = state
-            .library_path(2)
-            .map(|path| (LibraryMenu::Track(path), 838., 480.));
+        if let Some(path) = state.library_path(2) {
+            state.open_library_menu(LibraryMenu::Track(path), 838., 480.);
+        }
         state.bulk_analysis = Some(BulkAnalysisJob {
             deck: 0,
             receiver: None,

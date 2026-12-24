@@ -367,7 +367,7 @@ fn deck_commands_drive_the_real_deck() {
         rejected(client.call::<DeckLoad>(&load(DeckId::A, &path)))
     });
     assert!(message.contains("playing"), "{message}");
-    assert!(state.pending_modal.is_none() && state.engine.is_playing_deck(0));
+    assert!(state.confirmation().is_none() && state.engine.is_playing_deck(0));
     for _ in 0..2 {
         drive(&mut state, || client.call::<DeckPause>(&A)).unwrap();
         assert!(!state.engine.is_playing_deck(0));

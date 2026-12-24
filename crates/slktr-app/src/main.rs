@@ -26,6 +26,7 @@ mod ipc_tests;
 mod library_io;
 #[cfg(test)]
 mod library_io_tests;
+mod overlays;
 mod sample_loads;
 #[cfg(debug_assertions)]
 mod staging;
@@ -73,6 +74,7 @@ use library_io::{
 };
 use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
+use overlays::{Editor, Modal, Popover};
 use params::{NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{
     AppSettings, ConsoleMode, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme,
@@ -240,7 +242,7 @@ impl AutoCrossfade {
     }
 }
 
-/// One floating hardware menu. The state lives in `State` so only one can be open at a time.
+/// One floating hardware menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownId {
     Output,
@@ -321,10 +323,9 @@ pub enum DropdownAction {
     SelectModulePreset { module: ModuleKind, index: usize },
 }
 
-/// Shared popup bookkeeping. Anchors are window-point rects cached by each trigger's layout pass.
+/// Popup geometry. Anchors are window-point rects cached by each trigger's layout pass.
 #[derive(Clone, Debug)]
 pub struct DropdownState {
-    open: Option<DropdownId>,
     anchors: [[f32; 4]; DropdownId::COUNT],
     window: std::cell::Cell<[f32; 2]>,
 }
@@ -332,7 +333,6 @@ pub struct DropdownState {
 impl Default for DropdownState {
     fn default() -> Self {
         Self {
-            open: None,
             anchors: [[0.0; 4]; DropdownId::COUNT],
             window: std::cell::Cell::new([1_600.0, 960.0]),
         }
@@ -340,41 +340,6 @@ impl Default for DropdownState {
 }
 
 impl DropdownState {
-    pub fn open(&self) -> Option<DropdownId> {
-        self.open
-    }
-
-    pub fn is_open(&self, id: DropdownId) -> bool {
-        self.open == Some(id)
-    }
-
-    /// Opening any menu replaces the previous one; toggling the same menu closes it.
-    pub fn toggle(&mut self, id: DropdownId) {
-        self.open = if self.open == Some(id) {
-            None
-        } else {
-            Some(id)
-        };
-    }
-
-    pub fn show(&mut self, id: DropdownId) {
-        self.open = Some(id);
-    }
-
-    pub fn dismiss(&mut self) {
-        self.open = None;
-    }
-
-    /// Esc closes an open menu and reports that it consumed the key.
-    pub fn dismiss_on_escape(&mut self, key: &Key) -> bool {
-        if matches!(key, Key::Escape) && self.open.is_some() {
-            self.dismiss();
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn set_anchor(&mut self, id: DropdownId, rect: [f32; 4]) {
         self.anchors[id.index()] = rect;
     }
@@ -460,7 +425,7 @@ enum LibraryAction {
     CancelAnalysis,
     AddToPrepare(Vec<PathBuf>),
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryMenu {
     Crate(String),
     Folder(PathBuf),
@@ -845,7 +810,7 @@ pub struct PendingSourceSwitch {
     pub target_live: bool,
 }
 
-/// Mutually exclusive confirmation modal state so only one dialog can ever be active.
+/// A question that must be answered first. See [`Modal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingModal {
     Exit,
@@ -854,11 +819,9 @@ pub enum PendingModal {
     SourceSwitch(PendingSourceSwitch),
 }
 
-/// Mutually exclusive header settings popover state (`AUTO` vs `MIX`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The header's settings popovers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderPopover {
-    #[default]
-    None,
     Auto,
     Mix,
 }
@@ -908,9 +871,6 @@ pub struct State {
     pub library_sort_direction: crate::track_meta::SortDirection,
     library_anchor: Option<PathBuf>,
     library_selected_paths: HashSet<PathBuf>,
-    pub(crate) library_menu: Option<(LibraryMenu, f32, f32)>,
-    pub(crate) smart_crate_modal: Option<SmartCrateModal>,
-    pub(crate) track_tag_modal: Option<TrackTagModal>,
     smart_crate_counts: HashMap<String, usize>,
     library_renaming: Option<String>,
     library_new_tracks: Vec<PathBuf>,
@@ -957,8 +917,8 @@ pub struct State {
     pub drag_hover: DropHover,
     /// Active in-app track drag hover target (Deck A, Deck B, or Queue insertion slot).
     pub track_drag_hover: Option<TrackDropTarget>,
-    /// Mutually exclusive active confirmation modal (Exit, Stop, DeckDrop, or SourceSwitch).
-    pub pending_modal: Option<PendingModal>,
+    pub(crate) modal: Option<Modal>,
+    pub(crate) popover: Option<Popover>,
     /// Active visible deck index (`0` or `1`) when `LayoutMode::SingleDeck` is selected.
     /// Remains pinned to the outgoing deck during a shadow-deck transition and flips only
     /// after post-mute cleanup completes.
@@ -1035,8 +995,6 @@ pub struct State {
     pub(crate) source_override: bool,
 
     pub status: String,
-    /// Top-left hamburger audio/routing menu visibility and trigger anchor.
-    pub hamburger_open: bool,
     hamburger_anchor: [f32; 4],
     /// Set after the user confirms EXIT so the close request may proceed.
     exit_confirmed: bool,
@@ -1114,7 +1072,6 @@ pub struct State {
     last_remaining_tenths: [i64; 2],
     pub(crate) autodj: autodj::AutoDjEngine,
     autodj_clock: f64,
-    pub header_popover: HeaderPopover,
     pub auto_popover_anchor: [f32; 4],
     pub mix_popover_anchor: [f32; 4],
     auto_crossfade: AutoCrossfade,
@@ -1122,7 +1079,6 @@ pub struct State {
     pub(crate) sidebar_width: f32,
     pub(crate) queue_width: f32,
     fx_visible: bool,
-    pub reset_library_confirm: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1336,9 +1292,6 @@ impl State {
             library_sort_direction: crate::track_meta::SortDirection::Asc,
             library_anchor: None,
             library_selected_paths: HashSet::new(),
-            library_menu: None,
-            smart_crate_modal: None,
-            track_tag_modal: None,
             smart_crate_counts: HashMap::new(),
             library_renaming: None,
             library_new_tracks: Vec::new(),
@@ -1349,7 +1302,6 @@ impl State {
             library_new_crate_edit: TextEdit::default(),
             library_visible: true,
             master_side_mode: [initial_side_mode; 2],
-            hamburger_open: false,
             hamburger_anchor: [0.0; 4],
             sampler_drawer: false,
             crate_deck: 0,
@@ -1423,7 +1375,8 @@ impl State {
             status,
             exit_confirmed: false,
             track_drag_hover: None,
-            pending_modal: None,
+            modal: None,
+            popover: None,
             visible_single_deck: 0,
             held: HeldControls::default(),
             recording: RecordingUi::Idle,
@@ -1499,7 +1452,6 @@ impl State {
             last_remaining_tenths: [i64::MIN; 2],
             autodj: Default::default(),
             autodj_clock: 0.0,
-            header_popover: HeaderPopover::None,
             auto_popover_anchor: [0.; 4],
             mix_popover_anchor: [0.; 4],
             auto_crossfade: AutoCrossfade::default(),
@@ -1507,7 +1459,6 @@ impl State {
             sidebar_width: initial_sidebar_width,
             queue_width,
             fx_visible: true,
-            reset_library_confirm: false,
         };
         if std::env::args().any(|argument| argument == "--autoplay") {
             state.engine.play_deck(0);
@@ -1680,22 +1631,22 @@ impl State {
     }
 
     pub fn show_exit_confirm(&self) -> bool {
-        matches!(self.pending_modal, Some(PendingModal::Exit))
+        matches!(self.confirmation(), Some(PendingModal::Exit))
     }
 
     pub fn stop_pending(&self) -> bool {
-        matches!(self.pending_modal, Some(PendingModal::Stop))
+        matches!(self.confirmation(), Some(PendingModal::Stop))
     }
 
     pub fn pending_deck_drop(&self) -> Option<&PendingDeckDrop> {
-        match self.pending_modal.as_ref() {
+        match self.confirmation() {
             Some(PendingModal::DeckDrop(pending)) => Some(pending),
             _ => None,
         }
     }
 
     pub fn pending_source_switch(&self) -> Option<&PendingSourceSwitch> {
-        match self.pending_modal.as_ref() {
+        match self.confirmation() {
             Some(PendingModal::SourceSwitch(pending)) => Some(pending),
             _ => None,
         }
@@ -1706,14 +1657,12 @@ impl State {
     /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
     /// during MIDI learn (it writes parameters directly and never arms learn).
     fn request_stop(&mut self) {
-        self.pending_modal = Some(PendingModal::Stop);
+        self.ask(PendingModal::Stop);
     }
     fn resolve_stop(&mut self, confirmed: bool) {
-        if matches!(self.pending_modal, Some(PendingModal::Stop)) {
-            self.pending_modal = None;
-            if confirmed {
-                self.global_stop();
-            }
+        let asked = self.take_confirmation(|ask| *ask == PendingModal::Stop);
+        if asked.is_some() && confirmed {
+            self.global_stop();
         }
     }
     pub fn global_stop(&mut self) {
@@ -1773,22 +1722,18 @@ impl State {
     /// Opens the custom in-app exit modal unless the exit has already been confirmed.
     pub fn request_exit_confirmation(&mut self) {
         if !self.exit_confirmed {
-            self.pending_modal = Some(PendingModal::Exit);
+            self.ask(PendingModal::Exit);
         }
     }
 
     /// Cancels the exit confirmation modal and keeps the app running.
     pub fn cancel_exit_confirmation(&mut self) {
-        if matches!(self.pending_modal, Some(PendingModal::Exit)) {
-            self.pending_modal = None;
-        }
+        self.take_confirmation(|ask| *ask == PendingModal::Exit);
     }
 
     /// Confirms exiting: hides the modal and allows the pending close to proceed.
     pub fn confirm_exit_confirmation(&mut self) {
-        if matches!(self.pending_modal, Some(PendingModal::Exit)) {
-            self.pending_modal = None;
-        }
+        self.take_confirmation(|ask| *ask == PendingModal::Exit);
         self.exit_confirmed = true;
     }
 
@@ -1858,7 +1803,7 @@ impl State {
     }
 
     pub fn set_console_mode(&mut self, mode: ConsoleMode) {
-        self.header_popover = HeaderPopover::None;
+        self.close_header_popover();
         self.close_dropdown();
         self.settings.console_mode = mode;
         self.master_side_mode = [MasterSideMode::for_console_mode(mode); 2];
@@ -1890,9 +1835,9 @@ impl State {
     }
 
     pub fn toggle_dj_library(&mut self) {
-        self.header_popover = HeaderPopover::None;
+        self.close_header_popover();
         self.library_visible = !self.library_visible;
-        self.library_menu = None;
+        self.close_library_menu();
         self.library_cancel_create_crate();
         if self.library_visible {
             self.queue_panel_open = true;
@@ -2189,24 +2134,20 @@ impl State {
     }
 
     pub(crate) fn open_smart_crate_modal_create(&mut self) {
-        self.library_menu = None;
-        self.track_tag_modal = None;
-        self.smart_crate_modal = Some(SmartCrateModal {
+        self.open_editor(Editor::SmartCrate(Box::new(SmartCrateModal {
             id: None,
             name: TextEdit::default(),
             match_mode: MatchMode::All,
             rules: vec![SmartCrateRuleDraft::default()],
             error: None,
-        });
+        })));
     }
 
     pub(crate) fn open_smart_crate_modal_edit(&mut self, id: &str) {
         let Some(smart_crate) = self.library.smart_crate(id).cloned() else {
             return;
         };
-        self.library_menu = None;
-        self.track_tag_modal = None;
-        self.smart_crate_modal = Some(SmartCrateModal {
+        self.open_editor(Editor::SmartCrate(Box::new(SmartCrateModal {
             id: Some(smart_crate.id.clone()),
             name: TextEdit::new(&smart_crate.name),
             match_mode: smart_crate.match_mode,
@@ -2216,24 +2157,11 @@ impl State {
                 .map(SmartCrateRuleDraft::from_rule)
                 .collect(),
             error: None,
-        });
-    }
-
-    pub(crate) fn close_smart_crate_modal(&mut self) {
-        self.smart_crate_modal = None;
-    }
-
-    pub(crate) fn close_track_tag_modal(&mut self) {
-        self.track_tag_modal = None;
-    }
-
-    pub(crate) fn close_any_editor_modal(&mut self) {
-        self.smart_crate_modal = None;
-        self.track_tag_modal = None;
+        })));
     }
 
     pub(crate) fn save_smart_crate_modal(&mut self) {
-        let Some(modal) = self.smart_crate_modal.as_ref() else {
+        let Some(modal) = self.smart_crate_editor() else {
             return;
         };
         let editing_id = modal.id.clone();
@@ -2245,7 +2173,7 @@ impl State {
         };
         match result {
             Ok(id) => {
-                self.smart_crate_modal = None;
+                self.close_editor();
                 if editing_id.is_none() {
                     self.library_selection = track_meta::LibrarySidebarSelection::SmartCrate(id);
                     self.clear_library_selection();
@@ -2256,7 +2184,7 @@ impl State {
                 self.status = format!("Smart Crate saved: {saved_name}");
             }
             Err(error) => {
-                if let Some(modal) = self.smart_crate_modal.as_mut() {
+                if let Some(modal) = self.smart_crate_editor_mut() {
                     modal.error = Some(error);
                 }
             }
@@ -2280,22 +2208,16 @@ impl State {
     }
 
     pub(crate) fn delete_smart_crate_from_modal(&mut self) {
-        let Some(id) = self
-            .smart_crate_modal
-            .as_ref()
-            .and_then(|modal| modal.id.clone())
-        else {
+        let Some(id) = self.smart_crate_editor().and_then(|modal| modal.id.clone()) else {
             return;
         };
-        self.smart_crate_modal = None;
+        self.close_editor();
         if !self.delete_smart_crate(&id) {
             self.status = "Smart Crate no longer exists.".into();
         }
     }
 
     pub(crate) fn open_track_tag_modal(&mut self, path: PathBuf) {
-        self.library_menu = None;
-        self.smart_crate_modal = None;
         let title = self.library.title_for_path(&path);
         let analysis = self.analysis_cache.get(&path);
         let genre = analysis
@@ -2307,18 +2229,18 @@ impl State {
         let tags = analysis
             .map(|analysis| analysis.tags.join(", "))
             .unwrap_or_default();
-        self.track_tag_modal = Some(TrackTagModal {
+        self.open_editor(Editor::TrackTags(Box::new(TrackTagModal {
             path,
             title,
             genre: TextEdit::new(&genre),
             riddim: TextEdit::new(&riddim),
             tags: TextEdit::new(&tags),
             error: None,
-        });
+        })));
     }
 
     pub(crate) fn save_track_tag_modal(&mut self) {
-        let Some(modal) = self.track_tag_modal.as_ref() else {
+        let Some(modal) = self.track_tag_editor() else {
             return;
         };
         let path = modal.path.clone();
@@ -2332,7 +2254,7 @@ impl State {
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned)
             .collect();
-        self.track_tag_modal = None;
+        self.close_editor();
         self.save_track_tags(path, genre, riddim, tags);
     }
 
@@ -2358,7 +2280,7 @@ impl State {
     }
 
     fn begin_crate_edit(&mut self, rename: Option<String>, paths: Vec<PathBuf>) {
-        self.library_menu = None;
+        self.close_library_menu();
         self.library_creating_crate = true;
         self.library_new_crate_edit = TextEdit::new(rename.as_deref().unwrap_or_default());
         self.library_renaming = rename;
@@ -2386,7 +2308,7 @@ impl State {
         self.library_anchor = None;
         self.library_selected_paths.clear();
         self.library_selected_row = None;
-        self.library_menu = None;
+        self.close_library_menu();
     }
 
     pub(crate) fn library_path(&self, index: usize) -> Option<PathBuf> {
@@ -2458,7 +2380,7 @@ impl State {
     fn library_action(&mut self, action: LibraryAction) {
         use LibraryAction::*;
         use track_meta::LibrarySidebarSelection as Source;
-        self.library_menu = None;
+        self.close_library_menu();
         let changed = match action {
             CreateCrate(name) => {
                 if !self.library.create_custom_crate(&name) {
@@ -2663,13 +2585,13 @@ impl State {
         confirm_if_playing: bool,
     ) {
         let deck = deck.min(1);
-        self.library_menu = None;
+        self.close_library_menu();
         let was_live = self.deck_source_live(deck);
         let live_on = self.deck_live_is_on(deck);
         let playing = !was_live && (self.engine.is_playing_deck(deck) || self.deck_playing[deck]);
         if confirm_if_playing && (playing || live_on) {
             let title = self.library.title_for_path(&path);
-            self.pending_modal = Some(PendingModal::DeckDrop(PendingDeckDrop {
+            self.ask(PendingModal::DeckDrop(PendingDeckDrop {
                 deck,
                 path,
                 title,
@@ -2716,7 +2638,7 @@ impl State {
 
     fn execute_track_load(&mut self, deck: usize, path: PathBuf, autoplay: bool, was_live: bool) {
         let deck = deck.min(1);
-        self.library_menu = None;
+        self.close_library_menu();
         // Refuse before touching anything: the load in progress and its AutoDJ preload go on.
         if !autoplay && self.engine.deck_loading(deck) {
             self.status = "Could not load that file: this deck is already loading".into();
@@ -2851,7 +2773,8 @@ impl State {
     }
 
     pub fn confirm_pending_deck_drop(&mut self) {
-        if let Some(PendingModal::DeckDrop(pending)) = self.pending_modal.take() {
+        let asked = self.take_confirmation(|ask| matches!(ask, PendingModal::DeckDrop(_)));
+        if let Some(PendingModal::DeckDrop(pending)) = asked {
             self.execute_track_load(
                 pending.deck,
                 pending.path,
@@ -2862,9 +2785,7 @@ impl State {
     }
 
     pub fn cancel_pending_deck_drop(&mut self) {
-        if matches!(self.pending_modal, Some(PendingModal::DeckDrop(_))) {
-            self.pending_modal = None;
-        }
+        self.take_confirmation(|ask| matches!(ask, PendingModal::DeckDrop(_)));
     }
 
     fn queue_item(&self, index: usize) -> Option<QueuePanelItem> {
@@ -2962,11 +2883,9 @@ impl State {
         self.library_search_edit = rune::TextEdit::new("");
         self.library_key_match_only = false;
         self.library_bpm_window_active = false;
-        self.library_menu = None;
-        self.smart_crate_modal = None;
-        self.track_tag_modal = None;
+        self.close_library_menu();
+        self.close_editor();
         self.smart_crate_counts.clear();
-        self.reset_library_confirm = false;
         self.rebuild_library_cache();
         if self.flush_library_save_now() {
             self.status = "Library reset.".into();
@@ -3861,79 +3780,12 @@ impl State {
         self.status = format!("Mix style: {}.", self.autodj.config.style.label());
     }
 
-    pub fn toggle_header_popover(&mut self, target: HeaderPopover) {
-        if self.header_popover == target {
-            self.header_popover = HeaderPopover::None;
-        } else {
-            self.header_popover = target;
-            if target != HeaderPopover::None {
-                self.close_hamburger();
-                self.close_dropdown();
-            }
-        }
-    }
-
-    pub fn close_header_popover(&mut self) {
-        self.header_popover = HeaderPopover::None;
-    }
-
-    pub fn is_header_popover_open(&self, target: HeaderPopover) -> bool {
-        self.header_popover == target
-    }
-
-    pub fn dropdown_open(&self) -> Option<DropdownId> {
-        self.dropdowns.open()
-    }
-
-    pub fn dropdown_is_open(&self, id: DropdownId) -> bool {
-        self.dropdowns.is_open(id)
-    }
-
-    pub fn toggle_dropdown(&mut self, id: DropdownId) {
-        if self.dropdowns.is_open(id) {
-            self.dropdowns.dismiss();
-            return;
-        }
-        match id {
-            DropdownId::Output => self.output_devices = self.engine.output_devices(),
-            DropdownId::PhonesOutput => {
-                self.phones_output_devices = self.engine.phones_output_devices();
-                self.main_ch34_available = self.engine.main_supports_ch34();
-            }
-            DropdownId::DeckInput(_) => self.input_devices = self.engine.live_input_devices(),
-            _ => {}
-        }
-        self.dropdowns.show(id);
-    }
-
-    pub fn close_dropdown(&mut self) {
-        self.dropdowns.dismiss();
-    }
-
     pub fn set_dropdown_anchor(&mut self, id: DropdownId, rect: [f32; 4]) {
         self.dropdowns.set_anchor(id, rect);
     }
 
     pub fn dropdown_anchor(&self, id: DropdownId) -> [f32; 4] {
         self.dropdowns.anchor(id)
-    }
-
-    pub fn toggle_hamburger(&mut self) {
-        if self.hamburger_open {
-            self.hamburger_open = false;
-            return;
-        }
-        self.dropdowns.dismiss();
-        self.output_devices = self.engine.output_devices();
-        self.phones_output_devices = self.engine.phones_output_devices();
-        self.main_ch34_available = self.engine.main_supports_ch34();
-        self.input_devices = self.engine.live_input_devices();
-        self.hamburger_open = true;
-    }
-
-    pub fn close_hamburger(&mut self) {
-        self.hamburger_open = false;
-        self.reset_library_confirm = false;
     }
 
     pub fn set_hamburger_anchor(&mut self, rect: [f32; 4]) {
@@ -4213,7 +4065,7 @@ impl State {
             self.deck_live_is_on(deck)
         };
         if guard_needed {
-            self.pending_modal = Some(PendingModal::SourceSwitch(PendingSourceSwitch {
+            self.ask(PendingModal::SourceSwitch(PendingSourceSwitch {
                 deck,
                 target_live: live,
             }));
@@ -4223,15 +4075,14 @@ impl State {
     }
 
     pub fn confirm_pending_source_switch(&mut self) {
-        if let Some(PendingModal::SourceSwitch(pending)) = self.pending_modal.take() {
+        let asked = self.take_confirmation(|ask| matches!(ask, PendingModal::SourceSwitch(_)));
+        if let Some(PendingModal::SourceSwitch(pending)) = asked {
             self.set_deck_source(pending.deck, pending.target_live);
         }
     }
 
     pub fn cancel_pending_source_switch(&mut self) {
-        if matches!(self.pending_modal, Some(PendingModal::SourceSwitch(_))) {
-            self.pending_modal = None;
-        }
+        self.take_confirmation(|ask| matches!(ask, PendingModal::SourceSwitch(_)));
     }
 
     pub fn set_deck_source(&mut self, deck: usize, live: bool) {
@@ -6557,11 +6408,11 @@ impl State {
 
     pub fn open_crate(&mut self, deck: usize) {
         self.close_dropdown();
-        self.header_popover = HeaderPopover::None;
+        self.close_header_popover();
         self.library_visible = true;
         self.library_focus_pending = true;
         self.crate_deck = self.crate_deck_target(deck);
-        self.library_menu = None;
+        self.close_library_menu();
     }
 
     /// Set the destination deck for keyboard and MIDI loads.
@@ -7465,8 +7316,7 @@ impl State {
         if std::mem::take(&mut self.library_focus_pending)
             && self.library_visible
             && !self.library_creating_crate
-            && self.smart_crate_modal.is_none()
-            && self.track_tag_modal.is_none()
+            && self.modal.is_none()
         {
             tx.focus("library-search-input", true);
             changed = true;
@@ -8687,9 +8537,28 @@ fn meter_px(amplitude: f32) -> f32 {
 }
 
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.smart_crate_modal.is_some() || state.track_tag_modal.is_some() {
+    if let Some(modal) = state.confirmation().cloned() {
+        // Confirmation modals own the entire keyboard (including F11 and Ctrl+F):
+        // Escape cancels; Tab, Enter, and Space pass through to Rune so whichever
+        // button currently has focus activates cleanly (CANCEL is autofocused).
+        match &event.key {
+            Key::Escape => {
+                match modal {
+                    PendingModal::Exit => state.cancel_exit_confirmation(),
+                    PendingModal::Stop => state.resolve_stop(false),
+                    PendingModal::DeckDrop(_) => state.cancel_pending_deck_drop(),
+                    PendingModal::SourceSwitch(_) => state.cancel_pending_source_switch(),
+                }
+                return true;
+            }
+            Key::Tab | Key::Enter => return false,
+            Key::Text(t) if t == " " => return false,
+            _ => return true,
+        }
+    }
+    if state.modal.is_some() {
         if matches!(&event.key, Key::Escape) {
-            state.close_any_editor_modal();
+            state.close_editor();
             tx.blur();
             return true;
         }
@@ -8735,27 +8604,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if let Some(modal) = state.pending_modal.clone() {
-        // Confirmation modals own the entire keyboard (including F11 and Ctrl+F):
-        // Escape cancels; Tab, Enter, and Space pass through to Rune so whichever
-        // button currently has focus activates cleanly (CANCEL is autofocused).
-        match &event.key {
-            Key::Escape => {
-                match modal {
-                    PendingModal::Exit => state.cancel_exit_confirmation(),
-                    PendingModal::Stop => state.resolve_stop(false),
-                    PendingModal::DeckDrop(_) => state.cancel_pending_deck_drop(),
-                    PendingModal::SourceSwitch(_) => state.cancel_pending_source_switch(),
-                }
-                return true;
-            }
-            Key::Tab | Key::Enter => return false,
-            Key::Text(t) if t == " " => return false,
-            _ => return true,
-        }
-    }
-    if state.header_popover != HeaderPopover::None && matches!(event.key, Key::Escape) {
-        state.close_header_popover();
+    if matches!(event.key, Key::Escape) && state.close_top_popover() {
         return true;
     }
     if matches!(event.key, Key::Function(11))
@@ -8765,7 +8614,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !tx.key_repeat()
     {
         tx.toggle_full_screen();
-        state.hamburger_open = false;
+        state.close_hamburger();
         return true;
     }
     if state.library_visible
@@ -8778,12 +8627,6 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.mods.ctrl || event.mods.cmd || event.mods.alt {
         return false;
-    }
-    if state.dropdowns.dismiss_on_escape(&event.key) {
-        return true;
-    }
-    if matches!(event.key, Key::Escape) && state.library_menu.take().is_some() {
-        return true;
     }
     if state.library_creating_crate {
         match event.key {
@@ -8841,10 +8684,6 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.load_crate_selected();
             true
         }
-        Key::Escape if state.hamburger_open => {
-            state.close_hamburger();
-            true
-        }
         Key::Escape if state.sampler_drawer => {
             state.sampler_drawer = false;
             true
@@ -8854,9 +8693,12 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.smart_crate_modal.is_some() || state.track_tag_modal.is_some() {
+    if state.confirmation().is_some() {
+        return false;
+    }
+    if state.modal.is_some() {
         if matches!(&event.key, Key::Escape) {
-            state.close_any_editor_modal();
+            state.close_editor();
             tx.blur();
             return true;
         }
@@ -9065,7 +8907,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Releases come before every other rule: whatever opened or changed since the press must not
     // leave a control stuck on. A modal owns all other key-ups.
-    state.release_held_key(event, tx) || state.pending_modal.is_some()
+    state.release_held_key(event, tx) || state.confirmation().is_some()
 }
 
 /// Every close request is deferred into the custom in-app exit confirm modal unless the user
@@ -9093,7 +8935,7 @@ fn on_close_request(state: &mut State, _tx: &mut Tx) -> CloseResponse {
     let mut show = state.show_exit_confirm();
     let response = close_request_response(state.exit_confirmed, &mut show);
     if show {
-        state.pending_modal = Some(PendingModal::Exit);
+        state.ask(PendingModal::Exit);
     }
     response
 }
@@ -9102,7 +8944,7 @@ fn on_quit_request(state: &mut State, _tx: &mut Tx) -> QuitResponse {
     let mut show = state.show_exit_confirm();
     let response = quit_request_response(state.exit_confirmed, &mut show);
     if show {
-        state.pending_modal = Some(PendingModal::Exit);
+        state.ask(PendingModal::Exit);
     }
     response
 }
@@ -9327,7 +9169,7 @@ mod tests {
                 assert!(state.engine.deck_load_generation(deck) > generation);
             }
         }
-        assert!(state.library_visible && state.library_menu.is_none());
+        assert!(state.library_visible && state.library_menu().is_none());
         while state.analysis_progress().active && state.analysis_progress().done == 0 {
             assert!(Instant::now() < deadline);
             analysis_progressed |= state.poll_analysis();
@@ -11417,7 +11259,7 @@ mod tests {
         }
 
         let mut state = State::new();
-        assert_eq!(state.header_popover, HeaderPopover::None);
+        assert_eq!(state.popover, None);
         state.toggle_header_popover(HeaderPopover::Auto);
         assert!(state.is_header_popover_open(HeaderPopover::Auto));
         assert!(!state.is_header_popover_open(HeaderPopover::Mix));
@@ -11428,10 +11270,10 @@ mod tests {
             "opening MIX closes AUTO"
         );
         state.toggle_header_popover(HeaderPopover::Mix);
-        assert_eq!(state.header_popover, HeaderPopover::None);
+        assert_eq!(state.popover, None);
         state.toggle_header_popover(HeaderPopover::Auto);
         state.close_header_popover();
-        assert_eq!(state.header_popover, HeaderPopover::None);
+        assert_eq!(state.popover, None);
 
         let dir =
             std::env::temp_dir().join(format!("slktr-phase1-swap-wavs-{}", std::process::id()));
@@ -11718,11 +11560,13 @@ mod tests {
         for modal in modals {
             state.exit_confirmed = false;
             state.pad_loop_mask = 1;
-            state.hamburger_open = true;
+            state.modal = None;
+            state.popover = None;
+            state.toggle_hamburger();
             state.library_visible = true;
             state.deck_track_paths[0] = Some(PathBuf::from("original.wav"));
             state.params.set(ParamId::DECK_A_SOURCE, 1.0);
-            state.pending_modal = Some(modal.clone());
+            state.ask(modal.clone());
             let original_deck = state.deck_track_paths[0].clone();
 
             // Rune's focused button owns Enter/Space/Tab; never confirm behind it.
@@ -11732,7 +11576,7 @@ mod tests {
                     !on_key_capture(&mut state, &event(key, rune::Mods::default()), &mut tx),
                     "{modal:?} must delegate Enter/Space/Tab to the focused button"
                 );
-                assert_eq!(state.pending_modal.as_ref(), Some(&modal));
+                assert_eq!(state.confirmation(), Some(&modal));
             }
             assert!(!state.exit_confirmed);
             assert_eq!(state.pad_loop_mask, 1);
@@ -11747,10 +11591,10 @@ mod tests {
                 &mut tx
             ));
             assert!(
-                state.hamburger_open,
+                state.hamburger_pane().is_some(),
                 "F11 must not reach the UI behind a modal"
             );
-            assert_eq!(state.pending_modal.as_ref(), Some(&modal));
+            assert_eq!(state.confirmation(), Some(&modal));
             for key in [Key::Text("f".into()), Key::Command('f')] {
                 let mut tx = Tx::default();
                 let ctrl = rune::Mods {
@@ -11761,7 +11605,7 @@ mod tests {
                     on_key_capture(&mut state, &event(key, ctrl), &mut tx),
                     "Ctrl+F must be swallowed by an open modal"
                 );
-                assert_eq!(state.pending_modal.as_ref(), Some(&modal));
+                assert_eq!(state.confirmation(), Some(&modal));
             }
 
             // Escape cancels the active modal without confirming any destructive action.
@@ -11771,10 +11615,7 @@ mod tests {
                 &event(Key::Escape, rune::Mods::default()),
                 &mut tx
             ));
-            assert!(
-                state.pending_modal.is_none(),
-                "{modal:?} must cancel on Escape"
-            );
+            assert!(state.modal.is_none(), "{modal:?} must cancel on Escape");
             assert!(!state.exit_confirmed);
             assert_eq!(state.pad_loop_mask, 1);
             assert_eq!(state.deck_track_paths[0], original_deck);
@@ -11840,10 +11681,10 @@ mod tests {
             state.status = "sentinel status".into();
             if open_tag_modal {
                 state.open_track_tag_modal(PathBuf::from("staged://modal-test.wav"));
-                assert!(state.track_tag_modal.is_some());
+                assert!(state.track_tag_editor().is_some());
             } else {
                 state.open_smart_crate_modal_create();
-                assert!(state.smart_crate_modal.is_some());
+                assert!(state.smart_crate_editor().is_some());
             }
 
             for key in [
@@ -11880,7 +11721,7 @@ mod tests {
             assert!(!state.params.get_bool(ParamId::BAND_KILLS[0][0]));
             assert_eq!(state.last_hit_pad, None);
             assert!(
-                state.smart_crate_modal.is_some() || state.track_tag_modal.is_some(),
+                state.modal.is_some(),
                 "non-Escape modal keys must leave the modal open"
             );
 
@@ -11890,7 +11731,7 @@ mod tests {
                 &event(Key::Escape, rune::Mods::default()),
                 &mut tx
             ));
-            assert!(state.smart_crate_modal.is_none() && state.track_tag_modal.is_none());
+            assert!(state.modal.is_none());
         }
 
         state.open_smart_crate_modal_create();
@@ -11900,7 +11741,7 @@ mod tests {
             &event(Key::Escape, rune::Mods::default()),
             &mut tx
         ));
-        assert!(state.smart_crate_modal.is_none());
+        assert!(state.modal.is_none());
     }
 
     #[test]

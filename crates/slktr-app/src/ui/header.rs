@@ -12,6 +12,7 @@ use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
     TYPE_BUTTON, TYPE_META, label, mono, palette, panel_col,
 };
+use crate::overlays::HamburgerPane;
 use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
@@ -59,7 +60,7 @@ fn version_badge(p: &Palette) -> El {
 
 /// Flat dark hamburger menu button `[ ☰ ]` placed before the layout/mode toggles.
 fn hamburger_button(p: &Palette, state: &State) -> El {
-    let open = state.hamburger_open;
+    let open = state.hamburger_pane().is_some();
     el().key("header-hamburger")
         .role("button")
         .label("Audio routing and general menu")
@@ -81,7 +82,6 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
         .cursor(Cursor::Pointer)
         .on_layout(|state: &mut State, rect: [f32; 4]| state.set_hamburger_anchor(rect))
         .on_press(|state: &mut State| {
-            state.close_header_popover();
             state.toggle_hamburger();
         })
         .child(icon(&MENU, ICON_MD).color(p.ink))
@@ -839,7 +839,7 @@ fn reset_library_confirm_row(p: &Palette) -> El {
                 false,
                 p.muted,
                 |state| {
-                    state.reset_library_confirm = false;
+                    state.arm_library_reset(false);
                 },
             )
             .px(5.0),
@@ -848,9 +848,7 @@ fn reset_library_confirm_row(p: &Palette) -> El {
 
 /// Hamburger audio/routing & general settings popover anchored beneath `[ ☰ ]`.
 pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Option<El> {
-    if !state.hamburger_open {
-        return None;
-    }
+    let pane = state.hamburger_pane()?;
     let p = palette(state.settings.theme);
     let anchor = state.hamburger_anchor();
     let [window_w, _window_h] = state.window_size();
@@ -946,7 +944,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         .w_full()
         .gap(6.0)
         .child(super::controls::popover_section_header(p, "LIBRARY"))
-        .child(if state.reset_library_confirm {
+        .child(if pane == HamburgerPane::ResetArmed {
             reset_library_confirm_row(p)
         } else {
             menu_action_row(
@@ -955,7 +953,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
                 "RESET LIBRARY",
                 Some(("CLEAR ALL", p.red)),
                 |state, _| {
-                    state.reset_library_confirm = true;
+                    state.arm_library_reset(true);
                 },
             )
         });

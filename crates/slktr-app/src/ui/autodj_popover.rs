@@ -14,6 +14,7 @@ use crate::State;
 use crate::autodj::{
     AutomixType, BpmMatchWindow, TRIM_SILENCE_THRESHOLD_DB, TransitionLength, TransitionStyle,
 };
+use crate::overlays::Popover;
 use rune::{Color, Cursor, El, col, el, row};
 
 /// Popover card width; right-aligned to the trigger and clamped inside the window. Wide enough
@@ -287,18 +288,18 @@ fn mix_card(state: &State, p: &Palette) -> El {
 
 pub(crate) fn overlay(state: &State) -> Option<El> {
     let p = palette(state.settings.theme);
-    let (anchor, card, overlay_key) = match state.header_popover {
-        HeaderPopover::None => return None,
-        HeaderPopover::Auto => (
+    let (anchor, card, overlay_key) = match state.popover {
+        Some(Popover::Header(HeaderPopover::Auto)) => (
             state.auto_popover_anchor,
             auto_card(state, p),
             "auto-popover-overlay",
         ),
-        HeaderPopover::Mix => (
+        Some(Popover::Header(HeaderPopover::Mix)) => (
             state.mix_popover_anchor,
             mix_card(state, p),
             "mix-popover-overlay",
         ),
+        _ => return None,
     };
     let [raw_w, _raw_h] = state.window_size();
     let window_w = if raw_w > 0.0 {
