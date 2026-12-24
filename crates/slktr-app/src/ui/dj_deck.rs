@@ -392,7 +392,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
     let container_width = state.deck_title_marquees[deck].container_width();
     let overflowing = container_width > 0.0 && title_width > container_width;
     let visual = state.cached_autodj_visual();
-    let up_next = visual.up_next_deck == Some(deck.min(1)) && !state.deck_loading[deck];
+    let up_next = visual.up_next_deck == Some(deck.min(1)) && !state.deck_loading(deck);
     let handoff = visual.handoff[deck.min(1)];
     let single_mix = visual
         .single_deck_mix
@@ -435,7 +435,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
             .shrink_by(0.0)
         }))
         .child(title_clip)
-        .children(state.deck_loading[deck].then(|| {
+        .children(state.deck_loading(deck).then(|| {
             deck::badge("LOADING", p.panel_hi, p.amber).key(format!("dj-deck-{deck}-loading"))
         }))
         .children(up_next.then(|| {
@@ -1273,7 +1273,7 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
                         .live_opacity(&state.live_time_warning[deck]),
                 ),
         );
-    if duration <= 0.0 && !state.deck_loading[deck] {
+    if duration <= 0.0 && !state.deck_loading(deck) {
         well = well.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
@@ -1632,7 +1632,7 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 .child(el().w_full().h(1.0).fill(p.line.alpha(0.8))),
         );
 
-    if duration <= 0.0 && !state.deck_loading[deck] {
+    if duration <= 0.0 && !state.deck_loading(deck) {
         return well.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()

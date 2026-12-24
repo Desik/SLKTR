@@ -8,6 +8,7 @@
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
 use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
 use super::deck::Deck;
+use super::deck_load::{DeckLoad, DeckLoadSlot, LandedDeckLoad};
 use super::demo;
 use super::filter::{DubFilter, FilterMode, SendBandpass};
 use super::input::{
@@ -32,7 +33,7 @@ use crate::track_meta::TrackAnalysis;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const BAND_COUNT: usize = 4;
@@ -474,18 +475,6 @@ impl<S: CaptureStore> Recording<S> {
     }
 }
 
-struct DecodeJob {
-    request: u64,
-    path: std::path::PathBuf,
-    autoplay: bool,
-}
-
-#[derive(Default)]
-struct DecodeQueue {
-    active: bool,
-    pending: Option<DecodeJob>,
-}
-
 /// One seek request packed into a word: kind (2 bits), wrapping sequence (14) and frame (48).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SeekRequest(u64);
@@ -586,11 +575,9 @@ struct DeckShared {
     /// Latest tag/audio analysis for the clock. Published by the UI/worker, never mutated here.
     analysis: ArcSwapOption<TrackAnalysis>,
     analysis_write: Mutex<()>,
-    loading: AtomicBool,
     load_generation: AtomicU64,
-    load_request: Mutex<u64>,
-    load_error: Mutex<Option<String>>,
-    decode_queue: Mutex<DecodeQueue>,
+    /// Load in progress plus outcomes the UI has not taken. Never locked by the audio thread.
+    load: Mutex<DeckLoadSlot>,
     backspin_requested: AtomicBool,
     backspin_cancel: AtomicBool,
     backspinning: AtomicBool,
@@ -611,11 +598,8 @@ impl DeckShared {
             track: ArcSwapOption::empty(),
             analysis: ArcSwapOption::empty(),
             analysis_write: Mutex::new(()),
-            loading: AtomicBool::new(false),
             load_generation: AtomicU64::new(0),
-            load_request: Mutex::new(0),
-            load_error: Mutex::new(None),
-            decode_queue: Mutex::new(DecodeQueue::default()),
+            load: Mutex::new(DeckLoadSlot::default()),
             backspin_requested: AtomicBool::new(false),
             backspin_cancel: AtomicBool::new(false),
             backspinning: AtomicBool::new(false),
@@ -635,19 +619,8 @@ impl DeckShared {
             .unwrap_or_else(|| self.position.load(ORDER))
     }
 
-    /// Marks `request` terminal only if it is still the deck's latest request, recording any
-    /// decode error and clearing loading while holding the request lock so a concurrent newer
-    /// request cannot be cleared or overwritten.
-    fn finish_request(&self, request: u64, error: Option<String>) -> bool {
-        let current = self.load_request.lock().unwrap_or_else(|e| e.into_inner());
-        if *current != request {
-            return false;
-        }
-        if let Some(error) = error {
-            *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        }
-        self.loading.store(false, Ordering::Release);
-        true
+    fn load_slot(&self) -> MutexGuard<'_, DeckLoadSlot> {
+        self.load.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -886,10 +859,7 @@ impl Shared {
         {
             // Serialize publication with any in-flight decode on the target deck and supersede
             // its request so a stale worker cannot overwrite the clone.
-            let mut current = target
-                .load_request
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut load = target.load_slot();
             let current_track = target.track.load_full();
             let mut pins = Vec::with_capacity(2);
             pins.push(RetiredAsset::Track(track.clone()));
@@ -897,14 +867,7 @@ impl Shared {
                 pins.push(RetiredAsset::Track(old));
             }
             self.pcm.protect_batch(pins)?;
-            *current = current.wrapping_add(1);
-            target.loading.store(false, Ordering::Release);
-            *target.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            target
-                .decode_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending = None;
+            load.supersede();
             {
                 let mut slot = self.keylock[target_deck]
                     .lock()
@@ -1047,6 +1010,7 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct TrackSummary {
     pub name: String,
     pub duration: f64,
@@ -1133,6 +1097,7 @@ impl Engine {
             .note()
     }
 
+    /// Puts a track on the deck directly, outside the load queue.
     fn publish_track(
         shared: &Shared,
         deck: usize,
@@ -1140,7 +1105,37 @@ impl Engine {
         autoplay: bool,
         prepare_keylock: bool,
     ) -> Result<TrackSummary, String> {
-        Self::publish_requested_track(shared, deck, track, autoplay, prepare_keylock, None)
+        let track = Arc::new(track);
+        let keylock = prepare_keylock
+            .then(|| Self::prepare_keylock(deck, &track, 0, 1.0))
+            .flatten();
+        let _load = shared.decks[deck].load_slot();
+        Self::replace_track(shared, deck, track, keylock, autoplay)
+    }
+
+    /// Lands a decoded track if `request` is still the deck's current load. Its identity becomes
+    /// available to the UI in the same step.
+    fn land_requested_track(
+        shared: &Shared,
+        deck: usize,
+        track: Track,
+        prepare_keylock: bool,
+        request: u64,
+    ) -> Result<TrackSummary, String> {
+        let track = Arc::new(track);
+        // Decoding and key-lock preparation stay outside the guard.
+        let keylock = prepare_keylock
+            .then(|| Self::prepare_keylock(deck, &track, 0, 1.0))
+            .flatten();
+        let mut load = shared.decks[deck].load_slot();
+        // Read here, not at request time: Global Stop may have cancelled it meanwhile.
+        let autoplay = load
+            .current(request)
+            .ok_or_else(|| "Superseded deck load".to_owned())?
+            .autoplay;
+        let summary = Self::replace_track(shared, deck, track, keylock, autoplay)?;
+        load.land(request, summary.clone());
+        Ok(summary)
     }
 
     fn prepare_keylock(
@@ -1174,30 +1169,16 @@ impl Engine {
         }
     }
 
-    fn publish_requested_track(
+    /// The caller holds the deck's load slot, which serializes publication. The audio callback
+    /// never takes that lock.
+    fn replace_track(
         shared: &Shared,
         deck: usize,
-        track: Track,
+        track: Arc<Track>,
+        keylock: Option<Box<KeylockAdapter>>,
         autoplay: bool,
-        prepare_keylock: bool,
-        request: Option<u64>,
     ) -> Result<TrackSummary, String> {
-        let track = Arc::new(track);
         let summary = TrackSummary::from_track(&track);
-        let keylock = if prepare_keylock {
-            Self::prepare_keylock(deck, &track, 0, 1.0)
-        } else {
-            None
-        };
-        // Serialize only the final publication with new requests. Decoding and key-lock
-        // preparation stay outside this guard. The audio callback never takes this lock.
-        let current = shared.decks[deck]
-            .load_request
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if request.is_some_and(|id| id != *current) {
-            return Err("Superseded deck load".into());
-        }
         let state = &shared.decks[deck];
         let current_track = state.track.load_full();
         let mut pins = Vec::with_capacity(2);
@@ -1206,6 +1187,10 @@ impl Engine {
             pins.push(RetiredAsset::Track(old));
         }
         shared.pcm.protect_batch(pins)?;
+        // The clock must never follow the new track with the old one's beat grid.
+        if !shared.publish_deck_analysis(deck, None) {
+            return Err("could not retire the previous track analysis".into());
+        }
         {
             let mut slot = shared.keylock[deck]
                 .lock()
@@ -1260,108 +1245,45 @@ impl Engine {
         Self::publish_track(&self.shared, deck, track, true, true)
     }
 
-    /// Decodes a file on a worker thread and publishes it into the selected deck.
-    pub fn load_deck_async(&self, deck: usize, path: std::path::PathBuf) -> Result<(), String> {
-        self.request_deck_load(deck, path, true)
-    }
-
-    fn deck_request_current(shared: &Shared, deck: usize, request: u64) -> bool {
-        *shared.decks[deck]
-            .load_request
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            == request
-    }
-
-    pub fn request_deck_load(
-        &self,
-        deck: usize,
-        path: std::path::PathBuf,
-        autoplay: bool,
-    ) -> Result<(), String> {
-        Self::request_deck_load_shared(&self.shared, deck, path, autoplay)
+    /// Decodes a file on a worker thread and lands it on the deck. Returns the request id. A
+    /// paused load is refused while another is in progress; a refusal changes nothing.
+    pub(crate) fn request_deck_load(&self, deck: usize, load: DeckLoad) -> Result<u64, String> {
+        Self::request_deck_load_shared(&self.shared, deck, load)
     }
 
     fn request_deck_load_shared(
         shared: &Arc<Shared>,
         deck: usize,
-        path: std::path::PathBuf,
-        autoplay: bool,
-    ) -> Result<(), String> {
+        load: DeckLoad,
+    ) -> Result<u64, String> {
         let Some(state) = shared.decks.get(deck) else {
             return Err(format!("deck {deck} is out of range"));
         };
-        let request = {
-            let mut current = state.load_request.lock().unwrap_or_else(|e| e.into_inner());
-            if !autoplay && state.loading.load(Ordering::Acquire) {
-                return Err("this deck is already loading".into());
+        let (request, start_worker) = state.load_slot().begin(load)?;
+        if start_worker {
+            let worker_shared = shared.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name(format!("deck-{deck}-decode"))
+                .spawn(move || Self::run_deck_decode_worker(worker_shared, deck))
+            {
+                state.load_slot().worker_failed_to_start();
+                return Err(error.to_string());
             }
-            *current = current.wrapping_add(1);
-            state.loading.store(true, Ordering::Release);
-            *state.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *current
-        };
-        let spawn_worker = {
-            let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.pending = Some(DecodeJob {
-                request,
-                path,
-                autoplay,
-            });
-            if queue.active {
-                false
-            } else {
-                queue.active = true;
-                true
-            }
-        };
-        if !spawn_worker {
-            return Ok(());
         }
-        let worker_shared = shared.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name(format!("deck-{deck}-decode"))
-            .spawn(move || Self::run_deck_decode_worker(worker_shared, deck))
-        {
-            let state = &shared.decks[deck];
-            let pending = {
-                let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
-                queue.active = false;
-                queue.pending.take()
-            };
-            let current_request = *state.load_request.lock().unwrap_or_else(|e| e.into_inner());
-            let message = error.to_string();
-            if pending.is_some_and(|job| job.request == current_request) {
-                state.finish_request(current_request, Some(message.clone()));
-            } else if current_request == request {
-                state.finish_request(request, Some(message.clone()));
-            }
-            return Err(message);
-        }
-        Ok(())
+        Ok(request)
     }
 
     fn run_deck_decode_worker(shared: Arc<Shared>, deck: usize) {
+        let state = &shared.decks[deck];
         loop {
-            let job = {
-                let state = &shared.decks[deck];
-                let mut queue = state.decode_queue.lock().unwrap_or_else(|e| e.into_inner());
-                match queue.pending.take() {
-                    Some(job) => job,
-                    None => {
-                        queue.active = false;
-                        return;
-                    }
-                }
+            let Some((request, path)) = state.load_slot().next_job() else {
+                return;
             };
-            if !Self::deck_request_current(&shared, deck, job.request) {
-                continue;
-            }
             let started = Instant::now();
             let result = {
                 let _decode_guard = PlaybackDecodeGuard::enter();
-                Track::from_file_with_info_cancellable(&job.path, || {
-                    !Self::deck_request_current(&shared, deck, job.request)
+                Track::from_file_with_info_cancellable(&path, || {
+                    state.load_slot().current(request).is_none()
                 })
                 .and_then(|decoded| {
                     let details = (
@@ -1371,24 +1293,10 @@ impl Engine {
                         decoded.track.frames(),
                         decoded.track.overview_arc().len(),
                     );
-                    Self::publish_requested_track(
-                        &shared,
-                        deck,
-                        decoded.track,
-                        job.autoplay,
-                        true,
-                        Some(job.request),
-                    )
-                    .map(|summary| (summary, details))
+                    Self::land_requested_track(&shared, deck, decoded.track, true, request)
+                        .map(|summary| (summary, details))
                 })
             };
-            let state = &shared.decks[deck];
-            let error = result.as_ref().err().cloned();
-            if !state.finish_request(job.request, error) {
-                // A newer request is already queued. Do not report or clear its loading
-                // state; pick up the latest job on the next loop pass.
-                continue;
-            }
             let label = if deck == 0 { "A" } else { "B" };
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             match result {
@@ -1396,23 +1304,66 @@ impl Engine {
                     "slktr audio: deck {label} loaded '{}' in {ms:.1} ms ({frames} source frames @ {rate} Hz x{channels} -> {output} output frames, {buckets} overview buckets)",
                     summary.name
                 ),
-                Err(error) => eprintln!(
-                    "slktr audio: deck {label} failed to load '{}' after {ms:.1} ms: {error}",
-                    job.path.display()
-                ),
+                // A superseded load is not reported; the next pass picks up its successor.
+                Err(error) => {
+                    if state.load_slot().fail(request, error.clone()) {
+                        eprintln!(
+                            "slktr audio: deck {label} failed to load '{}' after {ms:.1} ms: {error}",
+                            path.display()
+                        );
+                    }
+                }
             }
         }
     }
 
-    pub fn load_track_async(&self, path: std::path::PathBuf) -> Result<(), String> {
-        self.load_deck_async(0, path)
+    /// Global Stop: a load in progress still lands, but paused.
+    pub fn cancel_load_autoplay(&self, deck: usize) {
+        if let Some(state) = self.shared.decks.get(deck) {
+            state.load_slot().cancel_autoplay();
+        }
+    }
+
+    /// The identity of a track that landed since the last call.
+    pub(crate) fn take_landed_deck_load(&self, deck: usize) -> Option<LandedDeckLoad> {
+        self.shared.decks.get(deck)?.load_slot().take_landed()
+    }
+
+    /// True while the deck holds a track whose identity has not been taken yet.
+    pub fn deck_load_landed(&self, deck: usize) -> bool {
+        self.shared
+            .decks
+            .get(deck)
+            .is_some_and(|state| state.load_slot().has_landed())
+    }
+
+    /// The newest load whose outcome has not been taken yet.
+    pub fn unsettled_deck_load(&self, deck: usize) -> Option<u64> {
+        self.shared.decks.get(deck)?.load_slot().unsettled_request()
+    }
+
+    /// Reads the load in progress, if any, under the slot's lock.
+    pub(crate) fn with_loading_deck<T>(
+        &self,
+        deck: usize,
+        read: impl FnOnce(&DeckLoad) -> T,
+    ) -> Option<T> {
+        self.shared.decks.get(deck)?.load_slot().loading().map(read)
+    }
+
+    /// Files that will become the deck's track, before the UI has adopted them.
+    pub fn incoming_deck_paths(&self, deck: usize) -> Vec<std::path::PathBuf> {
+        self.shared.decks.get(deck).map_or_else(Vec::new, |state| {
+            let slot = state.load_slot();
+            slot.incoming_paths().map(Into::into).collect()
+        })
     }
 
     pub fn deck_loading(&self, deck: usize) -> bool {
         self.shared
             .decks
             .get(deck)
-            .is_some_and(|state| state.loading.load(Ordering::Acquire))
+            .is_some_and(|state| state.load_slot().loading().is_some())
     }
 
     pub fn is_loading(&self) -> bool {
@@ -1458,13 +1409,7 @@ impl Engine {
     }
 
     pub fn take_deck_load_error(&self, deck: usize) -> Option<String> {
-        self.shared.decks.get(deck).and_then(|state| {
-            state
-                .load_error
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-        })
+        self.shared.decks.get(deck)?.load_slot().take_error()
     }
 
     pub fn take_load_error(&self) -> Option<String> {
@@ -4002,14 +3947,20 @@ mod tests {
     #[test]
     fn superseded_preload_cannot_replace_a_newer_track_or_start_playback() {
         let shared = test_shared();
-        *shared.decks[1].load_request.lock().unwrap() = 2;
-        Engine::publish_requested_track(&shared, 1, test_sine_track(1), false, false, Some(2))
-            .unwrap();
+        let begin = |name: &str, autoplay| {
+            let load = DeckLoad::new(name.into(), autoplay);
+            shared.decks[1].load_slot().begin(load).unwrap().0
+        };
+        let stale = begin("stale.wav", true);
+        let newest = begin("newest.wav", true);
+        shared.decks[1].load_slot().cancel_autoplay();
+        Engine::land_requested_track(&shared, 1, test_sine_track(1), false, newest).unwrap();
+        let landed = shared.decks[1].load_slot().take_landed().unwrap();
+        assert_eq!(landed.load.path, std::path::Path::new("newest.wav"));
         let generation = shared.decks[1].load_generation.load(ORDER);
         assert!(!shared.deck_is_playing(1));
         assert!(
-            Engine::publish_requested_track(&shared, 1, test_sine_track(2), true, false, Some(1))
-                .is_err()
+            Engine::land_requested_track(&shared, 1, test_sine_track(2), false, stale).is_err()
         );
         assert_eq!(generation, shared.decks[1].load_generation.load(ORDER));
         assert!(!shared.deck_is_playing(1));
@@ -5167,12 +5118,9 @@ mod tests {
     fn wait_deck_decode_idle(shared: &Shared, deck: usize) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let idle = !shared.decks[deck].loading.load(Ordering::Acquire)
-                && !shared.decks[deck]
-                    .decode_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active;
+            let slot = shared.decks[deck].load_slot();
+            let idle = slot.loading().is_none();
+            drop(slot);
             if idle {
                 return;
             }
@@ -5207,35 +5155,27 @@ mod tests {
         std::fs::write(&bad, b"not an audio file").unwrap();
 
         for deck in 0..DECK_COUNT {
-            Engine::request_deck_load_shared(&shared, deck, bad.clone(), true).unwrap();
+            Engine::request_deck_load_shared(&shared, deck, DeckLoad::new(bad.clone(), true))
+                .unwrap();
             wait_deck_decode_idle(&shared, deck);
-            assert!(!shared.decks[deck].loading.load(Ordering::Acquire));
             assert!(
-                shared.decks[deck]
-                    .load_error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some(),
+                shared.decks[deck].load_slot().take_error().is_some(),
                 "deck {deck} decode failure was not reported"
             );
             assert!(shared.decks[deck].track.load().is_none());
-            assert_eq!(*shared.decks[deck].load_request.lock().unwrap(), 1);
 
-            Engine::request_deck_load_shared(&shared, deck, good.clone(), true).unwrap();
+            Engine::request_deck_load_shared(&shared, deck, DeckLoad::new(good.clone(), true))
+                .unwrap();
             wait_deck_decode_idle(&shared, deck);
             assert!(
-                shared.decks[deck]
-                    .load_error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_none(),
+                shared.decks[deck].load_slot().take_error().is_none(),
                 "deck {deck} retry reported an error"
             );
             let track = shared.decks[deck].track.load_full().expect("retry track");
             assert_eq!(track.frames(), 4_800);
             assert!(shared.decks[deck].playing.load(ORDER));
-            assert_eq!(*shared.decks[deck].load_request.lock().unwrap(), 2);
+            let landed = shared.decks[deck].load_slot().take_landed().unwrap();
+            assert_eq!((landed.load.request, &landed.load.path), (2, &good));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

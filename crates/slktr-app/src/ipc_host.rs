@@ -250,12 +250,6 @@ struct Flight {
     callers: Vec<Caller>,
 }
 
-#[derive(Default)]
-struct DeckMemo {
-    path: Option<PathBuf>,
-    artist: String,
-}
-
 /// Everything IPC keeps inside [`State`].
 #[derive(Default)]
 pub(crate) struct IpcSlot {
@@ -266,8 +260,6 @@ pub(crate) struct IpcSlot {
     waiting: Vec<Caller>,
     flight: Option<Flight>,
     next_token: u64,
-    /// Track identity of each deck as of the last time it was not loading.
-    settled: [DeckMemo; 2],
     rendered: f64,
     rendered_at: Option<Instant>,
 }
@@ -448,22 +440,6 @@ impl State {
             }
             self.ipc.rendered = rendered;
         }
-        for deck in 0..2 {
-            if self.ipc_deck_loading(deck) {
-                continue;
-            }
-            let memo = &mut self.ipc.settled[deck];
-            if memo.path != self.deck_track_paths[deck] {
-                memo.path.clone_from(&self.deck_track_paths[deck]);
-            }
-            if memo.artist != self.deck_artists[deck] {
-                memo.artist.clone_from(&self.deck_artists[deck]);
-            }
-        }
-    }
-
-    fn ipc_deck_loading(&self, deck: usize) -> bool {
-        self.deck_loading[deck] || self.engine.deck_loading(deck)
     }
 
     fn run_ipc(&mut self, request: Request) -> bool {
@@ -565,7 +541,7 @@ impl State {
         if self.deck_source_live(deck) {
             return Err(RpcError::rejected(format!("{label} is in LIVE mode.")));
         }
-        if self.ipc_deck_loading(deck) {
+        if self.deck_loading(deck) {
             return Err(RpcError::rejected(format!("{label} is still loading.")));
         }
         Ok(())
@@ -667,7 +643,7 @@ impl State {
         }
         *changed = true;
         self.load_track_with_policy(deck, path, false, false);
-        if self.deck_loading[deck] {
+        if self.deck_loading(deck) {
             Ok(Reply::ACK)
         } else {
             Err(RpcError::rejected(self.status.clone()))
@@ -711,7 +687,7 @@ impl State {
     fn ipc_deck_status(&self, id: DeckId) -> DeckStatusResult {
         let deck = id.index();
         let live = self.deck_source_live(deck);
-        let loading = self.ipc_deck_loading(deck);
+        let loading = self.deck_loading(deck);
         let snapshot = self.engine.deck_transport_snapshot(deck);
         let sample_rate = crate::audio::track::ENGINE_RATE;
         let duration = if live {
@@ -720,17 +696,9 @@ impl State {
             finite(self.deck_durations[deck]).max(0.0)
         };
         let loaded = duration > 0.0;
-        // While a load is in flight these still describe the previous track.
-        let (path, artist) = if loading {
-            let memo = &self.ipc.settled[deck];
-            (memo.path.as_deref(), memo.artist.as_str())
-        } else {
-            (
-                self.deck_track_paths[deck].as_deref(),
-                self.deck_artists[deck].as_str(),
-            )
-        };
-        let path = path.filter(|_| loaded);
+        // While a load is in progress these still describe the track on the deck.
+        let artist = self.deck_artists[deck].as_str();
+        let path = self.deck_track_paths[deck].as_deref().filter(|_| loaded);
         let analysis = path.and_then(|path| self.analysis_cache.get(path));
         let bpm = analysis
             .and_then(|analysis| analysis.effective_bpm())
@@ -891,27 +859,6 @@ impl State {
         self.crate_b = crate_b;
         self.analysis_cache = analysis;
 
-        for deck in 0..2 {
-            if let Some((index, path)) = &mut self.pending_crate_load[deck] {
-                let list = if deck == 0 {
-                    &self.crate_a
-                } else {
-                    &self.crate_b
-                };
-                if let Some(found) = list.entries.iter().position(|entry| entry.path == *path) {
-                    *index = found;
-                }
-            }
-            if let Some(id) = &self.pending_virtual_load[deck] {
-                let list = self.crate_for(deck);
-                if list.virtual_track(id).map(|track| &track.path)
-                    != self.deck_track_paths[deck].as_ref()
-                {
-                    self.pending_virtual_load[deck] = None;
-                }
-            }
-        }
-
         let selection_exists = match &self.library_selection {
             LibrarySidebarSelection::AllTracks | LibrarySidebarSelection::Prepare => true,
             LibrarySidebarSelection::CustomCrate(name) => self
@@ -936,12 +883,8 @@ impl State {
         }
         self.library_menu = None;
 
-        // A loading deck gets its analysis when the new track is published.
         for deck in 0..2 {
-            if self.pending_analysis_path[deck].is_none()
-                && !self.engine.deck_loading(deck)
-                && let Some(path) = self.deck_track_paths[deck].as_deref()
-            {
+            if let Some(path) = self.deck_track_paths[deck].as_deref() {
                 self.publish_deck_analysis(deck, path);
             }
         }

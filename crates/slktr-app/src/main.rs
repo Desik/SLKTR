@@ -12,6 +12,8 @@ pub(crate) use slktr_core::{
 };
 mod audio;
 mod autodj;
+#[cfg(test)]
+mod deck_load_tests;
 mod ipc_host;
 #[cfg(test)]
 mod ipc_tests;
@@ -43,6 +45,7 @@ use crate::track_meta::{
 #[cfg(test)]
 use crate::track_meta::{BeatGrid, ImportSource, ImportedTrack};
 use audio::clock::{ClockFrame, MASTER_NONE};
+use audio::deck_load::{DeckLoad, DeckLoadSource};
 use audio::input::{
     DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_WIDTH_PCT, INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS,
     MAX_LIVE_HPF_HZ, MIN_LIVE_BUFFER_MS, MIN_LIVE_HPF_HZ,
@@ -1017,7 +1020,6 @@ pub struct State {
     pub user_preset_name: Option<String>,
     pub sound_preset_active: Option<SoundPresetChoice>,
     pub deck_playing: [bool; 2],
-    pub deck_loading: [bool; 2],
     // Pointer step repeats are timed by the existing UI poll, never the audio callback.
     pitch_repeat: [Option<(i8, Instant)>; 2],
     pitch_bend: [bool; 2],
@@ -1039,8 +1041,8 @@ pub struct State {
     /// Last master-relative reference derived per crate, used to resync filtered rows.
     last_crate_references: [CrateReference; 2],
     crate_load_failed: bool,
-    deck_load_request_id: [u64; 2],
-    next_deck_load_id: u64,
+    /// The load each deck's current track came from. Zero when it did not come from a load.
+    pub(crate) deck_loaded_request: [u64; 2],
     /// Unified Library engine & virtualized row cache (Phase 3).
     pub library: library::LibraryState,
     pub library_search_edit: TextEdit,
@@ -1096,11 +1098,8 @@ pub struct State {
     pending_import_deck: usize,
     relink_job: Option<RelinkJob>,
     pub(crate) bulk_analysis: Option<BulkAnalysisJob>,
-    /// Virtual track waiting for the engine's load generation to advance.
-    pending_virtual_load: [Option<VirtualTrackId>; 2],
-    /// Path whose deck decode should seed analysis with the already-decoded PCM.
-    pending_analysis_path: [Option<PathBuf>; 2],
-    /// The track path currently loaded on each deck, used to republish clock analysis.
+    /// The file on each deck, used to republish clock analysis. A load in progress keeps its own
+    /// path in its [`DeckLoad`] and replaces this one only when it lands.
     pub(crate) deck_track_paths: [Option<PathBuf>; 2],
     /// Which deck/crate/pad is under a desktop drag right now. The UI draws accent borders
     /// from this; every drop, reject and drag-leave clears it.
@@ -1116,7 +1115,6 @@ pub struct State {
     /// Tracks which deck each physical momentary-kill key (`z`, `x`, `c`, `v`) activated so
     /// releasing Shift before the key never latches the wrong deck.
     held_momentary_kills: [Option<usize>; 4],
-    pending_crate_load: [Option<(usize, std::path::PathBuf)>; 2],
     pub input_devices: Vec<InputDeviceInfo>,
     pub deck_input_status: [String; 2],
     pub deck_input_underruns: [u64; 2],
@@ -1402,7 +1400,6 @@ impl State {
         let live_playhead_seconds =
             std::array::from_fn(|deck| Arc::new(AtomicU64::new(deck_positions[deck].to_bits())));
         let last_zoom_position = deck_positions;
-        let deck_loading = std::array::from_fn(|deck| engine.deck_loading(deck));
         let deck_playing = std::array::from_fn(|deck| engine.is_playing_deck(deck));
         let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
         let input_devices = engine.cached_live_input_devices();
@@ -1473,7 +1470,6 @@ impl State {
             user_preset_name,
             sound_preset_active: None,
             deck_playing,
-            deck_loading,
             pitch_repeat: [None; 2],
             pitch_bend: [false; 2],
             deck_names,
@@ -1490,8 +1486,7 @@ impl State {
             crate_search_edits: std::array::from_fn(|_| TextEdit::default()),
             last_crate_references: [CrateReference::default(); 2],
             crate_load_failed,
-            deck_load_request_id: [0, 0],
-            next_deck_load_id: 1,
+            deck_loaded_request: [0, 0],
             library,
             library_search_edit: TextEdit::default(),
             library_search_pending: false,
@@ -1544,11 +1539,8 @@ impl State {
             pending_import_deck: 0,
             relink_job: None,
             bulk_analysis: None,
-            pending_virtual_load: [None, None],
-            pending_analysis_path: [None, None],
             deck_track_paths: [None, None],
             drag_hover: DropHover::default(),
-            pending_crate_load: [None, None],
             input_devices,
             deck_input_status,
             deck_input_underruns: [0; 2],
@@ -1886,7 +1878,7 @@ impl State {
         }
     }
 
-    /// Global Stop / Panic: pauses both decks, stops the sampler, silences active live inputs,
+    /// Global Stop / Panic: pauses both decks (a load in progress lands paused), stops the sampler, silences active live inputs,
     /// releases FX holds and clears runaway echo/reverb tails. User settings, presets, gains,
     /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
     /// during MIDI learn (it writes parameters directly and never arms learn).
@@ -1904,6 +1896,8 @@ impl State {
     pub fn global_stop(&mut self) {
         self.disengage_manual_override();
         for deck in 0..2 {
+            // Before the pause: a load landing in between would start the deck again.
+            self.engine.cancel_load_autoplay(deck);
             if self.engine.is_backspinning(deck) || self.deck_backspinning[deck] {
                 // play_deck is the engine's public path that requests backspin cancellation;
                 // pause immediately after so the deck does not start playing.
@@ -2114,12 +2108,10 @@ impl State {
         &self.deck_artists[deck.min(1)]
     }
 
-    fn bump_deck_load_request(&mut self, deck: usize) -> u64 {
-        let deck = deck.min(1);
-        let id = self.next_deck_load_id;
-        self.next_deck_load_id = self.next_deck_load_id.wrapping_add(1).max(1);
-        self.deck_load_request_id[deck] = id;
-        id
+    /// True from an accepted load until its outcome has been adopted. Until then the deck's
+    /// identity fields describe the track it had before.
+    pub fn deck_loading(&self, deck: usize) -> bool {
+        self.engine.unsettled_deck_load(deck).is_some()
     }
 
     fn resolve_artist_for_path(&self, deck: usize, path: &Path) -> String {
@@ -2902,8 +2894,7 @@ impl State {
             };
             let is_non_live_empty = |d: usize| {
                 is_non_live_paused(d)
-                    && !self.deck_loading[d]
-                    && !self.engine.deck_loading(d)
+                    && !self.deck_loading(d)
                     && self.deck_track_paths[d].is_none()
                     && self.engine.duration_deck_seconds(d) <= 0.0
             };
@@ -2925,6 +2916,11 @@ impl State {
     fn execute_track_load(&mut self, deck: usize, path: PathBuf, autoplay: bool, was_live: bool) {
         let deck = deck.min(1);
         self.library_menu = None;
+        // Refuse before touching anything: the load in progress and its AutoDJ preload go on.
+        if !autoplay && self.engine.deck_loading(deck) {
+            self.status = "Could not load that file: this deck is already loading".into();
+            return;
+        }
         if was_live {
             self.set_deck_source(deck, false);
         }
@@ -2934,7 +2930,12 @@ impl State {
             self.auto_crossfade.cancel();
             self.autodj.clear_preload_for_deck(deck);
         }
-        self.request_external_track(deck, path.clone(), autoplay);
+        if self
+            .request_external_track(deck, path.clone(), autoplay)
+            .is_none()
+        {
+            return;
+        }
         self.library.mark_played(&path);
         self.schedule_library_save();
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
@@ -3556,10 +3557,8 @@ impl State {
             || self.deck_source_live(0)
             || self.deck_source_live(1)
             || self.autodj.is_busy()
-            || self.deck_loading[0]
-            || self.deck_loading[1]
-            || self.engine.deck_loading(0)
-            || self.engine.deck_loading(1)
+            || self.deck_loading(0)
+            || self.deck_loading(1)
             || self.deck_durations[source_deck] <= 0.0
         {
             return false;
@@ -3589,11 +3588,7 @@ impl State {
             self.status = "Instant Double unavailable during an AutoDJ transition.".into();
             return false;
         }
-        if self.deck_loading[0]
-            || self.deck_loading[1]
-            || self.engine.deck_loading(0)
-            || self.engine.deck_loading(1)
-        {
+        if self.deck_loading(0) || self.deck_loading(1) {
             self.status = "Wait for the deck to finish loading before Instant Double.".into();
             return false;
         }
@@ -3616,11 +3611,7 @@ impl State {
         // A standby preload aimed at the target would otherwise overwrite the mirrored track.
         self.autodj.clear_preload_for_deck(target);
         self.autodj.invalidate_caches();
-        let _ = self.engine.take_deck_load_error(target);
-        self.pending_crate_load[target] = None;
-        self.pending_virtual_load[target] = None;
-        self.pending_analysis_path[target] = None;
-        self.deck_loading[target] = false;
+        self.deck_loaded_request[target] = 0;
         let path = self.deck_track_paths[source_deck].clone();
         self.deck_track_paths[target] = path.clone();
         let name = if self.deck_names[source_deck].is_empty()
@@ -5665,9 +5656,12 @@ impl State {
     /// The flat entry index currently decoding for this deck, so the crate row can show a
     /// LOADING state without waiting for the completion poll.
     pub fn crate_loading_index(&self, deck: usize) -> Option<usize> {
-        self.pending_crate_load[deck.min(1)]
-            .as_ref()
-            .map(|(index, _)| *index)
+        self.engine
+            .with_loading_deck(deck.min(1), |load| match load.source {
+                DeckLoadSource::CrateEntry(index) => Some(index),
+                _ => None,
+            })
+            .flatten()
     }
 
     // ── Shared analysis cache and virtual metadata ───────────────────────────────────────
@@ -5678,21 +5672,29 @@ impl State {
         self.analysis_cache.get(path)
     }
 
-    /// Every path referenced by either crate or loaded on a deck.
+    /// Every file on a deck or on its way to one.
+    fn deck_reference_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self.deck_track_paths.iter().flatten().cloned().collect();
+        paths.extend((0..2).flat_map(|deck| self.engine.incoming_deck_paths(deck)));
+        paths
+    }
+
+    /// Every path referenced by either crate or by a deck.
     pub fn referenced_analysis_paths(&self) -> Vec<PathBuf> {
-        referenced_paths_for_cache(&self.crate_a, &self.crate_b, &self.deck_track_paths)
+        referenced_paths_for_cache(&self.crate_a, &self.crate_b, &self.deck_reference_paths())
     }
 
     /// Pure cache-pruning path. Removes entries not referenced by either crate's local entries,
-    /// either crate's virtual crates, or a deck's currently loaded file track. Also drops
+    /// either crate's virtual crates, or a deck's loaded or loading file track. Also drops
     /// manual-edit bookkeeping and queued/in-flight tracking for unreferenced paths so a late
     /// worker result cannot resurrect an orphan.
     pub fn prune_analysis_cache(&mut self) -> usize {
+        let deck_paths = self.deck_reference_paths();
         let (removed, keep) = prune_cache_for_references(
             &mut self.analysis_cache,
             &self.crate_a,
             &self.crate_b,
-            &self.deck_track_paths,
+            &deck_paths,
         );
         self.manual_analysis_edits
             .retain(|key, _| keep.contains(key));
@@ -5722,6 +5724,10 @@ impl State {
 
     /// Tells the engine's clock which analysis belongs to a deck. Pure cache read + Arc clone.
     pub(crate) fn publish_deck_analysis(&self, deck: usize, path: &Path) {
+        // The deck already plays a newer track; adopting it publishes the right analysis.
+        if self.engine.deck_load_landed(deck) {
+            return;
+        }
         let analysis = self.analysis_cache.get(path).cloned().map(Arc::new);
         self.engine.set_deck_analysis(deck, analysis);
         self.live_zoom_wave_rev[deck.min(1)].bump();
@@ -5758,7 +5764,7 @@ impl State {
         let deck = deck.min(1);
         file_controls_available(
             self.deck_source_live(deck),
-            self.deck_loading[deck],
+            self.deck_loading(deck),
             self.deck_durations[deck],
             self.deck_track_paths[deck].is_some(),
         )
@@ -5781,7 +5787,7 @@ impl State {
                 "{label} is in LIVE mode; hot cues and beat-grid edits apply to file tracks."
             ));
         }
-        if self.deck_loading[deck] {
+        if self.deck_loading(deck) {
             return Err(format!("{label} is still loading."));
         }
         if self.engine.duration_deck_seconds(deck) <= 0.0 {
@@ -6613,8 +6619,7 @@ impl State {
         (0..2)
             .find(|&deck| {
                 self.deck_track_paths[deck].as_deref() == Some(path)
-                    && !self.deck_loading[deck]
-                    && !self.engine.deck_loading(deck)
+                    && !self.deck_loading(deck)
                     && self.deck_generations[deck] == self.engine.deck_load_generation(deck)
             })
             .map(|deck| self.deck_durations[deck])
@@ -6773,7 +6778,7 @@ impl State {
     fn apply_library_result(&mut self, result: LibraryResult) -> bool {
         match result {
             LibraryResult::Loaded(deck, id, path, fingerprint) => {
-                if self.deck_load_request_id[deck] != id
+                if self.deck_loaded_request[deck] != id
                     || self.deck_track_paths[deck].as_ref() != Some(&path)
                 {
                     return false;
@@ -6793,7 +6798,11 @@ impl State {
                 }
                 self.publish_deck_analysis(deck, &path);
                 if let Some(fingerprint) = fingerprint {
-                    let pcm = self.engine.track_deck_samples(deck);
+                    // Checked after the read, so the samples cannot be a newer track's.
+                    let pcm = self
+                        .engine
+                        .track_deck_samples(deck)
+                        .filter(|_| !self.engine.deck_load_landed(deck));
                     self.queue_analysis(path, fingerprint, pcm);
                 }
                 if invalidated {
@@ -6877,7 +6886,6 @@ impl State {
     ) {
         self.disengage_manual_override();
         let deck = deck.min(1);
-        self.bump_deck_load_request(deck);
         let reference = self.crate_reference_for(deck);
         {
             let Self {
@@ -6895,30 +6903,24 @@ impl State {
             .map(|track| track.artist.trim().to_owned())
             .filter(|artist| !artist.is_empty())
             .unwrap_or_else(|| self.resolve_artist_for_path(deck, &path));
-        self.pending_crate_load[deck] = None;
-        self.pending_virtual_load[deck] = Some(id);
-        self.pending_analysis_path[deck] = Some(path.clone());
-        self.deck_track_paths[deck] = Some(path.clone());
-        self.deck_artists[deck] = artist;
-        self.engine.set_deck_analysis(deck, None);
-        self.crate_for_mut(deck).loaded = None;
-        self.crate_for_mut(deck).loaded_virtual = None;
-        let art_path = path.clone();
-        match self.engine.load_deck_async(deck, path) {
-            Ok(()) => {
-                self.deck_loading[deck] = true;
-                self.request_art_for_path(&art_path);
-                self.status = format!("Loading imported track on {}: {title}", deck_label(deck));
-            }
-            Err(error) => {
-                self.pending_virtual_load[deck] = None;
-                self.pending_analysis_path[deck] = None;
-                self.deck_track_paths[deck] = None;
-                self.deck_artists[deck].clear();
-                self.engine.set_deck_analysis(deck, None);
-                self.status = format!("Could not load imported track: {error}");
-            }
-        }
+        let load = DeckLoad {
+            artist,
+            source: DeckLoadSource::Imported(id),
+            ..DeckLoad::new(path, true)
+        };
+        self.status = match self.request_deck_load(deck, load) {
+            Ok(_) => format!("Loading imported track on {}: {title}", deck_label(deck)),
+            Err(error) => format!("Could not load imported track: {error}"),
+        };
+    }
+
+    /// The only way a file reaches a deck. Until the load lands, and if it is refused or fails,
+    /// the deck keeps the track and identity it has.
+    fn request_deck_load(&mut self, deck: usize, load: DeckLoad) -> Result<u64, String> {
+        let path = load.path.clone();
+        let request = self.engine.request_deck_load(deck, load)?;
+        self.request_art_for_path(&path);
+        Ok(request)
     }
 
     /// Loads a virtual track selected by its stable id. Returns false when the id no longer
@@ -7113,7 +7115,7 @@ impl State {
             );
             return;
         }
-        if self.deck_loading[deck] {
+        if self.deck_loading(deck) {
             self.status = format!("{} is already loading.", deck_label(deck));
             return;
         }
@@ -7161,7 +7163,6 @@ impl State {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return;
         };
-        self.bump_deck_load_request(deck);
         // Reveal the row before loading so a track inside a closed folder is visible.
         let reference = self.crate_reference_for(deck);
         {
@@ -7174,34 +7175,20 @@ impl State {
             let list = if deck == 0 { crate_a } else { crate_b };
             list.reveal_entry_with(index, analysis_cache, reference);
         }
-        self.pending_crate_load[deck] = Some((index, entry.path.clone()));
-        self.pending_virtual_load[deck] = None;
-        self.pending_analysis_path[deck] = Some(entry.path.clone());
-        self.deck_track_paths[deck] = Some(entry.path.clone());
-        self.deck_artists[deck] = self.resolve_artist_for_path(deck, &entry.path);
-        self.engine.set_deck_analysis(deck, None);
-        self.crate_for_mut(deck).loaded_virtual = None;
-        let art_path = entry.path.clone();
-        match self.engine.load_deck_async(deck, entry.path) {
-            Ok(()) => {
-                self.deck_loading[deck] = true;
-                self.request_art_for_path(&art_path);
-                self.status = format!(
-                    "Loading crate {} track on {}: {}",
-                    if deck == 0 { "A" } else { "B" },
-                    deck_label(deck),
-                    entry.title
-                );
-            }
-            Err(error) => {
-                self.pending_crate_load[deck] = None;
-                self.pending_analysis_path[deck] = None;
-                self.deck_track_paths[deck] = None;
-                self.deck_artists[deck].clear();
-                self.engine.set_deck_analysis(deck, None);
-                self.status = format!("Could not load crate track: {error}");
-            }
-        }
+        let load = DeckLoad {
+            artist: self.resolve_artist_for_path(deck, &entry.path),
+            source: DeckLoadSource::CrateEntry(index),
+            ..DeckLoad::new(entry.path, true)
+        };
+        self.status = match self.request_deck_load(deck, load) {
+            Ok(_) => format!(
+                "Loading crate {} track on {}: {}",
+                if deck == 0 { "A" } else { "B" },
+                deck_label(deck),
+                entry.title
+            ),
+            Err(error) => format!("Could not load crate track: {error}"),
+        };
     }
 
     pub fn add_crate_folder(&mut self, path: std::path::PathBuf) {
@@ -7504,36 +7491,31 @@ impl State {
     }
 
     // Preloads must publish paused, even if the UI is delayed by a slow frame.
-    fn load_track_internal(&mut self, deck: usize, path: PathBuf) {
-        self.request_external_track(deck, path, false);
+    fn load_track_internal(&mut self, deck: usize, path: PathBuf) -> Option<u64> {
+        self.request_external_track(deck, path, false)
     }
 
-    fn request_external_track(&mut self, deck: usize, path: PathBuf, autoplay: bool) {
+    /// Returns the accepted load's id, or `None` with the reason in the status line.
+    fn request_external_track(
+        &mut self,
+        deck: usize,
+        path: PathBuf,
+        autoplay: bool,
+    ) -> Option<u64> {
         let deck = deck.min(1);
-        let _req = self.bump_deck_load_request(deck);
-        self.pending_crate_load[deck] = None;
-        self.pending_virtual_load[deck] = None;
-        self.pending_analysis_path[deck] = Some(path.clone());
-        self.deck_track_paths[deck] = Some(path.clone());
-        self.deck_artists[deck] = self.resolve_artist_for_path(deck, &path);
-        self.engine.set_deck_analysis(deck, None);
-        self.crate_for_mut(deck).loaded = None;
-        self.crate_for_mut(deck).loaded_virtual = None;
         let label = path.display().to_string();
-        let art_path = path.clone();
-        match self.engine.request_deck_load(deck, path, autoplay) {
-            Ok(()) => {
-                self.deck_loading[deck] = true;
-                self.request_art_for_path(&art_path);
+        let load = DeckLoad {
+            artist: self.resolve_artist_for_path(deck, &path),
+            ..DeckLoad::new(path, autoplay)
+        };
+        match self.request_deck_load(deck, load) {
+            Ok(request) => {
                 self.status = format!("Loading {label} on {}…", deck_label(deck));
+                Some(request)
             }
             Err(error) => {
-                self.pending_analysis_path[deck] = None;
-                self.deck_track_paths[deck] = None;
-                self.deck_artists[deck].clear();
-                self.engine.set_deck_analysis(deck, None);
-                self.deck_loading[deck] = false;
                 self.status = format!("Could not load that file: {error}");
+                None
             }
         }
     }
@@ -7700,6 +7682,109 @@ impl State {
                 }
             }
         });
+    }
+
+    /// Gives each deck the identity of a track that landed on it and reports failed loads, which
+    /// leave the deck as it was. Returns true when anything changed.
+    fn adopt_deck_loads(&mut self) -> bool {
+        let mut changed = false;
+        for deck in 0..2 {
+            let landed = self.engine.take_landed_deck_load(deck);
+            let generation = self.engine.deck_load_generation(deck);
+            if landed.is_some() || generation != self.deck_generations[deck] {
+                self.deck_generations[deck] = generation;
+                self.params.set_bool(ParamId::DECK_LOOP_ABS[deck], false);
+                self.params.set(ParamId::DECK_LOOP_STARTS[deck], 0.0);
+                self.params.set(ParamId::DECK_LOOP_ENDS[deck], 0.0);
+                self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+                self.live_playhead_seconds[deck]
+                    .store(self.deck_positions[deck].to_bits(), Ordering::Relaxed);
+                self.last_zoom_position[deck] = self.deck_positions[deck];
+                self.live_zoom_wave_rev[deck].bump();
+                match landed {
+                    Some(landed) => {
+                        self.deck_names[deck] = landed.summary.name;
+                        self.deck_durations[deck] = landed.summary.duration;
+                        self.adopt_identity(deck, landed.load);
+                    }
+                    // Put on the deck directly rather than loaded from a file.
+                    None => {
+                        self.deck_names[deck] = self.engine.track_deck_name(deck);
+                        self.deck_durations[deck] = self.engine.duration_deck_seconds(deck);
+                        if self.deck_names[deck].eq_ignore_ascii_case("SLKTR demo riddim") {
+                            self.deck_artists[deck] = "SLKTR".to_owned();
+                        }
+                        if let Some(path) = self.deck_track_paths[deck].as_deref() {
+                            self.publish_deck_analysis(deck, path);
+                        }
+                    }
+                }
+                let name = &self.deck_names[deck];
+                if !name.is_empty() && name != "No track loaded" {
+                    self.status = format!(
+                        "{} loaded: {} ({})",
+                        deck_label(deck),
+                        name,
+                        format_time(self.deck_durations[deck])
+                    );
+                }
+                changed = true;
+            }
+            if let Some(error) = self.engine.take_deck_load_error(deck) {
+                self.status = format!("Could not load that file on {}: {error}", deck_label(deck));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn adopt_identity(&mut self, deck: usize, load: DeckLoad) {
+        let DeckLoad {
+            request,
+            path,
+            artist,
+            source,
+            ..
+        } = load;
+        self.deck_loaded_request[deck] = request;
+        self.deck_track_paths[deck] = Some(path.clone());
+        self.deck_artists[deck] = artist;
+        self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+
+        // The crate may have changed since the request: the path decides, the index is a hint.
+        let duration = self.deck_durations[deck];
+        let list = self.crate_for_mut(deck);
+        list.loaded = None;
+        list.loaded_virtual = None;
+        match source {
+            DeckLoadSource::File => {}
+            DeckLoadSource::CrateEntry(index) => {
+                let index = if list.entries.get(index).is_some_and(|e| e.path == path) {
+                    Some(index)
+                } else {
+                    list.entries.iter().position(|entry| entry.path == path)
+                };
+                if let Some(index) = index {
+                    list.selected = index;
+                    list.mark_loaded(index, Some(duration));
+                    self.save_crate();
+                }
+            }
+            DeckLoadSource::Imported(id) => {
+                if list.virtual_track(&id).is_some_and(|t| t.path == path) {
+                    list.mark_loaded_virtual(id);
+                    self.save_crate();
+                }
+            }
+        }
+        if self.store_duration(&path, duration) {
+            self.schedule_library_save();
+            self.rebuild_library_cache();
+        }
+        let job = LibraryJob::Loaded(deck, request, path);
+        if let Err(error) = self.persistence.send(job) {
+            self.status = error;
+        }
     }
 
     /// Advances the UI-only CDJ-style title marquees on the poll clock and publishes their
@@ -7961,99 +8046,7 @@ impl State {
             changed = true;
         }
 
-        for deck in 0..2 {
-            let loading = self.engine.deck_loading(deck);
-            if loading != self.deck_loading[deck] {
-                self.deck_loading[deck] = loading;
-                changed = true;
-            }
-            if let Some(error) = self.engine.take_deck_load_error(deck) {
-                self.deck_loading[deck] = false;
-                self.pending_crate_load[deck] = None;
-                self.pending_virtual_load[deck] = None;
-                self.pending_analysis_path[deck] = None;
-                self.deck_track_paths[deck] = None;
-                self.deck_artists[deck].clear();
-                self.engine.set_deck_analysis(deck, None);
-                self.crate_for_mut(deck).loaded = None;
-                self.crate_for_mut(deck).loaded_virtual = None;
-                self.status = format!("Could not load that file on {}: {error}", deck_label(deck));
-                changed = true;
-            }
-            let generation = self.engine.deck_load_generation(deck);
-            if generation != self.deck_generations[deck] {
-                self.deck_generations[deck] = generation;
-                self.deck_names[deck] = self.engine.track_deck_name(deck);
-                if self.deck_names[deck].eq_ignore_ascii_case("SLKTR demo riddim") {
-                    self.deck_artists[deck] = "SLKTR".to_owned();
-                } else if self.deck_names[deck].is_empty()
-                    || self.deck_names[deck] == "No track loaded"
-                {
-                    self.deck_artists[deck].clear();
-                }
-                self.params.set_bool(ParamId::DECK_LOOP_ABS[deck], false);
-                self.params.set(ParamId::DECK_LOOP_STARTS[deck], 0.0);
-                self.params.set(ParamId::DECK_LOOP_ENDS[deck], 0.0);
-                self.deck_durations[deck] = self.engine.duration_deck_seconds(deck);
-                self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
-                self.live_playhead_seconds[deck]
-                    .store(self.deck_positions[deck].to_bits(), Ordering::Relaxed);
-                self.last_zoom_position[deck] = self.deck_positions[deck];
-                self.live_zoom_wave_rev[deck].bump();
-                if let Some((index, path)) = self.pending_crate_load[deck].take() {
-                    let resolved = if self
-                        .crate_for(deck)
-                        .entries
-                        .get(index)
-                        .is_some_and(|entry| entry.path == path)
-                    {
-                        Some(index)
-                    } else {
-                        self.crate_for(deck)
-                            .entries
-                            .iter()
-                            .position(|entry| entry.path == path)
-                    };
-                    if let Some(index) = resolved {
-                        let duration = self.deck_durations[deck];
-                        let list = self.crate_for_mut(deck);
-                        list.selected = index;
-                        list.mark_loaded(index, Some(duration));
-                        self.save_crate();
-                    }
-                }
-                if let Some(id) = self.pending_virtual_load[deck].take() {
-                    self.crate_for_mut(deck).mark_loaded_virtual(id);
-                    self.save_crate();
-                }
-                // Not while a newer load is under way: the path would be that track's.
-                if !self.engine.deck_loading(deck)
-                    && let Some(path) = self.deck_track_paths[deck].clone()
-                    && self.store_duration(&path, self.deck_durations[deck])
-                {
-                    self.schedule_library_save();
-                    self.rebuild_library_cache();
-                }
-                if let Some(path) = self.pending_analysis_path[deck].take() {
-                    let id = self.deck_load_request_id[deck];
-                    if let Err(error) = self.persistence.send(LibraryJob::Loaded(deck, id, path)) {
-                        self.status = error;
-                    }
-                } else if let Some(path) = self.deck_track_paths[deck].as_deref() {
-                    self.publish_deck_analysis(deck, path);
-                }
-                let name = self.deck_names[deck].clone();
-                if !name.is_empty() && name != "No track loaded" {
-                    self.status = format!(
-                        "{} loaded: {} ({})",
-                        deck_label(deck),
-                        name,
-                        format_time(self.deck_durations[deck])
-                    );
-                }
-                changed = true;
-            }
-        }
+        changed |= self.adopt_deck_loads();
 
         self.engine.drain_retired_pcm();
         if self
@@ -8687,11 +8680,11 @@ fn clear_session_crate_markers(crate_a: &mut CrateList, crate_b: &mut CrateList)
 fn referenced_paths_for_cache(
     crate_a: &CrateList,
     crate_b: &CrateList,
-    loaded: &[Option<PathBuf>; 2],
+    on_decks: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut paths = crate_a.referenced_analysis_paths();
     paths.extend(crate_b.referenced_analysis_paths());
-    paths.extend(loaded.iter().flatten().cloned());
+    paths.extend_from_slice(on_decks);
     paths
 }
 
@@ -8700,9 +8693,9 @@ fn prune_cache_for_references(
     cache: &mut TrackAnalysisCache,
     crate_a: &CrateList,
     crate_b: &CrateList,
-    loaded: &[Option<PathBuf>; 2],
+    on_decks: &[PathBuf],
 ) -> (usize, HashSet<String>) {
-    let referenced = referenced_paths_for_cache(crate_a, crate_b, loaded);
+    let referenced = referenced_paths_for_cache(crate_a, crate_b, on_decks);
     let keep = referenced
         .iter()
         .map(|path| path_cache_key(path))
@@ -9953,8 +9946,8 @@ mod tests {
                 analysis_progressed |= state.poll_analysis(0.);
                 std::thread::sleep(Duration::from_millis(2));
             }
+            state.adopt_successful_loads();
             for (deck, generation) in generations.into_iter().enumerate() {
-                assert_eq!(state.engine.take_deck_load_error(deck), None);
                 assert!(state.engine.deck_load_generation(deck) > generation);
             }
         }
@@ -10095,7 +10088,7 @@ mod tests {
             "Steppa".into(),
             vec!["dub".into()],
         );
-        state.deck_load_request_id[0] = 7;
+        state.deck_loaded_request[0] = 7;
         state.deck_track_paths[0] = Some(path.clone());
         state.analysis_cache_dirty = false;
         assert!(state.apply_library_result(LibraryResult::Loaded(
@@ -10345,9 +10338,8 @@ mod tests {
         // Clearing Deck A's crate removes its local and virtual references; Deck B and the
         // currently loaded track stay protected.
         crate_a.clear();
-        let loaded_slots = [Some(loaded.clone()), None];
-        let (removed, keep) =
-            prune_cache_for_references(&mut cache, &crate_a, &crate_b, &loaded_slots);
+        let on_decks = [loaded.clone()];
+        let (removed, keep) = prune_cache_for_references(&mut cache, &crate_a, &crate_b, &on_decks);
         assert_eq!(removed, 3);
         assert!(cache.get(&local_a).is_none());
         assert!(cache.get(&virtual_path).is_none());
@@ -11054,7 +11046,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        state.deck_loading = [false, false];
+        state.adopt_successful_loads();
         state.engine.play_deck(0);
         state.engine.pause_deck(1);
         state.deck_playing = [true, false];
@@ -11076,6 +11068,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+        state.adopt_successful_loads();
         let mut dj = std::mem::take(&mut state.autodj);
         dj.tick(&mut state, 0.05);
         state.autodj = dj;
@@ -11112,6 +11105,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+        state.adopt_successful_loads();
         let mut dj = std::mem::take(&mut state.autodj);
         dj.tick(&mut state, 0.05);
         state.autodj = dj;
@@ -11346,7 +11340,7 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            state.deck_loading = [false, false];
+            state.adopt_successful_loads();
         };
 
         let mut state = State::new();
@@ -11577,9 +11571,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        state.deck_loading = [false, false];
-        assert_eq!(state.engine.take_deck_load_error(0), None);
-        assert_eq!(state.engine.take_deck_load_error(1), None);
+        state.adopt_successful_loads();
         state.engine.play_deck(0);
         state.engine.pause_deck(1);
         state.deck_playing = [true, false];
@@ -11741,13 +11733,12 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            state.deck_loading = [false, false];
+            state.adopt_successful_loads();
         };
 
         // Playing Deck A refuses an immediate drop and asks for confirmation.
         state.load_library_path(0, track_a.clone());
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(0), None);
         state.engine.play_deck(0);
         state.deck_playing = [true, false];
 
@@ -11773,7 +11764,6 @@ mod tests {
         state.confirm_pending_deck_drop();
         assert!(state.pending_deck_drop().is_none());
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(0), None);
         assert_eq!(
             state.deck_track_paths[0].as_deref(),
             Some(dropped.as_path()),
@@ -11820,7 +11810,6 @@ mod tests {
         state.confirm_pending_deck_drop();
         assert!(state.pending_deck_drop().is_none());
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(0), None);
         assert!(state.engine.deck_load_generation(0) > generation_0);
         assert_eq!(
             state.deck_track_paths[0].as_deref(),
@@ -11867,7 +11856,6 @@ mod tests {
             "confirming a LIVE-deck load switches LIVE -> FILE before loading"
         );
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(1), None);
         assert!(state.engine.deck_load_generation(1) > generation_1);
         assert_eq!(
             state.deck_track_paths[1].as_deref(),
@@ -11976,12 +11964,11 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            state.deck_loading = [false, false];
+            state.adopt_successful_loads();
         };
 
         state.load_library_path(0, track_a.clone());
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(0), None);
         state.engine.play_deck(0);
         state.engine.pause_deck(1);
         state.deck_playing = [true, false];
@@ -12146,11 +12133,10 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            state.deck_loading = [false, false];
+            state.adopt_successful_loads();
         };
         state.load_library_path(0, track_a.clone());
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(0), None);
         state.engine.play_deck(0);
         state.engine.pause_deck(1);
         state.deck_playing = [true, false];
@@ -12269,15 +12255,13 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            state.deck_loading = [false, false];
+            state.adopt_successful_loads();
         };
 
         // 2 DECK: Deck A plays while left-click ↻ swaps the paused standby on Deck B.
         state.load_library_path(0, track_a.clone());
         state.load_track_internal(1, track_b.clone());
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(0), None);
-        assert_eq!(state.engine.take_deck_load_error(1), None);
         state.engine.play_deck(0);
         state.engine.pause_deck(1);
         state.deck_playing = [true, false];
@@ -12288,7 +12272,6 @@ mod tests {
 
         state.swap_standby_press(0);
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(1), None);
         assert!(
             state.engine.is_playing_deck(0) && state.deck_playing[0],
             "2-Deck swap must leave Deck A playing untouched"
@@ -12318,7 +12301,6 @@ mod tests {
         );
         state.swap_standby_press(0);
         wait_loads(&mut state);
-        assert_eq!(state.engine.take_deck_load_error(1), None);
         assert!(
             state.engine.is_playing_deck(0) && state.deck_playing[0],
             "1-Deck swap must keep the visible deck playing uninterrupted"
@@ -12437,7 +12419,7 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            state.deck_loading = [false, false];
+            state.adopt_successful_loads();
         };
 
         // 1) Library double-click while Deck A is playing loads paused onto inactive Deck B.

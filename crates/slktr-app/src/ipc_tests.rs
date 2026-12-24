@@ -154,7 +154,7 @@ fn load_tone(state: &mut State, client: &mut IpcClient, path: &Path) -> DeckStat
         !status.loading && status.title.as_deref() == Some("tone")
     });
     let started = Instant::now();
-    while state.pending_analysis_path[0].is_some()
+    while state.deck_loading(0)
         || state.persistence.pending.is_some()
         || !state.analysis_seen.is_empty()
     {
