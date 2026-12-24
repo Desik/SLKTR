@@ -1,10 +1,9 @@
 name: build
 
+# Never on branch pushes: pull requests, or by hand before a release.
 on:
-  push:
-    branches:
-      - master
   pull_request:
+  workflow_dispatch:
 
 jobs:
   windows:
@@ -151,3 +150,52 @@ jobs:
             exit 1
           fi
           echo "Headless UI smoke test passed ($(wc -c < "$smoke") bytes): $smoke"
+
+  # Apple Silicon, on the same runner image as release.yml.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify source invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-cli/src/main.rs \
+                      crates/slktr-mcp/src/main.rs crates/slktr-app/src/main.rs; do
+            grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
+          done
+          # No tokio in the macOS dependency tree. cargo tree prints nothing on stdout when the
+          # package is unused on this target, and fails when it is not in the lockfile at all.
+          errors="$(mktemp)"
+          if tree="$(cargo tree --workspace --locked --target aarch64-apple-darwin -e all -i tokio 2>"$errors")"; then
+            if [[ -n "$tree" ]]; then
+              printf 'tokio is in the macOS dependency tree:\n%s\n' "$tree" >&2
+              exit 1
+            fi
+          elif ! grep -q 'did not match any packages' "$errors"; then
+            cat "$errors" >&2
+            exit 1
+          fi
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Check packaging script syntax
+        run: bash -n scripts/package-macos.sh
