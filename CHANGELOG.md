@@ -30,7 +30,8 @@
 
 ### Packages
 
-- The Windows and macOS downloads include `slktr-cli` and `slktr-mcp`. An experimental Linux x86_64 archive may be attached to the release.
+- The Windows, Linux and macOS downloads include `slktr-cli` and `slktr-mcp`.
+- **Linux x86_64 is now an experimental release download.** It needs Ubuntu 22.04 (glibc 2.35) or newer. It has not been tested with real sound cards, MIDI controllers or desktops yet.
 
 ## 0.1.7 - 2026-12-22
 

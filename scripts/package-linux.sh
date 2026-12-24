@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Build and package the experimental Linux x86_64 tarball.
+# Build and package the Linux x86_64 release tarball.
 #
 #   --skip-build     reuse the existing release binaries
 #   --skip-smoke     do not run the headless UI smoke test
 #   --require-smoke  fail instead of skipping the smoke test when Vulkan is unavailable
+#
+# The binaries must not need a newer glibc than 2.35 (Ubuntu 22.04), the release baseline.
+# To package for your own use on a newer distribution, raise the limit, for example:
+#   SLKTR_MAX_GLIBC=2.39 bash scripts/package-linux.sh
 set -euo pipefail
 
 fail() {
@@ -36,6 +40,26 @@ fi
 if [[ "$(uname -m)" != "x86_64" ]]; then
     fail "This packaging script requires an x86_64 host."
 fi
+max_glibc="${SLKTR_MAX_GLIBC:-2.35}"
+[[ "$max_glibc" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail "SLKTR_MAX_GLIBC must look like 2.35, got '$max_glibc'"
+command -v objdump >/dev/null || fail "objdump not found (install binutils)."
+
+# True when dotted version $1 is higher than $2, comparing each part as a number.
+version_gt() {
+    local -a left right
+    local index
+    IFS=. read -r -a left <<< "$1"
+    IFS=. read -r -a right <<< "$2"
+    for ((index = 0; index < ${#left[@]} || index < ${#right[@]}; index++)); do
+        if ((10#${left[index]:-0} > 10#${right[index]:-0})); then
+            return 0
+        fi
+        if ((10#${left[index]:-0} < 10#${right[index]:-0})); then
+            return 1
+        fi
+    done
+    return 1
+}
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
@@ -61,8 +85,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$cargo_toml"
 [[ -n "$version" ]] || fail "Could not read the package version from $cargo_toml"
 
-package_name="SLKTR-${version}-linux-x86_64"
-archive_name="SLKTR-${version}-linux-x86_64-experimental.tar.gz"
+package_name="slktr-v${version}-linux-x86_64"
+archive_name="${package_name}.tar.gz"
 sums_name="SHA256SUMS-linux-x86_64.txt"
 dist_dir="$repo_root/dist"
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
@@ -81,6 +105,18 @@ for binary in "${binary_names[@]}"; do
     # ELF magic, and e_machine 0x3e (x86-64) at offset 18.
     header="$(od -An -v -tx1 -N20 "$path" | tr -d ' \n')"
     [[ "$header" == 7f454c46*3e00 ]] || fail "$binary is not an x86_64 ELF binary."
+    symbols="$(objdump -T "$path")" || fail "objdump could not read the dynamic symbols of $binary"
+    required_glibc=""
+    while IFS= read -r candidate; do
+        if [[ -z "$required_glibc" ]] || version_gt "$candidate" "$required_glibc"; then
+            required_glibc="$candidate"
+        fi
+    done < <(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<< "$symbols" | sed 's/^GLIBC_//' | sort -u)
+    [[ -n "$required_glibc" ]] || fail "Found no GLIBC symbol versions in $binary"
+    if version_gt "$required_glibc" "$max_glibc"; then
+        fail "$binary needs GLIBC_$required_glibc, above the limit of $max_glibc. Build on Ubuntu 22.04, or set SLKTR_MAX_GLIBC to package for your own use."
+    fi
+    echo "Verified $binary needs at most GLIBC_$required_glibc (limit $max_glibc)"
 done
 
 temp_root="$(mktemp -d "${TMPDIR:-/tmp}/slktr-linux.XXXXXX")"
@@ -94,7 +130,7 @@ library_dir="$stage_dir/Library"
 presets_dir="$library_dir/Presets"
 mkdir -p "$presets_dir" "$dist_dir"
 
-echo "Packaging SLKTR $version for Linux x86_64 (experimental)"
+echo "Packaging SLKTR $version for Linux x86_64"
 
 for binary in "${binary_names[@]}"; do
     install -m 755 "$release_dir/$binary" "$stage_dir/$binary"
@@ -253,6 +289,13 @@ if ! diff -u "$staged_files_before" "$staged_files_after"; then
 fi
 echo "Isolation smoke test $smoke_result"
 
+# Fixed modes, whatever the umask or the checkout's file system says.
+find "$stage_dir" -type d -exec chmod u=rwx,go=rx,g-s {} +
+find "$stage_dir" -type f -exec chmod 644 {} +
+for binary in "${binary_names[@]}"; do
+    chmod 755 "$stage_dir/$binary"
+done
+
 temp_archive="$temp_root/$archive_name"
 archive_path="$dist_dir/$archive_name"
 sums_path="$dist_dir/$sums_name"
@@ -267,6 +310,29 @@ for required in "${binary_names[@]}" Library/CREDITS.txt Library/PADS.md Library
     LICENSE README.md CHANGELOG.md; do
     grep -Fxq "$required" "$archive_files" || fail "Archive missing expected entry: $required"
 done
+
+# Directories and programs are 755, every other file is 644.
+archive_listing="$temp_root/archive-listing.txt"
+LC_ALL=C tar --numeric-owner -tvzf "$temp_archive" > "$archive_listing"
+awk -v top="$package_name/" '
+    BEGIN {
+        program[top "slktr"] = 1
+        program[top "slktr-cli"] = 1
+        program[top "slktr-mcp"] = 1
+    }
+    {
+        name = $0
+        for (field = 0; field < 5; field++) sub(/^[^ ]+ +/, "", name)
+        if (substr($1, 1, 1) == "d") want = "drwxr-xr-x"
+        else if (name in program) want = "-rwxr-xr-x"
+        else want = "-rw-r--r--"
+        if ($1 != want) {
+            print "wrong mode " $1 " (expected " want "): " name
+            wrong = 1
+        }
+    }
+    END { exit wrong }
+' "$archive_listing" >&2 || fail "Archive has wrong file modes."
 mv -f "$temp_archive" "$archive_path"
 
 (

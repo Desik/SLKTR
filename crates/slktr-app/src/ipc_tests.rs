@@ -413,7 +413,8 @@ fn deck_commands_drive_the_real_deck() {
 fn unavailable_decks_and_expired_commands_are_never_executed() {
     let (mut state, mut client, endpoint) = serve(None);
     state.params.set_bool(ParamId::DECK_SOURCES[1], true);
-    let message = drive(&mut state, || rejected(client.call::<DeckPlay>(&B)));
+    // Without `poll`, which returns a LIVE deck to FILE on machines that have no audio input.
+    let message = press(&mut state, || rejected(client.call::<DeckPlay>(&B)));
     assert!(message.contains("LIVE"), "{message}");
     state.params.set_bool(ParamId::DECK_SOURCES[1], false);
     state.settings.layout = LayoutMode::SingleDeck;

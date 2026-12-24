@@ -66,3 +66,88 @@ jobs:
             throw "Headless UI smoke test wrote an empty file ($size bytes): $smoke"
           }
           Write-Host "Headless UI smoke test passed ($size bytes): $smoke"
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # ALSA headers to build; Mesa's software Vulkan, libxkbcommon and fontconfig for the headless
+      # smoke test.
+      - name: Install Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev \
+            libvulkan1 mesa-vulkan-drivers libxkbcommon0 libfontconfig1
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify source invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-cli/src/main.rs \
+                      crates/slktr-mcp/src/main.rs crates/slktr-app/src/main.rs; do
+            grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
+          done
+          # No tokio in the Linux dependency tree. cargo tree prints nothing on stdout when the
+          # package is unused on this target, and fails when it is not in the lockfile at all.
+          errors="$(mktemp)"
+          if tree="$(cargo tree --workspace --locked --target x86_64-unknown-linux-gnu -e all -i tokio 2>"$errors")"; then
+            if [[ -n "$tree" ]]; then
+              printf 'tokio is in the Linux dependency tree:\n%s\n' "$tree" >&2
+              exit 1
+            fi
+          elif ! grep -q 'did not match any packages' "$errors"; then
+            cat "$errors" >&2
+            exit 1
+          fi
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check slktr-core
+        run: cargo check -p slktr-core --locked
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Headless UI smoke test (debug)
+        shell: bash
+        env:
+          SLKTR_LAYOUT: 2deck
+          SLKTR_THEME: matte
+        run: |
+          set -euo pipefail
+          cargo build --workspace --locked
+          expected="$(sed -n 's/^version = "\([^"]*\)"\r\?$/\1/p' Cargo.toml | head -n 1)"
+          test -x target/debug/slktr
+          for tool in slktr-cli slktr-mcp; do
+            # slktr-mcp prints its version to stderr, so read both streams.
+            reported="$("target/debug/$tool" --version 2>&1)"
+            if [[ "$reported" != "$tool $expected" ]]; then
+              echo "Expected '$tool $expected', got '$reported'" >&2
+              exit 1
+            fi
+            echo "Verified $reported"
+          done
+          # The unoptimized build needs more main-thread stack than the 8 MB default
+          # (crates/slktr-app/build.rs reserves 16 MB on Windows).
+          ulimit -S -s 16384 || { echo "Could not set a 16 MB stack limit" >&2; exit 1; }
+          smoke=target/slktr-smoke.png
+          rm -f "$smoke"
+          timeout --kill-after=5 120 target/debug/slktr --snap "$smoke" --size 1600x960 --scale 1
+          if [[ ! -s "$smoke" ]]; then
+            echo "Headless UI smoke test did not write a non-empty $smoke" >&2
+            exit 1
+          fi
+          echo "Headless UI smoke test passed ($(wc -c < "$smoke") bytes): $smoke"

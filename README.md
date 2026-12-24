@@ -1,6 +1,6 @@
 # SLKTR
 
-**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, with experimental builds for Apple Silicon macOS and Linux.
+**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, with experimental builds for Apple Silicon macOS and Linux x86_64.
 
 [Website](https://slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
@@ -36,7 +36,16 @@
 
 [Read the full changelog](CHANGELOG.md).
 
-## Get started on Windows
+## Downloads
+
+Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, and `Library/` (sample kits). On macOS, the app and `Library/` are inside `SLKTR.app`.
+
+- **Windows (`x64`):** `SLKTR-0.1.8-win-x64.zip`
+- **macOS (`arm64`, experimental):** `SLKTR-0.1.8-macos-arm64-experimental.zip`
+- **Linux (`x86_64`, experimental):** `slktr-v0.1.8-linux-x86_64.tar.gz`
+
+<details open>
+<summary><strong>Get started on Windows</strong></summary>
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `win-x64.zip`.
 2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp).
@@ -44,7 +53,10 @@
 
 The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer.
 
-## macOS (Experimental)
+</details>
+
+<details>
+<summary><strong>Get started on macOS (Experimental)</strong></summary>
 
 The experimental packaging workflow targets Apple Silicon and macOS 14 or later.
 If a release includes `SLKTR-<version>-macos-arm64-experimental.zip`, extract it
@@ -52,13 +64,35 @@ and keep `SLKTR.app` intact. The bundle is ad hoc signed without Apple notarizat
 `slktr-cli` and `slktr-mcp` sit next to `SLKTR.app`.
 Runtime testing on macOS is still pending.
 
-## Linux (Experimental)
+</details>
 
-If a release includes `SLKTR-<version>-linux-x86_64-experimental.tar.gz`, extract it
-and keep `Library` next to `slktr`. It is built on Ubuntu 24.04 for x86_64 and needs a
-comparably recent distribution, ALSA and a Vulkan driver (see [Linux](#linux) below).
-Runtime testing with real audio, MIDI and displays is still pending. You can also build
-from source.
+<a id="get-started-on-linux"></a>
+<details>
+<summary><strong>Get started on Linux (Experimental)</strong></summary>
+
+The experimental Linux build runs on x86_64 with Ubuntu 22.04 (glibc 2.35) or newer. It has been tested in a container with a virtual display and sound device, but not yet with real sound cards, MIDI controllers or desktops.
+
+1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose `slktr-v<version>-linux-x86_64.tar.gz`.
+2. Extract it. Keep **Library** next to **slktr** so the sample kits load.
+
+   ```sh
+   tar -xzf slktr-v<version>-linux-x86_64.tar.gz
+   cd slktr-v<version>-linux-x86_64
+   ```
+
+3. Run `./slktr`.
+
+With SLKTR open, `./slktr-cli status` in a second terminal shows the app and both decks. `./slktr-mcp` is for [AI assistants](#ai-assistants-slktr-mcp): your MCP client starts it and talks to it over stdio.
+
+Your system needs:
+
+- ALSA (`libasound2`). On PipeWire or PulseAudio, SLKTR plays through `libpulse0`; PipeWire also needs `pipewire-pulse`. SLKTR starts silently if no sound device is present.
+- A Vulkan driver, such as `mesa-vulkan-drivers`.
+- The usual Wayland or X11 libraries, which desktop systems already have.
+- A desktop portal (`xdg-desktop-portal` and the one for your desktop) for file dialogs.
+- `zenity` or `kdialog` for message dialogs.
+
+</details>
 
 ## Try your first dub
 
@@ -67,7 +101,8 @@ from source.
 - **Answer the echo.** Choose **Reggae** in the sample player and tap **R** for melodica. Hold **S** for a short burst of dub siren.
 - **Play it back.** Press **M**, or use **REC** in the bottom bar, to start and stop recording the master. Each take is a stereo WAV of up to three minutes.
 
-## Bring your own music
+<details>
+<summary><strong>Bring your own music · Decks, crates, analysis, sync, cues and MIDI</strong></summary>
 
 **One deck or two.** Drag a track onto Deck A or choose **LIVE** for an audio input. Use **1 DECK** for a larger preamp, or switch to **2 DECK** to mix with the crossfader. Each deck has independent sub, bass, mids and tops controls. Both feed the same tape echo and spring or room reverb.
 
@@ -84,6 +119,8 @@ from source.
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
 **Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings.
+
+</details>
 
 <a id="keyboard-shortcuts"></a>
 <details>
@@ -112,8 +149,13 @@ from source.
 
 </details>
 
+## Automation, CLI & MCP
+
+`slktr-cli` and `slktr-mcp` ship alongside the app for scripting and AI control.
+
 <a id="command-line-control-slktr-cli"></a>
-## Command line control: slktr-cli
+<details>
+<summary><strong>Command line control · slktr-cli</strong></summary>
 
 `slktr-cli` sits in the same download as the app. Deck commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
 
@@ -143,8 +185,11 @@ Loading takes a moment, so wait until `deck status a` shows the track before pre
 
 The built-in demo riddim is not a library file, so status shows its title with `path_key: null`.
 
+</details>
+
 <a id="ai-assistants-slktr-mcp"></a>
-## AI assistants: slktr-mcp
+<details>
+<summary><strong>AI assistants · slktr-mcp</strong></summary>
 
 `slktr-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Your MCP client starts it for you; there is nothing to run by hand. Add this to the client’s MCP settings, using the folder you extracted SLKTR into.
 
@@ -172,6 +217,18 @@ macOS:
 }
 ```
 
+Linux:
+
+```json
+{
+  "mcpServers": {
+    "slktr": {
+      "command": "/home/YOUR_NAME/slktr-v<version>-linux-x86_64/slktr-mcp"
+    }
+  }
+}
+```
+
 The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Live deck tools need SLKTR to be open. Library tools work without it.
 
 It comes with some safeguards:
@@ -183,11 +240,16 @@ It comes with some safeguards:
 
 An assistant with these tools can still start and stop audio, so think twice before connecting one during a live set.
 
-## TCP and tokens
+</details>
+
+<details>
+<summary><strong>Network access · TCP and tokens</strong></summary>
 
 By default, `slktr-cli` and `slktr-mcp` talk to SLKTR over a local connection for your user account, and no network port is open. To use TCP instead (from WSL2 or another machine), set `SLKTR_IPC_TCP` to `ip:port` and `SLKTR_IPC_TOKEN` to a long secret for **both** SLKTR and the tool before starting them. A token is required for any address other than this computer’s own (`127.0.0.1` or `::1`).
 
 > **Warning:** TCP traffic is not encrypted. Anyone who can watch the network can read the token and control your decks. Use it only on a network you trust, and never expose the port to the internet.
+
+</details>
 
 ## Credits and license
 
@@ -261,18 +323,24 @@ testing on macOS is still pending.
 
 ### Linux
 
-Install a C toolchain, ALSA and the Rune runtime libraries. On Debian/Ubuntu:
+To build, you need a C toolchain, `pkg-config` and the ALSA headers. To run what you build, you
+also need the libraries from [Get started on Linux](#get-started-on-linux). On Ubuntu 22.04:
 
 ```sh
-sudo apt install build-essential pkg-config libasound2-dev libxkbcommon0 libxkbcommon-x11-0 \
-  libwayland-client0 libvulkan1 mesa-vulkan-drivers
+sudo apt install build-essential pkg-config libasound2-dev \
+  libasound2 libpulse0 libvulkan1 mesa-vulkan-drivers libfontconfig1 \
+  libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 \
+  libx11-6 libx11-xcb1 libxcursor1 libxi6
 ```
 
+On Ubuntu 24.04, the `libasound2` package is named `libasound2t64`.
+
 Then build with `cargo build --release --locked`. On x86_64, `bash scripts/package-linux.sh`
-creates the experimental archive and `SHA256SUMS-linux-x86_64.txt` in `dist/`. It runs a headless
-smoke test when a Vulkan driver is available (`--skip-smoke` turns it off). Wayland and X11 are both
-supported by Rune; the current source tree has not received the same runtime audio/MIDI QA pass as
-Windows.
+creates `slktr-v<version>-linux-x86_64.tar.gz` and `SHA256SUMS-linux-x86_64.txt` in `dist/`. The
+script also needs `python3` and `binutils`. It runs a headless smoke test when a Vulkan driver is
+available (`--skip-smoke` turns it off). It stops if a program needs a newer glibc than 2.35. To
+package for your own use on a newer distribution, set `SLKTR_MAX_GLIBC`, for example
+`SLKTR_MAX_GLIBC=2.39`.
 
 ### Development
 
@@ -381,7 +449,7 @@ mapping profiles, but those inserts are inert and are not offered as active lear
 
 ### Sample library
 
-Keep `Library` beside `slktr.exe`. Each folder under `Library/Presets` contains
+Keep `Library` beside `slktr.exe` (`slktr` on Linux). Each folder under `Library/Presets` contains
 16 numbered sounds. For example, `Library/Presets/UK Garage/15 - What.flac` loads
 as pad 15, labelled WHAT. The number and filename set the order and display name.
 No configuration file is needed. See `Library/PRESETS.md` for keys, chords and tempos,

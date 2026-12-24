@@ -113,20 +113,21 @@ jobs:
             dist/SHA256SUMS-macos-arm64.txt
           if-no-files-found: error
 
-  # Experimental: a failure here never blocks the release. The archive is attached only when
-  # this job succeeds.
   linux-x64:
-    runs-on: ubuntu-24.04
+    # Ubuntu 22.04 sets the glibc 2.35 baseline of the Linux download.
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      # ALSA headers to build; Mesa's software Vulkan and libxkbcommon for Rune's headless smoke test.
+      # ALSA headers to build; Mesa's software Vulkan, libxkbcommon and fontconfig for the headless
+      # smoke test.
       - name: Install Linux packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+            build-essential pkg-config libasound2-dev \
+            libvulkan1 mesa-vulkan-drivers libxkbcommon0 libfontconfig1
 
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
@@ -142,6 +143,18 @@ jobs:
                       crates/slktr-mcp/src/main.rs crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
           done
+          # No tokio in the Linux dependency tree. cargo tree prints nothing on stdout when the
+          # package is unused on this target, and fails when it is not in the lockfile at all.
+          errors="$(mktemp)"
+          if tree="$(cargo tree --workspace --locked --target x86_64-unknown-linux-gnu -e all -i tokio 2>"$errors")"; then
+            if [[ -n "$tree" ]]; then
+              printf 'tokio is in the Linux dependency tree:\n%s\n' "$tree" >&2
+              exit 1
+            fi
+          elif ! grep -q 'did not match any packages' "$errors"; then
+            cat "$errors" >&2
+            exit 1
+          fi
 
       - name: Formatting
         run: cargo fmt --all -- --check
@@ -158,12 +171,12 @@ jobs:
       - name: Package Linux archive
         run: bash scripts/package-linux.sh --skip-build --require-smoke
 
-      - name: Upload experimental Linux artifacts
+      - name: Upload Linux x86_64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: slktr-linux-x86_64-experimental
+          name: slktr-linux-x86_64
           path: |
-            dist/SLKTR-*-linux-x86_64-experimental.tar.gz
+            dist/slktr-v*-linux-x86_64.tar.gz
             dist/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
 
@@ -173,10 +186,7 @@ jobs:
       - windows-x64
       - macos-arm64
       - linux-x64
-    # Windows and macOS must succeed; linux-x64 only has to have finished.
-    if: >-
-      !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
-      needs.windows-x64.result == 'success' && needs.macos-arm64.result == 'success'
+    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
 
@@ -192,18 +202,16 @@ jobs:
           name: slktr-macos-arm64-experimental
           path: release-assets
 
-      - name: Download experimental Linux artifacts
-        if: needs.linux-x64.result == 'success'
+      - name: Download Linux x86_64 artifacts
         uses: actions/download-artifact@v4
         with:
-          name: slktr-linux-x86_64-experimental
+          name: slktr-linux-x86_64
           path: release-assets
 
       - name: Publish GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LINUX_RESULT: ${{ needs.linux-x64.result }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -219,13 +227,15 @@ jobs:
           mapfile -t mac_zips < <(find release-assets -type f -name 'SLKTR-*-macos-arm64-experimental.zip' | sort)
           mapfile -t mac_sums < <(find release-assets -type f -name 'SHA256SUMS-macos-arm64.txt' | sort)
 
-          mapfile -t linux_tars < <(find release-assets -type f -name 'SLKTR-*-linux-x86_64-experimental.tar.gz' | sort)
+          mapfile -t linux_tars < <(find release-assets -type f -name 'slktr-v*-linux-x86_64.tar.gz' | sort)
           mapfile -t linux_sums < <(find release-assets -type f -name 'SHA256SUMS-linux-x86_64.txt' | sort)
 
-          # Required: 4 assets (Windows ZIP + SHA256SUMS.txt, macOS ZIP + SHA256SUMS-macos-arm64.txt).
-          if [[ ${#win_zips[@]} -ne 1 || ${#win_sums[@]} -ne 1 || ${#mac_zips[@]} -ne 1 || ${#mac_sums[@]} -ne 1 ]]; then
-            echo "Expected 4 required release assets (Windows ZIP + SHA256SUMS.txt, macOS ZIP + SHA256SUMS-macos-arm64.txt)" >&2
-            find release-assets -type f | sort >&2 || true
+          # Exactly 6 assets: an archive and a checksum file for Windows, macOS and Linux.
+          mapfile -t all_files < <(find release-assets -type f | sort)
+          if [[ ${#win_zips[@]} -ne 1 || ${#win_sums[@]} -ne 1 || ${#mac_zips[@]} -ne 1 || ${#mac_sums[@]} -ne 1 ||
+                ${#linux_tars[@]} -ne 1 || ${#linux_sums[@]} -ne 1 || ${#all_files[@]} -ne 6 ]]; then
+            echo "Expected 6 release assets (Windows ZIP, macOS ZIP, Linux tar.gz and their SHA256SUMS files)" >&2
+            printf '%s\n' "${all_files[@]}" >&2
             exit 1
           fi
 
@@ -234,19 +244,9 @@ jobs:
             "${win_sums[0]}"
             "${mac_zips[0]}"
             "${mac_sums[0]}"
+            "${linux_tars[0]}"
+            "${linux_sums[0]}"
           )
-
-          # Optional: 2 more (Linux tar.gz + SHA256SUMS-linux-x86_64.txt), 6 in total.
-          if [[ "$LINUX_RESULT" == "success" ]]; then
-            if [[ ${#linux_tars[@]} -ne 1 || ${#linux_sums[@]} -ne 1 ]]; then
-              echo "linux-x64 succeeded, so expected its tar.gz and SHA256SUMS-linux-x86_64.txt" >&2
-              find release-assets -type f | sort >&2 || true
-              exit 1
-            fi
-            assets+=("${linux_tars[0]}" "${linux_sums[0]}")
-          else
-            echo "::warning::linux-x64 result was $LINUX_RESULT; releasing without the Linux archive."
-          fi
 
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
@@ -272,8 +272,8 @@ jobs:
 
           if not notes:
               notes = (
-                  f"SLKTR {version} release with Windows x64 portable build "
-                  "and experimental macOS (Apple Silicon) builds."
+                  f"SLKTR {version} release with a Windows x64 portable build, "
+                  "a Linux x86_64 build and an experimental macOS (Apple Silicon) build."
               )
 
           out_path.write_text(notes + "\n", encoding="utf-8")
