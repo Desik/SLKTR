@@ -7,6 +7,7 @@ pub use slktr_core::audio::{
     siren, spring_reverb, tape_echo, track, transport,
 };
 
+mod backspin;
 pub(crate) mod capture;
 pub(crate) mod deck_load;
 pub mod engine;

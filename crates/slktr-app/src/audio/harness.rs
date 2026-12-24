@@ -111,12 +111,12 @@ impl OfflineGraph {
         self.shared.set_deck_cue_seconds(deck, seconds);
     }
 
-    pub(crate) fn request_backspin(&mut self, deck: usize) {
-        self.shared.request_backspin(deck);
+    pub(crate) fn request_backspin(&mut self, deck: usize) -> bool {
+        self.shared.request_backspin(deck)
     }
 
     pub(crate) fn cancel_backspin(&mut self, deck: usize) {
-        self.shared.cancel_backspin(deck);
+        self.shared.play_out_of_backspin(deck);
     }
 
     pub(crate) fn backspinning(&self, deck: usize) -> bool {
@@ -2997,7 +2997,7 @@ mod tests {
     #[test]
     fn backspin_reverses_boundedly_lands_on_cue_or_zero_and_parks() {
         let mut graph = backspin_graph(0.0);
-        graph.request_backspin(0);
+        assert!(graph.request_backspin(0));
         let _ = graph.render_frames(256); // apply the seek and the first brake frames
         let start = graph.position_deck_seconds(0);
         assert!(graph.backspinning(0));
@@ -3017,7 +3017,7 @@ mod tests {
         set_unity(&graph);
         graph.set_deck_track(0, dc_track(0.2, 2.0));
         graph.set_deck_position(0, 64);
-        graph.request_backspin(0);
+        assert!(graph.request_backspin(0));
         let output = graph.render_seconds(1.0);
         assert_finite_bounded(&output, "backspin at frame zero");
         assert_eq!(
@@ -3031,7 +3031,7 @@ mod tests {
         );
 
         let mut graph = backspin_graph(1.5);
-        graph.request_backspin(0);
+        assert!(graph.request_backspin(0));
         let output = graph.render_seconds(1.0);
         assert_finite_bounded(&output, "backspin landing on cue");
         assert!(
@@ -3057,7 +3057,7 @@ mod tests {
         );
 
         let mut graph = backspin_graph(0.0);
-        graph.request_backspin(0);
+        assert!(graph.request_backspin(0));
         let output = graph.render_seconds(1.0);
         assert_finite_bounded(&output, "backspin landing at zero");
         assert_eq!(
@@ -3074,7 +3074,7 @@ mod tests {
     #[test]
     fn play_cancel_mid_spin_resumes_forward_without_jumping_to_cue() {
         let mut graph = backspin_graph(0.0);
-        graph.request_backspin(0);
+        assert!(graph.request_backspin(0));
         let _ = graph.render_seconds(0.2);
         let cancel_point = graph.position_deck_seconds(0);
         assert!(graph.backspinning(0));
@@ -3110,6 +3110,27 @@ mod tests {
     }
 
     #[test]
+    fn p01_backspin_cancelled_before_first_block() {
+        let mut g = backspin_graph(0.0);
+        assert!(g.request_backspin(0));
+        g.cancel_backspin(0);
+        let _ = g.render_seconds(3.0);
+        assert!(!g.backspinning(0));
+        assert!(g.deck_is_playing(0));
+        assert!(
+            (g.position_deck_seconds(0) - 7.0).abs() < 0.01,
+            "PLAY won: the deck never spun back"
+        );
+
+        assert!(g.request_backspin(0), "the next backspin is accepted");
+        assert!(!g.request_backspin(0), "but not a second one on top");
+        let _ = g.render_seconds(0.2);
+        assert!(g.backspinning(0));
+        let _ = g.render_seconds(1.0);
+        assert!(!g.backspinning(0) && !g.deck_is_playing(0), "landed paused");
+    }
+
+    #[test]
     fn backspin_with_active_echo_and_reverb_sends_stays_finite() {
         let mut graph = backspin_graph(0.0);
         graph.params.set(ParamId::ECHO_SEND, 1.0);
@@ -3128,7 +3149,7 @@ mod tests {
         graph.play_deck(0);
         let _ = graph.render_seconds(0.5); // prime both FX tails
 
-        graph.request_backspin(0);
+        assert!(graph.request_backspin(0));
         let output = graph.render_seconds(1.0);
         assert_finite_bounded(&output, "backspin with echo and reverb sends");
         assert!(!graph.backspinning(0));

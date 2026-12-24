@@ -172,7 +172,7 @@ fn sample_pad(state: &State, index: usize) -> El {
     let p = palette(state.settings.theme);
     let name = state.sample_names[index].as_str();
     let loaded = !name.is_empty();
-    let loading = state.sample_loading[index];
+    let loading = state.sample_loads.pad_is_loading(index);
     let selected = state.selected_pad == index;
     let editing = state.pad_edit_mode;
     let highlighted = if editing {
@@ -361,7 +361,7 @@ fn pad_bank(state: &State, first: usize) -> El {
 fn inspector_header(state: &State, p: &Palette, selected: usize) -> El {
     let accent = sample_accent(p, selected);
     let name = state.sample_names[selected].as_str();
-    let loading = state.sample_loading[selected];
+    let loading = state.sample_loads.pad_is_loading(selected);
     let cueing = state.pad_cue_active == Some(selected);
     let (caption, color) = if loading {
         ("LOADING…", p.amber)

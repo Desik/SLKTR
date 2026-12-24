@@ -5,6 +5,7 @@
 //! swapped with `arc-swap`. The render callback never allocates.
 #![forbid(unsafe_code)]
 
+use super::backspin::{BackspinCell, BackspinOrder};
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
 use super::capture::{CaptureHost, CaptureState};
 use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
@@ -579,9 +580,7 @@ struct DeckShared {
     load_generation: AtomicU64,
     /// Load in progress plus outcomes the UI has not taken. Never locked by the audio thread.
     load: Mutex<DeckLoadSlot>,
-    backspin_requested: AtomicBool,
-    backspin_cancel: AtomicBool,
-    backspinning: AtomicBool,
+    backspin: BackspinCell,
     /// Lock-free transport snapshot written only by the audio thread after each block.
     transport: Arc<AtomicDeckTransport>,
     /// One-shot Instant Doubles requests consumed by the audio thread at the next block.
@@ -601,9 +600,7 @@ impl DeckShared {
             analysis_write: Mutex::new(()),
             load_generation: AtomicU64::new(0),
             load: Mutex::new(DeckLoadSlot::default()),
-            backspin_requested: AtomicBool::new(false),
-            backspin_cancel: AtomicBool::new(false),
-            backspinning: AtomicBool::new(false),
+            backspin: BackspinCell::default(),
             transport: Arc::new(AtomicDeckTransport::new()),
             micro_fade_in: AtomicBool::new(false),
             snap_pitch: AtomicBool::new(false),
@@ -646,10 +643,6 @@ pub struct Shared {
     samples_write: Mutex<()>,
     samples: ArcSwap<SampleBank>,
     pcm: PcmRetirement,
-    sample_generation: AtomicU64,
-    sample_loading: [AtomicBool; PAD_COUNT],
-    sample_results: Mutex<std::collections::VecDeque<SampleResult>>,
-    sample_request: AtomicU64,
     triggers: [AtomicU64; PAD_COUNT],
     sampler_stop_all: AtomicU64,
     sampler_cue_cmd: AtomicU64,
@@ -683,10 +676,6 @@ impl Shared {
             samples_write: Mutex::new(()),
             samples: ArcSwap::from_pointee(SampleBank::empty()),
             pcm: PcmRetirement::new(),
-            sample_generation: AtomicU64::new(0),
-            sample_loading: std::array::from_fn(|_| AtomicBool::new(false)),
-            sample_results: Mutex::new(std::collections::VecDeque::with_capacity(PAD_COUNT)),
-            sample_request: AtomicU64::new(0),
             triggers: std::array::from_fn(|_| AtomicU64::new(0)),
             sampler_stop_all: AtomicU64::new(0),
             sampler_cue_cmd: AtomicU64::new(0),
@@ -784,7 +773,6 @@ impl Shared {
         }
         self.pcm.protect_batch(pins)?;
         self.samples.store(new_bank);
-        self.sample_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -882,9 +870,7 @@ impl Shared {
             target.track_ended.store(false, ORDER);
             target.track.store(Some(track));
             target.load_generation.fetch_add(1, ORDER);
-            target.backspin_requested.store(false, ORDER);
-            target.backspin_cancel.store(false, ORDER);
-            target.backspinning.store(false, ORDER);
+            target.backspin.reset();
             target.snap_pitch.store(true, ORDER);
             target.micro_fade_in.store(true, ORDER);
             target.playing.store(snapshot.is_playing, ORDER);
@@ -926,23 +912,6 @@ impl Shared {
         }
     }
 
-    fn finish_sample(&self, slot: usize, request: u64, result: Result<Track, String>) {
-        let result = result.and_then(|track| {
-            let name = track.name().to_owned();
-            self.replace_sample(slot, Some(track))?;
-            Ok(name)
-        });
-        self.sample_results
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(SampleResult {
-                slot,
-                request,
-                result,
-            });
-        self.sample_loading[slot].store(false, Ordering::Release);
-    }
-
     #[cfg(test)]
     pub(crate) fn trigger_sample_now(&self, slot: usize) {
         if slot < PAD_COUNT {
@@ -974,30 +943,27 @@ impl Shared {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn request_backspin(&self, deck: usize) {
-        if deck < DECK_COUNT {
-            self.decks[deck].playing.store(false, ORDER);
-            self.decks[deck].backspin_cancel.store(false, ORDER);
-            self.decks[deck].backspin_requested.store(true, ORDER);
-            self.decks[deck].backspinning.store(true, ORDER);
+    /// Starts a backspin on the next block. False when one is already under way.
+    pub(crate) fn request_backspin(&self, deck: usize) -> bool {
+        let state = &self.decks[deck];
+        let accepted = state.backspin.request();
+        if accepted {
+            state.playing.store(false, ORDER);
+            state.track_ended.store(false, ORDER);
         }
+        accepted
     }
 
-    #[cfg(test)]
-    pub(crate) fn cancel_backspin(&self, deck: usize) {
-        if deck < DECK_COUNT {
-            self.decks[deck].backspin_requested.store(false, ORDER);
-            self.decks[deck].backspin_cancel.store(true, ORDER);
-            self.decks[deck].playing.store(true, ORDER);
-        }
+    /// PLAY ends a backspin and hands back to forward playback.
+    pub(crate) fn play_out_of_backspin(&self, deck: usize) {
+        self.decks[deck].backspin.cancel();
+        self.decks[deck].playing.store(true, ORDER);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_backspinning(&self, deck: usize) -> bool {
         self.decks
             .get(deck)
-            .is_some_and(|state| state.backspinning.load(ORDER))
+            .is_some_and(|state| state.backspin.is_active())
     }
 
     #[cfg(test)]
@@ -1021,12 +987,6 @@ impl TrackSummary {
             duration: track.duration(),
         }
     }
-}
-
-pub(crate) struct SampleResult {
-    pub slot: usize,
-    pub request: u64,
-    pub result: Result<String, String>,
 }
 
 pub struct OutputSelection {
@@ -1209,9 +1169,7 @@ impl Engine {
         state.track_ended.store(false, ORDER);
         state.track.store(Some(track));
         state.load_generation.fetch_add(1, ORDER);
-        state.backspin_requested.store(false, ORDER);
-        state.backspin_cancel.store(false, ORDER);
-        state.backspinning.store(false, ORDER);
+        state.backspin.reset();
         Ok(summary)
     }
 
@@ -1929,16 +1887,12 @@ impl Engine {
         }
         let state = &self.shared.decks[deck];
         state.track_ended.store(false, ORDER);
-        if state.backspinning.load(ORDER) || state.backspin_requested.load(ORDER) {
-            state.backspin_requested.store(false, ORDER);
-            state.backspin_cancel.store(true, ORDER);
-        }
         let position = self.position_deck_seconds(deck);
         let duration = self.duration_deck_seconds(deck);
         if duration > 0.0 && position + 0.01 >= duration {
             state.seek.post(SeekKind::Hard, 0);
         }
-        state.playing.store(true, ORDER);
+        self.shared.play_out_of_backspin(deck);
     }
 
     pub fn play(&self) {
@@ -1986,23 +1940,11 @@ impl Engine {
         {
             return false;
         }
-        let state = &self.shared.decks[deck];
-        if state.backspinning.load(ORDER) || state.backspin_requested.load(ORDER) {
-            return false;
-        }
-        state.playing.store(false, ORDER);
-        state.track_ended.store(false, ORDER);
-        state.backspin_cancel.store(false, ORDER);
-        state.backspin_requested.store(true, ORDER);
-        state.backspinning.store(true, ORDER);
-        true
+        self.shared.request_backspin(deck)
     }
 
     pub fn is_backspinning(&self, deck: usize) -> bool {
-        self.shared
-            .decks
-            .get(deck)
-            .is_some_and(|state| state.backspinning.load(ORDER))
+        self.shared.is_backspinning(deck)
     }
 
     pub fn take_deck_ended(&self, deck: usize) -> bool {
@@ -2106,41 +2048,9 @@ impl Engine {
         self.track_deck_name(0)
     }
 
-    /// Decodes a sample on a worker thread and publishes it into the target pad.
-    pub fn load_sample_async(&self, slot: usize, path: std::path::PathBuf) -> Result<u64, String> {
-        if slot >= PAD_COUNT {
-            return Err("sample slot out of range".into());
-        }
-        if self.shared.sample_loading[slot].swap(true, Ordering::Acquire) {
-            return Err("this pad is already loading".into());
-        }
-        let request = self.shared.sample_request.fetch_add(1, ORDER);
-        let shared = self.shared.clone();
-        std::thread::Builder::new()
-            .spawn(move || {
-                let track = {
-                    let _decode_guard = PlaybackDecodeGuard::enter();
-                    Track::from_file(path)
-                };
-                shared.finish_sample(slot, request, track);
-            })
-            .map_err(|error| {
-                self.shared.sample_loading[slot].store(false, Ordering::Release);
-                error.to_string()
-            })?;
-        Ok(request)
-    }
-
-    pub fn clear_sample(&self, slot: usize) -> Result<(), String> {
-        if slot >= PAD_COUNT {
-            return Err("sample slot out of range".into());
-        }
-        if self.shared.sample_loading[slot].swap(true, Ordering::Acquire) {
-            return Err("wait for the pad to finish loading".into());
-        }
-        let result = self.shared.replace_sample(slot, None);
-        self.shared.sample_loading[slot].store(false, Ordering::Release);
-        result
+    /// Puts one decoded sample on a pad, or empties it.
+    pub(crate) fn replace_sample(&self, slot: usize, track: Option<Track>) -> Result<(), String> {
+        self.shared.replace_sample(slot, track)
     }
 
     pub(crate) fn install_sample_bank(&self, bank: SampleBank) -> Result<(), String> {
@@ -2159,9 +2069,6 @@ impl Engine {
         }
         self.shared.pcm.protect_batch(pins)?;
         self.shared.samples.store(bank);
-        self.shared
-            .sample_generation
-            .fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -2190,14 +2097,6 @@ impl Engine {
                 .as_ref()
                 .map_or_else(String::new, |track| track.name().to_owned())
         })
-    }
-
-    pub fn sample_loading_slots(&self) -> [bool; PAD_COUNT] {
-        std::array::from_fn(|slot| self.shared.sample_loading[slot].load(ORDER))
-    }
-
-    pub fn sample_generation(&self) -> u64 {
-        self.shared.sample_generation.load(Ordering::Acquire)
     }
 
     pub fn stop_all_samples(&self) {
@@ -2257,15 +2156,6 @@ impl Engine {
     pub fn sampler_playhead(&self) -> Option<f32> {
         let value = f32::from_bits(self.shared.sampler_playhead.load(Ordering::Acquire));
         (value.is_finite() && value >= 0.0).then_some(value.clamp(0.0, 1.0))
-    }
-
-    pub(crate) fn take_sample_results(&self) -> [Option<SampleResult>; PAD_COUNT] {
-        let mut results = self
-            .shared
-            .sample_results
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::array::from_fn(|_| results.pop_front())
     }
 
     pub(crate) fn drain_retired_pcm(&self) {
@@ -3040,28 +2930,13 @@ impl Dsp {
             tracks[deck].map_or(cue, |track| cue.min(track.frames().saturating_sub(1)))
         });
         for deck in 0..DECK_COUNT {
-            let state = &shared.decks[deck];
-            if state.backspin_cancel.swap(false, ORDER) {
-                self.decks[deck].cancel_backspin();
-            }
-            if state.backspin_requested.swap(false, ORDER) {
-                if !live_sources[deck]
-                    && tracks[deck].is_some()
-                    && !self.decks[deck].is_backspinning()
-                {
-                    self.decks[deck].start_backspin();
-                    state.backspinning.store(true, ORDER);
-                    state.playing.store(false, ORDER);
-                } else if live_sources[deck] {
-                    state.backspinning.store(false, ORDER);
-                }
-            }
-            if live_sources[deck] && self.decks[deck].is_backspinning() {
-                self.decks[deck].stop_backspin();
-                state.backspinning.store(false, ORDER);
-            } else if self.decks[deck].is_backspinning() && !state.backspinning.load(ORDER) {
-                // A new track or an external stop cleared the deck while the envelope was local.
-                self.decks[deck].stop_backspin();
+            let can_spin = !live_sources[deck] && tracks[deck].is_some();
+            let spinning = self.decks[deck].is_backspinning();
+            match shared.decks[deck].backspin.order(can_spin, spinning) {
+                BackspinOrder::Start => self.decks[deck].start_backspin(),
+                BackspinOrder::Continue => {}
+                BackspinOrder::Cancel => self.decks[deck].cancel_backspin(),
+                BackspinOrder::Stop => self.decks[deck].stop_backspin(),
             }
         }
 
@@ -3317,15 +3192,15 @@ impl Dsp {
                         deck_output[deck] = sample;
                         if let Some(end) = end {
                             if end == super::deck::BackspinEnd::Landed {
+                                // The request paused the deck; a PLAY since then still counts.
                                 self.decks[deck].land_backspin(cue_frames[deck]);
-                                shared.decks[deck].playing.store(false, ORDER);
                                 backspin_landed[deck] = true;
                             }
-                            shared.decks[deck].backspinning.store(false, ORDER);
+                            shared.decks[deck].backspin.finish();
                         }
                     } else {
                         self.decks[deck].stop_backspin();
-                        shared.decks[deck].backspinning.store(false, ORDER);
+                        shared.decks[deck].backspin.finish();
                     }
                     continue;
                 }
@@ -4312,44 +4187,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_pad_commits_merge_all_pads_and_preserve_failures() {
-        let shared = test_shared();
-        let make = |name| Track::from_pcm(name, ENGINE_RATE, 2, &[0.1, -0.1]).unwrap();
-        shared.set_sample(0, make("clear"));
-        shared.set_sample(7, make("keep"));
-        let previous = shared.samples.load_full();
-        let gate = std::sync::Barrier::new(4);
-        std::thread::scope(|scope| {
-            for (slot, result) in [
-                (1, Ok(make("a"))),
-                (2, Ok(make("b"))),
-                (3, Err("decode".into())),
-            ] {
-                let shared = &shared;
-                let gate = &gate;
-                scope.spawn(move || {
-                    gate.wait();
-                    shared.finish_sample(slot, slot as u64, result);
-                });
-            }
-            gate.wait();
-            shared.replace_sample(0, None).unwrap();
-        });
-        let bank = shared.samples.load();
-        assert_eq!(previous.name(0), Some("clear"));
-        assert_eq!(bank.name(0), None);
-        assert_eq!(bank.name(1), Some("a"));
-        assert_eq!(bank.name(2), Some("b"));
-        assert!(Arc::ptr_eq(
-            previous.slots[7].as_ref().unwrap(),
-            bank.slots[7].as_ref().unwrap()
-        ));
-        let mut results = shared.sample_results.lock().unwrap();
-        results.make_contiguous().sort_by_key(|event| event.request);
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[2].slot, 3);
-        assert_eq!(results[2].result.as_deref(), Err(&"decode".to_owned()));
-
+    fn concurrent_pad_commits_merge_all_pads() {
         let shared = test_shared();
         for slot in 0..PAD_COUNT {
             shared
@@ -4374,7 +4212,7 @@ mod tests {
                     let track =
                         Track::from_pcm(&format!("pad-{slot:02}"), ENGINE_RATE, 2, &[0.2, -0.2])
                             .unwrap();
-                    shared.finish_sample(slot, slot as u64, Ok(track));
+                    shared.replace_sample(slot, Some(track)).unwrap();
                 });
             }
             let shared = &shared;
@@ -4391,26 +4229,6 @@ mod tests {
         for slot in 1..PAD_COUNT {
             let expected = format!("pad-{slot:02}");
             assert_eq!(bank.name(slot), Some(expected.as_str()), "slot {slot}");
-        }
-        assert!(
-            shared
-                .sample_loading
-                .iter()
-                .all(|loading| !loading.load(ORDER))
-        );
-
-        let mut results = shared.sample_results.lock().unwrap();
-        results.make_contiguous().sort_by_key(|event| event.request);
-        assert_eq!(results.len(), PAD_COUNT - 1);
-        for (index, event) in results.iter().enumerate() {
-            let slot = index + 1;
-            assert_eq!(event.slot, slot);
-            assert_eq!(event.request, slot as u64);
-            assert_eq!(
-                event.result.as_ref().unwrap(),
-                &format!("pad-{slot:02}"),
-                "request {slot} was not terminal"
-            );
         }
     }
 

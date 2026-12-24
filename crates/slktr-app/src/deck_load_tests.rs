@@ -3,10 +3,10 @@
 use super::*;
 
 /// Declare before the `State` that uses it so it is removed afterwards.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("slktr-deck-load-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
@@ -14,7 +14,7 @@ impl TempDir {
     }
 
     /// Silent: the tests open the real output device when there is one.
-    fn wav(&self, name: &str, seconds: u32) -> PathBuf {
+    pub(crate) fn wav(&self, name: &str, seconds: u32) -> PathBuf {
         let path = self.0.join(name);
         let spec = hound::WavSpec {
             channels: 2,
@@ -30,7 +30,7 @@ impl TempDir {
         path
     }
 
-    fn broken(&self, name: &str) -> PathBuf {
+    pub(crate) fn broken(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         std::fs::write(&path, b"not audio").unwrap();
         path

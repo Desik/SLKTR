@@ -23,6 +23,7 @@ mod held_tests;
 mod ipc_host;
 #[cfg(test)]
 mod ipc_tests;
+mod sample_loads;
 #[cfg(debug_assertions)]
 mod staging;
 mod ui;
@@ -74,6 +75,7 @@ use rune::{
     AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveRev, LiveText,
     QuitResponse, TextEdit, Tx,
 };
+use sample_loads::SampleLoads;
 use smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1202,10 +1204,7 @@ pub struct State {
     sample_paths: [Option<PathBuf>; PAD_COUNT],
     sample_kit: Option<usize>,
     pub custom_sample_kit_name: Option<String>,
-    pending_kit: Option<sample_kit::PendingKit>,
-    pub sample_generation: u64,
-    pub sample_loading: [bool; PAD_COUNT],
-    pending_sample_load: [Option<u64>; PAD_COUNT],
+    pub(crate) sample_loads: SampleLoads,
     pub selected_pad: usize,
     pub pad_edit_mode: bool,
     pub shift_held: bool,
@@ -1422,8 +1421,6 @@ impl State {
         }
         let (output_devices, phones_output_devices, main_ch34_available) = engine.output_catalog();
         let sample_names = engine.sample_names();
-        let sample_generation = engine.sample_generation();
-        let sample_loading = engine.sample_loading_slots();
         let mapping = match preset::load_default_mapping() {
             Ok(Some(table)) => table,
             Ok(None) => MappingTable::builtin(),
@@ -1600,12 +1597,9 @@ impl State {
             recording: RecordingUi::Idle,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
-            sample_generation,
-            sample_loading,
-            pending_sample_load: [None; PAD_COUNT],
+            sample_loads: SampleLoads::default(),
             sample_kit: None,
             custom_sample_kit_name: None,
-            pending_kit: None,
             selected_pad: 0,
             pad_edit_mode: false,
             shift_held: false,
@@ -4180,19 +4174,10 @@ impl State {
         self.close_dropdown();
         match action {
             DropdownAction::SelectSampleKit(index) => {
-                if self.pending_kit.is_some()
-                    || self.pending_sample_load.iter().any(Option::is_some)
-                {
-                    self.status = "Wait for sample loading to finish.".into();
-                    return;
-                }
-                match sample_kit::load(index) {
-                    Ok(kit) => {
-                        self.pending_kit = Some(kit);
-                        self.status = format!("Loading {}…", sample_kit::KITS[index].0);
-                    }
-                    Err(error) => self.status = error,
-                }
+                let status = sample_kit::KITS
+                    .get(index)
+                    .map_or_else(String::new, |kit| format!("Loading {}…", kit.0));
+                self.start_kit_load(|| sample_kit::load(index), status);
             }
             DropdownAction::SelectOutput(index) => {
                 let name = if index == 0 {
@@ -4774,41 +4759,6 @@ impl State {
         self.seek_fraction(deck, fraction);
     }
 
-    pub fn load_sample_async(&mut self, slot: usize, path: std::path::PathBuf) {
-        if self.pending_kit.is_some() {
-            self.status = "Wait for the sample preset to finish loading.".into();
-            return;
-        }
-        let path_copy = path.clone();
-        match self.engine.load_sample_async(slot, path) {
-            Ok(request) => {
-                self.sample_paths[slot] = Some(path_copy);
-                self.sample_loading[slot] = true;
-                self.pending_sample_load[slot] = Some(request);
-                self.status = format!("Loading sample {:02}…", slot + 1);
-            }
-            Err(error) => self.status = format!("Could not load sample: {error}"),
-        }
-    }
-
-    pub fn clear_sample(&mut self, slot: usize) {
-        if self.pending_kit.is_some() {
-            self.status = "Wait for the sample preset to finish loading.".into();
-            return;
-        }
-        match self.engine.clear_sample(slot) {
-            Ok(()) => {
-                self.sample_kit = None;
-                self.sample_names[slot].clear();
-                self.sample_paths[slot] = None;
-                self.pending_sample_load[slot] = None;
-                self.sample_loading[slot] = false;
-                self.status = format!("Sample {:02} cleared.", slot + 1);
-            }
-            Err(error) => self.status = format!("Could not clear sample: {error}"),
-        }
-    }
-
     pub fn selected_pad_name(&self) -> &str {
         self.sample_names
             .get(self.selected_pad)
@@ -4982,8 +4932,7 @@ impl State {
     }
 
     pub fn create_new_sample_kit_at(&mut self, path: &std::path::Path) {
-        if self.pending_kit.is_some() {
-            self.status = "Wait for the current sample preset to finish loading.".into();
+        if self.refuse_while_sampler_loads() {
             return;
         }
         let name = path
@@ -4994,19 +4943,12 @@ impl State {
             .unwrap_or("NEW KIT")
             .to_uppercase();
         self.engine.stop_all_samples();
-        if let Err(error) = self
-            .engine
-            .install_sample_bank(audio::sampler::SampleBank::empty())
-        {
+        if let Err(error) = self.put_empty_sample_bank() {
             self.status = format!("Could not clear pads: {error}");
             return;
         }
         self.sample_kit = None;
         self.custom_sample_kit_name = Some(name.clone());
-        self.sample_names = std::array::from_fn(|_| String::new());
-        self.sample_paths = std::array::from_fn(|_| None);
-        self.sample_generation = self.engine.sample_generation();
-        self.selected_pad = 0;
         self.last_hit_pad = None;
         self.reset_pad_params_to_defaults();
         let kit_file = self.snapshot_sample_kit(name.clone());
@@ -5039,43 +4981,25 @@ impl State {
     }
 
     pub fn load_sample_kit_from(&mut self, path: PathBuf) {
-        if self.pending_kit.is_some() || self.sample_loading.iter().any(|&busy| busy) {
-            self.status = "Wait for current sample loads to finish.".into();
-            return;
-        }
-        match sample_kit::load_file(path) {
-            Ok(kit) => {
-                self.pending_kit = Some(kit);
-                self.status = "Loading sample preset…".into();
-            }
-            Err(error) => self.status = format!("Could not load sample preset: {error}"),
-        }
+        self.start_kit_load(
+            || sample_kit::load_file(path),
+            "Loading sample preset…".into(),
+        );
     }
 
     pub fn reset_sample_kit(&mut self) {
-        if self.pending_kit.is_some() {
-            self.status = "Wait for the current sample preset to finish loading.".into();
+        if self.refuse_while_sampler_loads() {
             return;
         }
         self.engine.stop_all_samples();
         self.reset_pad_params_to_defaults();
         if let Some(index) = self.sample_kit {
-            match sample_kit::load(index) {
-                Ok(kit) => {
-                    self.pending_kit = Some(kit);
-                    self.status = format!("Resetting {}…", sample_kit::KITS[index].0);
-                }
-                Err(error) => self.status = error,
-            }
+            let status = format!("Resetting {}…", sample_kit::KITS[index].0);
+            self.start_kit_load(|| sample_kit::load(index), status);
+        } else if let Err(error) = self.put_empty_sample_bank() {
+            self.status = format!("Could not clear pads: {error}");
         } else {
-            let _ = self
-                .engine
-                .install_sample_bank(audio::sampler::SampleBank::empty());
             self.custom_sample_kit_name = None;
-            self.sample_names = std::array::from_fn(|_| String::new());
-            self.sample_paths = std::array::from_fn(|_| None);
-            self.sample_generation = self.engine.sample_generation();
-            self.selected_pad = 0;
             self.last_hit_pad = None;
             self.status = "Sample preset reset to empty defaults.".into();
         }
@@ -5206,10 +5130,9 @@ impl State {
             }
             Err(error) => self.status = format!("Could not apply preset: {error}"),
         }
-        if let Some(kit_index) = snapshot.sample_kit
-            && let Ok(kit) = sample_kit::load(kit_index)
-        {
-            self.pending_kit = Some(kit);
+        if let Some(kit_index) = snapshot.sample_kit {
+            let status = self.status.clone();
+            self.start_kit_load(|| sample_kit::load(kit_index), status);
         }
     }
 
@@ -7964,92 +7887,7 @@ impl State {
         changed |= self.adopt_deck_loads();
 
         self.engine.drain_retired_pcm();
-        if self
-            .pending_kit
-            .as_ref()
-            .is_some_and(|kit| kit.worker.is_finished())
-            && let Some(kit) = self.pending_kit.take()
-        {
-            let loaded = kit
-                .worker
-                .join()
-                .unwrap_or_else(|_| Err("Sample preset worker stopped".into()));
-            self.status = match loaded {
-                Ok(loaded_kit) => match self.engine.install_sample_bank(loaded_kit.bank) {
-                    Ok(()) => {
-                        self.sample_kit = loaded_kit.bundled_index;
-                        self.custom_sample_kit_name = if loaded_kit.bundled_index.is_some() {
-                            None
-                        } else {
-                            Some(loaded_kit.name.clone())
-                        };
-                        self.sample_paths = loaded_kit.paths;
-                        if let Some(entries) = loaded_kit.pad_params {
-                            self.reset_pad_params_to_defaults();
-                            for entry in entries {
-                                if entry.slot < PAD_COUNT {
-                                    self.params
-                                        .set(ParamId::SAMPLE_GAIN[entry.slot], entry.gain);
-                                    self.params
-                                        .set(ParamId::SAMPLE_START[entry.slot], entry.start);
-                                    self.params.set(
-                                        ParamId::SAMPLE_ECHO_SEND[entry.slot],
-                                        entry.echo_send,
-                                    );
-                                    self.params.set(
-                                        ParamId::SAMPLE_REVERB_SEND[entry.slot],
-                                        entry.reverb_send,
-                                    );
-                                    self.params.set(
-                                        ParamId::SAMPLE_PLAY_MODE[entry.slot],
-                                        if entry.loop_mode { 1.0 } else { 0.0 },
-                                    );
-                                }
-                            }
-                        }
-                        self.selected_pad = 0;
-                        format!("Loaded {} · {PAD_COUNT} pads", loaded_kit.name)
-                    }
-                    Err(error) => format!("Could not load sample preset: {error}"),
-                },
-                Err(error) => format!("Could not load sample preset: {error}"),
-            };
-            changed = true;
-        }
-        let sample_generation = self.engine.sample_generation();
-        let sample_loading = self.engine.sample_loading_slots();
-        if sample_generation != self.sample_generation {
-            self.sample_generation = sample_generation;
-            self.sample_names = self.engine.sample_names();
-            self.sample_loading = sample_loading;
-            self.selected_pad = self
-                .selected_pad
-                .min(self.sample_names.len().saturating_sub(1));
-            changed = true;
-        }
-        if sample_loading != self.sample_loading {
-            self.sample_loading = sample_loading;
-            changed = true;
-        }
-        let mut sample_messages = Vec::new();
-        for completion in self.engine.take_sample_results().into_iter().flatten() {
-            let slot = completion.slot;
-            if self.pending_sample_load[slot] != Some(completion.request) {
-                continue;
-            }
-            self.pending_sample_load[slot] = None;
-            sample_messages.push(match completion.result {
-                Ok(name) => {
-                    self.sample_kit = None;
-                    format!("Sample {:02} loaded: {name}", slot + 1)
-                }
-                Err(error) => format!("Could not load sample {:02}: {error}", slot + 1),
-            });
-        }
-        if !sample_messages.is_empty() {
-            self.status = sample_messages.join("; ");
-            changed = true;
-        }
+        changed |= self.poll_sample_loads();
 
         if let Some((failure, selection)) = self.engine.poll_output() {
             self.settings.output_device = selection.device;
@@ -9075,14 +8913,10 @@ fn apply_sample_stage_env(state: &mut State) {
         && let Some(&(label, slug)) = sample_kit::KITS.get(index)
     {
         match sample_kit::decode_with_paths(&sample_kit::bundled_root(), slug) {
-            Ok((bank, paths)) => match state.engine.install_sample_bank(bank) {
+            Ok((bank, paths)) => match state.put_sample_bank(bank, paths) {
                 Ok(()) => {
                     state.sample_kit = Some(index);
                     state.custom_sample_kit_name = None;
-                    state.sample_paths = paths;
-                    state.sample_generation = state.engine.sample_generation();
-                    state.sample_names = state.engine.sample_names();
-                    state.selected_pad = 0;
                     state.status = format!("Loaded {label} · {PAD_COUNT} pads");
                 }
                 Err(error) => state.status = format!("Could not load sample preset: {error}"),

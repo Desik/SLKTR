@@ -1580,7 +1580,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::Skin => state.settings.theme.label().to_owned(),
         DropdownId::SoundPreset => state.sound_preset_label(),
         DropdownId::SampleKit => {
-            if state.pending_kit.is_some() {
+            if state.sample_loads.kit_is_loading() {
                 "LOADING…".to_owned()
             } else if let Some(index) = state.sample_kit {
                 crate::sample_kit::KITS[index].0.to_owned()
