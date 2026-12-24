@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and package the experimental Apple Silicon macOS app bundle.
+# Build and package the Apple Silicon macOS app bundle.
 set -euo pipefail
 
 fail() {
@@ -52,7 +52,7 @@ done < "$cargo_toml"
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 package_name="SLKTR-${version}-macos-arm64"
-zip_name="SLKTR-${version}-macos-arm64-experimental.zip"
+zip_name="SLKTR-${version}-macos-arm64.zip"
 sums_name="SHA256SUMS-macos-arm64.txt"
 dist_dir="$repo_root/dist"
 exe_path="$repo_root/target/release/slktr"
@@ -86,7 +86,7 @@ library_dir="$resources_dir/Library"
 presets_dir="$library_dir/Presets"
 mkdir -p "$macos_dir" "$presets_dir" "$dist_dir"
 
-echo "Packaging SLKTR $version for macOS arm64 (experimental)"
+echo "Packaging SLKTR $version for macOS arm64"
 
 install -m 755 "$exe_path" "$macos_dir/slktr"
 # The command line programs sit next to the app, not inside it.

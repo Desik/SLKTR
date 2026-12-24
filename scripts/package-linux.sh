@@ -85,9 +85,9 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$cargo_toml"
 [[ -n "$version" ]] || fail "Could not read the package version from $cargo_toml"
 
-package_name="slktr-v${version}-linux-x86_64"
+package_name="SLKTR-${version}-linux-x64"
 archive_name="${package_name}.tar.gz"
-sums_name="SHA256SUMS-linux-x86_64.txt"
+sums_name="SHA256SUMS-linux-x64.txt"
 dist_dir="$repo_root/dist"
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 [[ "$target_dir" == /* ]] || target_dir="$repo_root/$target_dir"

@@ -1,6 +1,6 @@
 # SLKTR
 
-**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, with experimental builds for Apple Silicon macOS and Linux x86_64.
+**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, macOS (Apple Silicon) and Linux x64.
 
 [Website](https://slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
@@ -40,14 +40,14 @@
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, and `Library/` (sample kits). On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.1.8-win-x64.zip`
-- **macOS (`arm64`, experimental):** `SLKTR-0.1.8-macos-arm64-experimental.zip`
-- **Linux (`x86_64`, experimental):** `slktr-v0.1.8-linux-x86_64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.1.8-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.1.8-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.1.8-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
 
-1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `win-x64.zip`.
+1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `windows-x64.zip`.
 2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp).
 3. Open **slktr.exe**. Check **OUT** at the top, turn your speakers down and press **Space**. While your library is empty, Deck A starts with a demo riddim.
 
@@ -56,10 +56,10 @@ The portable build is tested on Windows 11 x64. It’s unsigned and needs no ins
 </details>
 
 <details>
-<summary><strong>Get started on macOS (Experimental)</strong></summary>
+<summary><strong>Get started on macOS</strong></summary>
 
-The experimental packaging workflow targets Apple Silicon and macOS 14 or later.
-If a release includes `SLKTR-<version>-macos-arm64-experimental.zip`, extract it
+SLKTR for macOS runs on Apple Silicon with macOS 14 or later. Under **Assets** on the
+[releases page](https://github.com/Desik/SLKTR/releases), choose `SLKTR-<version>-macos-arm64.zip`, extract it
 and keep `SLKTR.app` intact. The bundle is ad hoc signed without Apple notarization.
 `slktr-cli` and `slktr-mcp` sit next to `SLKTR.app`.
 Runtime testing on macOS is still pending.
@@ -68,16 +68,15 @@ Runtime testing on macOS is still pending.
 
 <a id="get-started-on-linux"></a>
 <details>
-<summary><strong>Get started on Linux (Experimental)</strong></summary>
+<summary><strong>Get started on Linux</strong></summary>
 
-The experimental Linux build runs on x86_64 with Ubuntu 22.04 (glibc 2.35) or newer. It has been tested in a container with a virtual display and sound device, but not yet with real sound cards, MIDI controllers or desktops.
+SLKTR for Linux runs on x64 with Ubuntu 22.04 (glibc 2.35) or newer. It has been tested in a container with a virtual display and sound device, but not yet with real sound cards, MIDI controllers or desktops.
 
-1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose `slktr-v<version>-linux-x86_64.tar.gz`.
-2. Extract it. Keep **Library** next to **slktr** so the sample kits load.
+1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose `SLKTR-<version>-linux-x64.tar.gz`.
+2. Extract it, then open the extracted folder in a terminal. Keep **Library** next to **slktr** so the sample kits load.
 
    ```sh
-   tar -xzf slktr-v<version>-linux-x86_64.tar.gz
-   cd slktr-v<version>-linux-x86_64
+   tar -xzf SLKTR-<version>-linux-x64.tar.gz
    ```
 
 3. Run `./slktr`.
@@ -199,7 +198,7 @@ Windows:
 {
   "mcpServers": {
     "slktr": {
-      "command": "C:\\Tools\\SLKTR-<version>-win-x64\\slktr-mcp.exe"
+      "command": "C:\\Tools\\SLKTR\\slktr-mcp.exe"
     }
   }
 }
@@ -211,7 +210,7 @@ macOS:
 {
   "mcpServers": {
     "slktr": {
-      "command": "/Users/YOUR_NAME/Applications/SLKTR-<version>-macos-arm64/slktr-mcp"
+      "command": "/Users/YOUR_NAME/Applications/SLKTR/slktr-mcp"
     }
   }
 }
@@ -223,7 +222,7 @@ Linux:
 {
   "mcpServers": {
     "slktr": {
-      "command": "/home/YOUR_NAME/slktr-v<version>-linux-x86_64/slktr-mcp"
+      "command": "/home/YOUR_NAME/SLKTR/slktr-mcp"
     }
   }
 }
@@ -305,7 +304,7 @@ checks the app’s `ProductName` and `ProductVersion` metadata and the version r
 `slktr-cli` and `slktr-mcp`, stages the three programs, documentation,
 one combined `LICENSE` and six sample presets in a temporary folder, then runs a headless
 `--snap` smoke test from the staged folder with an empty `APPDATA` to prove the package has no
-hidden dependency on the repository root. It writes `dist/SLKTR-<version>-win-x64.zip` and
+hidden dependency on the repository root. It writes `dist/SLKTR-<version>-windows-x64.zip` and
 `dist/SHA256SUMS.txt`. Pass `-SkipBuild` to reuse an existing release binary.
 
 ### macOS
@@ -317,7 +316,7 @@ xcode-select --install
 ```
 
 Build with `cargo build --release --locked`. On Apple Silicon, run
-`bash scripts/package-macos.sh` to create an experimental macOS 14+ bundle in `dist/`.
+`bash scripts/package-macos.sh` to create a macOS 14+ bundle in `dist/`.
 The bundle uses an ad hoc signature and has no Apple notarization. Runtime audio and MIDI
 testing on macOS is still pending.
 
@@ -336,7 +335,7 @@ sudo apt install build-essential pkg-config libasound2-dev \
 On Ubuntu 24.04, the `libasound2` package is named `libasound2t64`.
 
 Then build with `cargo build --release --locked`. On x86_64, `bash scripts/package-linux.sh`
-creates `slktr-v<version>-linux-x86_64.tar.gz` and `SHA256SUMS-linux-x86_64.txt` in `dist/`. The
+creates `SLKTR-<version>-linux-x64.tar.gz` and `SHA256SUMS-linux-x64.txt` in `dist/`. The
 script also needs `python3` and `binutils`. It runs a headless smoke test when a Vulkan driver is
 available (`--skip-smoke` turns it off). It stops if a program needs a newer glibc than 2.35. To
 package for your own use on a newer distribution, set `SLKTR_MAX_GLIBC`, for example

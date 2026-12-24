@@ -26,7 +26,7 @@ if ([string]::IsNullOrWhiteSpace($version)) {
     throw "Could not read the package version from $cargoToml"
 }
 
-$stageName = "SLKTR-$version-win-x64"
+$stageName = "SLKTR-$version-windows-x64"
 $distDir = Join-Path $repoRoot 'dist'
 $stageRoot = Join-Path $distDir ([Guid]::NewGuid().ToString('N'))
 $stageDir = Join-Path $stageRoot $stageName

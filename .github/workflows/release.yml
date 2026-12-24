@@ -60,7 +60,7 @@ jobs:
         with:
           name: slktr-windows-x64
           path: |
-            dist/SLKTR-*-win-x64.zip
+            dist/SLKTR-*-windows-x64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -104,12 +104,12 @@ jobs:
         shell: bash
         run: bash scripts/package-macos.sh --skip-build
 
-      - name: Upload experimental macOS artifacts
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: slktr-macos-arm64-experimental
+          name: slktr-macos-arm64
           path: |
-            dist/SLKTR-*-macos-arm64-experimental.zip
+            dist/SLKTR-*-macos-arm64.zip
             dist/SHA256SUMS-macos-arm64.txt
           if-no-files-found: error
 
@@ -171,13 +171,13 @@ jobs:
       - name: Package Linux archive
         run: bash scripts/package-linux.sh --skip-build --require-smoke
 
-      - name: Upload Linux x86_64 artifacts
+      - name: Upload Linux x64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: slktr-linux-x86_64
+          name: slktr-linux-x64
           path: |
-            dist/slktr-v*-linux-x86_64.tar.gz
-            dist/SHA256SUMS-linux-x86_64.txt
+            dist/SLKTR-*-linux-x64.tar.gz
+            dist/SHA256SUMS-linux-x64.txt
           if-no-files-found: error
 
   publish:
@@ -196,16 +196,16 @@ jobs:
           name: slktr-windows-x64
           path: release-assets
 
-      - name: Download experimental macOS artifacts
+      - name: Download macOS artifacts
         uses: actions/download-artifact@v4
         with:
-          name: slktr-macos-arm64-experimental
+          name: slktr-macos-arm64
           path: release-assets
 
-      - name: Download Linux x86_64 artifacts
+      - name: Download Linux x64 artifacts
         uses: actions/download-artifact@v4
         with:
-          name: slktr-linux-x86_64
+          name: slktr-linux-x64
           path: release-assets
 
       - name: Publish GitHub Release
@@ -222,31 +222,26 @@ jobs:
             exit 1
           fi
 
-          mapfile -t win_zips < <(find release-assets -type f -name 'SLKTR-*-win-x64.zip' | sort)
-          mapfile -t win_sums < <(find release-assets -type f -name 'SHA256SUMS.txt' | sort)
-          mapfile -t mac_zips < <(find release-assets -type f -name 'SLKTR-*-macos-arm64-experimental.zip' | sort)
-          mapfile -t mac_sums < <(find release-assets -type f -name 'SHA256SUMS-macos-arm64.txt' | sort)
-
-          mapfile -t linux_tars < <(find release-assets -type f -name 'slktr-v*-linux-x86_64.tar.gz' | sort)
-          mapfile -t linux_sums < <(find release-assets -type f -name 'SHA256SUMS-linux-x86_64.txt' | sort)
-
-          # Exactly 6 assets: an archive and a checksum file for Windows, macOS and Linux.
-          mapfile -t all_files < <(find release-assets -type f | sort)
-          if [[ ${#win_zips[@]} -ne 1 || ${#win_sums[@]} -ne 1 || ${#mac_zips[@]} -ne 1 || ${#mac_sums[@]} -ne 1 ||
-                ${#linux_tars[@]} -ne 1 || ${#linux_sums[@]} -ne 1 || ${#all_files[@]} -ne 6 ]]; then
-            echo "Expected 6 release assets (Windows ZIP, macOS ZIP, Linux tar.gz and their SHA256SUMS files)" >&2
-            printf '%s\n' "${all_files[@]}" >&2
-            exit 1
-          fi
-
-          assets=(
-            "${win_zips[0]}"
-            "${win_sums[0]}"
-            "${mac_zips[0]}"
-            "${mac_sums[0]}"
-            "${linux_tars[0]}"
-            "${linux_sums[0]}"
+          # An archive and its checksum file for Windows, macOS and Linux.
+          cd release-assets
+          archives=(
+            "SLKTR-${version}-windows-x64.zip"
+            "SLKTR-${version}-macos-arm64.zip"
+            "SLKTR-${version}-linux-x64.tar.gz"
           )
+          sums=(SHA256SUMS.txt SHA256SUMS-macos-arm64.txt SHA256SUMS-linux-x64.txt)
+          for file in "${archives[@]}" "${sums[@]}"; do
+            [[ -s "$file" ]] || { echo "Missing release file: $file" >&2; ls -l >&2; exit 1; }
+          done
+          for index in "${!archives[@]}"; do
+            grep -qF "  ${archives[$index]}" "${sums[$index]}"               || { echo "${sums[$index]} does not list ${archives[$index]}" >&2; exit 1; }
+          done
+          # One checksum file covers every archive.
+          cat "${sums[@]}" > all-sums.txt
+          sha256sum --check --strict all-sums.txt
+          mv all-sums.txt SHA256SUMS.txt
+          cd ..
+          assets=("${archives[@]/#/release-assets/}" release-assets/SHA256SUMS.txt)
 
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
@@ -272,8 +267,7 @@ jobs:
 
           if not notes:
               notes = (
-                  f"SLKTR {version} release with a Windows x64 portable build, "
-                  "a Linux x86_64 build and an experimental macOS (Apple Silicon) build."
+                  f"SLKTR {version} for Windows x64, macOS (Apple Silicon) and Linux x64."
               )
 
           out_path.write_text(notes + "\n", encoding="utf-8")
