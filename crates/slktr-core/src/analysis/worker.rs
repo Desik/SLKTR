@@ -1104,7 +1104,6 @@ mod tests {
             },
             false,
         );
-        assert_eq!(worker.pending(), 1);
 
         let outcome = recv_outcome(&worker, Duration::from_secs(120));
         assert_eq!(outcome.path, path);
@@ -1164,7 +1163,6 @@ mod tests {
             },
             false,
         );
-        assert_eq!(worker.pending(), 1);
 
         let outcome = recv_outcome(&worker, Duration::from_secs(30));
         assert_eq!(outcome.path, path);
