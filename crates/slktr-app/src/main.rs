@@ -977,6 +977,7 @@ pub struct State {
     pub wide_pitch: [bool; 2],
     /// Canvas repaint trigger and lock-free playhead snapshot for zero-rebuild zoomed scrolling.
     pub live_zoom_wave_rev: [LiveRev; 2],
+    pub(crate) library_scroll: ui::library_table::TableScroll,
     /// UI-poll-driven track-title marquee state per deck.
     pub(crate) deck_title_marquees: [ui::dj_deck::TitleMarquee; 2],
     /// Live horizontal marquee offset per deck (negative x scrolls left).
@@ -1361,6 +1362,7 @@ impl State {
             instant_double_flash: [0.0, 0.0],
             wide_pitch: [false; 2],
             live_zoom_wave_rev: std::array::from_fn(|_| LiveRev::new()),
+            library_scroll: ui::library_table::TableScroll::default(),
             deck_title_marquees: std::array::from_fn(|_| ui::dj_deck::TitleMarquee::default()),
             live_deck_title_offset: std::array::from_fn(|_| Live::new([0.0, 0.0])),
             live_playhead_seconds,

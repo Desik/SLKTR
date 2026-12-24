@@ -3617,14 +3617,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-headless"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=6365b8198c58fc295ca0a532d671b5c98f9c8cb3#6365b8198c58fc295ca0a532d671b5c98f9c8cb3"
-dependencies = [
- "rune",
-]
-
-[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=6365b8198c58fc295ca0a532d671b5c98f9c8cb3#6365b8198c58fc295ca0a532d671b5c98f9c8cb3"
@@ -3648,19 +3640,6 @@ dependencies = [
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=6365b8198c58fc295ca0a532d671b5c98f9c8cb3#6365b8198c58fc295ca0a532d671b5c98f9c8cb3"
-
-[[package]]
-name = "rune-kit"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=6365b8198c58fc295ca0a532d671b5c98f9c8cb3#6365b8198c58fc295ca0a532d671b5c98f9c8cb3"
-dependencies = [
- "icu_normalizer",
- "procwatch",
- "rune",
- "rune-headless",
- "rune-motion",
- "unicode-segmentation",
-]
 
 [[package]]
 name = "rune-media"
@@ -4105,7 +4084,6 @@ dependencies = [
  "hound",
  "rtrb",
  "rune",
- "rune-kit",
  "serde",
  "serde_json",
  "slktr-core",

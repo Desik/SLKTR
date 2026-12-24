@@ -13,7 +13,7 @@ mod header;
 mod icons;
 mod learn;
 mod library_sidebar;
-mod library_table;
+pub(crate) mod library_table;
 mod master;
 mod panels;
 mod presets;

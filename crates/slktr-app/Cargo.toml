@@ -19,7 +19,6 @@ hot = ["rune/hot"]
 [dependencies]
 slktr-core.workspace = true
 slktr-ipc.workspace = true
-rune-kit.workspace = true
 rune.workspace = true
 arc-swap.workspace = true
 cpal.workspace = true
