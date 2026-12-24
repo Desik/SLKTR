@@ -123,15 +123,22 @@ impl Default for AutoDjConfig {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What the executor is doing, derived by [`AutoDjEngine::phase`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AutoDjPhase {
-    #[default]
     Idle,
+    /// MIX is armed, or a `NEXT` waits for its downbeat.
     Armed,
+    /// A track is being put on the target deck, or waits there for its moment.
     Preloading,
     Transitioning {
         elapsed_sec: f32,
         total_sec: f32,
+        source_deck: usize,
+        target_deck: usize,
+    },
+    /// The mix is over; the outgoing deck is stopped and its settings restored once it is silent.
+    CleaningUp {
         source_deck: usize,
         target_deck: usize,
     },
@@ -1497,6 +1504,7 @@ struct CleanupPending {
 
 struct ActiveTransition {
     runtime: MacroRuntime,
+    elapsed_sec: f32,
     candidate: Option<CandidateInfo>,
 }
 
@@ -1694,10 +1702,7 @@ fn same_phase_structure(before: AutoDjPhase, after: AutoDjPhase) -> bool {
                 && before_source == after_source
                 && before_target == after_target
         }
-        (AutoDjPhase::Idle, AutoDjPhase::Idle)
-        | (AutoDjPhase::Armed, AutoDjPhase::Armed)
-        | (AutoDjPhase::Preloading, AutoDjPhase::Preloading) => true,
-        _ => false,
+        _ => before == after,
     }
 }
 
@@ -1727,7 +1732,6 @@ fn visual_structure_changed(before: &AutoDjVisualState, after: &AutoDjVisualStat
 #[derive(Default)]
 pub struct AutoDjEngine {
     pub config: AutoDjConfig,
-    pub phase: AutoDjPhase,
     active_transition: Option<ActiveTransition>,
     preload: Option<PreloadState>,
     armed_next: Option<ArmedDeckNext>,
@@ -1746,8 +1750,41 @@ pub struct AutoDjEngine {
 }
 
 impl AutoDjEngine {
-    fn resting_phase(&self) -> AutoDjPhase {
-        if self.config.mix_armed && !self.config.auto_enabled {
+    /// Read from the jobs themselves, in the order they take over from each other. A standby
+    /// track loaded for later, with AUTO off, is not something in progress.
+    pub fn phase(&self) -> AutoDjPhase {
+        if let Some(active) = &self.active_transition {
+            return AutoDjPhase::Transitioning {
+                elapsed_sec: active.elapsed_sec,
+                total_sec: active.runtime.total_sec,
+                source_deck: active.runtime.source_deck,
+                target_deck: active.runtime.target_deck,
+            };
+        }
+        if let Some(cleanup) = &self.cleanup {
+            return AutoDjPhase::CleaningUp {
+                source_deck: cleanup.source_deck,
+                target_deck: cleanup.target_deck,
+            };
+        }
+        let auto = self.config.auto_enabled;
+        if let Some(armed) = &self.armed_next {
+            let decoding = self.preload.as_ref().is_some_and(|preload| {
+                preload.target_deck == armed.target_deck && !preload.ready_notified
+            });
+            return if decoding {
+                AutoDjPhase::Preloading
+            } else {
+                AutoDjPhase::Armed
+            };
+        }
+        let preloading = self
+            .preload
+            .as_ref()
+            .is_some_and(|preload| auto || preload.trigger_immediately);
+        if preloading || (auto && self.pending_swap.is_some()) {
+            AutoDjPhase::Preloading
+        } else if self.config.mix_armed && !auto {
             AutoDjPhase::Armed
         } else {
             AutoDjPhase::Idle
@@ -1771,7 +1808,6 @@ impl AutoDjEngine {
     /// outgoing deck is paused before this reset.
     fn clear_override_state(&mut self) {
         self.config.auto_enabled = false;
-        self.phase = AutoDjPhase::Idle;
         self.active_transition = None;
         self.preload = None;
         self.armed_next = None;
@@ -1822,7 +1858,7 @@ impl AutoDjEngine {
     }
 
     pub fn is_transitioning(&self) -> bool {
-        self.active_transition.is_some() || matches!(self.phase, AutoDjPhase::Transitioning { .. })
+        self.active_transition.is_some()
     }
 
     pub fn is_cleanup_pending(&self) -> bool {
@@ -1857,9 +1893,6 @@ impl AutoDjEngine {
         }
         if self.preload.as_ref().is_some_and(|p| p.target_deck == deck) {
             self.preload = None;
-            if self.phase == AutoDjPhase::Preloading {
-                self.phase = self.resting_phase();
-            }
             self.invalidate_label_cache();
         }
     }
@@ -2272,15 +2305,12 @@ impl AutoDjEngine {
         }
 
         state.rebuild_library_cache();
-        let total_sec = runtime.total_sec;
         self.preload = None;
-        self.active_transition = Some(ActiveTransition { runtime, candidate });
-        self.phase = AutoDjPhase::Transitioning {
+        self.active_transition = Some(ActiveTransition {
+            runtime,
             elapsed_sec: 0.0,
-            total_sec,
-            source_deck,
-            target_deck,
-        };
+            candidate,
+        });
         self.invalidate_label_cache();
     }
 
@@ -2319,36 +2349,24 @@ impl AutoDjEngine {
     }
 
     fn advance_transition(&mut self, state: &mut State, elapsed: f32) -> bool {
-        let Some(active) = self.active_transition.as_ref() else {
+        let Some(active) = self.active_transition.as_mut() else {
             return false;
         };
         let source_deck = active.runtime.source_deck;
         let target_deck = active.runtime.target_deck;
         let total_sec = active.runtime.total_sec;
-        let previous_elapsed = match self.phase {
-            AutoDjPhase::Transitioning {
-                elapsed_sec,
-                source_deck: phase_source,
-                target_deck: phase_target,
-                ..
-            } if phase_source == source_deck && phase_target == target_deck => elapsed_sec,
-            _ => 0.0,
-        };
         let elapsed = if elapsed.is_finite() && elapsed > 0.0 {
             elapsed
         } else {
             0.0
         };
-        let elapsed_sec = (previous_elapsed + elapsed).min(total_sec);
+        active.elapsed_sec = (active.elapsed_sec + elapsed).min(total_sec);
         let progress = if total_sec > 0.0 {
-            (elapsed_sec / total_sec).clamp(0.0, 1.0)
+            (active.elapsed_sec / total_sec).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let wash = {
-            let active = self.active_transition.as_mut().expect("active transition");
-            active.runtime.apply(&state.params, progress)
-        };
+        let wash = active.runtime.apply(&state.params, progress);
         if let Some(hz) = wash {
             state.engine.set_transition_highpass(source_deck, hz);
         }
@@ -2361,16 +2379,9 @@ impl AutoDjEngine {
                 target_deck,
                 restore: CleanupRestore { saved, wash_deck },
             });
-            self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return true;
         }
-        self.phase = AutoDjPhase::Transitioning {
-            elapsed_sec,
-            total_sec,
-            source_deck,
-            target_deck,
-        };
         false
     }
 
@@ -2436,7 +2447,6 @@ impl AutoDjEngine {
                     preload.source_deck = source_deck;
                     preload.trigger_immediately = true;
                     self.preload = Some(preload);
-                    self.phase = AutoDjPhase::Preloading;
                     self.invalidate_label_cache();
                     return true;
                 }
@@ -2451,7 +2461,6 @@ impl AutoDjEngine {
         let Some(candidate) = candidate else {
             self.consume_prepare(state, consumed);
             state.status = "NEXT: NO NEXT TRACK".into();
-            self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return false;
         };
@@ -2467,12 +2476,10 @@ impl AutoDjEngine {
 
         // A refused load leaves the queue and whatever the deck is loading alone.
         if !self.start_preload(state, source_deck, target_deck, candidate, true) {
-            self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return false;
         }
         self.consume_prepare(state, consumed);
-        self.phase = AutoDjPhase::Preloading;
         self.invalidate_label_cache();
         true
     }
@@ -2483,13 +2490,11 @@ impl AutoDjEngine {
         match status {
             PreloadStatus::Loading => {
                 self.preload = Some(preload);
-                self.phase = AutoDjPhase::Preloading;
                 Some(false)
             }
             PreloadStatus::Failed => {
                 self.failed_preloads
                     .insert(path_cache_key(&preload.candidate.path));
-                self.phase = self.resting_phase();
                 self.invalidate_label_cache();
                 Some(true)
             }
@@ -2520,7 +2525,6 @@ impl AutoDjEngine {
                     return Some(true);
                 }
                 self.preload = Some(preload);
-                self.phase = AutoDjPhase::Preloading;
                 Some(ready_changed)
             }
         }
@@ -2528,7 +2532,6 @@ impl AutoDjEngine {
 
     fn run_auto(&mut self, state: &mut State, ended: [bool; 2]) -> bool {
         if self.cleanup.is_some() {
-            self.phase = self.resting_phase();
             return false;
         }
         if let Some(changed) = self.advance_preload(state) {
@@ -2538,11 +2541,9 @@ impl AutoDjEngine {
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
         if state.deck_loading(target_deck) {
-            self.phase = AutoDjPhase::Preloading;
             return false;
         }
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            self.phase = self.resting_phase();
             return false;
         }
         let duration = state.engine.duration_deck_seconds(source_deck);
@@ -2567,14 +2568,12 @@ impl AutoDjEngine {
             || state.params.get_bool(ParamId::DECK_LOOP_ABS[source_deck])
             || (!source_ended && remaining > f64::from(total + buffer) + PRELOAD_LEAD_SECONDS)
         {
-            self.phase = self.resting_phase();
             return false;
         }
         let (candidate, consumed) = self.next_candidate(state);
         let Some(candidate) = candidate else {
             self.consume_prepare(state, consumed);
             state.status = "AUTO: NO NEXT TRACK".into();
-            self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return true;
         };
@@ -2595,16 +2594,13 @@ impl AutoDjEngine {
                 ready_notified: true,
                 trigger_immediately: false,
             });
-            self.phase = AutoDjPhase::Preloading;
             self.invalidate_label_cache();
             return true;
         }
         if !self.start_preload(state, source_deck, target_deck, candidate, source_ended) {
-            self.phase = self.resting_phase();
             return true;
         }
         self.consume_prepare(state, consumed);
-        self.phase = AutoDjPhase::Preloading;
         self.invalidate_label_cache();
         true
     }
@@ -2622,7 +2618,7 @@ impl AutoDjEngine {
         let previous_label = self
             .cached_next_label()
             .unwrap_or_else(|| self.next_label(state));
-        let phase_before = self.phase;
+        let phase_before = self.phase();
         let auto_before = self.config.auto_enabled;
         let prepare_before = state.library.prepare.len();
         let mut changed = false;
@@ -2671,22 +2667,11 @@ impl AutoDjEngine {
             .preload
             .as_ref()
             .is_some_and(|preload| preload.trigger_immediately)
+            && let Some(preload_changed) = self.advance_preload(state)
         {
-            if let Some(preload_changed) = self.advance_preload(state) {
-                changed |= preload_changed;
-            }
-        } else {
-            let phase = if self.config.mix_armed {
-                AutoDjPhase::Armed
-            } else {
-                AutoDjPhase::Idle
-            };
-            if self.phase != phase {
-                self.phase = phase;
-                changed = true;
-            }
+            changed |= preload_changed;
         }
-        changed |= !same_phase_structure(phase_before, self.phase);
+        changed |= !same_phase_structure(phase_before, self.phase());
         changed |= auto_before != self.config.auto_enabled;
         changed |= prepare_before != state.library.prepare.len();
         let current_label = self.next_label(state);
@@ -2804,7 +2789,6 @@ impl AutoDjEngine {
             preload.trigger_immediately = false;
             preload.ready_notified = false;
         }
-        self.phase = self.resting_phase();
         self.invalidate_label_cache();
         true
     }
@@ -2828,11 +2812,6 @@ impl AutoDjEngine {
             self.pending_swap = Some(pending);
             return true;
         }
-        self.phase = if state.deck_loading(deck) || self.config.auto_enabled {
-            AutoDjPhase::Preloading
-        } else {
-            self.resting_phase()
-        };
         self.invalidate_label_cache();
         true
     }
@@ -2905,12 +2884,10 @@ impl AutoDjEngine {
             let Some(candidate) = candidate else {
                 self.consume_prepare(state, consumed);
                 state.status = "NEXT: NO NEXT TRACK".into();
-                self.phase = self.resting_phase();
                 self.invalidate_label_cache();
                 return false;
             };
             if !self.start_preload(state, source_deck, target_deck, candidate, true) {
-                self.phase = self.resting_phase();
                 self.invalidate_label_cache();
                 return false;
             }
@@ -2938,11 +2915,6 @@ impl AutoDjEngine {
             waited_sec: 0.0,
             max_wait_sec,
         });
-        self.phase = if decoding {
-            AutoDjPhase::Preloading
-        } else {
-            AutoDjPhase::Armed
-        };
         self.manual_takeover_released = false;
         self.takeover_notice_secs = 0.0;
         self.invalidate_label_cache();
@@ -2967,7 +2939,6 @@ impl AutoDjEngine {
         if state.deck_source_live(source_deck)
             || state.deck_source_live(target_deck)
             || self.active_transition.is_some()
-            || matches!(self.phase, AutoDjPhase::Transitioning { .. })
             || self.cleanup.is_some()
         {
             if let Some(preload) = self.preload.as_mut()
@@ -2975,7 +2946,6 @@ impl AutoDjEngine {
             {
                 preload.trigger_immediately = false;
             }
-            self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return true;
         }
@@ -2986,15 +2956,12 @@ impl AutoDjEngine {
         }
 
         let mut target_ready = false;
-        let mut target_decoding = false;
         let mut failed_preload = false;
         if let Some(preload) = self.preload.as_ref()
             && preload.target_deck == target_deck
         {
             match preload_progress_status(state, preload) {
-                PreloadStatus::Loading => {
-                    target_decoding = true;
-                }
+                PreloadStatus::Loading => {}
                 PreloadStatus::Ready => {
                     target_ready = true;
                 }
@@ -3023,9 +2990,8 @@ impl AutoDjEngine {
             .as_ref()
             .is_some_and(|preload| preload.target_deck == target_deck);
         if !target_ready && !has_target_preload {
-            let loading_target = state.deck_loading(target_deck);
-            if loading_target {
-                target_decoding = true;
+            if state.deck_loading(target_deck) {
+                // Someone else's load; the armed NEXT takes it once it is ready.
             } else if !failed_preload && state.engine.duration_deck_seconds(target_deck) > 0.0 {
                 target_ready = true;
             } else {
@@ -3033,17 +2999,14 @@ impl AutoDjEngine {
                 let Some(candidate) = candidate else {
                     self.consume_prepare(state, consumed);
                     state.status = "NEXT: NO NEXT TRACK".into();
-                    self.phase = self.resting_phase();
                     self.invalidate_label_cache();
                     return true;
                 };
                 if !self.start_preload(state, source_deck, target_deck, candidate, true) {
-                    self.phase = self.resting_phase();
                     self.invalidate_label_cache();
                     return true;
                 }
                 self.consume_prepare(state, consumed);
-                target_decoding = true;
                 changed = true;
             }
         }
@@ -3086,15 +3049,6 @@ impl AutoDjEngine {
             return true;
         }
 
-        let new_phase = if target_decoding {
-            AutoDjPhase::Preloading
-        } else {
-            AutoDjPhase::Armed
-        };
-        if self.phase != new_phase {
-            self.phase = new_phase;
-            changed = true;
-        }
         self.armed_next = Some(armed);
         if changed {
             self.invalidate_label_cache();
@@ -3117,17 +3071,12 @@ impl AutoDjEngine {
         });
 
         if let Some((_, target_deck)) = transition {
-            let (elapsed_sec, total_sec) = match self.phase {
-                AutoDjPhase::Transitioning {
-                    elapsed_sec,
-                    total_sec,
-                    ..
-                } => (elapsed_sec, total_sec),
-                _ => self
-                    .active_transition
-                    .as_ref()
-                    .map_or((0.0, 0.0), |active| (0.0, active.runtime.total_sec)),
-            };
+            let (elapsed_sec, total_sec) = self
+                .active_transition
+                .as_ref()
+                .map_or((0.0, 0.0), |active| {
+                    (active.elapsed_sec, active.runtime.total_sec)
+                });
             let progress = if total_sec > 0.0 {
                 let ratio = elapsed_sec / total_sec;
                 if ratio.is_nan() {
@@ -3426,17 +3375,9 @@ impl AutoDjEngine {
     }
 
     fn transition_decks(&self) -> Option<(usize, usize)> {
-        if let Some(active) = self.active_transition.as_ref() {
-            return Some((active.runtime.source_deck, active.runtime.target_deck));
-        }
-        match self.phase {
-            AutoDjPhase::Transitioning {
-                source_deck,
-                target_deck,
-                ..
-            } => Some((source_deck, target_deck)),
-            _ => None,
-        }
+        self.active_transition
+            .as_ref()
+            .map(|active| (active.runtime.source_deck, active.runtime.target_deck))
     }
 
     /// Quantized handoff from the active deck to the opposite deck. Works with AUTO ON
@@ -3551,26 +3492,14 @@ impl AutoDjEngine {
                 source_deck: preload_source,
                 candidate,
             });
-            self.phase = if self.config.auto_enabled {
-                AutoDjPhase::Preloading
-            } else {
-                self.resting_phase()
-            };
             self.invalidate_label_cache();
             let _ = self.refresh_visual_state(state);
             return true;
         }
         if !self.start_preload(state, preload_source, deck, candidate, false) {
-            self.phase = self.resting_phase();
             self.invalidate_label_cache();
             return false;
         }
-        let loading_now = state.deck_loading(deck);
-        self.phase = if loading_now || self.config.auto_enabled {
-            AutoDjPhase::Preloading
-        } else {
-            self.resting_phase()
-        };
         self.invalidate_label_cache();
         let _ = self.refresh_visual_state(state);
         true
@@ -4283,6 +4212,84 @@ mod tests {
     }
 
     #[test]
+    fn phase_follows_the_jobs_from_preload_to_cleanup() {
+        let mut state = State::new();
+        state.settings.layout = crate::LayoutMode::DualDeck;
+        let mut dj = AutoDjEngine::default();
+        assert_eq!(dj.phase(), AutoDjPhase::Idle);
+        dj.config.mix_armed = true;
+        assert_eq!(dj.phase(), AutoDjPhase::Armed);
+        dj.config.auto_enabled = true;
+        assert_eq!(dj.phase(), AutoDjPhase::Idle, "AUTO waits by itself");
+
+        let candidate = CandidateInfo {
+            path: PathBuf::from("next.wav"),
+            title: "Next".into(),
+            origin: CandidateOrigin::Library,
+        };
+        dj.preload = Some(PreloadState {
+            candidate: candidate.clone(),
+            source_deck: 0,
+            target_deck: 1,
+            request_id: 1,
+            ready_notified: false,
+            trigger_immediately: false,
+        });
+        assert_eq!(dj.phase(), AutoDjPhase::Preloading);
+        dj.config.auto_enabled = false;
+        assert_eq!(dj.phase(), AutoDjPhase::Armed, "a standby track only waits");
+
+        dj.armed_next = Some(ArmedDeckNext {
+            source_deck: 0,
+            target_deck: 1,
+            button_deck: 0,
+            continuous: false,
+            last_bar_phase: None,
+            downbeat_passed: false,
+            waited_sec: 0.0,
+            max_wait_sec: 2.0,
+        });
+        assert_eq!(dj.phase(), AutoDjPhase::Preloading, "still decoding");
+        dj.preload.as_mut().unwrap().ready_notified = true;
+        assert_eq!(dj.phase(), AutoDjPhase::Armed, "waiting for the downbeat");
+
+        dj.config.mix_armed = false;
+        dj.config.style = TransitionStyle::Blend;
+        dj.config.automix_type = AutomixType::Smart;
+        dj.config.length = TransitionLength::Seconds(4.0);
+        dj.begin_transition(&mut state, 0, 1, Some(candidate));
+        dj.advance_transition(&mut state, 1.0);
+        let AutoDjPhase::Transitioning {
+            elapsed_sec,
+            total_sec,
+            source_deck: 0,
+            target_deck: 1,
+        } = dj.phase()
+        else {
+            panic!("mixing: {:?}", dj.phase());
+        };
+        assert!((elapsed_sec - 1.0).abs() < 1.0e-6);
+
+        assert!(dj.advance_transition(&mut state, total_sec));
+        let cleaning = AutoDjPhase::CleaningUp {
+            source_deck: 0,
+            target_deck: 1,
+        };
+        assert_eq!(dj.phase(), cleaning);
+        assert!(dj.is_busy() && !dj.is_transitioning());
+        // Neither switch hides it, as the stored phase once did.
+        dj.config.mix_armed = true;
+        assert_eq!(dj.phase(), cleaning);
+        dj.config.auto_enabled = true;
+        assert_eq!(dj.phase(), cleaning);
+
+        dj.disengage_manual_override_with(&state.params, &state.engine, &mut state.deck_playing);
+        assert_eq!(dj.phase(), AutoDjPhase::Armed);
+        dj.config.mix_armed = false;
+        assert_eq!(dj.phase(), AutoDjPhase::Idle);
+    }
+
+    #[test]
     fn manual_override_freezes_partial_macro_and_disables_auto() {
         let params = ParamStore::new();
         params.set(ParamId::CROSSFADER, -1.0);
@@ -4304,14 +4311,9 @@ mod tests {
                 mix_armed: true,
                 ..AutoDjConfig::default()
             },
-            phase: AutoDjPhase::Transitioning {
-                elapsed_sec: 1.0,
-                total_sec: 4.0,
-                source_deck: 0,
-                target_deck: 1,
-            },
             active_transition: Some(ActiveTransition {
                 runtime,
+                elapsed_sec: 1.0,
                 candidate: Some(CandidateInfo {
                     path: PathBuf::from("queue/next.wav"),
                     title: "Next".into(),
@@ -4347,7 +4349,7 @@ mod tests {
         engine.disengage_manual_override();
 
         assert!(!engine.config.auto_enabled, "manual override disables AUTO");
-        assert_eq!(engine.phase, AutoDjPhase::Idle);
+        assert_eq!(engine.phase(), AutoDjPhase::Armed, "MIX stays armed");
         assert!(engine.active_transition.is_none());
         assert!(engine.preload.is_none());
         assert!(engine.failed_preloads.is_empty());
@@ -5026,14 +5028,9 @@ mod tests {
         assert!(state.params.get(ParamId::DECK_GAINS[0]) < -40.0);
         assert_eq!(state.params.get(ParamId::CROSSFADER_CURVE), 1.0);
         state.autodj.config.auto_enabled = true;
-        state.autodj.phase = AutoDjPhase::Transitioning {
-            elapsed_sec: 3.8,
-            total_sec: 4.0,
-            source_deck: 0,
-            target_deck: 1,
-        };
         state.autodj.active_transition = Some(ActiveTransition {
             runtime,
+            elapsed_sec: 3.8,
             candidate: None,
         });
         state.engine.play_deck(0);
@@ -5059,7 +5056,7 @@ mod tests {
         assert!(!state.engine.is_playing_deck(0));
         assert!(!state.deck_playing[0]);
         assert!(!state.autodj.is_busy());
-        assert_eq!(state.autodj.phase, AutoDjPhase::Idle);
+        assert_eq!(state.autodj.phase(), AutoDjPhase::Idle);
         assert!(!state.autodj.config.auto_enabled);
 
         // Pending post-mute cleanup in 1 DECK: takeover finalizes the cleanup, restores the
@@ -5086,7 +5083,6 @@ mod tests {
         let wash_deck = runtime.wash_deck();
         state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
         state.autodj.config.auto_enabled = false;
-        state.autodj.phase = AutoDjPhase::Idle;
         state.autodj.active_transition = None;
         state.autodj.cleanup = Some(CleanupPending {
             source_deck: 0,
@@ -5189,14 +5185,9 @@ mod tests {
         let runtime = MacroRuntime::start(&state.params, TransitionStyle::Blend, 0, 1, 4.0, 0.5);
         let saved = runtime.saved.clone();
         let wash_deck = runtime.wash_deck();
-        state.autodj.phase = AutoDjPhase::Transitioning {
-            elapsed_sec: 1.0,
-            total_sec: 4.0,
-            source_deck: 0,
-            target_deck: 1,
-        };
         state.autodj.active_transition = Some(ActiveTransition {
             runtime,
+            elapsed_sec: 1.0,
             candidate: None,
         });
         state.engine.play_deck(1);
@@ -5226,7 +5217,6 @@ mod tests {
         // Post-mute cleanup pending: even after the crossfader parks on Deck B, outgoing Deck A
         // stays lit and pulsing while Deck B remains dimmed until cleanup completes.
         state.params.set(ParamId::CROSSFADER, 1.0);
-        state.autodj.phase = AutoDjPhase::Idle;
         state.autodj.active_transition = None;
         state.autodj.cleanup = Some(CleanupPending {
             source_deck: 0,

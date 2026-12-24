@@ -1832,7 +1832,7 @@ impl State {
         if layout == LayoutMode::SingleDeck {
             let p0 = self.engine.is_playing_deck(0);
             let p1 = self.engine.is_playing_deck(1);
-            let active_deck = match self.autodj.phase {
+            let active_deck = match self.autodj.phase() {
                 autodj::AutoDjPhase::Transitioning { source_deck, .. } => source_deck.min(1),
                 _ if p1 && !p0 => 1,
                 _ if p0 && !p1 => 0,
@@ -3751,7 +3751,7 @@ impl State {
 
     /// Drives the A/B crossfader buttons: lit while ramping to that side or parked there.
     pub fn crossfader_button_active(&self, side: f32) -> bool {
-        if let autodj::AutoDjPhase::Transitioning { target_deck, .. } = self.autodj.phase {
+        if let autodj::AutoDjPhase::Transitioning { target_deck, .. } = self.autodj.phase() {
             return target_deck == usize::from(side > 0.0);
         }
         if let Some(target) = self.auto_crossfade.target() {
@@ -7147,7 +7147,7 @@ impl State {
             if mapped == ParamId::CROSSFADER {
                 self.handle_manual_crossfader_touch();
             } else if (self.autodj.config.auto_enabled
-                || matches!(self.autodj.phase, autodj::AutoDjPhase::Transitioning { .. })
+                || self.autodj.is_transitioning()
                 || self.auto_crossfade.target().is_some())
                 && Self::manual_control(mapped)
             {
@@ -7605,7 +7605,7 @@ impl State {
         changed |= ended[0] || ended[1];
         for (deck, &deck_ended) in ended.iter().enumerate() {
             if self.autodj.config.auto_enabled
-                || matches!(self.autodj.phase, autodj::AutoDjPhase::Transitioning { .. })
+                || self.autodj.is_transitioning()
                 || !deck_ended
                 || !self.crate_for(deck).auto_next
                 || self.params.get_bool(ParamId::DECK_LOOPS[deck])
@@ -10281,7 +10281,7 @@ mod tests {
         let mut dj = std::mem::take(&mut state.autodj);
         dj.tick(&mut state, 0.05);
         state.autodj = dj;
-        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Preloading);
+        assert_eq!(state.autodj.phase(), autodj::AutoDjPhase::Preloading);
 
         while state.engine.deck_loading(1) {
             assert!(std::time::Instant::now() < deadline);
@@ -10293,7 +10293,7 @@ mod tests {
         state.autodj = dj;
         assert!(
             matches!(
-                state.autodj.phase,
+                state.autodj.phase(),
                 autodj::AutoDjPhase::Transitioning {
                     source_deck: 0,
                     target_deck: 1,
@@ -10319,7 +10319,7 @@ mod tests {
         state.rebuild_library_cache();
 
         state.trigger_autodj_next();
-        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Preloading);
+        assert_eq!(state.autodj.phase(), autodj::AutoDjPhase::Preloading);
         while state.engine.deck_loading(1) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -10330,7 +10330,7 @@ mod tests {
         state.autodj = dj;
         assert!(
             matches!(
-                state.autodj.phase,
+                state.autodj.phase(),
                 autodj::AutoDjPhase::Transitioning {
                     source_deck: 0,
                     target_deck: 1,
@@ -10800,7 +10800,7 @@ mod tests {
         state.deck_next_press(0);
         assert!(
             matches!(
-                state.autodj.phase,
+                state.autodj.phase(),
                 autodj::AutoDjPhase::Transitioning {
                     source_deck: 0,
                     target_deck: 1,
@@ -10808,7 +10808,7 @@ mod tests {
                 }
             ),
             "one-shot handoff should transition A->B, got {:?}",
-            state.autodj.phase
+            state.autodj.phase()
         );
         assert!(state.autodj.is_transitioning());
         assert_eq!(
@@ -10844,7 +10844,13 @@ mod tests {
         let mut dj = std::mem::take(&mut state.autodj);
         dj.tick_with_ended(&mut state, 10.0, [false, false]);
         state.autodj = dj;
-        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Idle);
+        assert_eq!(
+            state.autodj.phase(),
+            autodj::AutoDjPhase::CleaningUp {
+                source_deck: 0,
+                target_deck: 1
+            }
+        );
         let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             let mut dj = std::mem::take(&mut state.autodj);
@@ -10866,7 +10872,7 @@ mod tests {
         let mut dj = std::mem::take(&mut state.autodj);
         dj.tick_with_ended(&mut state, 1.0, [false, false]);
         state.autodj = dj;
-        assert_eq!(state.autodj.phase, autodj::AutoDjPhase::Idle);
+        assert_eq!(state.autodj.phase(), autodj::AutoDjPhase::Idle);
         assert!(!state.autodj.is_transitioning());
         assert!(!state.autodj.config.auto_enabled);
         assert_eq!(state.deck_track_paths[0], deck_a_before);
