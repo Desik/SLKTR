@@ -464,7 +464,7 @@ fn encode(response: Response) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::AtomicUsize;
 
@@ -509,33 +509,47 @@ mod tests {
 
     #[test]
     fn silent_and_idle_connections_are_closed() {
-        let rules = Rules {
-            auth_timeout: Duration::from_millis(300),
-            idle_timeout: Duration::from_millis(600),
-        };
         let ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.ping\"}\n";
 
-        // Activity does not postpone the authentication deadline.
-        let (_server, mut client, calls) = open(Some("s"), rules);
+        // Activity does not postpone the authentication deadline: keep asking until it closes.
+        let rules = Rules {
+            auth_timeout: Duration::from_secs(1),
+            ..TCP_RULES
+        };
+        let (_server, client, calls) = open(Some("s"), rules);
         let started = Instant::now();
-        for _ in 0..3 {
-            client.write_all(ping).unwrap();
-            thread::sleep(Duration::from_millis(50));
+        let mut answers = BufReader::new(client);
+        let mut refused = 0;
+        loop {
+            // Writing or reading may fail once the server has closed.
+            let mut answer = String::new();
+            if answers.get_mut().write_all(ping).is_err()
+                || answers.read_line(&mut answer).unwrap_or(0) == 0
+            {
+                break;
+            }
+            assert!(answer.contains("-32003"), "{answer}");
+            refused += 1;
+            assert!(started.elapsed() < Duration::from_secs(10), "still open");
+            thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(rest(client).matches("-32003").count(), 3);
-        let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
+        assert!(started.elapsed() >= rules.auth_timeout);
+        assert!(refused > 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // Each request postpones the idle deadline.
+        // Each request postpones the idle deadline. The gaps are short enough for a slow machine.
+        let rules = Rules {
+            idle_timeout: Duration::from_millis(1500),
+            ..TCP_RULES
+        };
         let (_server, mut client, calls) = open(None, rules);
         let started = Instant::now();
-        for _ in 0..3 {
-            thread::sleep(Duration::from_millis(350));
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(400));
             client.write_all(ping).unwrap();
         }
-        assert_eq!(rest(client).lines().count(), 3);
-        assert!(started.elapsed() >= Duration::from_millis(1600));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(rest(client).lines().count(), 5);
+        assert!(started.elapsed() >= Duration::from_millis(3500));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 }
