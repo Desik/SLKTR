@@ -142,3 +142,19 @@ fn p11_next_while_target_deck_is_loading() {
     assert_eq!(state.deck_names[1], "users");
     assert_eq!(state.library.prepare.len(), 1);
 }
+
+#[test]
+fn pausing_during_an_autoplay_load_cancels_its_autoplay() {
+    let dir = TempDir::new("pause");
+    let (short, long) = (dir.wav("short.wav", 30), dir.wav("long.wav", 120));
+    let mut state = dual_deck_state();
+    state.load_track_with_policy(0, short, true, false);
+    settle(&mut state);
+    assert!(state.engine.is_playing_deck(0));
+    state.load_track_with_policy(0, long.clone(), true, false);
+    assert!(state.engine.deck_loading(0));
+    state.toggle_play(0);
+    settle(&mut state);
+    assert_eq!(state.deck_track_paths[0], Some(long));
+    assert!(!state.engine.is_playing_deck(0));
+}

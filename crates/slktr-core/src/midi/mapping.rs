@@ -408,6 +408,21 @@ impl MappingTable {
         }
     }
 
+    /// The parameter `event` holds on or lets go of, if its binding is momentary. Bindings that
+    /// toggle, or set a value, are left to [`Self::dispatch`].
+    pub fn momentary_param(&self, event: MidiEvent) -> Option<ParamId> {
+        let binding = self.binding_for(event)?;
+        let Target::Param { id, .. } = binding.target else {
+            return None;
+        };
+        let holds = match binding.mode {
+            BindingMode::Momentary => true,
+            BindingMode::Switch | BindingMode::Absolute => id.spec().kind == ParamKind::Boolean,
+            BindingMode::Toggle | BindingMode::Relative => false,
+        };
+        (holds && momentary_param(id)).then_some(id)
+    }
+
     pub fn dispatch(&self, event: MidiEvent, params: &ParamStore) -> Dispatch {
         let Some(binding) = self.binding_for(event) else {
             return Dispatch::Unhandled;

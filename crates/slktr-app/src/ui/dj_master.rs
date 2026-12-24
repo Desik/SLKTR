@@ -5,6 +5,7 @@
 use super::controls::{KnobLayout, knob, master_channel_meter, stacked_compact_knob};
 use super::learn::LearnControl;
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label, palette, panel_col};
+use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::preset::LayoutMode;
@@ -117,8 +118,8 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
         .cursor(Cursor::Pointer)
         .on_drag(
             move |state: &mut State, drag: &mut Drag, _| match drag.phase {
-                Phase::Down => state.hold_fx(deck, true),
-                Phase::Up => state.hold_fx(deck, false),
+                Phase::Down => state.hold_with_pointer(HeldControl::FxHold(deck), true),
+                Phase::Up => state.hold_with_pointer(HeldControl::FxHold(deck), false),
                 Phase::Move => {}
             },
         )

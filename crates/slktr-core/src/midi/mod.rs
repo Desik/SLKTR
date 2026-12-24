@@ -106,6 +106,8 @@ pub struct MidiHub {
     port: Option<String>,
     status: String,
     last_health: Instant,
+    /// Set when an open connection goes away, until taken.
+    connection_lost: bool,
 }
 
 impl MidiHub {
@@ -116,14 +118,33 @@ impl MidiHub {
             port: None,
             status: "No MIDI input".into(),
             last_health: Instant::now(),
+            connection_lost: false,
         };
         hub.connect();
         hub
     }
 
+    /// Closes an open connection and drops what it still had queued: a press from it would never
+    /// be followed by its release.
+    fn disconnect(&mut self) {
+        if self.connection.take().is_some() {
+            self.connection_lost = true;
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+    }
+
+    /// True once after an open connection was closed, by unplugging or a rescan. Anything the
+    /// controller was holding must be released.
+    pub fn take_connection_lost(&mut self) -> bool {
+        std::mem::take(&mut self.connection_lost)
+    }
+
     fn connect(&mut self) {
         self.last_health = Instant::now();
-        self.connection = None;
+        self.disconnect();
         self.port = None;
         let mut input = match MidiInput::new("SLKTR") {
             Ok(input) => input,
@@ -215,7 +236,7 @@ impl MidiHub {
             if port_names.iter().any(|name| name == &current) {
                 return false;
             }
-            self.connection = None;
+            self.disconnect();
             self.port = None;
             self.status = format!("MIDI disconnected: {current}. Reconnecting…");
             self.connect();

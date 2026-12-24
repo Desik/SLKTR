@@ -12,6 +12,7 @@ use super::theme::{
 };
 use crate::audio::Band;
 use crate::audio::tape_echo::division_seconds;
+use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::{
     GAIN_UNITY_FADER, ParamId, format_gain_db, gain_db_from_fader, gain_db_to_fader,
@@ -190,7 +191,10 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                         hold,
                         p.red,
                         TYPE_BUTTON_SMALL,
-                        move |state, active| state.set_band_momentary_kill(deck, index, active),
+                        move |state, active| {
+                            let band = index;
+                            state.hold_with_pointer(HeldControl::BandKill { deck, band }, active);
+                        },
                     )
                     .size(38.0, 20.0)
                     .padding(0.0)
@@ -962,7 +966,11 @@ fn aux_send_row(
                     punch,
                     accent,
                     TYPE_BUTTON,
-                    move |state, active| state.set_punch(punch_id, active),
+                    move |state, active| {
+                        if let Some(control) = HeldControl::from_param(punch_id) {
+                            state.hold_with_pointer(control, active);
+                        }
+                    },
                 )
                 .learn_press(state, punch_id),
             ),
@@ -1076,7 +1084,7 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
                 on,
                 p.red,
                 TYPE_BUTTON,
-                |state, active| state.siren_fire(active),
+                |state, active| state.hold_with_pointer(HeldControl::Siren, active),
             ))
             .learn_press(state, ParamId::SIREN_TRIGGER),
         )

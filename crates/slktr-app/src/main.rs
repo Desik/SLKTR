@@ -14,6 +14,9 @@ mod audio;
 mod autodj;
 #[cfg(test)]
 mod deck_load_tests;
+mod held;
+#[cfg(test)]
+mod held_tests;
 mod ipc_host;
 #[cfg(test)]
 mod ipc_tests;
@@ -54,6 +57,7 @@ use audio::meter::MeterFrame;
 use audio::sampler::{PAD_COUNT, PadPlayMode};
 use audio::tape_echo::division_seconds;
 use audio::{Engine, InputDeviceInfo, OutputDevice};
+use held::{HeldControl, HeldControls};
 use midi::mapping::{Dispatch, LearnSession, LearnTarget, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
 use params::{NUDGE_PERCENT, ParamId, ParamStore};
@@ -1022,7 +1026,6 @@ pub struct State {
     pub deck_playing: [bool; 2],
     // Pointer step repeats are timed by the existing UI poll, never the audio callback.
     pitch_repeat: [Option<(i8, Instant)>; 2],
-    pitch_bend: [bool; 2],
     pub deck_names: [String; 2],
     pub deck_artists: [String; 2],
     pub deck_durations: [f64; 2],
@@ -1112,9 +1115,8 @@ pub struct State {
     /// Remains pinned to the outgoing deck during a shadow-deck transition and flips only
     /// after post-mute cleanup completes.
     pub visible_single_deck: usize,
-    /// Tracks which deck each physical momentary-kill key (`z`, `x`, `c`, `v`) activated so
-    /// releasing Shift before the key never latches the wrong deck.
-    held_momentary_kills: [Option<usize>; 4],
+    /// Momentary controls held by a key, the pointer or MIDI.
+    held: HeldControls,
     pub input_devices: Vec<InputDeviceInfo>,
     pub deck_input_status: [String; 2],
     pub deck_input_underruns: [u64; 2],
@@ -1471,7 +1473,6 @@ impl State {
             sound_preset_active: None,
             deck_playing,
             pitch_repeat: [None; 2],
-            pitch_bend: [false; 2],
             deck_names,
             deck_artists,
             deck_durations,
@@ -1593,7 +1594,7 @@ impl State {
             track_drag_hover: None,
             pending_modal: None,
             visible_single_deck: 0,
-            held_momentary_kills: [None; 4],
+            held: HeldControls::default(),
             recording: RecordingUi::Idle,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
@@ -1767,7 +1768,7 @@ impl State {
     }
 
     /// Applies a runtime FX HOLD state. This never touches `ParamStore`, presets or crate files.
-    pub fn set_fx_hold(&mut self, deck: usize, held: bool) {
+    fn set_fx_hold(&mut self, deck: usize, held: bool) {
         let deck = deck.min(1);
         if self.fx_hold[deck] == held {
             self.engine.set_deck_fx_hold(deck, held);
@@ -1788,27 +1789,6 @@ impl State {
         } else {
             format!("{} FX HOLD released.", deck_label(deck))
         };
-    }
-
-    /// UI paddle entry point: while learn is active, the press arms the momentary action instead
-    /// of holding the FX gate.
-    pub fn hold_fx(&mut self, deck: usize, held: bool) {
-        let deck = deck.min(1);
-        let action = MidiAction::DeckFxHold(deck);
-        if held && self.learn.active() {
-            self.learn.arm_action(action);
-            self.status = format!(
-                "MIDI learn: {} armed. Send a Note On or CC.",
-                action_label(action)
-            );
-            return;
-        }
-        // The release half of the click that armed Learn must not erase the armed status or
-        // write a hold state.
-        if !held && self.learn.active() && self.learn.armed() == Some(LearnTarget::Action(action)) {
-            return;
-        }
-        self.set_fx_hold(deck, held);
     }
 
     pub fn toggle_midi_learn(&mut self) {
@@ -1846,6 +1826,10 @@ impl State {
 
     pub fn toggle_play(&mut self, deck: usize) {
         self.disengage_manual_override();
+        if self.engine.is_playing_deck(deck) {
+            // Pausing means silence: a load in progress must not start the deck again.
+            self.engine.cancel_load_autoplay(deck);
+        }
         self.engine.toggle_play_deck(deck);
         self.deck_playing[deck] = self.engine.is_playing_deck(deck);
         let label = deck_label(deck);
@@ -1879,7 +1863,7 @@ impl State {
     }
 
     /// Global Stop / Panic: pauses both decks (a load in progress lands paused), stops the sampler, silences active live inputs,
-    /// releases FX holds and clears runaway echo/reverb tails. User settings, presets, gains,
+    /// releases every held control and clears runaway echo/reverb tails. User settings, presets, gains,
     /// isolators, crossfader, master and recorded takes are left untouched. Idempotent and safe
     /// during MIDI learn (it writes parameters directly and never arms learn).
     fn request_stop(&mut self) {
@@ -1895,6 +1879,7 @@ impl State {
     }
     pub fn global_stop(&mut self) {
         self.disengage_manual_override();
+        self.release_all_holds();
         for deck in 0..2 {
             // Before the pause: a load landing in between would start the deck again.
             self.engine.cancel_load_autoplay(deck);
@@ -1922,8 +1907,6 @@ impl State {
                 self.deck_input_muted[deck] = next_muted[deck];
                 self.engine.set_deck_live_muted(deck, next_muted[deck]);
             }
-            self.engine.set_deck_fx_hold(deck, false);
-            self.fx_hold[deck] = false;
         }
         self.engine.clear_fx_tails();
         self.status =
@@ -1981,10 +1964,6 @@ impl State {
         self.toggle_band_kill(0, index);
     }
 
-    pub fn set_momentary_kill(&mut self, index: usize, active: bool) {
-        self.set_band_momentary_kill(0, index, active);
-    }
-
     pub fn toggle_band_kill(&mut self, deck: usize, index: usize) {
         self.disengage_manual_override();
         let id = ParamId::BAND_KILLS[deck][index];
@@ -1992,15 +1971,6 @@ impl State {
             return;
         }
         self.params.set_bool(id, !self.params.get_bool(id));
-    }
-
-    pub fn set_band_momentary_kill(&mut self, deck: usize, index: usize, active: bool) {
-        self.disengage_manual_override();
-        let id = ParamId::BAND_KILL_MOMENTARIES[deck][index];
-        if self.arm_learn(id) {
-            return;
-        }
-        self.params.set_bool(id, active);
     }
 
     /// Synchronizes single-deck audio lock (`SINGLE_DECK_MODE` + `single_deck_side`) and hidden
@@ -3435,43 +3405,6 @@ impl State {
         self.status = format!("Tempo {bpm:.1} BPM.");
     }
 
-    pub fn set_punch(&mut self, id: ParamId, active: bool) {
-        if self.arm_learn(id) {
-            return;
-        }
-        self.params.set_bool(id, active);
-    }
-
-    pub fn siren_press(&mut self) {
-        if self.arm_learn(ParamId::SIREN_TRIGGER) {
-            return;
-        }
-        self.params.set_bool(ParamId::SIREN_TRIGGER, true);
-    }
-
-    pub fn siren_release(&mut self) {
-        if self.learn.active() {
-            return;
-        }
-        if !self.params.get_bool(ParamId::SIREN_LATCH) {
-            self.params.set_bool(ParamId::SIREN_TRIGGER, false);
-        }
-    }
-
-    pub fn siren_fire(&mut self, active: bool) {
-        if self.arm_learn(ParamId::SIREN_TRIGGER) {
-            return;
-        }
-        if self.params.get_bool(ParamId::SIREN_LATCH) {
-            if active {
-                let next = !self.params.get_bool(ParamId::SIREN_TRIGGER);
-                self.params.set_bool(ParamId::SIREN_TRIGGER, next);
-            }
-        } else {
-            self.params.set_bool(ParamId::SIREN_TRIGGER, active);
-        }
-    }
-
     pub fn toggle_siren_latch(&mut self) {
         if self.arm_learn(ParamId::SIREN_LATCH) {
             return;
@@ -3823,31 +3756,14 @@ impl State {
     fn pitch_press(&mut self, deck: usize, direction: i8, down: bool) {
         self.pitch_repeat[deck] = None;
         if !down {
-            if std::mem::take(&mut self.pitch_bend[deck]) {
-                self.params.set(ParamId::DECK_NUDGES[deck], 0.);
-            }
+            self.release_pointer_nudge(deck);
         } else if self.shift_held {
-            self.pitch_bend[deck] = true;
-            self.set_nudge(deck, direction, true);
+            self.hold_with_pointer(HeldControl::Nudge { deck, direction }, true);
         } else if !self.arm_learn(ParamId::DECK_PITCHES[deck]) {
             self.step_pitch(deck, direction);
             self.pitch_repeat[deck] =
                 Some((direction, Instant::now() + Duration::from_millis(400)));
         }
-    }
-
-    pub fn set_nudge(&mut self, deck: usize, direction: i8, active: bool) {
-        let id = ParamId::DECK_NUDGES[deck];
-        if self.arm_learn(id) {
-            return;
-        }
-        self.disengage_manual_override();
-        let value = if active {
-            f32::from(direction.signum()) * NUDGE_PERCENT
-        } else {
-            0.0
-        };
-        self.params.set(id, value);
     }
 
     pub fn toggle_headphone_cue(&mut self, deck: usize) {
@@ -7542,9 +7458,8 @@ impl State {
             MidiAction::CrateLoadSelected => self.load_crate_selected(),
             MidiAction::CrateToggle => self.toggle_crate(self.active_crate_deck()),
             MidiAction::GlobalStop => self.global_stop(),
-            // Momentary actions normally arrive through `Dispatch::ActionHold`; a one-shot
-            // press here still punches the hold on so a legacy/odd controller cannot stick off.
-            MidiAction::DeckFxHold(deck) => self.set_fx_hold(deck, true),
+            // Momentary: always arrives as `Dispatch::ActionHold`.
+            MidiAction::DeckFxHold(_) => {}
             MidiAction::HotCue { deck, slot } if deck < 2 && slot < HOT_CUE_SLOTS as usize => {
                 self.trigger_hot_cue(deck, slot);
             }
@@ -7568,6 +7483,10 @@ impl State {
     }
 
     fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
+        // Before MIDI Learn, which would swallow or bind the release.
+        if self.release_held_midi(event) {
+            return true;
+        }
         let mut learned = false;
         if self.learn.active()
             && let Some(target) = self.learn.armed()
@@ -7595,15 +7514,18 @@ impl State {
         }
 
         self.apply_midi_override_for_event(event);
+        if self.hold_with_midi(event) {
+            return true;
+        }
         match self.mapping.dispatch(event, &self.params) {
             Dispatch::Handled => true,
             Dispatch::Action(action) => {
                 self.perform_midi_action(action, tx);
                 true
             }
-            Dispatch::ActionHold(action, held) => {
+            Dispatch::ActionHold(action, _) => {
                 if let MidiAction::DeckFxHold(deck) = action {
-                    self.set_fx_hold(deck, held);
+                    self.hold_fx_with_midi(deck, event);
                 }
                 true
             }
@@ -7837,6 +7759,9 @@ impl State {
         self.last_poll = time;
 
         let midi_health_changed = self.midi.poll_health();
+        if self.midi.take_connection_lost() {
+            self.release_midi_holds();
+        }
         let crossfader_before_midi = self.params.get(ParamId::CROSSFADER);
         let mut midi_changed = false;
         self.midi.drain_into(&mut self.midi_batch);
@@ -9511,7 +9436,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("s") => {
-            state.siren_press();
+            state.press_held_key(HeldControl::Siren, event, tx);
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("m") => {
@@ -9563,27 +9488,31 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(text) if text == "[" => {
-            state.set_nudge(0, -1, true);
+            let (deck, direction) = (0, -1);
+            state.press_held_key(HeldControl::Nudge { deck, direction }, event, tx);
             true
         }
         Key::Text(text) if text == "]" => {
-            state.set_nudge(0, 1, true);
+            let (deck, direction) = (0, 1);
+            state.press_held_key(HeldControl::Nudge { deck, direction }, event, tx);
             true
         }
         Key::Text(text) if text == "-" => {
-            state.set_nudge(1, -1, true);
+            let (deck, direction) = (1, -1);
+            state.press_held_key(HeldControl::Nudge { deck, direction }, event, tx);
             true
         }
         Key::Text(text) if text == "=" => {
-            state.set_nudge(1, 1, true);
+            let (deck, direction) = (1, 1);
+            state.press_held_key(HeldControl::Nudge { deck, direction }, event, tx);
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("d") => {
-            state.set_punch(ParamId::ECHO_PUNCH, true);
+            state.press_held_key(HeldControl::EchoPunch, event, tx);
             true
         }
         Key::Text(text) if text.eq_ignore_ascii_case("f") => {
-            state.set_punch(ParamId::REVERB_PUNCH, true);
+            state.press_held_key(HeldControl::ReverbPunch, event, tx);
             true
         }
         Key::Text(text) if text.len() == 1 => {
@@ -9591,7 +9520,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             if let Some(slot) = "qwertyui".find(character) {
                 state.trigger_sample(slot + if event.mods.shift { PAD_COUNT / 2 } else { 0 });
                 true
-            } else if let Some(index) = "zxcv".find(character) {
+            } else if let Some(band) = "zxcv".find(character) {
                 let deck = if state.settings.layout == LayoutMode::SingleDeck {
                     state.visible_single_deck.min(1)
                 } else if event.mods.shift {
@@ -9599,8 +9528,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 } else {
                     0
                 };
-                state.held_momentary_kills[index] = Some(deck);
-                state.set_band_momentary_kill(deck, index, true);
+                state.press_held_key(HeldControl::BandKill { deck, band }, event, tx);
                 true
             } else {
                 false
@@ -9641,61 +9569,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key_up(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.pending_modal.is_some() {
-        for index in 0..4 {
-            if let Some(deck) = state.held_momentary_kills[index].take() {
-                state.set_band_momentary_kill(deck, index, false);
-            }
-        }
-        return true;
-    }
-    if event.mods.ctrl || event.mods.cmd || event.mods.alt || tx.text_focused() {
-        return false;
-    }
-    if let Key::Text(text) = &event.key
-        && text.len() == 1
-    {
-        let character = text.chars().next().unwrap_or(' ').to_ascii_lowercase();
-        if let Some(index) = "zxcv".find(character) {
-            let deck = state.held_momentary_kills[index]
-                .take()
-                .unwrap_or(if event.mods.shift { 1 } else { 0 });
-            state.set_band_momentary_kill(deck, index, false);
-            return true;
-        }
-        if character == 's' {
-            state.siren_release();
-            return true;
-        }
-        if character == 'd' {
-            state.set_punch(ParamId::ECHO_PUNCH, false);
-            return true;
-        }
-        if character == 'f' {
-            state.set_punch(ParamId::REVERB_PUNCH, false);
-            return true;
-        }
-        match character {
-            '[' => {
-                state.set_nudge(0, -1, false);
-                return true;
-            }
-            ']' => {
-                state.set_nudge(0, 1, false);
-                return true;
-            }
-            '-' => {
-                state.set_nudge(1, -1, false);
-                return true;
-            }
-            '=' => {
-                state.set_nudge(1, 1, false);
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    // Releases come before every other rule: whatever opened or changed since the press must not
+    // leave a control stuck on. A modal owns all other key-ups.
+    state.release_held_key(event, tx) || state.pending_modal.is_some()
 }
 
 /// Every close request is deferred into the custom in-app exit confirm modal unless the user
@@ -9768,6 +9644,12 @@ fn main() {
         .on_key_up_capture(on_key_up)
         .on_modifiers(|state: &mut State, mods: rune::Mods, _| {
             state.shift_held = mods.shift;
+        })
+        // Rune itself ends a pointer press when the window loses focus, but not a key press.
+        .on_focus(|state: &mut State, focused, _| {
+            if !focused {
+                state.release_window_holds();
+            }
         })
         .on_close_request(on_close_request)
         .on_close(|state, _| state.finish_library_save())

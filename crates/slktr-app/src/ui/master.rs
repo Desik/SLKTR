@@ -13,6 +13,7 @@ use super::theme::{
 };
 use crate::SegmentMeter;
 use crate::State;
+use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::preset::LayoutMode;
@@ -232,8 +233,8 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, growth: f32) -> El {
         .cursor(Cursor::Pointer)
         .on_drag(
             move |state: &mut State, drag: &mut Drag, _| match drag.phase {
-                Phase::Down => state.hold_fx(deck, true),
-                Phase::Up => state.hold_fx(deck, false),
+                Phase::Down => state.hold_with_pointer(HeldControl::FxHold(deck), true),
+                Phase::Up => state.hold_with_pointer(HeldControl::FxHold(deck), false),
                 Phase::Move => {}
             },
         )

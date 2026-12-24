@@ -1,0 +1,139 @@
+//! Held control regressions: letting go always lets go.
+
+use super::*;
+
+fn key(character: &str) -> KeyEvent {
+    KeyEvent {
+        key: Key::Text(character.into()),
+        mods: rune::Mods::default(),
+    }
+}
+
+fn press(state: &mut State, keys: &[&str]) {
+    for name in keys {
+        assert!(on_key(state, &key(name), &mut Tx::default()));
+    }
+}
+
+fn release(state: &mut State, keys: &[&str]) {
+    for name in keys {
+        on_key_up(state, &key(name), &mut Tx::default());
+    }
+}
+
+fn dual_deck_state() -> State {
+    let mut state = State::new();
+    state.settings.layout = LayoutMode::DualDeck;
+    state
+}
+
+/// Which of echo punch, reverb punch, siren, Deck A nudge and Deck A's first kill are on.
+fn held(state: &State) -> [bool; 5] {
+    let on = |id| state.params.get(id) != 0.0;
+    [
+        on(ParamId::ECHO_PUNCH),
+        on(ParamId::REVERB_PUNCH),
+        on(ParamId::SIREN_TRIGGER),
+        on(ParamId::DECK_NUDGES[0]),
+        on(ParamId::BAND_KILL_MOMENTARIES[0][0]),
+    ]
+}
+
+const KEYS: [&str; 5] = ["d", "f", "s", "[", "z"];
+
+#[test]
+fn p06_held_keys_released_under_modal() {
+    let mut state = dual_deck_state();
+    press(&mut state, &KEYS);
+    assert_eq!(held(&state), [true; 5]);
+    state.request_stop();
+    release(&mut state, &KEYS);
+    assert_eq!(held(&state), [false; 5], "released under the modal");
+    state.resolve_stop(false);
+    assert_eq!(held(&state), [false; 5]);
+
+    press(&mut state, &KEYS);
+    state.request_stop();
+    state.resolve_stop(true);
+    assert_eq!(held(&state), [false; 5], "STOP releases what is still held");
+}
+
+#[test]
+fn p07_learn_toggled_while_held() {
+    let mut state = dual_deck_state();
+    press(&mut state, &KEYS);
+    state.toggle_midi_learn();
+    release(&mut state, &KEYS);
+    assert_eq!(held(&state), [false; 5]);
+    assert_eq!(state.learn.armed(), None, "a release must not arm learn");
+}
+
+#[test]
+fn p08_siren_latch_keyboard_vs_button() {
+    let mut state = dual_deck_state();
+    state.toggle_siren_latch();
+    let keyboard = [(); 2].map(|()| {
+        press(&mut state, &["s"]);
+        release(&mut state, &["s"]);
+        state.params.get_bool(ParamId::SIREN_TRIGGER)
+    });
+    let button = [(); 2].map(|()| {
+        state.hold_with_pointer(HeldControl::Siren, true);
+        state.hold_with_pointer(HeldControl::Siren, false);
+        state.params.get_bool(ParamId::SIREN_TRIGGER)
+    });
+    assert_eq!(keyboard, [true, false]);
+    assert_eq!(button, keyboard);
+}
+
+#[test]
+fn a_modifier_held_at_release_does_not_stick_the_control() {
+    let mut state = dual_deck_state();
+    let ctrl = rune::Mods {
+        ctrl: true,
+        ..Default::default()
+    };
+    let alt = rune::Mods {
+        alt: true,
+        ..Default::default()
+    };
+    // Rune reports Ctrl + a character as a command.
+    for (key, mods) in [(Key::Command('d'), ctrl), (Key::Text("d".into()), alt)] {
+        press(&mut state, &["d"]);
+        assert!(state.params.get_bool(ParamId::ECHO_PUNCH));
+        assert!(on_key_up(
+            &mut state,
+            &KeyEvent { key, mods },
+            &mut Tx::default()
+        ));
+        assert!(!state.params.get_bool(ParamId::ECHO_PUNCH));
+    }
+}
+
+#[test]
+fn losing_one_source_releases_only_its_holds() {
+    let mut state = dual_deck_state();
+    let tx = &mut Tx::default();
+    // The built-in profile's echo and reverb punch pads.
+    let note = |note, velocity| MidiEvent::Note {
+        channel: 1,
+        note,
+        velocity,
+    };
+    assert!(state.handle_midi(note(29, 127), tx));
+    assert!(state.handle_midi(note(30, 127), tx));
+    press(&mut state, &["d", "z"]);
+
+    state.release_window_holds();
+    assert_eq!(held(&state), [true, true, false, false, false]);
+
+    // Learn must not swallow the pad's release.
+    state.toggle_midi_learn();
+    state.learn.arm(ParamId::MASTER_GAIN);
+    assert!(state.handle_midi(note(30, 0), tx));
+    assert_eq!(held(&state), [true, false, false, false, false]);
+    assert!(state.learn.armed().is_some());
+
+    state.release_midi_holds();
+    assert_eq!(held(&state), [false; 5]);
+}
