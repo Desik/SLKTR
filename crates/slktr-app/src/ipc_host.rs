@@ -13,9 +13,10 @@
 
 use crate::crate_list::{self, CrateList};
 use crate::db::LibrarySnapshot;
+use crate::library_io::LibraryJob;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::track_meta::{LibrarySidebarSelection, path_cache_key};
-use crate::{LibraryJob, MASTER_NONE, ParamId, PendingModal, State, deck_label};
+use crate::{MASTER_NONE, ParamId, PendingModal, State, deck_label};
 use slktr_ipc::protocol::{
     APP_TIMEOUT, AppMode, AppStatusResult, Command, ConsoleKind, DeckId, DeckSource,
     DeckStatusResult, INVALID_PARAMS, LayoutKind, PingResult, ReloadResult, Reply, RpcError,
@@ -754,39 +755,29 @@ impl State {
 
     fn dispatch_reload(&mut self) {
         if self.ipc.flight.is_some() {
-            let worker_died = self
-                .persistence
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.handle.is_finished());
-            if worker_died && let Some(flight) = self.ipc.flight.take() {
-                for caller in flight.callers {
-                    caller.answer(Err(RpcError::internal("Library worker stopped")));
-                }
-            }
             return;
         }
         self.ipc.waiting.retain(Caller::waiting);
         // Never queue a second large snapshot behind one that is being written.
-        if self.ipc.waiting.is_empty() || self.persistence.writing.is_some() {
+        if self.ipc.waiting.is_empty() || self.persistence.save.is_saving() {
             return;
         }
         let token = self.ipc.next_token;
         self.ipc.next_token = token.wrapping_add(1);
-        let snapshot = Box::new(LibrarySnapshot {
-            library: self.library.clone(),
-            decks: [self.crate_a.clone(), self.crate_b.clone()],
-            analysis: self.analysis_cache.clone(),
-        });
+        let version = self.persistence.revision;
+        let job = LibraryJob::Reload {
+            version,
+            token,
+            snapshot: self.library_snapshot(),
+        };
         let callers = std::mem::take(&mut self.ipc.waiting);
-        match self.persistence.send(LibraryJob::Reload(token, snapshot)) {
+        match self.persistence.send(job) {
             Ok(()) => {
                 // This job saves everything pending.
-                self.persistence.pending = None;
-                self.analysis_cache_dirty = false;
+                self.persistence.save.begin(version);
                 self.ipc.flight = Some(Flight {
                     token,
-                    revision: self.persistence.revision,
+                    revision: version,
                     callers,
                 });
             }
@@ -794,6 +785,15 @@ impl State {
                 for caller in callers {
                     caller.answer(Err(RpcError::internal(error.clone())));
                 }
+            }
+        }
+    }
+
+    /// The worker died with a reload in flight.
+    pub(crate) fn fail_ipc_reload(&mut self, reason: &str) {
+        if let Some(flight) = self.ipc.flight.take() {
+            for caller in flight.callers {
+                caller.answer(Err(RpcError::internal(reason)));
             }
         }
     }
@@ -810,15 +810,13 @@ impl State {
         let snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                // The save may be what failed: keep the local edits queued.
-                self.schedule_library_save();
                 for caller in flight.callers {
                     caller.answer(Err(RpcError::internal(error.clone())));
                 }
                 return false;
             }
         };
-        if flight.revision != self.persistence.revision || self.analysis_cache_dirty {
+        if flight.revision != self.persistence.revision {
             // Edited meanwhile: applying would lose the edit. Go again with the newer state.
             let newer = std::mem::replace(&mut self.ipc.waiting, flight.callers);
             self.ipc.waiting.extend(newer);

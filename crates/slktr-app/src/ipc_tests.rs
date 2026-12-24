@@ -155,7 +155,7 @@ fn load_tone(state: &mut State, client: &mut IpcClient, path: &Path) -> DeckStat
     });
     let started = Instant::now();
     while state.deck_loading(0)
-        || state.persistence.pending.is_some()
+        || state.persistence.save.is_unsaved()
         || !state.analysis_seen.is_empty()
     {
         drive(state, || thread::sleep(Duration::from_millis(40)));
@@ -266,7 +266,7 @@ fn reload_keeps_external_writes_and_local_edits_through_later_saves() {
         .unwrap();
     drop(external);
     state.library_action(LibraryAction::CreateCrate("Local".into()));
-    assert!(state.persistence.pending.is_some(), "edit already saved");
+    assert!(state.persistence.save.is_unsaved(), "edit already saved");
 
     let counts = drive(&mut state, || client.call::<LibraryReload>(&NoParams {})).unwrap();
     assert_eq!(
