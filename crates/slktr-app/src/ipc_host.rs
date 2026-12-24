@@ -105,6 +105,9 @@ struct Request {
     caller: Caller,
 }
 
+#[cfg(test)]
+pub(crate) struct HeldRequest(Request);
+
 struct Link {
     queue: mpsc::Sender<Request>,
     closing: Arc<AtomicBool>,
@@ -395,6 +398,20 @@ impl State {
         let mut changed = self.drain_ipc();
         changed |= self.poll_library_io();
         changed | self.drain_ipc()
+    }
+
+    /// Takes the next request off the queue once it arrives, so a test can fix the order.
+    #[cfg(test)]
+    pub(crate) fn hold_ipc_request(&self, timeout: Duration) -> HeldRequest {
+        let host = self.ipc.host.as_ref().unwrap();
+        let queue = host.queue.as_ref().unwrap();
+        HeldRequest(queue.recv_timeout(timeout).expect("no request arrived"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requeue_ipc_request(&self, request: HeldRequest) {
+        let host = self.ipc.host.as_ref().unwrap();
+        assert!(host.sender.send(request.0).is_ok());
     }
 
     /// Executes queued requests. Returns true when state the view reads changed.

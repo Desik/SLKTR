@@ -492,21 +492,22 @@ fn dropping_the_app_releases_waiting_clients() {
 /// A method and its params.
 type Call = (&'static str, serde_json::Value);
 
-/// Queues one request per client while nothing pumps, which fixes their order, then runs all of
-/// them in a single pump. Returns Deck A's playhead from just before, and when that was.
+/// Sends one request per client, each only after the previous one has arrived, then runs all of
+/// them in that order in a single pump. Returns Deck A's playhead from just before, and when that was.
 fn burst(state: &mut State, clients: &mut [IpcClient], requests: &[Call]) -> (f64, Instant) {
     assert!(requests.len() <= clients.len());
     thread::scope(|scope| {
-        let calls: Vec<_> = clients
+        let (calls, held): (Vec<_>, Vec<_>) = clients
             .iter_mut()
             .zip(requests)
             .map(|(client, (method, params))| {
                 let call = scope.spawn(move || client.call_raw(method, params.clone(), DEADLINE));
-                thread::sleep(Duration::from_millis(100));
-                assert!(!call.is_finished(), "{method} did not wait for the UI");
-                call
+                (call, state.hold_ipc_request(DEADLINE))
             })
-            .collect();
+            .unzip();
+        for request in held {
+            state.requeue_ipc_request(request);
+        }
         let before = (state.engine.position_deck_seconds(0), Instant::now());
         state.pump_ipc();
         // No further pumping: a request that was not queued in time fails here.
