@@ -62,7 +62,6 @@ SLKTR for macOS runs on Apple Silicon with macOS 14 or later. Under **Assets** o
 [releases page](https://github.com/Desik/SLKTR/releases), choose `SLKTR-<version>-macos-arm64.zip`, extract it
 and keep `SLKTR.app` intact. The bundle is ad hoc signed without Apple notarization.
 `slktr-cli` and `slktr-mcp` sit next to `SLKTR.app`.
-Runtime testing on macOS is still pending.
 
 </details>
 
@@ -70,7 +69,7 @@ Runtime testing on macOS is still pending.
 <details>
 <summary><strong>Get started on Linux</strong></summary>
 
-SLKTR for Linux runs on x64 with Ubuntu 22.04 (glibc 2.35) or newer. It has been tested in a container with a virtual display and sound device, but not yet with real sound cards, MIDI controllers or desktops.
+SLKTR for Linux runs on x64 with Ubuntu 22.04 (glibc 2.35) or newer.
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose `SLKTR-<version>-linux-x64.tar.gz`.
 2. Extract it, then open the extracted folder in a terminal. Keep **Library** next to **slktr** so the sample kits load.
@@ -317,8 +316,7 @@ xcode-select --install
 
 Build with `cargo build --release --locked`. On Apple Silicon, run
 `bash scripts/package-macos.sh` to create a macOS 14+ bundle in `dist/`.
-The bundle uses an ad hoc signature and has no Apple notarization. Runtime audio and MIDI
-testing on macOS is still pending.
+The bundle uses an ad hoc signature and has no Apple notarization.
 
 ### Linux
 
