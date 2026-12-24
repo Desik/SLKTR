@@ -1,0 +1,162 @@
+//! Executable repository invariants promoted from unstructured prose in `AGENTS.md` and
+//! `Cargo.toml` comments. Each test runs in < 5 ms with zero extra dependencies.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn app_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("slktr-app lives at App/crates/slktr-app")
+        .to_path_buf()
+}
+
+fn extract_quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key} = \"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[test]
+fn rune_patches_match_dependency_rev() {
+    let cargo_toml = fs::read_to_string(app_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let mut rune_git: Option<&str> = None;
+    let mut rune_rev: Option<&str> = None;
+    let mut in_patch_section = false;
+    let mut patch_count = 0usize;
+
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_patch_section = line == "[patch.crates-io]";
+            continue;
+        }
+        if line.starts_with("rune = ") {
+            rune_git = Some(extract_quoted(line, "git").expect("rune dep has git URL"));
+            rune_rev = Some(extract_quoted(line, "rev").expect("rune dep has rev"));
+        } else if in_patch_section && !line.is_empty() && !line.starts_with('#') {
+            let git = extract_quoted(line, "git").expect("patch entry has git URL");
+            let rev = extract_quoted(line, "rev").expect("patch entry has rev");
+            assert_eq!(
+                Some(git),
+                rune_git,
+                "[patch.crates-io] git URL drifted from rune: {line}"
+            );
+            assert_eq!(
+                Some(rev),
+                rune_rev,
+                "[patch.crates-io] rev drifted from rune: {line}"
+            );
+            patch_count += 1;
+        }
+    }
+
+    assert!(rune_rev.is_some(), "expected rune dependency in Cargo.toml");
+    assert!(
+        patch_count > 0,
+        "expected [patch.crates-io] entries matching rune"
+    );
+}
+
+#[test]
+fn interprocess_uses_blocking_sockets_only() {
+    let cargo_toml = fs::read_to_string(app_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let line = cargo_toml
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("interprocess = "))
+        .expect("interprocess dependency in workspace Cargo.toml");
+
+    assert!(
+        line.contains("default-features = false"),
+        "interprocess must disable default features: {line}"
+    );
+    assert!(
+        !line.contains("tokio"),
+        "interprocess must never enable tokio: {line}"
+    );
+}
+
+#[test]
+fn clean_checkout_has_no_dev_repo_coupling() {
+    let root = app_root();
+
+    let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read .gitignore");
+    assert!(
+        gitignore.lines().any(|line| line.trim() == "/AGENTS.md"),
+        "App/.gitignore must keep /AGENTS.md local and ignored"
+    );
+    assert!(
+        !root.join("dev").exists(),
+        "App/dev/ must not be recreated; use ../App-dev/"
+    );
+    assert!(
+        !root.join("web").exists(),
+        "App/web/ must not be recreated; use ../Web/"
+    );
+
+    fn visit_rs(dir: &Path, violations: &mut Vec<String>) {
+        let entries = fs::read_dir(dir).expect("read crates dir");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit_rs(&path, violations);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && path.file_name().and_then(|s| s.to_str()) != Some("repo_invariants.rs")
+            {
+                let content = fs::read_to_string(&path).expect("read rust source");
+                if content.contains("App-dev") || content.contains("Web-dev") {
+                    violations.push(path.display().to_string());
+                }
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    visit_rs(&root.join("crates"), &mut violations);
+    assert!(
+        violations.is_empty(),
+        "Rust sources must work from a clean checkout without App-dev/Web-dev: {violations:?}"
+    );
+}
+
+#[test]
+fn ui_forbids_vertical_side_accent_borders() {
+    let ui_dir = app_root().join("crates/slktr-app/src/ui");
+    let mut violations = Vec::new();
+
+    for entry in fs::read_dir(&ui_dir).expect("read ui dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read ui file");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("border_left(") || trimmed.contains("border_right(") {
+                violations.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Never use vertical side-accent borders on UI items; use fills or full borders: {violations:?}"
+    );
+}
+
+#[test]
+fn readme_param_count_matches_core() {
+    let readme = fs::read_to_string(app_root().join("README.md")).expect("read README.md");
+    let expected = format!("`ParamId::COUNT` is {}", slktr_core::params::ParamId::COUNT);
+    assert!(
+        readme.contains(&expected),
+        "App/README.md ParamId::COUNT documentation drifted; expected {expected:?}"
+    );
+}
