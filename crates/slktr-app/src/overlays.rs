@@ -366,4 +366,83 @@ mod tests {
             assert!(state.modal.is_none(), "the second Escape closes the editor");
         }
     }
+
+    /// Runs the real app without a window: its view, key hooks and close hook.
+    #[test]
+    fn the_window_can_be_closed_from_inside_an_editor() {
+        const FRAME: f64 = 1.0 / 60.0;
+        let close_chord = KeyEvent {
+            key: Key::Function(4),
+            mods: rune::Mods {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        for (tags, layout, size) in [
+            (false, LayoutMode::DualDeck, (1600.0, 960.0)),
+            (true, LayoutMode::SingleDeck, MIN_WINDOW_SIZE),
+        ] {
+            let mut rt = app().headless_runtime(size, rune::Env::default());
+            rt.update(|state, _| {
+                state.settings.layout = layout;
+                if tags {
+                    state.open_track_tag_modal(PathBuf::from("staged://track.wav"));
+                    state.track_tag_editor_mut().unwrap().genre = TextEdit::new("Steppers");
+                } else {
+                    state.open_smart_crate_modal_create();
+                    state.smart_crate_editor_mut().unwrap().name = TextEdit::new("Dubs");
+                }
+            });
+            rt.frame(FRAME);
+            let draft = |state: &State| match state.modal.as_ref() {
+                Some(Modal::Editor(Editor::TrackTags(modal))) => modal.genre.text.clone(),
+                Some(Modal::Editor(Editor::SmartCrate(modal))) => modal.name.text.clone(),
+                other => panic!("no editor in front: {other:?}"),
+            };
+            let written = draft(&rt.state);
+
+            // Rune turns Alt+F4 into a close request only when both key hooks pass on it.
+            let mut tx = Tx::default();
+            assert!(!on_key_capture(&mut rt.state, &close_chord, &mut tx));
+            assert!(!on_key(&mut rt.state, &close_chord, &mut tx));
+            // F4 alone would load a track behind the editor.
+            assert!(press(&mut rt.state, Key::Function(4)));
+
+            let close_buttons: Vec<[f32; 4]> = rt
+                .elements()
+                .iter()
+                .filter(|element| element.key.as_deref() == Some("slktr-close"))
+                .map(|element| element.rect)
+                .collect();
+            assert_eq!(close_buttons.len(), 2);
+            assert_eq!(close_buttons[0], close_buttons[1], "covers the header's");
+            let [x, y, w, h] = close_buttons[0];
+
+            for by_button in [true, false] {
+                if by_button {
+                    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                } else {
+                    assert_eq!(rt.request_close(), CloseResponse::Defer);
+                }
+                rt.frame(FRAME);
+                assert!(
+                    matches!(
+                        &rt.state.modal,
+                        Some(Modal::Confirm {
+                            ask: PendingModal::Exit,
+                            over: Some(_)
+                        })
+                    ),
+                    "by_button: {by_button}"
+                );
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(FRAME);
+                assert_eq!(draft(&rt.state), written);
+            }
+        }
+    }
 }

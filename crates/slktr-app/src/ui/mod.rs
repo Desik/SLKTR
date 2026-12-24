@@ -115,6 +115,10 @@ const FULL_HEADER_WIDTH: f32 = 1580.;
 /// Margin under the utility bar; still clear of the 5 px resize edge.
 const BOTTOM_PAD: f32 = 6.0;
 
+/// Where the header puts the window buttons, from the window's top right corner.
+const WINDOW_CONTROLS_TOP: f32 = 10.0 + (header::HEADER_WING_H - 22.0) / 2.0;
+const WINDOW_CONTROLS_RIGHT: f32 = 10.0 + 3.0;
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette(state.settings.theme);
     let (width, height) = cx.window_size();
@@ -123,7 +127,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.dropdowns.set_window([0., 0., width, height]);
     let is_full_screen = cx.is_full_screen();
     let maximized = cx.is_maximized();
-    let controls = header::window_controls(p, maximized, is_full_screen);
+    let window_controls = || header::window_controls(p, maximized, is_full_screen);
+    let controls = window_controls();
     let compact_header = width < FULL_HEADER_WIDTH;
     let layout = state.settings.layout;
     let edit_width = edit_bay_width(layout, width);
@@ -414,10 +419,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         );
     }
     // Editors first: a confirmation is always drawn above them.
-    if let Some(modal) = smart_crate_modal::smart_crate_modal(state) {
+    if let Some(modal) = smart_crate_modal::smart_crate_modal(state, window_controls()) {
         root = root.child(modal);
     }
-    if let Some(modal) = smart_crate_modal::track_tag_modal(state) {
+    if let Some(modal) = smart_crate_modal::track_tag_modal(state, window_controls()) {
         root = root.child(modal);
     }
     if state.pending_source_switch().is_some()

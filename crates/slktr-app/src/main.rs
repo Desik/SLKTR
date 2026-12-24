@@ -8536,7 +8536,16 @@ fn meter_px(amplitude: f32) -> f32 {
     normalized * 96.0
 }
 
+/// Windows' close shortcut. Rune closes the window only if no key handler takes it.
+fn is_close_chord(event: &KeyEvent) -> bool {
+    let mods = event.mods;
+    matches!(event.key, Key::Function(4)) && mods.alt && !mods.ctrl && !mods.cmd && !mods.shift
+}
+
 fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_close_chord(event) {
+        return false;
+    }
     if let Some(modal) = state.confirmation().cloned() {
         // Confirmation modals own the entire keyboard (including F11 and Ctrl+F):
         // Escape cancels; Tab, Enter, and Space pass through to Rune so whichever
@@ -8951,16 +8960,7 @@ fn on_quit_request(state: &mut State, _tx: &mut Tx) -> QuitResponse {
 
 const MIN_WINDOW_SIZE: (f32, f32) = (1360.0, 720.0);
 
-fn main() {
-    #[cfg(windows)]
-    rune::set_app_icon_resource(1); // winres's application icon in build.rs
-    #[cfg(not(windows))]
-    if let Err(error) =
-        rune::set_app_icon(include_bytes!("../../../assets/slktr-icon.png").as_slice())
-    {
-        eprintln!("Could not load the SLKTR app icon: {error}");
-    }
-
+fn app() -> rune::App<State> {
     let spec = AppSpec::<State> {
         fonts: &[include_bytes!(
             "../../../assets/fonts/OpenMono-CondensedBlack.ttf"
@@ -8974,7 +8974,7 @@ fn main() {
         min_size: Some(MIN_WINDOW_SIZE),
         ..AppSpec::new("SLKTR", (1_600.0, 960.0), State::new, view::view)
     };
-    let app = rune::App::new(spec)
+    rune::App::new(spec)
         .window_options(rune::WindowOptions::default().borderless(true))
         .on_key_capture(on_key_capture)
         .on_key_up_capture(on_key_up)
@@ -8989,7 +8989,20 @@ fn main() {
         })
         .on_close_request(on_close_request)
         .on_close(|state, _| state.finish_library_save())
-        .on_quit_request(on_quit_request);
+        .on_quit_request(on_quit_request)
+}
+
+fn main() {
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1); // winres's application icon in build.rs
+    #[cfg(not(windows))]
+    if let Err(error) =
+        rune::set_app_icon(include_bytes!("../../../assets/slktr-icon.png").as_slice())
+    {
+        eprintln!("Could not load the SLKTR app icon: {error}");
+    }
+
+    let app = app();
     #[cfg(debug_assertions)]
     let app = app.dev_state(State::save_dev_state, State::restore_dev_state);
     let handle = app.handle();

@@ -411,7 +411,31 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
         .child(remove)
 }
 
-pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
+/// The backdrop is the modal, not the card, so the window buttons can sit inside it. They cover
+/// the ones in the header and stay usable while the editor blocks everything else.
+fn editor_overlay(key: &'static str, title: &'static str, card: El, window_controls: El) -> El {
+    el().key(key)
+        .role("dialog")
+        .label(title)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .center()
+        .px(24.0)
+        .py(24.0)
+        .fill(Color::BLACK.alpha(0.72))
+        .modal(false, |state: &mut State| state.close_editor())
+        .on_background_press(|_: &mut State| {})
+        .child(card)
+        .child(window_controls.pin(
+            None,
+            Some(super::WINDOW_CONTROLS_TOP),
+            Some(super::WINDOW_CONTROLS_RIGHT),
+            None,
+        ))
+}
+
+pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El> {
     let p = palette(state.settings.theme);
     let modal = state.smart_crate_editor()?;
     let preview_crate = modal.to_smart_crate();
@@ -644,8 +668,6 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
 
     let mut card = col()
         .key("smart-crate-card")
-        .role("dialog")
-        .label(title)
         .w(SMART_CRATE_MODAL_WIDTH)
         .min_w(SMART_CRATE_MODAL_WIDTH)
         .px(20.0)
@@ -656,7 +678,6 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
         .fill(p.panel)
         .border(1.0, p.line)
         .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
-        .modal(false, |state: &mut State| state.close_editor())
         .child(header)
         .child(name_row)
         .child(match_row)
@@ -675,18 +696,12 @@ pub(crate) fn smart_crate_modal(state: &State) -> Option<El> {
         .child(el().w_full().h(1.0).shrink_by(0.0).fill(p.line))
         .child(footer);
 
-    Some(
-        el().key("smart-crate-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .w_full()
-            .h_full()
-            .center()
-            .px(24.0)
-            .py(24.0)
-            .fill(Color::BLACK.alpha(0.72))
-            .on_background_press(|_: &mut State| {})
-            .child(card),
-    )
+    Some(editor_overlay(
+        "smart-crate-overlay",
+        title,
+        card,
+        window_controls,
+    ))
 }
 
 fn tag_field_row(p: &Palette, caption: &'static str, input: El) -> El {
@@ -702,7 +717,7 @@ fn tag_field_row(p: &Palette, caption: &'static str, input: El) -> El {
         .child(input)
 }
 
-pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
+pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> {
     let p = palette(state.settings.theme);
     let modal = state.track_tag_editor()?;
     let title = "EDIT TAGS / RIDDIM";
@@ -801,8 +816,6 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
 
     let mut card = col()
         .key("track-tag-card")
-        .role("dialog")
-        .label(title)
         .w(TRACK_TAG_MODAL_WIDTH)
         .min_w(TRACK_TAG_MODAL_WIDTH)
         .px(20.0)
@@ -813,7 +826,6 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
         .fill(p.panel)
         .border(1.0, p.line)
         .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
-        .modal(false, |state: &mut State| state.close_editor())
         .child(header)
         .child(subtitle)
         .child(tag_field_row(p, "GENRE", genre))
@@ -830,16 +842,10 @@ pub(crate) fn track_tag_modal(state: &State) -> Option<El> {
         .child(el().w_full().h(1.0).shrink_by(0.0).fill(p.line))
         .child(footer);
 
-    Some(
-        el().key("track-tag-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .w_full()
-            .h_full()
-            .center()
-            .px(24.0)
-            .py(24.0)
-            .fill(Color::BLACK.alpha(0.72))
-            .on_background_press(|_: &mut State| {})
-            .child(card),
-    )
+    Some(editor_overlay(
+        "track-tag-overlay",
+        title,
+        card,
+        window_controls,
+    ))
 }
