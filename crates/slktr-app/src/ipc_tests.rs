@@ -111,7 +111,7 @@ fn wait_status(
 }
 
 /// Silent: the tests open the real output device when there is one.
-fn silent_wav(dir: &Path) -> PathBuf {
+fn silent_wav(dir: &Path, seconds: u32) -> PathBuf {
     let path = dir.join("tone.wav");
     let spec = hound::WavSpec {
         channels: 1,
@@ -120,7 +120,7 @@ fn silent_wav(dir: &Path) -> PathBuf {
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-    for _ in 0..441_000 {
+    for _ in 0..44_100 * seconds {
         writer.write_sample(0_i16).unwrap();
     }
     writer.finalize().unwrap();
@@ -222,7 +222,7 @@ fn riddim(snapshot: &LibrarySnapshot, path: &Path) -> Option<String> {
 fn a_loaded_library_track_keeps_its_length_across_restarts() {
     let dir = TempDir::new();
     let database = dir.0.join("library.db");
-    let path = silent_wav(&dir.0);
+    let path = silent_wav(&dir.0, 10);
     let mut entry = track(&dir.0, "tone");
     entry.duration = None;
     LibraryDb::open(&database)
@@ -331,7 +331,7 @@ fn an_edit_made_while_reload_is_in_flight_is_not_lost() {
 #[test]
 fn deck_commands_drive_the_real_deck() {
     let dir = TempDir::new();
-    let path = silent_wav(&dir.0);
+    let path = silent_wav(&dir.0, 10);
 
     let (mut state, mut client, _) = serve(None);
     let renders = audio_renders(&state);
@@ -521,7 +521,8 @@ fn burst(state: &mut State, clients: &mut [IpcClient], requests: &[Call]) -> (f6
 #[test]
 fn chained_seeks_over_ipc_build_on_each_other() {
     let dir = TempDir::new();
-    let path = silent_wav(&dir.0);
+    // Long enough that the playing deck cannot reach the end on a slow machine.
+    let path = silent_wav(&dir.0, 30);
     let (mut state, mut client, endpoint) = serve(None);
     let renders = audio_renders(&state);
     load_tone(&mut state, &mut client, &path);
@@ -577,10 +578,10 @@ fn chained_seeks_over_ipc_build_on_each_other() {
 
     // CUE then PLAY on a deck that sits at its end resumes at the cue, not at 0.
     drive(&mut state, || client.call::<DeckPause>(&A)).unwrap();
-    state.engine.seek_deck_seconds(0, 10.0);
+    state.engine.seek_deck_seconds(0, 30.0);
     if renders {
         wait_status(&mut state, &mut client, A, |status| {
-            !status.is_playing && status.playhead_seconds > 9.99
+            !status.is_playing && status.playhead_seconds > 29.99
         });
     }
     let play = ("deck.play", serde_json::json!({"deck": "a"}));
@@ -596,7 +597,7 @@ fn tcp_and_local_clients_drive_the_same_app() {
     const TOKEN: &str = "app-test-token";
     let loopback = || TcpConfig::new(([127, 0, 0, 1], 0).into(), Some(TOKEN));
     let dir = TempDir::new();
-    let path = silent_wav(&dir.0);
+    let path = silent_wav(&dir.0, 10);
     let (mut state, mut local, _) = serve(None);
     let addr = state.start_ipc_tcp(loopback()).unwrap();
     assert!(matches!(
