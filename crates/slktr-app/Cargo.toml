@@ -15,6 +15,8 @@ categories.workspace = true
 # Development-only live UI patching (rune/hot + subsecond). Never enable in release builds;
 # src/main.rs rejects it when debug assertions are off.
 hot = ["rune/hot"]
+# Optional Windows ASIO backend via cpal (requires Steinberg ASIO SDK at build time).
+asio = ["cpal/asio"]
 
 [dependencies]
 slktr-core.workspace = true

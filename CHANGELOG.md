@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.2.0 - 2026-12-25
+
+### Multi-channel audio
+
+- **Master, Cue and Booth outputs.** Open **AUDIO I/O & CHANNEL MATRIX** from the menu to give each output its own stereo pair (`1/2`, `3/4`, `5/6` and so on), on one interface or on separate devices. SLKTR refuses pairs that overlap.
+- **Inputs from any stereo pair.** Deck A, Deck B and the Mic each choose a device and a channel pair, and can share one interface.
+- **Safer device changes.** If an output disconnects, SLKTR falls back but keeps your chosen routing, and returns to the output when you reconnect it. Short dropouts are counted and no longer treated as a lost device. Two identical interfaces now stay separate.
+- **Buffer size and status.** Choose 64 to 1024 frames and see the device state, buffer length and sample rates. The engine runs at 48 kHz only, and other rates are dimmed.
+- **Cue stays out of the main outputs.** A separate headphone device no longer also sends cue to main channels 3/4.
+- **ASIO for people who build SLKTR.** The optional `asio` Cargo feature needs the Steinberg ASIO SDK. Release downloads use WASAPI on Windows.
+
+### Timecode vinyl (DVS)
+
+- **Timecode decoder.** Written in Rust, with settings for Serato vinyl and CD, Traktor vinyl and MixVibes vinyl. Traktor MK2 vinyl works for speed only (REL).
+- **Opt-in DVS feature gate.** DVS is off by default (`ENABLE DVS` in the General menu, or `slktr-cli dvs set a --dvs-enabled true`). While off, deck mode pills and `CAL` stay hidden and both decks remain in `INT`; turning DVS off returns both decks to `INT` and closes the scope.
+- **Scope and calibration.** Open **CAL** on a deck to see the live Lissajous scope, levels, phase, RPM and pitch. A two-second calibration recommends the input gain and threshold.
+- **Software RIAA.** Correct the tone of a turntable connected to a line input without a phono preamp, with `-24` to `+48 dB` of input gain.
+- **Deck modes.** Choose `INT`, `ABS`, `REL` or `THRU` for each deck. `ABS` and `REL` play the loaded track from the record, and `THRU` plays the record itself through the deck's channel. The deck stays on **FILE**, and saved modes open their inputs when SLKTR starts.
+- **Signal loss.** Choose fallback, hold or stop for when the signal is lost.
+
+### MIDI controllers
+
+- **Smoother faders and encoders.** Added 14-bit CC pairs, pitch bend and three relative encoder formats. MIDI Learn detects 14-bit pairs by itself. The old 14-bit filter, which could silence unrelated controls, is gone.
+- **Controller lights.** SLKTR sends play, cue, loop, hot cue, DVS mode, sync and other states back to the controller.
+- **Presets.** Load the 8-Fader Console, Reloop RP-8000 MK2 or Generic 2-Deck Controller preset, or save your own as JSON. The RP-8000 MK2 preset is provisional: its CC and Note numbers have not been checked on the hardware.
+- **Clearer MIDI Learn.** The learn bar shows the current mapping and has preset, `PICKUP` (soft takeover) and `LED` controls. DVS modes can be learned.
+- **Mapping schema 3.** Older mapping files still load. Older versions of SLKTR cannot read files saved by 0.2.0.
+
+### Control from outside the app (`slktr-cli` and `slktr-mcp`)
+
+- **Audio, DVS, MIDI and update commands.** Added `slktr-cli audio`, `slktr-cli dvs`, `slktr-cli midi` and `slktr-cli update [--check]`, 19 matching JSON-RPC methods and 19 MCP tools, for 38 tools in total.
+- **Protection while playing.** `slktr-cli audio set` and `slktr_audio_set` refuse routing changes that would interrupt a playing deck unless you add `--force` or `force: true`. A change to the booth gain alone always applies.
+- **Live timecode readings.** `slktr-cli dvs telemetry <a|b> --watch` prints about ten lines a second.
+- **Fuller status.** App status now includes audio and cached update availability, and deck status includes the DVS mode and lock state.
+
+### Interface, drag-and-drop and updates
+
+- **Background update checker.** Checks GitHub Releases on a background thread with a 24-hour local cache and silent offline failure. Shows a compact header pill when a newer release is available, with **CHECK FOR UPDATES** and **CHECK NOW** in the General menu.
+- **Audio I/O & DVS modal polish.** Opaque modal cards without open/close bleed-through, channel pairs disabled beyond each device's actual channel count, unified live engine status badge, single `RESCAN DEVICES` button, and ellipsis truncation on long deck titles.
+- **OS file-explorer drag-and-drop.** Drag audio files onto Deck A/B to load immediately, or drop files and folders onto the library table, crates, or queue with full-perimeter drop highlights and no splitter dead zones.
+- **Hover tooltips (Detailed / Simple / Off).** Hover over any control for 400 ms to see a viewport-clamped dark tooltip card with its name, plain-language description, and keyboard shortcut. Tooltips dismiss immediately on click, drag, scroll wheel, or key press so they stay out of your way while mixing. Switch between **DETAILED**, **SIMPLE**, and **OFF** under **TOOLTIPS** in the General menu (saved in `settings.json`, backed by a centralized locale-ready registry in `slktr-core`; hardware faceplate labels stay in universal English).
+
+### Known issues
+
+- **Not yet tested on real equipment.** Timecode and multi-channel audio were tested with simulated audio, not physical turntables or interfaces.
+- **A lost turntable input does not come back by itself.** Reconnect it, then set the deck's DVS mode to `INT` and back.
+
+### Documentation
+
+- **New guide.** Added [Hardware I/O and DVS](docs/hardware-io-and-dvs.md), and updated the MIDI, CLI and MCP guides.
+
 ## 0.1.9 - 2026-12-24
 
 ### Mic Channel
