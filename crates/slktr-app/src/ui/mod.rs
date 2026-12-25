@@ -15,6 +15,7 @@ mod learn;
 mod library_sidebar;
 pub(crate) mod library_table;
 mod master;
+mod mic;
 mod panels;
 mod presets;
 mod queue_panel;
@@ -316,6 +317,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 main.child(lower)
             }
         }
+    };
+    let main = if state.mic_visible {
+        main.child(mic::mic_strip(state))
+    } else {
+        main
     };
     let body = if state.fx_visible {
         main.child(panels::effects_rack_horizontal(

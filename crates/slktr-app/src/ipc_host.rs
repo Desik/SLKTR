@@ -11,6 +11,7 @@
 //! 2. if nothing was edited meanwhile the UI applies the loaded state, otherwise it starts over;
 //! 3. only after applying, [`LibraryJob::AdoptReload`] makes the candidate the baseline.
 
+use crate::audio::capture::CaptureState;
 use crate::crate_list::{self, CrateList};
 use crate::db::LibrarySnapshot;
 use crate::library_io::LibraryJob;
@@ -18,8 +19,11 @@ use crate::preset::{ConsoleMode, LayoutMode};
 use crate::track_meta::{LibrarySidebarSelection, path_cache_key};
 use crate::{MASTER_NONE, ParamId, PendingModal, State, deck_label};
 use slktr_ipc::protocol::{
-    APP_TIMEOUT, AppMode, AppStatusResult, Command, ConsoleKind, DeckId, DeckSource,
-    DeckStatusResult, INVALID_PARAMS, LayoutKind, PingResult, ReloadResult, Reply, RpcError,
+    APP_CLOSING, APP_TIMEOUT, AppMode, AppStatusResult, Command, ConsoleKind, DeckId, DeckSource,
+    DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
+    FxSetParams, FxStatusResult, FxSummary, INVALID_PARAMS, LayoutKind, MicCaptureKind,
+    MicSetParams, MicStatusResult, MicSummary, PingResult, ReloadResult, Reply, ReverbKind,
+    ReverbStatus, RpcError,
 };
 use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
 use std::net::SocketAddr;
@@ -115,7 +119,7 @@ struct Link {
 }
 
 fn closing_error() -> RpcError {
-    RpcError::rejected("SLKTR is closing")
+    RpcError::new(APP_CLOSING, "SLKTR is closing")
 }
 
 fn timeout_error() -> RpcError {
@@ -251,6 +255,11 @@ struct Flight {
     callers: Vec<Caller>,
 }
 
+struct PendingDeckLoad {
+    request: u64,
+    caller: Caller,
+}
+
 /// Everything IPC keeps inside [`State`].
 #[derive(Default)]
 pub(crate) struct IpcSlot {
@@ -260,6 +269,8 @@ pub(crate) struct IpcSlot {
     /// Reload callers not yet covered by a running pass.
     waiting: Vec<Caller>,
     flight: Option<Flight>,
+    /// IPC `deck.load` callers waiting for their background decode to land or fail.
+    deck_loads: [Option<PendingDeckLoad>; 2],
     next_token: u64,
     rendered: f64,
     rendered_at: Option<Instant>,
@@ -291,6 +302,71 @@ fn tcp_failure_notice(error: &IpcError) -> String {
 
 fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+fn finite_f32(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn validate_param(field: &str, id: ParamId, value: f32) -> Result<f32, RpcError> {
+    let spec = id.spec();
+    if !value.is_finite() || value < spec.min || value > spec.max {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            format!("{field} must be between {} and {}", spec.min, spec.max),
+        ));
+    }
+    if id == ParamId::MIC_HPF_HZ && value > 0.0 && value < 20.0 {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            "hpf_hz must be 0 (off) or between 20 and 300",
+        ));
+    }
+    Ok(value)
+}
+
+fn echo_division_from_param(value: f32) -> EchoDivision {
+    match value.round() as i32 {
+        0 => EchoDivision::Quarter,
+        2 => EchoDivision::Eighth,
+        _ => EchoDivision::DottedEighth,
+    }
+}
+
+fn echo_division_to_param(division: EchoDivision) -> f32 {
+    match division {
+        EchoDivision::Quarter => 0.0,
+        EchoDivision::DottedEighth => 1.0,
+        EchoDivision::Eighth => 2.0,
+    }
+}
+
+fn reverb_kind_from_param(value: f32) -> ReverbKind {
+    match value.round() as i32 {
+        1 => ReverbKind::Room,
+        _ => ReverbKind::Spring,
+    }
+}
+
+fn reverb_kind_to_param(kind: ReverbKind) -> f32 {
+    match kind {
+        ReverbKind::Spring => 0.0,
+        ReverbKind::Room => 1.0,
+    }
+}
+
+fn capture_state_parts(state: &CaptureState) -> (MicCaptureKind, Option<String>, Option<String>) {
+    match state {
+        CaptureState::Off => (MicCaptureKind::Off, None, None),
+        CaptureState::Open { device, .. } => (MicCaptureKind::Open, Some(device.clone()), None),
+        CaptureState::NoDevice => (
+            MicCaptureKind::NoDevice,
+            None,
+            Some("No audio input devices".into()),
+        ),
+        CaptureState::Failed(msg) => (MicCaptureKind::Failed, None, Some(msg.clone())),
+        CaptureState::Lost(msg) => (MicCaptureKind::Lost, None, Some(msg.clone())),
+    }
 }
 
 impl State {
@@ -382,6 +458,7 @@ impl State {
         }
         self.ipc.waiting.clear();
         self.ipc.flight = None;
+        self.ipc.deck_loads = [None, None];
         self.ipc.host = None;
     }
 
@@ -428,6 +505,9 @@ impl State {
             changed |= self.run_ipc(request);
             self.sample_ipc();
         }
+        if self.ipc.deck_loads.iter().any(Option::is_some) {
+            changed |= self.adopt_deck_loads();
+        }
         self.dispatch_reload();
         changed
     }
@@ -463,9 +543,22 @@ impl State {
         let outcome = match work {
             Work::Command(command) => self.ipc_command(command, &mut changed).map(Answer::Reply),
             Work::Resolve(text) => self.ipc_resolve(&text).map(Answer::Path),
-            Work::Load(deck, path) => self
-                .ipc_load(deck.index(), path, &mut changed)
-                .map(Answer::Reply),
+            Work::Load(deck, path) => match self.ipc_load(deck.index(), path, &mut changed) {
+                Ok(request) => {
+                    let deck_idx = deck.index();
+                    if let Some(previous) =
+                        self.ipc.deck_loads[deck_idx].replace(PendingDeckLoad { request, caller })
+                    {
+                        previous.caller.answer(Err(RpcError::rejected(format!(
+                            "Load on {} was superseded.",
+                            deck_label(deck_idx)
+                        ))));
+                    }
+                    changed |= self.adopt_deck_loads();
+                    return changed;
+                }
+                Err(error) => Err(error),
+            },
         };
         caller.answer(outcome);
         changed
@@ -524,6 +617,14 @@ impl State {
                     Err(RpcError::rejected(self.status.clone()))
                 }
             }
+            Command::MicStatus(_) => Ok(Reply::MicStatus(Box::new(self.ipc_mic_status()))),
+            Command::MicSet(params) => self
+                .ipc_mic_set(params, changed)
+                .map(|status| Reply::MicStatus(Box::new(status))),
+            Command::FxStatus(_) => Ok(Reply::FxStatus(Box::new(self.ipc_fx_status()))),
+            Command::FxSet(params) => self
+                .ipc_fx_set(params, changed)
+                .map(|status| Reply::FxStatus(Box::new(status))),
             Command::AppPing(_) | Command::DeckLoad(_) | Command::LibraryReload(_) => {
                 Err(RpcError::internal("command was routed incorrectly"))
             }
@@ -633,7 +734,7 @@ impl State {
         deck: usize,
         path: PathBuf,
         changed: &mut bool,
-    ) -> Result<Reply, RpcError> {
+    ) -> Result<u64, RpcError> {
         self.ipc_deck_guard(deck)?;
         self.ipc_modal_guard(deck)?;
         if self.engine.is_playing_deck(deck) || self.deck_playing[deck] {
@@ -643,11 +744,41 @@ impl State {
             )));
         }
         *changed = true;
+        let before = self.engine.unsettled_deck_load(deck);
         self.load_track_with_policy(deck, path, false, false);
-        if self.deck_loading(deck) {
-            Ok(Reply::ACK)
+        let after = self.engine.unsettled_deck_load(deck);
+        if after != before
+            && let Some(request) = after
+        {
+            Ok(request)
         } else {
             Err(RpcError::rejected(self.status.clone()))
+        }
+    }
+
+    pub(crate) fn ipc_deck_load_landed(&mut self, deck: usize, request: u64) {
+        if let Some(pending) = self.ipc.deck_loads[deck].take_if(|p| p.request == request) {
+            pending.caller.answer(Ok(Answer::Reply(Reply::ACK)));
+        }
+    }
+
+    pub(crate) fn ipc_deck_load_failed(&mut self, deck: usize, request: u64, message: &str) {
+        if let Some(pending) = self.ipc.deck_loads[deck].take_if(|p| p.request == request) {
+            pending.caller.answer(Err(RpcError::rejected(message)));
+        }
+    }
+
+    /// Releases any waiting `deck.load` caller whose load is no longer active in the engine
+    /// (for example, superseded by another load or Instant Double).
+    pub(crate) fn ipc_settle_superseded_deck_load(&mut self, deck: usize) {
+        if let Some(pending) = self.ipc.deck_loads[deck].as_ref()
+            && self.engine.unsettled_deck_load(deck) != Some(pending.request)
+            && let Some(pending) = self.ipc.deck_loads[deck].take()
+        {
+            pending.caller.answer(Err(RpcError::rejected(format!(
+                "Load on {} was superseded.",
+                deck_label(deck)
+            ))));
         }
     }
 
@@ -682,7 +813,381 @@ impl State {
             crossfader: finite(f64::from(self.params.get(ParamId::CROSSFADER))) as f32,
             deck_a: self.ipc_deck_status(DeckId::A),
             deck_b: self.ipc_deck_status(DeckId::B),
+            mic: Some(self.ipc_mic_summary()),
+            fx: Some(self.ipc_fx_summary()),
         }
+    }
+
+    fn ipc_mic_summary(&self) -> MicSummary {
+        let capture_state = self.engine.mic_input_state();
+        let (kind, _, _) = capture_state_parts(&capture_state);
+        let duck_db = finite_f32(self.talkover_duck_hold_db).max(0.0);
+        MicSummary {
+            enabled: self.params.get_bool(ParamId::MIC_ENABLED),
+            mute: self.params.get_bool(ParamId::MIC_MUTE),
+            ptt_active: self.mic_ptt_hold,
+            capture_state: kind,
+            talkover_enabled: self.params.get_bool(ParamId::MIC_TALKOVER_ENABLED),
+            talkover_active: duck_db >= 0.3,
+            talkover_duck_db: duck_db,
+            peak_level: finite_f32(self.mic_peak_hold).max(0.0),
+            rms_level: finite_f32(self.mic_rms_hold).max(0.0),
+        }
+    }
+
+    fn ipc_fx_summary(&self) -> FxSummary {
+        FxSummary {
+            echo_enabled: self.params.get_bool(ParamId::ECHO_ENABLED),
+            echo_sync: self.params.get_bool(ParamId::ECHO_SYNC),
+            echo_ping_pong: self.params.get_bool(ParamId::ECHO_PING_PONG),
+            reverb_enabled: self.params.get_bool(ParamId::REVERB_ENABLED),
+            reverb_kind: reverb_kind_from_param(self.params.get(ParamId::REVERB_TYPE)),
+            return_level: finite_f32(self.params.get(ParamId::FX_RETURN_LEVEL)),
+            return_hpf_hz: finite_f32(self.params.get(ParamId::FX_RETURN_HPF_HZ)),
+            return_kill: self.params.get_bool(ParamId::FX_RETURN_KILL),
+        }
+    }
+
+    fn ipc_mic_status(&self) -> MicStatusResult {
+        let capture = self.engine.mic_input_state();
+        let (capture_state, active_device, capture_error) = capture_state_parts(&capture);
+        let duck_db = finite_f32(self.talkover_duck_hold_db).max(0.0);
+        MicStatusResult {
+            enabled: self.params.get_bool(ParamId::MIC_ENABLED),
+            device: self.settings.mic_input_device.clone(),
+            active_device,
+            capture_state,
+            capture_error,
+            gain_db: finite_f32(self.params.get(ParamId::MIC_GAIN_DB)),
+            hpf_hz: finite_f32(self.params.get(ParamId::MIC_HPF_HZ)),
+            eq_low_db: finite_f32(self.params.get(ParamId::MIC_EQ_LOW_DB)),
+            eq_high_db: finite_f32(self.params.get(ParamId::MIC_EQ_HIGH_DB)),
+            mute: self.params.get_bool(ParamId::MIC_MUTE),
+            ptt_active: self.mic_ptt_hold,
+            talkover_enabled: self.params.get_bool(ParamId::MIC_TALKOVER_ENABLED),
+            talkover_depth_db: finite_f32(self.params.get(ParamId::MIC_TALKOVER_DEPTH_DB)),
+            talkover_threshold_db: finite_f32(self.params.get(ParamId::MIC_TALKOVER_THRESHOLD_DB)),
+            talkover_duck_db: duck_db,
+            talkover_active: duck_db >= 0.3,
+            echo_send: finite_f32(self.params.get(ParamId::MIC_ECHO_SEND)),
+            reverb_send: finite_f32(self.params.get(ParamId::MIC_REVERB_SEND)),
+            peak_level: finite_f32(self.mic_peak_hold).max(0.0),
+            rms_level: finite_f32(self.mic_rms_hold).max(0.0),
+        }
+    }
+
+    fn ipc_mic_set(
+        &mut self,
+        params: MicSetParams,
+        changed: &mut bool,
+    ) -> Result<MicStatusResult, RpcError> {
+        if params.is_empty() {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "at least one mic setting must be provided",
+            ));
+        }
+        let gain_db = params
+            .gain_db
+            .map(|v| validate_param("gain_db", ParamId::MIC_GAIN_DB, v))
+            .transpose()?;
+        let hpf_hz = params
+            .hpf_hz
+            .map(|v| validate_param("hpf_hz", ParamId::MIC_HPF_HZ, v))
+            .transpose()?;
+        let eq_low_db = params
+            .eq_low_db
+            .map(|v| validate_param("eq_low_db", ParamId::MIC_EQ_LOW_DB, v))
+            .transpose()?;
+        let eq_high_db = params
+            .eq_high_db
+            .map(|v| validate_param("eq_high_db", ParamId::MIC_EQ_HIGH_DB, v))
+            .transpose()?;
+        let talkover_depth_db = params
+            .talkover_depth_db
+            .map(|v| validate_param("talkover_depth_db", ParamId::MIC_TALKOVER_DEPTH_DB, v))
+            .transpose()?;
+        let talkover_threshold_db = params
+            .talkover_threshold_db
+            .map(|v| {
+                validate_param(
+                    "talkover_threshold_db",
+                    ParamId::MIC_TALKOVER_THRESHOLD_DB,
+                    v,
+                )
+            })
+            .transpose()?;
+        let echo_send = params
+            .echo_send
+            .map(|v| validate_param("echo_send", ParamId::MIC_ECHO_SEND, v))
+            .transpose()?;
+        let reverb_send = params
+            .reverb_send
+            .map(|v| validate_param("reverb_send", ParamId::MIC_REVERB_SEND, v))
+            .transpose()?;
+
+        if let Some(raw_device) = params.device {
+            let trimmed = raw_device.trim();
+            let next_device = if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("system default")
+            {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+            match self.engine.set_mic_input_device(next_device.clone()) {
+                Ok(()) => {
+                    self.settings.mic_input_device = next_device;
+                    #[cfg(not(test))]
+                    {
+                        let _ = crate::preset::save_settings(&self.settings);
+                    }
+                    self.mic_input_status = self.engine.mic_input_state();
+                }
+                Err(failure) => {
+                    self.mic_input_status = failure.clone();
+                    return Err(RpcError::rejected(failure.to_string()));
+                }
+            }
+        }
+        if let Some(enabled) = params.enabled {
+            match self.engine.set_mic_enabled(enabled) {
+                Ok(()) => {
+                    self.mic_input_status = self.engine.mic_input_state();
+                }
+                Err(failure) => {
+                    self.mic_input_status = failure.clone();
+                    return Err(RpcError::rejected(failure.to_string()));
+                }
+            }
+        }
+        if let Some(v) = gain_db {
+            self.params.set(ParamId::MIC_GAIN_DB, v);
+        }
+        if let Some(v) = hpf_hz {
+            self.params.set(ParamId::MIC_HPF_HZ, v);
+        }
+        if let Some(v) = eq_low_db {
+            self.params.set(ParamId::MIC_EQ_LOW_DB, v);
+        }
+        if let Some(v) = eq_high_db {
+            self.params.set(ParamId::MIC_EQ_HIGH_DB, v);
+        }
+        if let Some(v) = params.mute {
+            self.params.set_bool(ParamId::MIC_MUTE, v);
+        }
+        if let Some(v) = params.talkover_enabled {
+            self.params.set_bool(ParamId::MIC_TALKOVER_ENABLED, v);
+        }
+        if let Some(v) = talkover_depth_db {
+            self.params.set(ParamId::MIC_TALKOVER_DEPTH_DB, v);
+        }
+        if let Some(v) = talkover_threshold_db {
+            self.params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, v);
+        }
+        if let Some(v) = echo_send {
+            self.params.set(ParamId::MIC_ECHO_SEND, v);
+        }
+        if let Some(v) = reverb_send {
+            self.params.set(ParamId::MIC_REVERB_SEND, v);
+        }
+        *changed = true;
+        Ok(self.ipc_mic_status())
+    }
+
+    fn ipc_fx_status(&self) -> FxStatusResult {
+        FxStatusResult {
+            echo: EchoStatus {
+                enabled: self.params.get_bool(ParamId::ECHO_ENABLED),
+                time_ms: finite_f32(self.params.get(ParamId::ECHO_TIME_MS)),
+                sync: self.params.get_bool(ParamId::ECHO_SYNC),
+                division: echo_division_from_param(self.params.get(ParamId::ECHO_DIVISION)),
+                feedback: finite_f32(self.params.get(ParamId::ECHO_FEEDBACK)),
+                tone: finite_f32(self.params.get(ParamId::ECHO_TONE)),
+                filter_hz: finite_f32(self.params.get(ParamId::ECHO_SEND_BANDPASS_HZ)),
+                saturation: finite_f32(self.params.get(ParamId::ECHO_SATURATION)),
+                ping_pong: self.params.get_bool(ParamId::ECHO_PING_PONG),
+                to_reverb_send: finite_f32(self.params.get(ParamId::ECHO_TO_REVERB_SEND)),
+                return_level: finite_f32(self.params.get(ParamId::ECHO_RETURN)),
+            },
+            reverb: ReverbStatus {
+                enabled: self.params.get_bool(ParamId::REVERB_ENABLED),
+                kind: reverb_kind_from_param(self.params.get(ParamId::REVERB_TYPE)),
+                decay: finite_f32(self.params.get(ParamId::REVERB_DECAY)),
+                damping: finite_f32(self.params.get(ParamId::REVERB_DAMPING)),
+                tone: finite_f32(self.params.get(ParamId::REVERB_TONE)),
+                pre_delay_ms: finite_f32(self.params.get(ParamId::REVERB_PRE_DELAY_MS)),
+                return_level: finite_f32(self.params.get(ParamId::REVERB_RETURN)),
+            },
+            master_return: FxReturnStatus {
+                level: finite_f32(self.params.get(ParamId::FX_RETURN_LEVEL)),
+                hpf_hz: finite_f32(self.params.get(ParamId::FX_RETURN_HPF_HZ)),
+                kill: self.params.get_bool(ParamId::FX_RETURN_KILL),
+            },
+            sends: FxSendsStatus {
+                deck_a: FxSendPair {
+                    echo: finite_f32(self.params.get(ParamId::DECK_A_ECHO_SEND)),
+                    reverb: finite_f32(self.params.get(ParamId::DECK_A_REVERB_SEND)),
+                },
+                deck_b: FxSendPair {
+                    echo: finite_f32(self.params.get(ParamId::DECK_B_ECHO_SEND)),
+                    reverb: finite_f32(self.params.get(ParamId::DECK_B_REVERB_SEND)),
+                },
+                mic: FxSendPair {
+                    echo: finite_f32(self.params.get(ParamId::MIC_ECHO_SEND)),
+                    reverb: finite_f32(self.params.get(ParamId::MIC_REVERB_SEND)),
+                },
+                siren: FxSendPair {
+                    echo: finite_f32(self.params.get(ParamId::SIREN_ECHO_SEND)),
+                    reverb: finite_f32(self.params.get(ParamId::SIREN_REVERB_SEND)),
+                },
+            },
+        }
+    }
+
+    fn ipc_fx_set(
+        &mut self,
+        params: FxSetParams,
+        changed: &mut bool,
+    ) -> Result<FxStatusResult, RpcError> {
+        if params.is_empty() {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "at least one FX setting must be provided",
+            ));
+        }
+        let float_updates = [
+            ("echo_time_ms", ParamId::ECHO_TIME_MS, params.echo_time_ms),
+            (
+                "echo_feedback",
+                ParamId::ECHO_FEEDBACK,
+                params.echo_feedback,
+            ),
+            ("echo_tone", ParamId::ECHO_TONE, params.echo_tone),
+            (
+                "echo_filter_hz",
+                ParamId::ECHO_SEND_BANDPASS_HZ,
+                params.echo_filter_hz,
+            ),
+            (
+                "echo_saturation",
+                ParamId::ECHO_SATURATION,
+                params.echo_saturation,
+            ),
+            (
+                "echo_to_reverb_send",
+                ParamId::ECHO_TO_REVERB_SEND,
+                params.echo_to_reverb_send,
+            ),
+            (
+                "echo_return_level",
+                ParamId::ECHO_RETURN,
+                params.echo_return_level,
+            ),
+            ("reverb_decay", ParamId::REVERB_DECAY, params.reverb_decay),
+            (
+                "reverb_damping",
+                ParamId::REVERB_DAMPING,
+                params.reverb_damping,
+            ),
+            ("reverb_tone", ParamId::REVERB_TONE, params.reverb_tone),
+            (
+                "reverb_pre_delay_ms",
+                ParamId::REVERB_PRE_DELAY_MS,
+                params.reverb_pre_delay_ms,
+            ),
+            (
+                "reverb_return_level",
+                ParamId::REVERB_RETURN,
+                params.reverb_return_level,
+            ),
+            (
+                "return_level",
+                ParamId::FX_RETURN_LEVEL,
+                params.return_level,
+            ),
+            (
+                "return_hpf_hz",
+                ParamId::FX_RETURN_HPF_HZ,
+                params.return_hpf_hz,
+            ),
+            (
+                "deck_a_echo_send",
+                ParamId::DECK_A_ECHO_SEND,
+                params.deck_a_echo_send,
+            ),
+            (
+                "deck_a_reverb_send",
+                ParamId::DECK_A_REVERB_SEND,
+                params.deck_a_reverb_send,
+            ),
+            (
+                "deck_b_echo_send",
+                ParamId::DECK_B_ECHO_SEND,
+                params.deck_b_echo_send,
+            ),
+            (
+                "deck_b_reverb_send",
+                ParamId::DECK_B_REVERB_SEND,
+                params.deck_b_reverb_send,
+            ),
+            (
+                "mic_echo_send",
+                ParamId::MIC_ECHO_SEND,
+                params.mic_echo_send,
+            ),
+            (
+                "mic_reverb_send",
+                ParamId::MIC_REVERB_SEND,
+                params.mic_reverb_send,
+            ),
+            (
+                "siren_echo_send",
+                ParamId::SIREN_ECHO_SEND,
+                params.siren_echo_send,
+            ),
+            (
+                "siren_reverb_send",
+                ParamId::SIREN_REVERB_SEND,
+                params.siren_reverb_send,
+            ),
+        ];
+        // Validate every float before mutating anything so a rejected call leaves state unchanged.
+        let mut validated = Vec::new();
+        for (field, id, value) in float_updates {
+            if let Some(v) = value {
+                validated.push((id, validate_param(field, id, v)?));
+            }
+        }
+        for (id, value) in validated {
+            self.params.set(id, value);
+        }
+        if let Some(v) = params.echo_enabled {
+            self.params.set_bool(ParamId::ECHO_ENABLED, v);
+        }
+        if let Some(v) = params.echo_sync {
+            self.params.set_bool(ParamId::ECHO_SYNC, v);
+        }
+        if let Some(division) = params.echo_division {
+            self.params
+                .set(ParamId::ECHO_DIVISION, echo_division_to_param(division));
+        }
+        if let Some(v) = params.echo_ping_pong {
+            self.params.set_bool(ParamId::ECHO_PING_PONG, v);
+        }
+        if let Some(v) = params.reverb_enabled {
+            self.params.set_bool(ParamId::REVERB_ENABLED, v);
+        }
+        if let Some(kind) = params.reverb_kind {
+            self.params
+                .set(ParamId::REVERB_TYPE, reverb_kind_to_param(kind));
+        }
+        if let Some(v) = params.return_kill {
+            self.params.set_bool(ParamId::FX_RETURN_KILL, v);
+        }
+        *changed = true;
+        Ok(self.ipc_fx_status())
     }
 
     fn ipc_deck_status(&self, id: DeckId) -> DeckStatusResult {
@@ -742,6 +1247,7 @@ impl State {
             sync: self.params.get_bool(ParamId::DECK_SYNCS[deck]),
             master: self.params.get_bool(ParamId::DECK_MASTERS[deck]),
             quantize: self.deck_quantize[deck],
+            load_error: self.deck_last_load_error[deck].clone(),
         }
     }
 

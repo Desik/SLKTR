@@ -137,3 +137,60 @@ fn losing_one_source_releases_only_its_holds() {
     state.release_midi_holds();
     assert_eq!(held(&state), [false; 5]);
 }
+
+#[test]
+fn mic_ptt_releases_on_focus_loss_global_stop_midi_unplug_and_preset_recall() {
+    let mut state = dual_deck_state();
+    let tx = &mut Tx::default();
+
+    // Pointer hold activates PTT and releases on focus loss.
+    state.hold_with_pointer(HeldControl::MicPtt, true);
+    assert!(state.mic_ptt_active());
+    assert!(state.engine.mic_ptt_held());
+    state.release_window_holds();
+    assert!(!state.mic_ptt_active());
+    assert!(!state.engine.mic_ptt_held());
+
+    // MIDI Learn binds MidiAction::MicPtt and releases cleanly on Note Off and unplug.
+    let ptt_note = |velocity| MidiEvent::Note {
+        channel: 1,
+        note: 60,
+        velocity,
+    };
+    state
+        .mapping
+        .learn_action_binding(MidiAction::MicPtt, ptt_note(127));
+    assert!(state.handle_midi(ptt_note(127), tx));
+    assert!(state.mic_ptt_active());
+    assert!(state.engine.mic_ptt_held());
+    assert!(state.handle_midi(ptt_note(0), tx));
+    assert!(!state.mic_ptt_active());
+    assert!(!state.engine.mic_ptt_held());
+
+    // MIDI unplug releases held PTT.
+    assert!(state.handle_midi(ptt_note(127), tx));
+    assert!(state.mic_ptt_active());
+    state.release_midi_holds();
+    assert!(!state.mic_ptt_active());
+    assert!(!state.engine.mic_ptt_held());
+
+    // Preset recall keeps an OFF mic silent and releases any held PTT.
+    state.params.set_bool(ParamId::MIC_ENABLED, false);
+    state.hold_with_pointer(HeldControl::MicPtt, true);
+    assert!(state.mic_ptt_active());
+    let legacy = SoundPreset::from_json(
+        r#"{"schema_version":1,"name":"Legacy","parameters":{"echo_feedback":0.55}}"#,
+    )
+    .unwrap();
+    state.apply_preset(&legacy);
+    assert!(!state.params.get_bool(ParamId::MIC_ENABLED));
+    assert!(!state.mic_ptt_active());
+    assert!(!state.engine.mic_ptt_held());
+
+    // Global Stop releases held PTT.
+    state.hold_with_pointer(HeldControl::MicPtt, true);
+    assert!(state.mic_ptt_active());
+    state.global_stop();
+    assert!(!state.mic_ptt_active());
+    assert!(!state.engine.mic_ptt_held());
+}

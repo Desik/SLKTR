@@ -24,6 +24,8 @@ pub(crate) enum HeldControl {
         band: usize,
     },
     FxHold(usize),
+    /// Momentary Mic Push-to-Talk. Overrides `MIC_MUTE` while held (when `MIC_ENABLED` is true).
+    MicPtt,
 }
 
 impl HeldControl {
@@ -36,6 +38,7 @@ impl HeldControl {
             Self::Nudge { deck, .. } => ParamId::DECK_NUDGES[deck],
             Self::BandKill { deck, band } => ParamId::BAND_KILL_MOMENTARIES[deck][band],
             Self::FxHold(deck) => return LearnTarget::Action(MidiAction::DeckFxHold(deck)),
+            Self::MicPtt => return LearnTarget::Action(MidiAction::MicPtt),
         })
     }
 
@@ -233,6 +236,19 @@ impl State {
         }
     }
 
+    pub(crate) fn hold_mic_ptt_with_midi(&mut self, event: MidiEvent) {
+        let (source, released) = midi_source(event);
+        if !released {
+            self.begin_hold(HeldControl::MicPtt, source);
+        }
+    }
+
+    /// Releases every active Push-to-Talk hold (used on preset recall so an OFF mic stays silent).
+    pub(crate) fn release_mic_ptt_holds(&mut self) {
+        self.release_holds(|control, _| control == HeldControl::MicPtt);
+        self.set_mic_ptt_hold(false);
+    }
+
     /// The window lost focus: no more key-ups will come.
     pub(crate) fn release_window_holds(&mut self) {
         self.release_holds(|_, source| !source.is_midi());
@@ -312,6 +328,7 @@ impl State {
                 .params
                 .set_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band], held),
             HeldControl::FxHold(deck) => self.set_fx_hold(deck, held),
+            HeldControl::MicPtt => self.set_mic_ptt_hold(held),
         }
     }
 }

@@ -198,13 +198,18 @@ impl State {
                 self.phones_output_devices = self.engine.phones_output_devices();
                 self.main_ch34_available = self.engine.main_supports_ch34();
             }
-            DropdownId::DeckInput(_) => self.input_devices = self.engine.live_input_devices(),
+            DropdownId::DeckInput(_) | DropdownId::MicInput => {
+                self.input_devices = self.engine.live_input_devices();
+            }
             _ => {}
         }
         let in_hamburger = self.hamburger_pane().is_some()
             && matches!(
                 id,
-                DropdownId::Output | DropdownId::PhonesOutput | DropdownId::DeckInput(_)
+                DropdownId::Output
+                    | DropdownId::PhonesOutput
+                    | DropdownId::DeckInput(_)
+                    | DropdownId::MicInput
             );
         self.popover = Some(if in_hamburger {
             Popover::Hamburger(HamburgerPane::Dropdown(id))

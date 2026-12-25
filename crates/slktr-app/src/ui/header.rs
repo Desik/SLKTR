@@ -621,6 +621,18 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         )
         .child(
             workspace_key(
+                "mic-toggle",
+                "MIC",
+                &icons::MIC,
+                state.mic_visible || state.params.get_bool(ParamId::MIC_ENABLED),
+                p.violet,
+                52.,
+            )
+            .help("Mic channel strip")
+            .on_press(State::toggle_mic_panel),
+        )
+        .child(
+            workspace_key(
                 "sampler-toggle",
                 "SAMPLER",
                 &icons::SAMPLER,
@@ -896,7 +908,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             state,
             p,
             "MIC INPUT",
-            DropdownId::DeckInput(0),
+            DropdownId::MicInput,
             p.violet,
         ));
 

@@ -4,9 +4,11 @@ use super::*;
 use crate::db::{LibraryDb, LibrarySnapshot};
 use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use slktr_ipc::protocol::{
-    BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad, DeckLoadParams,
-    DeckParams, DeckPause, DeckPlay, DeckSource, DeckStatus, DeckStatusResult, DeckTogglePlay,
-    InstantDoubleParams, LibraryReload, NoParams, PingResult, REJECTED, UNAUTHORIZED,
+    APP_CLOSING, AppStatus, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble,
+    DeckLoad, DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckSource, DeckStatus,
+    DeckStatusResult, DeckTogglePlay, EchoDivision, FxSet, FxSetParams, FxStatus, INVALID_PARAMS,
+    InstantDoubleParams, LibraryReload, MicCaptureKind, MicSet, MicSetParams, MicStatus, NoParams,
+    PingResult, REJECTED, ReverbKind, UNAUTHORIZED,
 };
 use slktr_ipc::{Endpoint, IpcClient, IpcError, TcpConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -478,7 +480,13 @@ fn dropping_the_app_releases_waiting_clients() {
     drop(state);
     for _ in 0..2 {
         let result = results.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(result.is_err(), "answered by a closing app");
+        match result {
+            Err(IpcError::Rpc(ref error)) if error.code == APP_CLOSING => {
+                assert_eq!(result.unwrap_err().kind(), "not_running");
+            }
+            Err(IpcError::Disconnected) => {}
+            other => panic!("expected APP_CLOSING or Disconnected on shutdown, got {other:?}"),
+        }
     }
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -642,4 +650,190 @@ fn tcp_and_local_clients_drive_the_same_app() {
     let mut remote = IpcClient::connect_tcp(addr, Some(TOKEN)).unwrap();
     let status = drive(&mut state, || remote.call::<DeckStatus>(&A)).unwrap();
     assert_eq!(status.deck, DeckId::A);
+}
+
+#[test]
+fn corrupt_deck_load_surfaces_decode_failure_and_keeps_previous_track() {
+    let dir = TempDir::new();
+    let good = silent_wav(&dir.0, 5);
+    let corrupt = dir.0.join("corrupt.wav");
+    std::fs::write(&corrupt, b"not a valid wav file").unwrap();
+
+    let (mut state, mut client, _) = serve(None);
+    let loaded = load_tone(&mut state, &mut client, &good);
+    assert_eq!(loaded.title.as_deref(), Some("tone"));
+    assert_eq!(loaded.load_error, None);
+
+    let message = drive(&mut state, || {
+        rejected(client.call::<DeckLoad>(&load(DeckId::A, &corrupt)))
+    });
+    assert!(
+        message.contains("Could not load that file on Deck A"),
+        "{message}"
+    );
+
+    let after = drive(&mut state, || client.call::<DeckStatus>(&A)).unwrap();
+    assert!(!after.loading);
+    assert_eq!(after.title.as_deref(), Some("tone"));
+    assert!(after.load_error.is_some(), "{after:?}");
+
+    // A later successful load clears the recorded error.
+    let reloaded = load_tone(&mut state, &mut client, &good);
+    assert_eq!(reloaded.load_error, None);
+}
+
+#[test]
+fn mic_and_fx_ipc_commands_drive_real_state_and_status() {
+    let (mut state, mut client, _) = serve(None);
+
+    let initial_status = drive(&mut state, || client.call::<AppStatus>(&NoParams {})).unwrap();
+    let mic_summary = initial_status.mic.expect("AppStatus includes mic summary");
+    let fx_summary = initial_status.fx.expect("AppStatus includes fx summary");
+    assert!(!mic_summary.enabled);
+    assert_eq!(mic_summary.capture_state, MicCaptureKind::Off);
+    assert!(!fx_summary.return_kill);
+
+    // Reject empty and out-of-range Mic updates without mutating state.
+    for bad in [
+        MicSetParams::default(),
+        MicSetParams {
+            gain_db: Some(24.0),
+            ..Default::default()
+        },
+        MicSetParams {
+            hpf_hz: Some(10.0),
+            ..Default::default()
+        },
+    ] {
+        let err = drive(&mut state, || client.call::<MicSet>(&bad)).unwrap_err();
+        assert!(
+            matches!(err, IpcError::Rpc(ref rpc) if rpc.code == INVALID_PARAMS),
+            "{err:?}"
+        );
+    }
+
+    let updated_mic = drive(&mut state, || {
+        client.call::<MicSet>(&MicSetParams {
+            enabled: Some(true),
+            device: Some("Test Input".into()),
+            gain_db: Some(-4.5),
+            hpf_hz: Some(110.0),
+            eq_low_db: Some(2.0),
+            eq_high_db: Some(-1.5),
+            mute: Some(true),
+            talkover_enabled: Some(true),
+            talkover_depth_db: Some(-15.0),
+            talkover_threshold_db: Some(-30.0),
+            echo_send: Some(0.35),
+            reverb_send: Some(0.25),
+        })
+    })
+    .unwrap();
+    assert!(updated_mic.enabled);
+    assert_eq!(updated_mic.device.as_deref(), Some("Test Input"));
+    assert_eq!(updated_mic.capture_state, MicCaptureKind::Open);
+    assert!((updated_mic.gain_db - (-4.5)).abs() < 1e-4);
+    assert!((updated_mic.hpf_hz - 110.0).abs() < 1e-4);
+    assert!((updated_mic.eq_low_db - 2.0).abs() < 1e-4);
+    assert!((updated_mic.eq_high_db - (-1.5)).abs() < 1e-4);
+    assert!(updated_mic.mute);
+    assert!(updated_mic.talkover_enabled);
+    assert!((updated_mic.talkover_depth_db - (-15.0)).abs() < 1e-4);
+    assert!((updated_mic.talkover_threshold_db - (-30.0)).abs() < 1e-4);
+    assert!((updated_mic.echo_send - 0.35).abs() < 1e-4);
+    assert!((updated_mic.reverb_send - 0.25).abs() < 1e-4);
+    assert_eq!(
+        drive(&mut state, || client.call::<MicStatus>(&NoParams {})).unwrap(),
+        updated_mic
+    );
+
+    // Clearing device with "default" restores system default.
+    let reset_dev = drive(&mut state, || {
+        client.call::<MicSet>(&MicSetParams {
+            device: Some("default".into()),
+            hpf_hz: Some(0.0),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    assert_eq!(reset_dev.device, None);
+    assert_eq!(reset_dev.hpf_hz, 0.0);
+
+    // Reject empty and out-of-range FX updates atomically (no partial writes).
+    let before_fx = drive(&mut state, || client.call::<FxStatus>(&NoParams {})).unwrap();
+    for bad in [
+        FxSetParams::default(),
+        FxSetParams {
+            echo_ping_pong: Some(true),
+            return_hpf_hz: Some(999.0),
+            ..Default::default()
+        },
+    ] {
+        let err = drive(&mut state, || client.call::<FxSet>(&bad)).unwrap_err();
+        assert!(
+            matches!(err, IpcError::Rpc(ref rpc) if rpc.code == INVALID_PARAMS),
+            "{err:?}"
+        );
+    }
+    assert_eq!(
+        drive(&mut state, || client.call::<FxStatus>(&NoParams {})).unwrap(),
+        before_fx
+    );
+
+    let updated_fx = drive(&mut state, || {
+        client.call::<FxSet>(&FxSetParams {
+            echo_enabled: Some(true),
+            echo_time_ms: Some(420.0),
+            echo_sync: Some(true),
+            echo_division: Some(EchoDivision::Eighth),
+            echo_feedback: Some(0.7),
+            echo_tone: Some(0.45),
+            echo_filter_hz: Some(3_200.0),
+            echo_saturation: Some(0.5),
+            echo_ping_pong: Some(true),
+            echo_to_reverb_send: Some(0.4),
+            echo_return_level: Some(0.85),
+            reverb_enabled: Some(true),
+            reverb_kind: Some(ReverbKind::Room),
+            reverb_decay: Some(0.75),
+            reverb_damping: Some(0.35),
+            reverb_tone: Some(0.6),
+            reverb_pre_delay_ms: Some(30.0),
+            reverb_return_level: Some(0.65),
+            return_level: Some(0.9),
+            return_hpf_hz: Some(120.0),
+            return_kill: Some(true),
+            deck_a_echo_send: Some(0.5),
+            deck_a_reverb_send: Some(0.2),
+            deck_b_echo_send: Some(0.15),
+            deck_b_reverb_send: Some(0.45),
+            mic_echo_send: Some(0.4),
+            mic_reverb_send: Some(0.3),
+            siren_echo_send: Some(0.8),
+            siren_reverb_send: Some(0.6),
+        })
+    })
+    .unwrap();
+    assert!((updated_fx.echo.time_ms - 420.0).abs() < 1e-4);
+    assert!(updated_fx.echo.sync);
+    assert_eq!(updated_fx.echo.division, EchoDivision::Eighth);
+    assert!(updated_fx.echo.ping_pong);
+    assert!((updated_fx.echo.saturation - 0.5).abs() < 1e-4);
+    assert!((updated_fx.echo.to_reverb_send - 0.4).abs() < 1e-4);
+    assert_eq!(updated_fx.reverb.kind, ReverbKind::Room);
+    assert!((updated_fx.reverb.pre_delay_ms - 30.0).abs() < 1e-4);
+    assert!((updated_fx.master_return.level - 0.9).abs() < 1e-4);
+    assert!((updated_fx.master_return.hpf_hz - 120.0).abs() < 1e-4);
+    assert!(updated_fx.master_return.kill);
+    assert!((updated_fx.sends.deck_a.echo - 0.5).abs() < 1e-4);
+    assert!((updated_fx.sends.deck_b.reverb - 0.45).abs() < 1e-4);
+    assert!((updated_fx.sends.mic.echo - 0.4).abs() < 1e-4);
+    assert!((updated_fx.sends.siren.reverb - 0.6).abs() < 1e-4);
+
+    let after_status = drive(&mut state, || client.call::<AppStatus>(&NoParams {})).unwrap();
+    let mic_after = after_status.mic.unwrap();
+    let fx_after = after_status.fx.unwrap();
+    assert!(mic_after.enabled && mic_after.mute && mic_after.talkover_enabled);
+    assert!(fx_after.echo_sync && fx_after.echo_ping_pong && fx_after.return_kill);
+    assert_eq!(fx_after.reverb_kind, ReverbKind::Room);
 }

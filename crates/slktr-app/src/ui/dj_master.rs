@@ -414,7 +414,7 @@ fn center_column(state: &State, p: &Palette) -> El {
                 .child(control(
                     "dj-master-mic",
                     "MIC",
-                    ParamId::INPUT_GAIN,
+                    ParamId::MIC_GAIN_DB,
                     p.violet,
                 ))
                 .child(control(

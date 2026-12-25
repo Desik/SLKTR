@@ -497,8 +497,33 @@ pub(super) trait WheelControl: Sized {
         })
     }
 
-    /// Steps a parameter along its own curve.
+    /// Steps a parameter along its own curve. `MIC_HPF_HZ` steps straight from `OFF` (`0 Hz`)
+    /// to `20 Hz` on scroll up and snaps back to `OFF` below `20 Hz` on scroll down.
     fn wheel_param(self, id: ParamId) -> El {
+        if id == ParamId::MIC_HPF_HZ {
+            return self.wheel_edit(move |state, notches| {
+                const MIN_ACTIVE_HZ: f32 = 20.0;
+                let spec = id.spec();
+                let current = state.param(id);
+                let next = if current < MIN_ACTIVE_HZ {
+                    if notches > 0.0 { MIN_ACTIVE_HZ } else { 0.0 }
+                } else {
+                    let position = spec.normalize(current);
+                    let stepped = wheel_moved(position, notches * WHEEL_STEP, 0.0, 1.0);
+                    let hz = spec.denormalize(stepped);
+                    if notches < 0.0 && hz < MIN_ACTIVE_HZ {
+                        0.0
+                    } else {
+                        hz.clamp(MIN_ACTIVE_HZ, spec.max)
+                    }
+                };
+                let changed = (next - current).abs() > 1.0e-5;
+                if changed {
+                    state.set_param(id, next);
+                }
+                changed
+            });
+        }
         self.wheel_position(
             move |state| id.spec().normalize(state.param(id)),
             move |state, position| state.set_param(id, id.spec().denormalize(position)),
@@ -704,7 +729,11 @@ where
                 drag.data = fraction;
             }
             let next = (drag.data - drag.dy / 150.0).clamp(0.0, 1.0);
-            state.set_param(id, spec.denormalize(next));
+            let mut denorm = spec.denormalize(next);
+            if id == ParamId::MIC_HPF_HZ && denorm < 20.0 {
+                denorm = 0.0;
+            }
+            state.set_param(id, denorm);
         })
         .wheel_param(id)
         .on_double_press(move |state: &mut State| {
@@ -1592,7 +1621,7 @@ struct MenuOption {
 fn dropdown_width(id: DropdownId) -> f32 {
     match id {
         DropdownId::Output | DropdownId::PhonesOutput => 250.0,
-        DropdownId::DeckInput(_) => 230.0,
+        DropdownId::DeckInput(_) | DropdownId::MicInput => 230.0,
         DropdownId::Skin => 150.0,
         DropdownId::SoundPreset => 220.0,
         DropdownId::SampleKit => 160.0,
@@ -1644,7 +1673,7 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
     match id {
         DropdownId::Output | DropdownId::SoundPreset => p.green,
         DropdownId::PhonesOutput | DropdownId::SampleKit => p.amber,
-        DropdownId::Skin => p.violet,
+        DropdownId::Skin | DropdownId::MicInput => p.violet,
         DropdownId::DeckInput(0) => p.deck_a,
         DropdownId::DeckInput(_) => p.deck_b,
         DropdownId::ModulePreset(module) => module_accent(p, module),
@@ -1660,6 +1689,7 @@ fn dropdown_name(id: DropdownId) -> &'static str {
         DropdownId::SampleKit => "Sample preset",
         DropdownId::DeckInput(0) => "Deck A input",
         DropdownId::DeckInput(_) => "Deck B input",
+        DropdownId::MicInput => "Mic input",
         DropdownId::ModulePreset(ModuleKind::Siren) => "Dub siren preset",
         DropdownId::ModulePreset(ModuleKind::Echo) => "Tape echo preset",
         DropdownId::ModulePreset(ModuleKind::Reverb) => "Reverb preset",
@@ -1672,6 +1702,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::Output => state.output_device_label(),
         DropdownId::PhonesOutput => state.phones_output_label(),
         DropdownId::DeckInput(deck) => state.deck_input_device_name(deck),
+        DropdownId::MicInput => state.mic_input_device_name(),
         DropdownId::Skin => state.settings.theme.label().to_owned(),
         DropdownId::SoundPreset => state.sound_preset_label(),
         DropdownId::SampleKit => {
@@ -1829,7 +1860,7 @@ fn dropdown_trigger_impl(
         Some(value) => (value.to_owned(), true),
         None => (full_value, false),
     };
-    let input = matches!(id, DropdownId::DeckInput(_));
+    let input = matches!(id, DropdownId::DeckInput(_) | DropdownId::MicInput);
     let skin_swatches =
         (id == DropdownId::Skin).then(|| skin_palette_preview(state.settings.theme));
     let height = if skin_swatches.is_some() {
@@ -1986,6 +2017,27 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                             deck,
                             index: index + 1,
                         },
+                        active: saved == Some(device.name()),
+                        swatches: None,
+                    }),
+            );
+        }
+        DropdownId::MicInput => {
+            let saved = state.settings.mic_input_device.as_deref();
+            options.push(MenuOption {
+                label: "System Default".to_owned(),
+                action: DropdownAction::SelectMicInput(0),
+                active: saved.is_none(),
+                swatches: None,
+            });
+            options.extend(
+                state
+                    .input_devices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, device)| MenuOption {
+                        label: device.name().to_owned(),
+                        action: DropdownAction::SelectMicInput(index + 1),
                         active: saved == Some(device.name()),
                         swatches: None,
                     }),
@@ -2388,5 +2440,50 @@ mod tests {
         rig.wheel(key, notch(-1.0, false));
         rig.wheel(key, notch(-1.0, false));
         assert_eq!(rig.0.state.live_hpf_hz[0], 0.0);
+    }
+
+    #[test]
+    fn wheel_steps_mic_hpf_from_off_to_20hz_and_edits_new_mic_and_fx_knobs() {
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.library_visible = false;
+            state.mic_visible = true;
+            state.fx_visible = true;
+            state.params.set(ParamId::MIC_HPF_HZ, 0.0);
+        });
+        let hpf = "mic-hpf";
+        assert_eq!(rig.0.state.param(ParamId::MIC_HPF_HZ), 0.0);
+        // Even a Shift-fine notch up from OFF steps straight to 20 Hz.
+        rig.wheel(hpf, notch(1.0, true));
+        assert_eq!(rig.0.state.param(ParamId::MIC_HPF_HZ), 20.0);
+        rig.wheel(hpf, notch(1.0, false));
+        assert!(rig.0.state.param(ParamId::MIC_HPF_HZ) > 20.0);
+        // Scrolling back below 20 Hz snaps cleanly to OFF (0.0 Hz).
+        rig.wheel(hpf, notch(-1.0, false));
+        rig.wheel(hpf, notch(-1.0, false));
+        assert_eq!(rig.0.state.param(ParamId::MIC_HPF_HZ), 0.0);
+
+        for (key, id) in [
+            ("mic-gain", ParamId::MIC_GAIN_DB),
+            ("mic-eq-low", ParamId::MIC_EQ_LOW_DB),
+            ("mic-echo-send", ParamId::MIC_ECHO_SEND),
+            ("echo-saturation", ParamId::ECHO_SATURATION),
+            ("echo-to-reverb", ParamId::ECHO_TO_REVERB_SEND),
+            ("reverb-pre-delay", ParamId::REVERB_PRE_DELAY_MS),
+            ("fx-return-hpf", ParamId::FX_RETURN_HPF_HZ),
+            ("fx-return-level", ParamId::FX_RETURN_LEVEL),
+        ] {
+            let before = rig.0.state.param(id);
+            let dir = if id == ParamId::FX_RETURN_LEVEL {
+                -1.0
+            } else {
+                1.0
+            };
+            rig.wheel(key, notch(dir, false));
+            assert_ne!(
+                rig.0.state.param(id),
+                before,
+                "{key} should respond to wheel"
+            );
+        }
     }
 }

@@ -250,12 +250,13 @@ pub enum DropdownId {
     Skin,
     SoundPreset,
     DeckInput(usize),
+    MicInput,
     ModulePreset(ModuleKind),
     SampleKit,
 }
 
 impl DropdownId {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
     pub const ALL: [DropdownId; Self::COUNT] = [
         DropdownId::Output,
         DropdownId::PhonesOutput,
@@ -263,6 +264,7 @@ impl DropdownId {
         DropdownId::SoundPreset,
         DropdownId::DeckInput(0),
         DropdownId::DeckInput(1),
+        DropdownId::MicInput,
         DropdownId::ModulePreset(ModuleKind::Siren),
         DropdownId::ModulePreset(ModuleKind::Echo),
         DropdownId::ModulePreset(ModuleKind::Reverb),
@@ -278,11 +280,12 @@ impl DropdownId {
             DropdownId::SoundPreset => 3,
             DropdownId::DeckInput(0) => 4,
             DropdownId::DeckInput(_) => 5,
-            DropdownId::ModulePreset(ModuleKind::Siren) => 6,
-            DropdownId::ModulePreset(ModuleKind::Echo) => 7,
-            DropdownId::ModulePreset(ModuleKind::Reverb) => 8,
-            DropdownId::ModulePreset(ModuleKind::Filter) => 9,
-            DropdownId::SampleKit => 10,
+            DropdownId::MicInput => 6,
+            DropdownId::ModulePreset(ModuleKind::Siren) => 7,
+            DropdownId::ModulePreset(ModuleKind::Echo) => 8,
+            DropdownId::ModulePreset(ModuleKind::Reverb) => 9,
+            DropdownId::ModulePreset(ModuleKind::Filter) => 10,
+            DropdownId::SampleKit => 11,
         }
     }
 }
@@ -317,6 +320,7 @@ pub enum DropdownAction {
     SelectOutput(usize),
     SelectPhonesOutput(PhonesMenuChoice),
     SelectDeckInput { deck: usize, index: usize },
+    SelectMicInput(usize),
     SelectSkin(usize),
     SelectSoundPreset(SoundPresetChoice),
     SelectSampleKit(usize),
@@ -859,6 +863,8 @@ pub struct State {
     last_crate_references: [CrateReference; 2],
     /// The load each deck's current track came from. Zero when it did not come from a load.
     pub(crate) deck_loaded_request: [u64; 2],
+    /// Error from the most recent failed load on each deck, cleared when a later load lands.
+    pub(crate) deck_last_load_error: [Option<String>; 2],
     /// Unified Library engine & virtualized row cache (Phase 3).
     pub library: library::LibraryState,
     pub library_search_edit: TextEdit,
@@ -1037,6 +1043,16 @@ pub struct State {
     pub live_reverb_return: Live<f32>,
     pub live_echo_return_segment: SegmentMeter,
     pub live_reverb_return_segment: SegmentMeter,
+    pub live_mic_segment: SegmentMeter,
+    pub live_talkover_duck: LiveText,
+    pub live_talkover_active: Live<f32>,
+    pub mic_input_status: CaptureState,
+    pub mic_ptt_hold: bool,
+    pub mic_visible: bool,
+    mic_peak_hold: f32,
+    mic_rms_hold: f32,
+    talkover_duck_hold_db: f32,
+    last_talkover_tenths: i32,
     pub deck_time_warning: [bool; 2],
     pub live_time_warning: [Live<f32>; 2],
     pub live_autodj_pulse: Live<f32>,
@@ -1145,6 +1161,7 @@ impl State {
             settings.deck_a_input_device.clone(),
             settings.deck_b_input_device.clone(),
         ]);
+        let _ = engine.set_mic_input_device(settings.mic_input_device.clone());
         #[cfg(debug_assertions)]
         let source_override = {
             let source_env = staging::apply_source_env(&params);
@@ -1204,6 +1221,7 @@ impl State {
         let deck_backspinning = std::array::from_fn(|deck| engine.is_backspinning(deck));
         let input_devices = engine.cached_live_input_devices();
         let deck_input_status = std::array::from_fn(|deck| engine.deck_input_state(deck));
+        let mic_input_status = engine.mic_input_state();
         let live_buf_ms =
             std::array::from_fn(|deck| sanitize_live_buf_ms(engine.deck_live_buffer_ms(deck)));
         let live_hpf_hz =
@@ -1282,6 +1300,7 @@ impl State {
             crate_search_edits: std::array::from_fn(|_| TextEdit::default()),
             last_crate_references: [CrateReference::default(); 2],
             deck_loaded_request: [0, 0],
+            deck_last_load_error: [None, None],
             library,
             library_search_edit: TextEdit::default(),
             library_search_pending: false,
@@ -1420,6 +1439,16 @@ impl State {
             live_reverb_return: Live::new(0.0),
             live_echo_return_segment: SegmentMeter::new(),
             live_reverb_return_segment: SegmentMeter::new(),
+            live_mic_segment: SegmentMeter::new(),
+            live_talkover_duck: LiveText::new("IDLE"),
+            live_talkover_active: Live::new(0.0),
+            mic_input_status,
+            mic_ptt_hold: false,
+            mic_visible: false,
+            mic_peak_hold: 0.0,
+            mic_rms_hold: 0.0,
+            talkover_duck_hold_db: 0.0,
+            last_talkover_tenths: i32::MIN,
             deck_time_warning: [false; 2],
             live_time_warning: std::array::from_fn(|_| Live::new(1.0)),
             live_autodj_pulse: Live::new(1.0),
@@ -1522,11 +1551,73 @@ impl State {
     }
 
     pub fn toggle_param(&mut self, id: ParamId) {
+        if id == ParamId::MIC_ENABLED {
+            self.toggle_mic_enabled();
+            return;
+        }
         if self.arm_learn(id) {
             return;
         }
         self.sound_preset_active = None;
         self.params.set_bool(id, !self.params.get_bool(id));
+    }
+
+    pub fn toggle_mic_panel(&mut self) {
+        self.mic_visible = !self.mic_visible;
+    }
+
+    pub fn mic_ptt_active(&self) -> bool {
+        self.mic_ptt_hold
+    }
+
+    fn set_mic_ptt_hold(&mut self, held: bool) {
+        self.mic_ptt_hold = held;
+        self.engine.set_mic_ptt_hold(held);
+    }
+
+    pub fn toggle_mic_enabled(&mut self) {
+        if self.arm_learn(ParamId::MIC_ENABLED) {
+            return;
+        }
+        let next = !self.params.get_bool(ParamId::MIC_ENABLED);
+        match self.engine.set_mic_enabled(next) {
+            Ok(()) => {
+                self.mic_input_status = self.engine.mic_input_state();
+                self.status = if next {
+                    format!("Mic ON ({}).", self.mic_input_device_name())
+                } else {
+                    "Mic OFF.".to_owned()
+                };
+            }
+            Err(failure) => {
+                self.mic_input_status = failure.clone();
+                self.status = format!("Mic: {failure}");
+            }
+        }
+    }
+
+    pub fn mic_input_device_name(&self) -> String {
+        self.settings
+            .mic_input_device
+            .clone()
+            .unwrap_or_else(|| "SYSTEM DEFAULT".to_owned())
+    }
+
+    pub fn set_mic_input_device(&mut self, name: Option<String>) {
+        match self.engine.set_mic_input_device(name.clone()) {
+            Ok(()) => {
+                self.settings.mic_input_device = name;
+                self.status = match preset::save_settings(&self.settings) {
+                    Ok(()) => format!("Mic input: {}", self.mic_input_device_name()),
+                    Err(error) => format!("Mic input changed; could not save settings: {error}"),
+                };
+                self.mic_input_status = self.engine.mic_input_state();
+            }
+            Err(failure) => {
+                self.status = format!("Mic input: {failure}");
+                self.mic_input_status = failure;
+            }
+        }
     }
 
     /// Master-clock election is a radio group: enabling one deck clears the other.
@@ -3874,6 +3965,16 @@ impl State {
                 };
                 self.set_deck_input_device(deck, name);
             }
+            DropdownAction::SelectMicInput(index) => {
+                let name = if index == 0 {
+                    None
+                } else {
+                    self.input_devices
+                        .get(index - 1)
+                        .map(|device| device.name().to_owned())
+                };
+                self.set_mic_input_device(name);
+            }
             DropdownAction::SelectSkin(index) => {
                 if let Some(theme) = Theme::ALL.get(index) {
                     self.set_theme(*theme);
@@ -4798,12 +4899,15 @@ impl State {
     }
 
     fn apply_preset(&mut self, preset: &SoundPreset) {
+        self.release_mic_ptt_holds();
         match preset.apply(&self.params) {
             Ok(()) => {
                 self.module_presets = [None; 4];
                 // The persisted layout owns the unseen-crossfader override.
                 self.sync_single_deck_audio();
                 self.sync_preset_sources();
+                let _ = self.engine.sync_mic_source();
+                self.mic_input_status = self.engine.mic_input_state();
                 self.status = format!("Preset loaded: {}", preset.name);
             }
             Err(error) => self.status = format!("Could not apply preset: {error}"),
@@ -6986,7 +7090,7 @@ impl State {
             MidiAction::CrateToggle => self.toggle_crate(self.active_crate_deck()),
             MidiAction::GlobalStop => self.global_stop(),
             // Momentary: always arrives as `Dispatch::ActionHold`.
-            MidiAction::DeckFxHold(_) => {}
+            MidiAction::DeckFxHold(_) | MidiAction::MicPtt => {}
             MidiAction::HotCue { deck, slot } if deck < 2 && slot < HOT_CUE_SLOTS as usize => {
                 self.trigger_hot_cue(deck, slot);
             }
@@ -7045,14 +7149,22 @@ impl State {
             return true;
         }
         match self.mapping.dispatch(event, &self.params) {
-            Dispatch::Handled => true,
+            Dispatch::Handled => {
+                if self.mapping.mapped_param(event) == Some(ParamId::MIC_ENABLED) {
+                    let _ = self.engine.sync_mic_source();
+                    self.mic_input_status = self.engine.mic_input_state();
+                }
+                true
+            }
             Dispatch::Action(action) => {
                 self.perform_midi_action(action, tx);
                 true
             }
             Dispatch::ActionHold(action, _) => {
-                if let MidiAction::DeckFxHold(deck) = action {
-                    self.hold_fx_with_midi(deck, event);
+                match action {
+                    MidiAction::DeckFxHold(deck) => self.hold_fx_with_midi(deck, event),
+                    MidiAction::MicPtt => self.hold_mic_ptt_with_midi(event),
+                    _ => {}
                 }
                 true
             }
@@ -7135,13 +7247,14 @@ impl State {
 
     /// Gives each deck the identity of a track that landed on it and reports failed loads, which
     /// leave the deck as it was. Returns true when anything changed.
-    fn adopt_deck_loads(&mut self) -> bool {
+    pub(crate) fn adopt_deck_loads(&mut self) -> bool {
         let mut changed = false;
         for deck in 0..2 {
             let landed = self.engine.take_landed_deck_load(deck);
             let generation = self.engine.deck_load_generation(deck);
             if landed.is_some() || generation != self.deck_generations[deck] {
                 self.deck_generations[deck] = generation;
+                self.deck_last_load_error[deck] = None;
                 self.params.set_bool(ParamId::DECK_LOOP_ABS[deck], false);
                 self.params.set(ParamId::DECK_LOOP_STARTS[deck], 0.0);
                 self.params.set(ParamId::DECK_LOOP_ENDS[deck], 0.0);
@@ -7152,9 +7265,11 @@ impl State {
                 self.live_zoom_wave_rev[deck].bump();
                 match landed {
                     Some(landed) => {
+                        let request = landed.load.request;
                         self.deck_names[deck] = landed.summary.name;
                         self.deck_durations[deck] = landed.summary.duration;
                         self.adopt_identity(deck, landed.load);
+                        self.ipc_deck_load_landed(deck, request);
                     }
                     // Put on the deck directly rather than loaded from a file.
                     None => {
@@ -7179,10 +7294,14 @@ impl State {
                 }
                 changed = true;
             }
-            if let Some(error) = self.engine.take_deck_load_error(deck) {
-                self.status = format!("Could not load that file on {}: {error}", deck_label(deck));
+            if let Some((request, error)) = self.engine.take_deck_load_failure(deck) {
+                let message = format!("Could not load that file on {}: {error}", deck_label(deck));
+                self.status = message.clone();
+                self.deck_last_load_error[deck] = Some(error);
+                self.ipc_deck_load_failed(deck, request, &message);
                 changed = true;
             }
+            self.ipc_settle_superseded_deck_load(deck);
         }
         changed
     }
@@ -7526,6 +7645,11 @@ impl State {
             changed = true;
         }
 
+        let latest_mic_state = self.engine.mic_input_state();
+        if latest_mic_state != self.mic_input_status {
+            self.mic_input_status = latest_mic_state;
+            changed = true;
+        }
         let preview_deck0 = live_preview_enabled();
         let lost_inputs = if self.source_override {
             [None, None]
@@ -7759,6 +7883,35 @@ impl State {
         self.live_echo_return_segment.update(echo_level, echo_level);
         self.live_reverb_return_segment
             .update(reverb_level, reverb_level);
+
+        self.mic_peak_hold = decay_meter(self.mic_peak_hold, block.mic_peak, 0.82);
+        self.mic_rms_hold = decay_meter(self.mic_rms_hold, block.mic_rms, 0.9);
+        let mic_rms_level = meter_px(self.mic_rms_hold) / 96.0;
+        let mic_peak_level = meter_px(self.mic_peak_hold) / 96.0;
+        self.live_mic_segment.update(mic_rms_level, mic_peak_level);
+
+        self.talkover_duck_hold_db =
+            decay_meter(self.talkover_duck_hold_db, block.talkover_duck_db, 0.85);
+        let duck_active = if self.talkover_duck_hold_db >= 0.3 {
+            1.0
+        } else {
+            0.0
+        };
+        if self.live_talkover_active.get() != duck_active {
+            self.live_talkover_active.set(duck_active);
+        }
+        let duck_tenths = (self.talkover_duck_hold_db * 10.0).round() as i32;
+        if duck_tenths != self.last_talkover_tenths {
+            self.last_talkover_tenths = duck_tenths;
+            let text = &mut self.live_text_buffer;
+            text.clear();
+            if duck_tenths >= 3 {
+                write!(text, "-{:.1} dB", self.talkover_duck_hold_db).ok();
+            } else {
+                text.push_str("IDLE");
+            }
+            self.live_talkover_duck.set(text.as_str());
+        }
 
         self.gr_hold = decay_meter(self.gr_hold, block.gain_reduction_db, 0.85);
         let gr_level = (self.gr_hold / 24.0).clamp(0.0, 1.0);
@@ -8411,6 +8564,7 @@ fn action_label(action: MidiAction) -> &'static str {
         MidiAction::GlobalStop => "Global stop / panic",
         MidiAction::DeckFxHold(0) => "Deck A FX hold",
         MidiAction::DeckFxHold(_) => "Deck B FX hold",
+        MidiAction::MicPtt => "Mic push-to-talk",
         MidiAction::HotCue { deck: 0, slot: 0 } => "Deck A hot cue 1",
         MidiAction::HotCue { deck: 0, slot: 1 } => "Deck A hot cue 2",
         MidiAction::HotCue { deck: 0, slot: 2 } => "Deck A hot cue 3",

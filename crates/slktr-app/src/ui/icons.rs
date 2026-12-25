@@ -234,6 +234,12 @@ pub(super) static HEADPHONES: Icon = Icon {
     body: r#"<path fill="currentColor" d="M8 1A7 7 0 0 0 1 8V13A2 2 0 0 0 3 15H5V9H3V8A5 5 0 0 1 13 8V9H11V15H13A2 2 0 0 0 15 13V8A7 7 0 0 0 8 1Z"/>"#,
 };
 
+pub(super) static MIC: Icon = Icon {
+    name: "slktr-mic",
+    view: 16.0,
+    body: r#"<path fill="currentColor" d="M8 1A3 3 0 0 0 5 4V8A3 3 0 0 0 11 8V4A3 3 0 0 0 8 1ZM3 7H4.5V8A3.5 3.5 0 0 0 11.5 8V7H13V8A5 5 0 0 1 8.75 12.94V14.5H11V16H5V14.5H7.25V12.94A5 5 0 0 1 3 8Z"/>"#,
+};
+
 pub(super) static FOLDER_PLUS: Icon = Icon {
     name: "slktr-folder-plus",
     view: 16.0,

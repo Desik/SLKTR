@@ -628,11 +628,12 @@ fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: 
         .child(label(title, TYPE_PANEL_TITLE, 750.0, p.ink))
 }
 
-/// TAPE ECHO: TIME/FB/TONE/RET on the shared top row, then MOD beside the TAP/SYNC/division
-/// group and its millisecond readout, centred on the lower row.
+/// TAPE ECHO: TIME/FB/TONE/SAT on the top row, MOD/→VERB/RET on the lower row, and a compact
+/// TAP/SYNC/DIV/CLK/PP + ms readout bar.
 fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     let sync = state.params.get_bool(ParamId::ECHO_SYNC);
     let clock_sync = state.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
+    let ping_pong = state.params.get_bool(ParamId::ECHO_PING_PONG);
     let division = state.params.get_choice(ParamId::ECHO_DIVISION);
     let clock = state.clock_frame();
     let bpm = if clock_sync && clock.available {
@@ -645,9 +646,13 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     } else {
         state.param(ParamId::ECHO_TIME_MS)
     };
+    let compact_dial = (dial - 4.0).max(20.0);
+    let slot_w = (compact_dial + 24.0).max(46.0);
     let tap_row = row()
+        .w_full()
         .gap(3.0)
         .items_center()
+        .justify_center()
         .child(
             tiny_button(p, "echo-tap", "TAP", false, p.green, |state| {
                 state.tap_tempo()
@@ -677,90 +682,113 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
             })
             .label("Lock Tape Echo to the master clock")
             .learn_press(state, ParamId::ECHO_CLOCK_SYNC),
-        );
-    let readout = mono(
-        format!(
-            "{display_ms:.0} ms · {} · {bpm:.1} BPM",
-            ECHO_DIVISION_LABELS[division.min(2)]
-        ),
-        TYPE_META,
-        600.0,
-        p.dim,
-    );
+        )
+        .child(
+            tiny_button(p, "echo-ping-pong", "PP", ping_pong, p.green, |state| {
+                state.toggle_param(ParamId::ECHO_PING_PONG)
+            })
+            .label("Toggle Tape Echo Ping-Pong stereo cross-coupling")
+            .learn_press(state, ParamId::ECHO_PING_PONG),
+        )
+        .child(mono(
+            format!("{display_ms:.0}ms"),
+            TYPE_META - 0.5,
+            600.0,
+            p.dim,
+        ));
 
     card_root([
         module_header(state, p, "TAPE ECHO", ModuleKind::Echo, p.green),
-        card_body(
-            card_row(
-                dial,
-                [
-                    grid_cell([compact_knob(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .justify_evenly()
+            .gap(1.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .child(grid_cell([stacked_compact_knob(
                         state,
                         "echo-time",
                         "TIME",
                         ParamId::ECHO_TIME_MS,
                         p.green,
-                        dial,
-                    )]),
-                    grid_cell([compact_knob(
+                        compact_dial,
+                        slot_w,
+                    )]))
+                    .child(grid_cell([stacked_compact_knob(
                         state,
                         "echo-feedback",
                         "FB",
                         ParamId::ECHO_FEEDBACK,
                         p.green,
-                        dial,
-                    )]),
-                    grid_cell([compact_knob(
+                        compact_dial,
+                        slot_w,
+                    )]))
+                    .child(grid_cell([stacked_compact_knob(
                         state,
                         "echo-tone",
                         "TONE",
                         ParamId::ECHO_TONE,
                         p.green,
-                        dial,
-                    )]),
-                    grid_cell([compact_knob(
+                        compact_dial,
+                        slot_w,
+                    )]))
+                    .child(grid_cell([stacked_compact_knob(
                         state,
-                        "echo-return",
-                        "RET",
-                        ParamId::ECHO_RETURN,
+                        "echo-saturation",
+                        "SAT",
+                        ParamId::ECHO_SATURATION,
                         p.green,
-                        dial,
-                    )]),
-                ],
-            ),
-            card_row(
-                dial,
-                [
-                    grid_cell([compact_knob(
+                        compact_dial,
+                        slot_w,
+                    )])),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .child(grid_cell([stacked_compact_knob(
                         state,
                         "echo-mod",
                         "MOD",
                         ParamId::ECHO_MODULATION,
                         p.green,
-                        dial,
-                    )]),
-                    col()
-                        .grow(3.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .gap(2.0)
-                        .child(tap_row)
-                        .child(readout),
-                ],
-            ),
-        ),
+                        compact_dial,
+                        slot_w,
+                    )]))
+                    .child(grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-to-reverb",
+                        "→VERB",
+                        ParamId::ECHO_TO_REVERB_SEND,
+                        p.violet,
+                        compact_dial,
+                        slot_w,
+                    )]))
+                    .child(grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-return",
+                        "RET",
+                        ParamId::ECHO_RETURN,
+                        p.green,
+                        compact_dial,
+                        slot_w,
+                    )])),
+            )
+            .child(tap_row),
     ])
 }
 
-/// REVERB: DECAY/TONE/DAMP/RET on the shared top row, with the spring/room switch and its
-/// legend centred on the lower row.
+/// REVERB & FX RETURN: DECAY/TONE/DAMP/RET on the top row, PRE/HPF/FX LVL and SPRING/ROOM +
+/// FX KILL on the lower row.
 fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     let spring = state.params.get_choice(ParamId::REVERB_TYPE) == 0;
-    let caption = if spring {
-        "dispersive tank".to_owned()
-    } else {
-        "freeverb room".to_owned()
-    };
+    let return_kill = state.params.get_bool(ParamId::FX_RETURN_KILL);
+    let compact_dial = (dial - 2.0).max(20.0);
+    let slot_w = (compact_dial + 24.0).max(48.0);
     let type_button = tiny_button(
         p,
         "reverb-type",
@@ -769,7 +797,26 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
         p.violet,
         |state| state.toggle_reverb_type(),
     )
+    .size(50.0, 20.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
     .learn_press(state, ParamId::REVERB_TYPE);
+
+    let kill_button = tiny_button(
+        p,
+        "fx-return-kill",
+        "FX KILL",
+        return_kill,
+        p.red,
+        |state| state.toggle_param(ParamId::FX_RETURN_KILL),
+    )
+    .size(50.0, 20.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .label("Kill / bypass master wet FX return")
+    .learn_press(state, ParamId::FX_RETURN_KILL);
 
     card_root([
         module_header(state, p, "REVERB", ModuleKind::Reverb, p.violet),
@@ -777,49 +824,81 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
             card_row(
                 dial,
                 [
-                    grid_cell([compact_knob(
+                    grid_cell([stacked_compact_knob(
                         state,
                         "reverb-size",
                         "DECAY",
                         ParamId::REVERB_DECAY,
                         p.violet,
-                        dial,
+                        compact_dial,
+                        slot_w,
                     )]),
-                    grid_cell([compact_knob(
+                    grid_cell([stacked_compact_knob(
                         state,
                         "reverb-tone",
                         "TONE",
                         ParamId::REVERB_TONE,
                         p.violet,
-                        dial,
+                        compact_dial,
+                        slot_w,
                     )]),
-                    grid_cell([compact_knob(
+                    grid_cell([stacked_compact_knob(
                         state,
                         "reverb-damp",
                         "DAMP",
                         ParamId::REVERB_DAMPING,
                         p.violet,
-                        dial,
+                        compact_dial,
+                        slot_w,
                     )]),
-                    grid_cell([compact_knob(
+                    grid_cell([stacked_compact_knob(
                         state,
                         "reverb-return",
                         "RET",
                         ParamId::REVERB_RETURN,
                         p.violet,
-                        dial,
+                        compact_dial,
+                        slot_w,
                     )]),
                 ],
             ),
             card_row(
                 dial,
-                [row()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(8.0)
-                    .child(type_button)
-                    .child(mono(caption, TYPE_META, 600.0, p.dim))],
+                [
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "reverb-pre-delay",
+                        "PRE",
+                        ParamId::REVERB_PRE_DELAY_MS,
+                        p.violet,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "fx-return-hpf",
+                        "HPF",
+                        ParamId::FX_RETURN_HPF_HZ,
+                        p.amber,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "fx-return-level",
+                        "FX LVL",
+                        ParamId::FX_RETURN_LEVEL,
+                        p.green,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([col()
+                        .items_center()
+                        .justify_center()
+                        .gap(4.0)
+                        .child(type_button)
+                        .child(kill_button)]),
+                ],
             ),
         ),
     ])
