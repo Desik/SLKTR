@@ -12,18 +12,29 @@
 //! 3. only after applying, [`LibraryJob::AdoptReload`] makes the candidate the baseline.
 
 use crate::audio::capture::CaptureState;
+use crate::audio::dvs_bus::DvsReadHandles;
 use crate::crate_list::{self, CrateList};
 use crate::db::LibrarySnapshot;
+use crate::dvs::{
+    build_dvs_telemetry_result, format_from_ipc, loss_policy_from_ipc, mode_from_ipc,
+};
 use crate::library_io::LibraryJob;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::track_meta::{LibrarySidebarSelection, path_cache_key};
 use crate::{MASTER_NONE, ParamId, PendingModal, State, deck_label};
+use slktr_core::audio::dvs::{DvsMode as CoreDvsMode, PhonoEq};
+use slktr_core::audio::routing::{
+    ChannelPair, DeviceRef, HotplugState as CoreHotplugState, InputMode, OutputAssignment,
+};
+use slktr_core::audio::track::ENGINE_RATE;
 use slktr_ipc::protocol::{
-    APP_CLOSING, APP_TIMEOUT, AppMode, AppStatusResult, Command, ConsoleKind, DeckId, DeckSource,
-    DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
-    FxSetParams, FxStatusResult, FxSummary, INVALID_PARAMS, LayoutKind, MicCaptureKind,
-    MicSetParams, MicStatusResult, MicSummary, PingResult, ReloadResult, Reply, ReverbKind,
-    ReverbStatus, RpcError,
+    APP_CLOSING, APP_TIMEOUT, AppMode, AppStatusResult, AudioDevice, AudioDevicesParams,
+    AudioDevicesResult, AudioSetParams, AudioStatusResult, Command, ConsoleKind, DeckId,
+    DeckSource, DeckStatusResult, DvsCalibrateAction, DvsMode, DvsSetParams, EchoDivision,
+    EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult, FxSummary,
+    HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute, LayoutKind, MAX_DVS_SCOPE_POINTS,
+    MicCaptureKind, MicSetParams, MicStatusResult, MicSummary, OutputRoute, PingResult,
+    ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, UpdateStatusResult,
 };
 use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
 use std::net::SocketAddr;
@@ -66,7 +77,7 @@ fn wake() {
 // ── Connection side ──────────────────────────────────────────────────────────────────────
 
 enum Work {
-    Command(Command),
+    Command(Box<Command>),
     /// First half of `deck.load`: the file check happens on the connection thread.
     Resolve(String),
     Load(DeckId, PathBuf),
@@ -116,6 +127,7 @@ pub(crate) struct HeldRequest(Request);
 struct Link {
     queue: mpsc::Sender<Request>,
     closing: Arc<AtomicBool>,
+    dvs: DvsReadHandles,
 }
 
 fn closing_error() -> RpcError {
@@ -134,6 +146,21 @@ impl Link {
                 pid: std::process::id(),
             }));
         }
+        // Answer `dvs.telemetry` directly on the IPC connection thread from the sequence-locked
+        // `DvsTelemetryBus` and scope ring, bypassing the 30 Hz UI loop.
+        if let Command::DvsTelemetry(params) = command {
+            if params.scope_points > MAX_DVS_SCOPE_POINTS {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    format!("scope_points must be 0..={MAX_DVS_SCOPE_POINTS}"),
+                ));
+            }
+            return Ok(Reply::DvsTelemetry(Box::new(build_dvs_telemetry_result(
+                params.deck,
+                &self.dvs,
+                params.scope_points,
+            ))));
+        }
         let deadline = Instant::now() + command.timeout();
         let work = match command {
             Command::DeckLoad(params) => {
@@ -149,7 +176,7 @@ impl Link {
                 }
                 Work::Load(params.deck, path)
             }
-            command => Work::Command(command),
+            command => Work::Command(Box::new(command)),
         };
         match self.ask(work, deadline)? {
             Answer::Reply(reply) => Ok(reply),
@@ -211,10 +238,11 @@ struct IpcHost {
     sender: mpsc::Sender<Request>,
     queue: Option<Receiver<Request>>,
     closing: Arc<AtomicBool>,
+    dvs: DvsReadHandles,
 }
 
 impl IpcHost {
-    fn new() -> Self {
+    fn new(dvs: DvsReadHandles) -> Self {
         let (sender, queue) = mpsc::channel();
         Self {
             local: None,
@@ -222,6 +250,7 @@ impl IpcHost {
             sender,
             queue: Some(queue),
             closing: Arc::new(AtomicBool::new(false)),
+            dvs,
         }
     }
 
@@ -229,6 +258,7 @@ impl IpcHost {
         let link = Link {
             queue: self.sender.clone(),
             closing: self.closing.clone(),
+            dvs: self.dvs.clone(),
         };
         Arc::new(move |command: Command| link.handle(command))
     }
@@ -274,6 +304,18 @@ pub(crate) struct IpcSlot {
     next_token: u64,
     rendered: f64,
     rendered_at: Option<Instant>,
+    /// The state the view was last told about.
+    shown_audio: AudioEngineState,
+}
+
+/// Whether the audio engine is playing to an output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AudioEngineState {
+    Running,
+    /// The output is open but has stopped asking for audio.
+    Stalled,
+    #[default]
+    Stopped,
 }
 
 impl IpcSlot {
@@ -283,6 +325,13 @@ impl IpcSlot {
             ..Self::default()
         }
     }
+}
+
+fn dvs_off_error() -> RpcError {
+    RpcError::rejected(
+        "DVS is turned off, so decks stay in INT mode. Turn on ENABLE DVS in the SLKTR menu, or \
+         send dvs_enabled: true with dvs.set.",
+    )
 }
 
 fn local_failure_notice(error: &IpcError) -> String {
@@ -421,7 +470,7 @@ impl State {
 
     pub(crate) fn start_ipc(&mut self, endpoint: Endpoint) -> Result<(), IpcError> {
         self.stop_ipc();
-        let mut host = IpcHost::new();
+        let mut host = IpcHost::new(self.engine.dvs_read_handles());
         host.local = Some(IpcServer::start(endpoint, host.handler())?);
         self.ipc.host = Some(host);
         self.sample_ipc();
@@ -432,9 +481,10 @@ impl State {
     /// address. A failure leaves the local server untouched.
     pub(crate) fn start_ipc_tcp(&mut self, config: TcpConfig) -> Result<SocketAddr, IpcError> {
         let mut fresh = None;
+        let dvs = self.engine.dvs_read_handles();
         let host = match &mut self.ipc.host {
             Some(host) => host,
-            None => fresh.insert(IpcHost::new()),
+            None => fresh.insert(IpcHost::new(dvs)),
         };
         if let Some(addr) = host.tcp.as_ref().and_then(IpcServer::tcp_addr) {
             return Err(IpcError::AddressInUse(addr));
@@ -486,11 +536,14 @@ impl State {
 
     /// Executes queued requests. Returns true when state the view reads changed.
     pub(crate) fn drain_ipc(&mut self) -> bool {
-        if self.ipc.host.is_none() {
-            return false;
-        }
+        // The Audio I/O window shows this too, so it is sampled without a server as well.
         self.sample_ipc();
-        let mut changed = false;
+        let audio = self.audio_engine_state();
+        let mut changed = std::mem::replace(&mut self.ipc.shown_audio, audio) != audio
+            && self.audio_settings_editor().is_some();
+        if self.ipc.host.is_none() {
+            return changed;
+        }
         // Bounded so a busy client cannot starve the frame.
         for _ in 0..64 {
             let Some(request) = self
@@ -512,6 +565,25 @@ impl State {
         changed
     }
 
+    /// Reads the same output status as the footer.
+    pub(crate) fn audio_engine_state(&self) -> AudioEngineState {
+        let output = self.engine.output_status();
+        if output.starts_with("Silent output")
+            || output.starts_with("Audio unavailable")
+            || self.engine.audio_hotplug_state() == CoreHotplugState::Lost
+        {
+            AudioEngineState::Stopped
+        } else if self
+            .ipc
+            .rendered_at
+            .is_some_and(|at| at.elapsed() >= AUDIO_STALL)
+        {
+            AudioEngineState::Stalled
+        } else {
+            AudioEngineState::Running
+        }
+    }
+
     fn sample_ipc(&mut self) {
         let rendered = self.engine.rendered_seconds();
         if rendered != self.ipc.rendered {
@@ -525,7 +597,7 @@ impl State {
 
     fn run_ipc(&mut self, request: Request) -> bool {
         let Request { work, caller } = request;
-        if matches!(work, Work::Command(Command::LibraryReload(_))) {
+        if matches!(work, Work::Command(ref cmd) if matches!(**cmd, Command::LibraryReload(_))) {
             // Reload is answered later and is harmless to repeat, so it is never claimed.
             if let Some(error) = &self.ipc.library_error {
                 caller.answer(Err(RpcError::rejected(format!(
@@ -541,7 +613,7 @@ impl State {
         }
         let mut changed = false;
         let outcome = match work {
-            Work::Command(command) => self.ipc_command(command, &mut changed).map(Answer::Reply),
+            Work::Command(command) => self.ipc_command(*command, &mut changed).map(Answer::Reply),
             Work::Resolve(text) => self.ipc_resolve(&text).map(Answer::Path),
             Work::Load(deck, path) => match self.ipc_load(deck.index(), path, &mut changed) {
                 Ok(request) => {
@@ -567,6 +639,12 @@ impl State {
     fn ipc_command(&mut self, command: Command, changed: &mut bool) -> Result<Reply, RpcError> {
         match command {
             Command::AppStatus(_) => Ok(Reply::AppStatus(Box::new(self.ipc_app_status()))),
+            Command::UpdateStatus(_) => Ok(Reply::Update(self.ipc_update_status())),
+            Command::UpdateCheck(_) => {
+                self.check_updates_now();
+                *changed = true;
+                Ok(Reply::Update(self.ipc_update_status()))
+            }
             Command::DeckStatus(params) => Ok(Reply::DeckStatus(Box::new(
                 self.ipc_deck_status(params.deck),
             ))),
@@ -585,6 +663,7 @@ impl State {
             Command::DeckCue(params) => {
                 let deck = params.deck.index();
                 self.ipc_deck_guard(deck)?;
+                self.ipc_dvs_jump_guard(deck)?;
                 self.ipc_track_guard(deck)?;
                 self.jump_to_cue(deck);
                 *changed = true;
@@ -596,6 +675,7 @@ impl State {
                     return Err(RpcError::new(INVALID_PARAMS, "beats must not be 0"));
                 }
                 self.ipc_deck_guard(deck)?;
+                self.ipc_dvs_jump_guard(deck)?;
                 self.ipc_track_guard(deck)?;
                 if !self.deck_can_beat_jump(deck) {
                     return Err(RpcError::rejected("Beat Jump requires a BPM or beatgrid."));
@@ -625,6 +705,64 @@ impl State {
             Command::FxSet(params) => self
                 .ipc_fx_set(params, changed)
                 .map(|status| Reply::FxStatus(Box::new(status))),
+            Command::AudioDevices(params) => {
+                Ok(Reply::AudioDevices(self.ipc_audio_devices(params)))
+            }
+            Command::AudioStatus(_) => Ok(Reply::AudioStatus(Box::new(self.ipc_audio_status()))),
+            Command::AudioSet(params) => self
+                .ipc_audio_set(params, changed)
+                .map(|status| Reply::AudioStatus(Box::new(status))),
+            Command::DvsStatus(_) => Ok(Reply::DvsStatus(Box::new(self.dvs_status()))),
+            Command::DvsSet(params) => self
+                .ipc_dvs_set(params, changed)
+                .map(|status| Reply::DvsDeck(Box::new(status))),
+            Command::DvsCalibrate(params) => {
+                if params.action == DvsCalibrateAction::Start && !self.settings.dvs_enabled {
+                    return Err(dvs_off_error());
+                }
+                *changed = true;
+                Ok(Reply::DvsCalibrate(
+                    self.dvs_calibrate(params.deck, params.action),
+                ))
+            }
+            Command::DvsTelemetry(params) => {
+                if params.scope_points > MAX_DVS_SCOPE_POINTS {
+                    return Err(RpcError::new(
+                        INVALID_PARAMS,
+                        format!("scope_points must be 0..={MAX_DVS_SCOPE_POINTS}"),
+                    ));
+                }
+                let handles = self.engine.dvs_read_handles();
+                Ok(Reply::DvsTelemetry(Box::new(build_dvs_telemetry_result(
+                    params.deck,
+                    &handles,
+                    params.scope_points,
+                ))))
+            }
+            Command::MidiPorts(params) => Ok(Reply::MidiPorts(self.ipc_midi_ports(params.refresh))),
+            Command::MidiStatus(_) => Ok(Reply::MidiStatus(Box::new(self.ipc_midi_status()))),
+            Command::MidiSet(params) => self
+                .ipc_midi_set(params, changed)
+                .map(|status| Reply::MidiStatus(Box::new(status))),
+            Command::MidiLearnStart(params) => self
+                .ipc_midi_learn_start(params, changed)
+                .map(|status| Reply::MidiLearnStatus(Box::new(status))),
+            Command::MidiLearnCancel(_) => Ok(Reply::MidiLearnStatus(Box::new(
+                self.ipc_midi_learn_cancel(changed),
+            ))),
+            Command::MidiLearnBind(params) => self
+                .ipc_midi_learn_bind(params, changed)
+                .map(|status| Reply::MidiLearnStatus(Box::new(status))),
+            Command::MidiLearnStatus(_) => Ok(Reply::MidiLearnStatus(Box::new(
+                self.ipc_midi_learn_status(),
+            ))),
+            Command::MidiPresetList(_) => Ok(Reply::MidiPresetList(self.ipc_midi_preset_list())),
+            Command::MidiPresetLoad(params) => self
+                .ipc_midi_preset_load(params, changed)
+                .map(|status| Reply::MidiStatus(Box::new(status))),
+            Command::MidiPresetSave(params) => {
+                self.ipc_midi_preset_save(params).map(Reply::MidiPresetSave)
+            }
             Command::AppPing(_) | Command::DeckLoad(_) | Command::LibraryReload(_) => {
                 Err(RpcError::internal("command was routed incorrectly"))
             }
@@ -675,6 +813,19 @@ impl State {
         Ok(())
     }
 
+    /// Rejects `deck.cue` / `deck.beat_jump` while a deck is in `THRU` mode.
+    fn ipc_dvs_jump_guard(&self, deck: usize) -> Result<(), RpcError> {
+        if self.dvs_settings(deck).mode == CoreDvsMode::Thru
+            || self.dvs_effective_mode(deck) == CoreDvsMode::Thru
+        {
+            return Err(RpcError::rejected(format!(
+                "{} is in THRU mode.",
+                deck_label(deck)
+            )));
+        }
+        Ok(())
+    }
+
     /// `want` is the target transport state, or `None` to toggle.
     fn ipc_play(
         &mut self,
@@ -683,6 +834,13 @@ impl State {
         changed: &mut bool,
     ) -> Result<Reply, RpcError> {
         self.ipc_deck_guard(deck)?;
+        let mode = self.dvs_settings(deck).mode;
+        if mode != CoreDvsMode::Int {
+            return Err(RpcError::rejected(format!(
+                "{} is controlled by DVS ({mode:?} mode).",
+                deck_label(deck)
+            )));
+        }
         if want == Some(self.engine.is_playing_deck(deck)) {
             return Ok(Reply::ACK);
         }
@@ -690,6 +848,92 @@ impl State {
         self.toggle_play(deck);
         *changed = true;
         Ok(Reply::ACK)
+    }
+
+    /// Every check runs before anything changes.
+    fn ipc_dvs_set(
+        &mut self,
+        params: DvsSetParams,
+        changed: &mut bool,
+    ) -> Result<slktr_ipc::protocol::DvsDeckStatus, RpcError> {
+        if params.is_empty() {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "dvs.set requires at least one field to update",
+            ));
+        }
+        if let Some(gain) = params.input_gain_db
+            && (!gain.is_finite() || !(-24.0..=48.0).contains(&gain))
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "input_gain_db must be finite and within -24..=48",
+            ));
+        }
+        if let Some(threshold) = params.threshold_db
+            && (!threshold.is_finite() || !(-72.0..=-12.0).contains(&threshold))
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "threshold_db must be finite and within -72..=-12",
+            ));
+        }
+        if let Some(lead_in) = params.lead_in_seconds
+            && (!lead_in.is_finite() || !(0.0..=120.0).contains(&lead_in))
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "lead_in_seconds must be finite and within 0..=120",
+            ));
+        }
+        if let Some(hold_ms) = params.hold_ms
+            && hold_ms > 2_000
+        {
+            return Err(RpcError::new(INVALID_PARAMS, "hold_ms must be 0..=2000"));
+        }
+
+        let enabled = params.dvs_enabled.unwrap_or(self.settings.dvs_enabled);
+        if !enabled && params.mode.is_some_and(|mode| mode != DvsMode::Int) {
+            return Err(dvs_off_error());
+        }
+        self.set_dvs_enabled(enabled);
+
+        let deck = params.deck.index();
+        let mut next = self.dvs_settings(deck);
+        if let Some(mode) = params.mode {
+            next.mode = mode_from_ipc(mode);
+        }
+        if let Some(format) = params.format {
+            next.format = format_from_ipc(format);
+        }
+        if let Some(riaa) = params.riaa {
+            next.riaa = if riaa { PhonoEq::Riaa } else { PhonoEq::Line };
+        }
+        if let Some(gain) = params.input_gain_db {
+            next.set_input_gain_db(gain);
+        }
+        if let Some(threshold) = params.threshold_db {
+            next.set_threshold_db(threshold);
+        }
+        if let Some(lead_in) = params.lead_in_seconds {
+            next.set_lead_in_seconds(lead_in);
+        }
+        if let Some(swap) = params.swap_channels {
+            next.swap_channels = swap;
+        }
+        if let Some(policy) = params.on_signal_loss {
+            next.on_signal_loss = loss_policy_from_ipc(policy);
+        }
+        if let Some(hold_ms) = params.hold_ms {
+            next.hold_ms = hold_ms;
+        }
+        if let Some(auto_relock) = params.auto_relock {
+            next.auto_relock = auto_relock;
+        }
+
+        self.apply_dvs_settings(deck, next);
+        *changed = true;
+        Ok(self.dvs_deck_status(params.deck))
     }
 
     /// Turns a `path_key` or path into the path the app already knows it by.
@@ -782,6 +1026,19 @@ impl State {
         }
     }
 
+    fn ipc_update_status(&self) -> UpdateStatusResult {
+        let update = self.update.clone();
+        UpdateStatusResult {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            latest_version: update.latest_version,
+            release_url: update.release_url,
+            update_available: update.update_available,
+            checking: update.checking,
+            last_checked_unix: update.last_checked_unix,
+            check_for_updates: self.settings.check_for_updates,
+        }
+    }
+
     fn ipc_app_status(&self) -> AppStatusResult {
         let output = self.engine.output_status();
         let audible =
@@ -815,7 +1072,395 @@ impl State {
             deck_b: self.ipc_deck_status(DeckId::B),
             mic: Some(self.ipc_mic_summary()),
             fx: Some(self.ipc_fx_summary()),
+            audio: Some(self.ipc_audio_status()),
+            update: Some(self.ipc_update_status()),
         }
+    }
+
+    pub(crate) fn ipc_audio_devices(&self, params: AudioDevicesParams) -> AudioDevicesResult {
+        let (generation, devices) = self.engine.audio_devices_capabilities(params.refresh);
+        AudioDevicesResult {
+            generation,
+            devices: devices
+                .into_iter()
+                .map(|device| AudioDevice {
+                    id: device.id,
+                    name: device.name,
+                    host: device.host,
+                    input_channels: device.input_channels,
+                    output_channels: device.output_channels,
+                    default_input: device.default_input,
+                    default_output: device.default_output,
+                    sample_rates: device.sample_rates,
+                    buffer_frames_min: device.buffer_frames_min,
+                    buffer_frames_max: device.buffer_frames_max,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn ipc_audio_status(&self) -> AudioStatusResult {
+        let output_note = self.engine.output_status();
+        let audible = !output_note.starts_with("Silent output")
+            && !output_note.starts_with("Audio unavailable");
+        let running = audible
+            && self
+                .ipc
+                .rendered_at
+                .is_some_and(|at| at.elapsed() < AUDIO_STALL);
+        let active = self.engine.audio_active_outputs();
+        let wanted = &self.settings.audio_routing;
+
+        let mut routes = Vec::with_capacity(3);
+        routes.push(OutputRoute {
+            bus: "master".to_owned(),
+            device: active.main.as_ref().map(|d| d.name.clone()),
+            device_id: active.main.as_ref().and_then(|d| d.id.clone()),
+            pair: active.plan.master.label(),
+            active: audible,
+        });
+        if let Some(pair) = active.plan.cue {
+            routes.push(OutputRoute {
+                bus: "cue".to_owned(),
+                device: active.main.as_ref().map(|d| d.name.clone()),
+                device_id: active.main.as_ref().and_then(|d| d.id.clone()),
+                pair: pair.label(),
+                active: true,
+            });
+        } else if let Some((dev, pair)) = active.cue.as_ref() {
+            routes.push(OutputRoute {
+                bus: "cue".to_owned(),
+                device: Some(dev.name.clone()),
+                device_id: dev.id.clone(),
+                pair: pair.label(),
+                active: true,
+            });
+        } else {
+            routes.push(OutputRoute {
+                bus: "cue".to_owned(),
+                device: wanted
+                    .cue
+                    .as_ref()
+                    .and_then(|a| a.device.as_ref().map(|d| d.name.clone())),
+                device_id: wanted
+                    .cue
+                    .as_ref()
+                    .and_then(|a| a.device.as_ref().and_then(|d| d.id.clone())),
+                pair: "off".to_owned(),
+                active: false,
+            });
+        }
+        if let Some(pair) = active.plan.booth {
+            routes.push(OutputRoute {
+                bus: "booth".to_owned(),
+                device: active.main.as_ref().map(|d| d.name.clone()),
+                device_id: active.main.as_ref().and_then(|d| d.id.clone()),
+                pair: pair.label(),
+                active: true,
+            });
+        } else if let Some((dev, pair)) = active.booth.as_ref() {
+            routes.push(OutputRoute {
+                bus: "booth".to_owned(),
+                device: Some(dev.name.clone()),
+                device_id: dev.id.clone(),
+                pair: pair.label(),
+                active: true,
+            });
+        } else {
+            routes.push(OutputRoute {
+                bus: "booth".to_owned(),
+                device: wanted
+                    .booth
+                    .as_ref()
+                    .and_then(|a| a.device.as_ref().map(|d| d.name.clone())),
+                device_id: wanted
+                    .booth
+                    .as_ref()
+                    .and_then(|a| a.device.as_ref().and_then(|d| d.id.clone())),
+                pair: "off".to_owned(),
+                active: false,
+            });
+        }
+
+        let mode_label = |mode: InputMode| -> String {
+            match mode {
+                InputMode::Live => "live".to_owned(),
+                InputMode::Thru => "thru".to_owned(),
+                InputMode::Dvs => "dvs".to_owned(),
+            }
+        };
+        let input_route =
+            |slot: &str,
+             state: CaptureState,
+             assign: &slktr_core::audio::routing::InputAssignment| {
+                match state {
+                    CaptureState::Open {
+                        device,
+                        device_id,
+                        pair,
+                        sample_rate,
+                        ..
+                    } => InputRoute {
+                        slot: slot.to_owned(),
+                        device: Some(device),
+                        device_id,
+                        pair: pair.label(),
+                        mode: mode_label(assign.mode),
+                        sample_rate: Some(sample_rate),
+                        active: true,
+                    },
+                    _ => InputRoute {
+                        slot: slot.to_owned(),
+                        device: assign.device.as_ref().map(|d| d.name.clone()),
+                        device_id: assign.device.as_ref().and_then(|d| d.id.clone()),
+                        pair: assign.pair.label(),
+                        mode: mode_label(assign.mode),
+                        sample_rate: None,
+                        active: false,
+                    },
+                }
+            };
+        let inputs = vec![
+            input_route("deck_a", self.engine.deck_input_state(0), &wanted.decks[0]),
+            input_route("deck_b", self.engine.deck_input_state(1), &wanted.decks[1]),
+            input_route("mic", self.engine.mic_input_state(), &wanted.mic),
+        ];
+        let full_duplex = audible && inputs.iter().any(|route| route.active);
+        let output_latency_ms = active
+            .buffer_frames
+            .map(|frames| frames as f32 * 1000.0 / ENGINE_RATE as f32);
+        let hotplug = match self.engine.audio_hotplug_state() {
+            CoreHotplugState::Ready => IpcHotplugState::Ready,
+            CoreHotplugState::Fallback => IpcHotplugState::Fallback,
+            CoreHotplugState::Lost => IpcHotplugState::Lost,
+            CoreHotplugState::Recovering => IpcHotplugState::Recovering,
+        };
+        let last_error = if output_note.starts_with("Silent output")
+            || output_note.starts_with("Audio unavailable")
+        {
+            Some(output_note)
+        } else {
+            None
+        };
+
+        AudioStatusResult {
+            running,
+            output: active.main.as_ref().map(|d| d.name.clone()),
+            output_id: active.main.as_ref().and_then(|d| d.id.clone()),
+            engine_sample_rate: ENGINE_RATE,
+            device_sample_rate: ENGINE_RATE,
+            buffer_frames: active.buffer_frames,
+            output_latency_ms,
+            full_duplex,
+            booth_gain_db: wanted.booth_gain_db(),
+            routes,
+            inputs,
+            hotplug,
+            device_generation: self.engine.audio_device_generation(),
+            xruns: self.engine.audio_xrun_count(),
+            last_error,
+        }
+    }
+
+    pub(crate) fn ipc_audio_set(
+        &mut self,
+        params: AudioSetParams,
+        changed: &mut bool,
+    ) -> Result<AudioStatusResult, RpcError> {
+        if params.is_empty() {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "at least one audio setting must be provided",
+            ));
+        }
+        let mut next = self.settings.audio_routing.clone();
+        let (_, devices) = self.engine.audio_devices_capabilities(false);
+        let resolve_device = |raw: &str| -> Option<DeviceRef> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("system default")
+            {
+                return None;
+            }
+            if let Some(found) = devices
+                .iter()
+                .find(|d| d.id == trimmed || d.name == trimmed)
+            {
+                Some(DeviceRef::with_id(found.id.clone(), found.name.clone()))
+            } else {
+                Some(DeviceRef::from_name(trimmed))
+            }
+        };
+
+        if let Some(raw) = params.output_device.as_deref() {
+            next.master.device = resolve_device(raw);
+        }
+        if let Some(rate) = params.sample_rate {
+            if rate == 0 {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "sample_rate must be positive",
+                ));
+            }
+            next.sample_rate = Some(rate);
+        }
+        if let Some(frames) = params.buffer_frames {
+            if frames == 0 {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "buffer_frames must be positive",
+                ));
+            }
+            next.buffer_frames = Some(frames);
+        }
+        if let Some(raw_pair) = params.master_pair.as_deref() {
+            let pair = raw_pair
+                .parse::<ChannelPair>()
+                .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
+            next.master.pair = pair;
+        }
+        if let Some(raw_pair) = params.cue_pair.as_deref() {
+            match ChannelPair::parse_optional(raw_pair)
+                .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?
+            {
+                None => next.cue = None,
+                Some(pair) => {
+                    let device = next.cue.as_ref().and_then(|c| c.device.clone());
+                    next.cue = Some(OutputAssignment { device, pair });
+                }
+            }
+        }
+        if let Some(raw_dev) = params.cue_device.as_deref() {
+            let dev = resolve_device(raw_dev);
+            if let Some(cue) = next.cue.as_mut() {
+                cue.device = dev;
+            } else if dev.is_some() {
+                next.cue = Some(OutputAssignment {
+                    device: dev,
+                    pair: ChannelPair::CH_1_2,
+                });
+            }
+        }
+        if let Some(raw_pair) = params.booth_pair.as_deref() {
+            match ChannelPair::parse_optional(raw_pair)
+                .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?
+            {
+                None => next.booth = None,
+                Some(pair) => {
+                    let device = next.booth.as_ref().and_then(|b| b.device.clone());
+                    next.booth = Some(OutputAssignment { device, pair });
+                }
+            }
+        }
+        if let Some(raw_dev) = params.booth_device.as_deref() {
+            let dev = resolve_device(raw_dev);
+            if let Some(booth) = next.booth.as_mut() {
+                booth.device = dev;
+            } else if dev.is_some() {
+                next.booth = Some(OutputAssignment {
+                    device: dev,
+                    pair: ChannelPair::CH_1_2,
+                });
+            }
+        }
+        if let Some(gain_db) = params.booth_gain_db {
+            if !gain_db.is_finite() || !(-60.0..=6.0).contains(&gain_db) {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "booth_gain_db must be between -60.0 and 6.0",
+                ));
+            }
+            next.set_booth_gain_db(gain_db);
+        }
+        if let Some(raw_dev) = params.deck_a_input_device.as_deref() {
+            next.decks[0].device = resolve_device(raw_dev);
+        }
+        if let Some(raw_pair) = params.deck_a_input_pair.as_deref() {
+            next.decks[0].pair = raw_pair
+                .parse::<ChannelPair>()
+                .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
+        }
+        if let Some(raw_dev) = params.deck_b_input_device.as_deref() {
+            next.decks[1].device = resolve_device(raw_dev);
+        }
+        if let Some(raw_pair) = params.deck_b_input_pair.as_deref() {
+            next.decks[1].pair = raw_pair
+                .parse::<ChannelPair>()
+                .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
+        }
+        if let Some(raw_dev) = params.mic_input_device.as_deref() {
+            next.mic.device = resolve_device(raw_dev);
+        }
+        if let Some(raw_pair) = params.mic_input_pair.as_deref() {
+            next.mic.pair = raw_pair
+                .parse::<ChannelPair>()
+                .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
+        }
+
+        next.validate()
+            .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
+
+        let gain_only = AudioSetParams {
+            booth_gain_db: None,
+            ..params.clone()
+        }
+        .is_empty();
+        if gain_only {
+            // The trim is smoothed while playing, so no stream has to be touched.
+            self.engine.set_booth_gain_db(next.booth_gain_db());
+            self.settings.audio_routing = next;
+            #[cfg(not(test))]
+            {
+                let _ = crate::preset::save_settings(&self.settings);
+            }
+            *changed = true;
+            return Ok(self.ipc_audio_status());
+        }
+        if params.force != Some(true)
+            && let Some(deck) = self.deck_interrupted_by(&next)
+        {
+            return Err(RpcError::rejected(format!(
+                "{} is playing, and this change would interrupt it. Stop the deck first, or \
+                 apply it anyway with `--force` (`force: true`).",
+                deck_label(deck)
+            )));
+        }
+
+        let selection = self
+            .engine
+            .apply_audio_routing(next.clone())
+            .map_err(RpcError::rejected)?;
+
+        self.settings.audio_routing = next;
+        self.settings.mirror_routing_to_legacy_fields();
+        self.output_devices = self.engine.output_devices();
+        self.phones_output_devices = self.engine.phones_output_devices();
+        self.main_ch34_available = self.engine.main_supports_ch34();
+        self.output_status = selection.note;
+        self.deck_input_status[0] = self.engine.deck_input_state(0);
+        self.deck_input_status[1] = self.engine.deck_input_state(1);
+        self.mic_input_status = self.engine.mic_input_state();
+        #[cfg(not(test))]
+        {
+            let _ = crate::preset::save_settings(&self.settings);
+        }
+        *changed = true;
+        Ok(self.ipc_audio_status())
+    }
+
+    /// The first playing deck that would lose sound while `next` is applied.
+    fn deck_interrupted_by(
+        &self,
+        next: &slktr_core::audio::routing::AudioRoutingConfig,
+    ) -> Option<usize> {
+        let output = self.engine.routing_interrupts_output(next);
+        (0..2).find(|&deck| {
+            let reads_input = self.deck_source_live(deck)
+                || self.dvs_settings(deck).mode != slktr_core::audio::dvs::DvsMode::Int;
+            let input = reads_input && next.decks[deck] != self.settings.audio_routing.decks[deck];
+            (output || input) && self.engine.deck_in_use(deck)
+        })
     }
 
     fn ipc_mic_summary(&self) -> MicSummary {
@@ -938,7 +1583,9 @@ impl State {
             };
             match self.engine.set_mic_input_device(next_device.clone()) {
                 Ok(()) => {
-                    self.settings.mic_input_device = next_device;
+                    self.settings.audio_routing.mic.device =
+                        next_device.clone().map(DeviceRef::from_name);
+                    self.settings.mirror_routing_to_legacy_fields();
                     #[cfg(not(test))]
                     {
                         let _ = crate::preset::save_settings(&self.settings);
@@ -1248,6 +1895,7 @@ impl State {
             master: self.params.get_bool(ParamId::DECK_MASTERS[deck]),
             quantize: self.deck_quantize[deck],
             load_error: self.deck_last_load_error[deck].clone(),
+            dvs: Some(self.dvs_deck_summary(deck)),
         }
     }
 

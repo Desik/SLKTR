@@ -10,6 +10,8 @@ use super::*;
 pub(crate) enum Editor {
     SmartCrate(Box<SmartCrateModal>),
     TrackTags(Box<TrackTagModal>),
+    AudioSettings(Box<ui::audio_settings::AudioSettingsModal>),
+    DvsCalibration(Box<ui::dvs_scope::DvsCalibrationModal>),
 }
 
 /// The full modal in front. A confirmation keeps the editor it interrupted, drawn beneath it, and
@@ -100,9 +102,11 @@ impl State {
             || self.learn.active()
     }
 
+    /// Opens an editor in place of any other. Popovers draw beneath editors, so an open one
+    /// closes instead of coming back into view later.
     pub(crate) fn open_editor(&mut self, editor: Editor) {
         self.release_mic_ptt_holds();
-        self.close_library_menu();
+        self.popover = None;
         match &mut self.modal {
             Some(Modal::Confirm { over, .. }) => *over = Some(editor),
             modal => *modal = Some(Modal::Editor(editor)),
@@ -133,29 +137,75 @@ impl State {
     pub(crate) fn smart_crate_editor(&self) -> Option<&SmartCrateModal> {
         match self.editor()? {
             Editor::SmartCrate(modal) => Some(modal),
-            Editor::TrackTags(_) => None,
+            _ => None,
         }
     }
 
     pub(crate) fn smart_crate_editor_mut(&mut self) -> Option<&mut SmartCrateModal> {
         match self.editor_mut()? {
             Editor::SmartCrate(modal) => Some(modal),
-            Editor::TrackTags(_) => None,
+            _ => None,
         }
     }
 
     pub(crate) fn track_tag_editor(&self) -> Option<&TrackTagModal> {
         match self.editor()? {
             Editor::TrackTags(modal) => Some(modal),
-            Editor::SmartCrate(_) => None,
+            _ => None,
         }
     }
 
     pub(crate) fn track_tag_editor_mut(&mut self) -> Option<&mut TrackTagModal> {
         match self.editor_mut()? {
             Editor::TrackTags(modal) => Some(modal),
-            Editor::SmartCrate(_) => None,
+            _ => None,
         }
+    }
+
+    pub(crate) fn audio_settings_editor(&self) -> Option<&ui::audio_settings::AudioSettingsModal> {
+        match self.editor()? {
+            Editor::AudioSettings(modal) => Some(modal),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn audio_settings_editor_mut(
+        &mut self,
+    ) -> Option<&mut ui::audio_settings::AudioSettingsModal> {
+        match self.editor_mut()? {
+            Editor::AudioSettings(modal) => Some(modal),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dvs_calibration_editor(&self) -> Option<&ui::dvs_scope::DvsCalibrationModal> {
+        match self.editor()? {
+            Editor::DvsCalibration(modal) => Some(modal),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dvs_calibration_editor_mut(
+        &mut self,
+    ) -> Option<&mut ui::dvs_scope::DvsCalibrationModal> {
+        match self.editor_mut()? {
+            Editor::DvsCalibration(modal) => Some(modal),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_audio_settings_modal(&mut self) {
+        let modal = ui::audio_settings::AudioSettingsModal::from_state(self, false);
+        self.open_editor(Editor::AudioSettings(Box::new(modal)));
+    }
+
+    /// Does nothing while DVS is turned off.
+    pub(crate) fn open_dvs_calibration_modal(&mut self, deck: usize) {
+        if !self.settings.dvs_enabled {
+            return;
+        }
+        let modal = ui::dvs_scope::DvsCalibrationModal::new(deck);
+        self.open_editor(Editor::DvsCalibration(Box::new(modal)));
     }
 }
 
@@ -305,6 +355,8 @@ impl State {
 mod tests {
     use super::*;
 
+    const FRAME: f64 = 1.0 / 60.0;
+
     fn press(state: &mut State, key: Key) -> bool {
         let event = KeyEvent {
             key,
@@ -347,52 +399,9 @@ mod tests {
         assert_eq!(state.popover, None, "a closed menu cannot be armed");
     }
 
-    #[test]
-    fn exit_opens_above_an_editor_and_takes_escape_first() {
-        let mut state = State::new();
-        for tags in [false, true] {
-            state.modal = None;
-            if tags {
-                state.open_track_tag_modal(PathBuf::from("staged://track.wav"));
-                state.track_tag_editor_mut().unwrap().genre = TextEdit::new("Steppers");
-            } else {
-                state.open_smart_crate_modal_create();
-                state.smart_crate_editor_mut().unwrap().name = TextEdit::new("Dubs");
-            }
-            let draft = |state: &State| {
-                state
-                    .track_tag_editor()
-                    .map(|modal| modal.genre.text.clone())
-                    .or_else(|| {
-                        let modal = state.smart_crate_editor()?;
-                        Some(modal.name.text.clone())
-                    })
-            };
-            let written = draft(&state);
-            assert!(written.is_some());
-
-            assert_eq!(
-                on_close_request(&mut state, &mut Tx::default()),
-                CloseResponse::Defer
-            );
-            assert!(state.show_exit_confirm());
-            // Typing no longer reaches the editor, and nothing covers the question.
-            assert!(press(&mut state, Key::Text("x".into())));
-            state.request_stop();
-            assert!(state.show_exit_confirm());
-
-            assert!(press(&mut state, Key::Escape));
-            assert!(!state.show_exit_confirm());
-            assert_eq!(draft(&state), written, "cancelling keeps the draft");
-            assert!(press(&mut state, Key::Escape));
-            assert!(state.modal.is_none(), "the second Escape closes the editor");
-        }
-    }
-
     /// Runs the real app without a window: its view, key hooks and close hook.
     #[test]
     fn the_window_can_be_closed_from_inside_an_editor() {
-        const FRAME: f64 = 1.0 / 60.0;
         let close_chord = KeyEvent {
             key: Key::Function(4),
             mods: rune::Mods {
@@ -458,13 +467,130 @@ mod tests {
                     ),
                     "by_button: {by_button}"
                 );
+                // Typing no longer reaches the editor, and nothing covers the question.
+                assert!(press(&mut rt.state, Key::Text("x".into())));
+                rt.state.request_stop();
+                assert!(rt.state.show_exit_confirm());
                 rt.key(KeyEvent {
                     key: Key::Escape,
                     mods: rune::Mods::default(),
                 });
                 rt.frame(FRAME);
-                assert_eq!(draft(&rt.state), written);
+                assert_eq!(draft(&rt.state), written, "cancelling keeps the draft");
+            }
+            assert!(press(&mut rt.state, Key::Escape));
+            assert!(
+                rt.state.modal.is_none(),
+                "the next Escape closes the editor"
+            );
+        }
+    }
+
+    /// The group once had zero width in single-deck mode, so none of its buttons showed.
+    #[test]
+    fn header_buttons_are_reachable_in_both_layouts() {
+        for width in [MIN_WINDOW_SIZE.0, 1600.0, 1920.0] {
+            let mut rt = app().headless_runtime((width, 720.0), rune::Env::default());
+            for (layout, learning) in [
+                (LayoutMode::DualDeck, true),
+                (LayoutMode::SingleDeck, false),
+            ] {
+                rt.update(|state, _| state.settings.layout = layout);
+                rt.frame(FRAME);
+                let library = rt.state.library_visible;
+                rt.try_click("dj-library-toggle").unwrap();
+                assert_ne!(rt.state.library_visible, library, "{layout:?} at {width}");
+                rt.try_click("midi-learn").unwrap();
+                assert_eq!(rt.state.learn.active(), learning, "{layout:?} at {width}");
             }
         }
+    }
+
+    /// One editor at a time, never behind a popover, inside 1360x720, and closed by the backdrop
+    /// or Escape unless that would lose unapplied audio edits.
+    #[test]
+    fn audio_and_dvs_editors_replace_each_other_fit_the_window_and_close_safely() {
+        fn click(rt: &mut rune::Runtime<State>, x: f32, y: f32) {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(FRAME);
+        }
+        /// Checks the card fits, clicks its blank edge, then returns a point on the backdrop.
+        fn check_card(rt: &mut rune::Runtime<State>, key: &str) -> (f32, f32) {
+            rt.frame(FRAME);
+            let [x, y, w, h] = rt
+                .elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .map(|element| element.rect)
+                .unwrap_or_else(|| panic!("{key} is not drawn"));
+            let (win_w, win_h) = MIN_WINDOW_SIZE;
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= win_w + 0.5 && y + h <= win_h + 0.5,
+                "{key} must fit 1360x720: {:?}",
+                [x, y, w, h]
+            );
+            click(rt, x + 4.0, y + 4.0);
+            assert!(rt.state.modal.is_some(), "{key}: its blank edge is inert");
+            (x - 20.0, y + 40.0)
+        }
+
+        let mut rt = app().headless_runtime(MIN_WINDOW_SIZE, rune::Env::default());
+        rt.state.settings.dvs_enabled = true;
+        let editors: [fn(&mut State); 4] = [
+            State::open_audio_settings_modal,
+            |state| state.open_dvs_calibration_modal(0),
+            State::open_smart_crate_modal_create,
+            |state| state.open_track_tag_modal(PathBuf::from("staged://track.wav")),
+        ];
+        for open in editors {
+            rt.state.modal = None;
+            rt.state.toggle_header_popover(HeaderPopover::Auto);
+            open(&mut rt.state);
+            assert_eq!(rt.state.popover, None);
+        }
+
+        for edit in [false, true] {
+            rt.update(|state, _| {
+                state.modal = None;
+                state.toggle_hamburger();
+                assert!(state.hamburger_pane().is_some());
+                state.open_audio_settings_modal();
+                assert!(state.hamburger_pane().is_none());
+            });
+            rt.frame(FRAME);
+            if edit {
+                rt.try_click("audio-settings-cue-device").unwrap();
+            }
+            let (x, y) = check_card(&mut rt, "audio-settings-card");
+            click(&mut rt, x, y);
+            assert_eq!(rt.state.audio_settings_editor().is_some(), edit);
+        }
+
+        rt.update(|state, _| {
+            state.open_dvs_calibration_modal(1);
+            assert!(state.audio_settings_editor().is_none(), "replaced");
+            assert_eq!(state.dvs_calibration_editor().map(|m| m.deck), Some(1));
+        });
+        let (x, y) = check_card(&mut rt, "dvs-scope-card");
+
+        // The exit question opens above, and Escape unwinds one layer at a time.
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        rt.frame(FRAME);
+        for exit_asked in [true, false] {
+            assert_eq!(rt.state.show_exit_confirm(), exit_asked);
+            assert!(rt.state.dvs_calibration_editor().is_some());
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(FRAME);
+        }
+        assert!(rt.state.modal.is_none());
+
+        rt.update(|state, _| state.open_dvs_calibration_modal(0));
+        rt.frame(FRAME);
+        click(&mut rt, x, y);
+        assert!(rt.state.modal.is_none(), "the backdrop closes calibration");
     }
 }

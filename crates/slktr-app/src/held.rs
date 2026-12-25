@@ -107,25 +107,27 @@ impl HoldSource {
     }
 }
 
-/// The message's source and whether it is that source's release.
-fn midi_source(event: MidiEvent) -> (HoldSource, bool) {
+/// The message's source and whether it is that source's release. Pitch bend is continuous and
+/// never holds or releases a momentary control.
+fn midi_source(event: MidiEvent) -> Option<(HoldSource, bool)> {
     match event {
         MidiEvent::Note {
             channel,
             note,
             velocity,
-        } => (HoldSource::MidiNote { channel, note }, velocity == 0),
+        } => Some((HoldSource::MidiNote { channel, note }, velocity == 0)),
         MidiEvent::Control {
             channel,
             controller,
             value,
-        } => (
+        } => Some((
             HoldSource::MidiControl {
                 channel,
                 controller,
             },
             value < 64,
-        ),
+        )),
+        MidiEvent::PitchBend { .. } => None,
     }
 }
 
@@ -207,7 +209,9 @@ impl State {
 
     /// First look at a MIDI message, before MIDI Learn. True when it released something.
     pub(crate) fn release_held_midi(&mut self, event: MidiEvent) -> bool {
-        let (from, released) = midi_source(event);
+        let Some((from, released)) = midi_source(event) else {
+            return false;
+        };
         released && self.release_holds(|_, source| source == from)
     }
 
@@ -220,7 +224,9 @@ impl State {
         else {
             return false;
         };
-        let (source, released) = midi_source(event);
+        let Some((source, released)) = midi_source(event) else {
+            return false;
+        };
         if released {
             self.settle_control(control);
         } else {
@@ -230,15 +236,17 @@ impl State {
     }
 
     pub(crate) fn hold_fx_with_midi(&mut self, deck: usize, event: MidiEvent) {
-        let (source, released) = midi_source(event);
-        if !released {
+        if let Some((source, released)) = midi_source(event)
+            && !released
+        {
             self.begin_hold(HeldControl::FxHold(deck.min(1)), source);
         }
     }
 
     pub(crate) fn hold_mic_ptt_with_midi(&mut self, event: MidiEvent) {
-        let (source, released) = midi_source(event);
-        if !released {
+        if let Some((source, released)) = midi_source(event)
+            && !released
+        {
             self.begin_hold(HeldControl::MicPtt, source);
         }
     }

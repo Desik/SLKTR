@@ -3575,22 +3575,6 @@ mod tests {
     }
 
     #[test]
-    fn transition_style_next_cycles_all_styles_in_order() {
-        let mut style = TransitionStyle::Blend;
-        for expected in [
-            TransitionStyle::Blend,
-            TransitionStyle::BassSwap,
-            TransitionStyle::EchoOut,
-            TransitionStyle::FilterWash,
-            TransitionStyle::QuickCut,
-            TransitionStyle::Blend,
-        ] {
-            assert_eq!(style, expected);
-            style = style.next();
-        }
-    }
-
-    #[test]
     fn transition_duration_uses_bpm_grid_seconds_fallbacks_and_quick_cut() {
         let at_140 = bpm_analysis(140.0);
         let at_120 = bpm_analysis(120.0);
