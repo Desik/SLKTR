@@ -1,36 +1,57 @@
-//! Master and headphone output device discovery and hot-swap.
+//! Output streams: Master, Cue and Booth routing, fallback and hot-plug recovery.
 //!
-//! The pinned Rune revision exposes input-device listing but no output-device listing, so named
-//! outputs are enumerated and opened through `cpal` while the existing Rune output remains the
-//! System Default stereo path (including its silent/headless fallback). Both backends drive the
-//! same `Shared` state and `Dsp` graph, so changing the output never resets parameters or
-//! playheads.
+//! The controller keeps two things apart. `wanted` is the routing the user chose; only the user
+//! changes it. The active streams are what could be opened. When a device disappears the active
+//! side falls back, `wanted` stays, and [`OutputController::restore`] returns to it later.
 //!
-//! A dedicated phone route has two forms. `MainCh34` opens the main interface's stream with four
-//! (or more) output channels and writes master to 1/2 and cue to 3/4 on one clock. A second
-//! `Device` opens its own cpal stream and drains a lock-free stereo cue ring filled by the main
-//! callback; the receiver's fill servo and linear resampler absorb clock drift and different
-//! sample rates.
+//! The main stream owns the mixer and an [`OutputMatrix`], which places Master, Cue and Booth on
+//! the main device's channels on one clock. A Cue or Booth on another device gets its own `cpal`
+//! stream, fed by a lock-free ring. [`CueReceiver`] absorbs clock drift and sample-rate
+//! differences there.
+//!
+//! System Default in plain stereo keeps using Rune, which follows the system's default device and
+//! has a silent fallback. Everything else opens through `cpal`.
+//!
+//! Real-time rules: the `cpal` render callbacks own their state and take no lock. Rune only
+//! accepts a shared callback, so that path uses one `try_lock` that nothing else ever holds.
+//! Error callbacks only write atomics.
 
-use super::engine::{CUE_ROUTE_MAIN_CH34, CUE_ROUTE_OFF, CUE_ROUTE_SEPARATE, Dsp, Shared};
+use super::devices::{self, Scope};
+use super::engine::{CUE_ROUTE_MAIN_CH34, Dsp, Shared};
 use super::graph::{CueReceiver, cue_ring};
 use super::track::ENGINE_RATE;
+use crate::params::ParamId;
 use crate::preset::PhonesOutput;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rtrb::Consumer;
-use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat};
-use std::sync::atomic::{AtomicU8, Ordering};
+use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
+use rune::{AudioOutput, AudioOutputSpec, AudioOutputState};
+use slktr_core::audio::output_matrix::{BUS_CHANNELS, MatrixControl, OutputMatrix, output_matrix};
+use slktr_core::audio::routing::{
+    AudioRoutingConfig, ChannelPair, DeviceCapabilities, DeviceRef, HotplugState, OutputAssignment,
+    OutputPlan, StreamErrorKind,
+};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ORDER: Ordering = Ordering::Relaxed;
 
-type LostFlag = Arc<Mutex<Option<(StreamKey, String)>>>;
+/// Frames mixed at once. Larger device buffers are rendered in several passes.
+const BLOCK_FRAMES: usize = 1_024;
+
+/// A stream that ran this long was healthy, so its device is worth another automatic attempt.
+/// A shorter run means the device fails on opening, and retrying would loop.
+const STABLE_RUN: Duration = Duration::from_secs(5);
+
+const PHONES_OFF: &str = "PHONES OFF / SPLIT";
+const STALLED: &str = "the audio device has stopped responding";
 
 /// A physical or virtual output endpoint advertised by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputDevice {
+    /// Stable system ID. Names can repeat; IDs do not.
+    pub id: Option<String>,
     pub name: String,
     pub is_default: bool,
     /// Highest channel count the endpoint advertises.
@@ -57,61 +78,28 @@ impl OutputDevice {
     }
 }
 
-/// Lists active output endpoints, default first and then alphabetically.
+/// Lists active output endpoints, default first and then alphabetically. Two identical
+/// interfaces give two entries with the same name and different IDs.
 ///
 /// `None` is the System Default selector; it is not returned in this list.
 pub fn output_devices() -> Vec<OutputDevice> {
-    let host = cpal::default_host();
-    let default_name = host
-        .default_output_device()
-        .and_then(|device| device_name(&device));
-
-    let mut devices = Vec::new();
-    if let Ok(endpoints) = host.output_devices() {
-        for endpoint in endpoints {
-            let Some(name) = device_name(&endpoint) else {
-                continue;
-            };
-            if name.is_empty()
-                || devices
-                    .iter()
-                    .any(|device: &OutputDevice| device.name == name)
-            {
-                continue;
-            }
-            devices.push(OutputDevice {
-                is_default: default_name.as_deref() == Some(name.as_str()),
-                channels: output_channels(&endpoint),
-                name,
-            });
-        }
-    }
-
-    if let Some(name) = default_name
-        && !name.is_empty()
-        && !devices.iter().any(|device| device.name == name)
-    {
-        devices.push(OutputDevice {
-            name,
-            is_default: true,
-            channels: host
-                .default_output_device()
-                .map_or(0, |device| output_channels(&device)),
-        });
-    }
-
-    sort_devices(&mut devices);
-    devices
+    devices::enumerate(Scope::Outputs)
+        .into_iter()
+        .map(|device| OutputDevice {
+            id: (!device.id.is_empty()).then_some(device.id),
+            name: device.name,
+            is_default: device.default_output,
+            channels: device.output_channels,
+        })
+        .collect()
 }
 
 /// Lists endpoints that can be used as a separate PHONES OUT. The current main endpoint is
 /// excluded because opening the same stereo endpoint twice is not portable: use Main Ch 3/4 for
 /// an interface that exposes four or more outputs.
 pub fn phones_output_devices(main_device: Option<&str>) -> Vec<OutputDevice> {
-    let host = cpal::default_host();
     let excluded = main_device.map(str::to_owned).or_else(|| {
-        host.default_output_device()
-            .and_then(|device| device_name(&device))
+        devices::default_output_device().and_then(|device| devices::device_name(&device))
     });
     let mut devices = output_devices();
     if let Some(excluded) = excluded {
@@ -125,158 +113,195 @@ pub fn supports_main_ch34(device_name: Option<&str>, headless: bool) -> bool {
     if headless {
         return false;
     }
-    let Some(device) = resolve_endpoint(device_name) else {
-        return false;
+    let endpoint = match device_name {
+        Some(name) => devices::find_output_device(&DeviceRef::from_name(name)),
+        None => devices::default_output_device(),
     };
-    select_main_config(&device, 4).is_ok()
+    endpoint.is_some_and(|endpoint| max_main_channels(&endpoint) >= 4)
 }
 
-fn sort_devices(devices: &mut [OutputDevice]) {
-    devices.sort_by(|left, right| {
-        right
-            .is_default
-            .cmp(&left.is_default)
-            .then_with(|| {
-                left.name
-                    .to_ascii_lowercase()
-                    .cmp(&right.name.to_ascii_lowercase())
-            })
-            .then_with(|| left.name.cmp(&right.name))
-    });
-}
+// ---------------------------------------------------------------------------------------------
+// Stream configuration
 
-fn device_name(device: &cpal::Device) -> Option<String> {
-    if let Ok(description) = device.description() {
-        let name = description.name().trim().to_owned();
-        if !name.is_empty() {
-            return Some(name);
-        }
+/// Preference order for sample formats SLKTR can convert to. `None` means unsupported.
+fn format_rank(format: SampleFormat) -> Option<u8> {
+    match format {
+        SampleFormat::F32 => Some(0),
+        SampleFormat::I32 => Some(1),
+        SampleFormat::I24 => Some(2),
+        SampleFormat::I16 => Some(3),
+        SampleFormat::F64 => Some(4),
+        _ => None,
     }
-    let name = device.to_string();
-    (!name.trim().is_empty()).then(|| name.trim().to_owned())
 }
 
-fn output_channels(device: &cpal::Device) -> u16 {
+/// Highest usable channel count at the engine rate. The mixer runs at that rate only, so the main
+/// device must too.
+fn max_main_channels(device: &cpal::Device) -> u16 {
     device
         .supported_output_configs()
-        .map(|configs| configs.map(|range| range.channels()).max().unwrap_or(0))
+        .into_iter()
+        .flatten()
+        .filter(|range| {
+            format_rank(range.sample_format()).is_some()
+                && (range.min_sample_rate()..=range.max_sample_rate()).contains(&ENGINE_RATE)
+        })
+        .map(|range| range.channels())
+        .max()
         .unwrap_or(0)
 }
 
-fn resolve_endpoint(name: Option<&str>) -> Option<cpal::Device> {
-    let host = cpal::default_host();
-    match name {
-        Some(name) => host
-            .output_devices()
-            .ok()?
-            .find(|device| device_name(device).as_deref() == Some(name)),
-        None => host.default_output_device(),
-    }
-}
-
-/// Selects a stream configuration whose sample-rate range contains the engine rate. A four- or
-/// higher-channel request prefers exactly four channels, then the smallest larger count.
+/// Selects the smallest channel count that holds `min_channels` at the engine rate.
 fn select_main_config(
     device: &cpal::Device,
     min_channels: u16,
-) -> Result<cpal::StreamConfig, String> {
-    let mut best: Option<(u32, u16)> = None;
-    let configs = device
+    buffer_frames: Option<u32>,
+) -> Result<(cpal::StreamConfig, SampleFormat), String> {
+    let best = device
         .supported_output_configs()
-        .map_err(|error| format!("{error}"))?;
-    for range in configs {
-        let channels = range.channels();
-        if channels < min_channels {
-            continue;
-        }
-        if range.min_sample_rate() > ENGINE_RATE || range.max_sample_rate() < ENGINE_RATE {
-            continue;
-        }
-        let score = u32::from(channels != min_channels) * 1_000 + u32::from(channels);
-        if best.is_none_or(|(best_score, _)| score < best_score) {
-            best = Some((score, channels));
-        }
-    }
-    let Some((_, channels)) = best else {
+        .map_err(|error| error.to_string())?
+        .filter(|range| {
+            range.channels() >= min_channels
+                && (range.min_sample_rate()..=range.max_sample_rate()).contains(&ENGINE_RATE)
+        })
+        .filter_map(|range| Some((format_rank(range.sample_format())?, range)))
+        .min_by_key(|(rank, range)| (range.channels(), *rank));
+    let Some((_, range)) = best else {
         return Err(format!(
             "no {min_channels}-channel configuration at {ENGINE_RATE} Hz"
         ));
     };
-    Ok(cpal::StreamConfig {
-        channels,
-        sample_rate: ENGINE_RATE,
-        buffer_size: cpal::BufferSize::Default,
-    })
+    let buffer_size = buffer_frames.map_or(cpal::BufferSize::Default, |frames| {
+        cpal::BufferSize::Fixed(match *range.buffer_size() {
+            cpal::SupportedBufferSize::Range { min, max } if min <= max => frames.clamp(min, max),
+            _ => frames.max(1),
+        })
+    });
+    Ok((
+        cpal::StreamConfig {
+            channels: range.channels(),
+            sample_rate: ENGINE_RATE,
+            buffer_size,
+        },
+        range.sample_format(),
+    ))
 }
 
-/// Chooses the most convenient stereo-capable configuration for a secondary endpoint. Unlike the
-/// main stream this may run at any rate; `CueReceiver` resamples from the engine rate.
-fn select_phone_config(device: &cpal::Device) -> Result<(u16, u32), String> {
-    let mut best: Option<(u64, u16, u32)> = None;
-    let configs = device
+/// Whether a separate device with `channels` outputs can play `pair`. A mono device can play the
+/// default pair as a centred mix.
+fn holds_pair(pair: ChannelPair, channels: u16) -> bool {
+    pair.fits(channels) || (channels == 1 && pair == ChannelPair::CH_1_2)
+}
+
+/// Selects a configuration for a separate Cue or Booth device. Unlike the main stream this may
+/// run at any rate; `CueReceiver` resamples from the engine rate.
+fn select_separate_config(
+    device: &cpal::Device,
+    pair: ChannelPair,
+) -> Result<(cpal::StreamConfig, SampleFormat), String> {
+    let best = device
         .supported_output_configs()
-        .map_err(|error| format!("{error}"))?;
-    for range in configs {
-        let min = range.min_sample_rate();
-        let max = range.max_sample_rate();
-        if min > max {
-            continue;
+        .map_err(|error| error.to_string())?
+        .filter(|range| {
+            holds_pair(pair, range.channels()) && range.min_sample_rate() <= range.max_sample_rate()
+        })
+        .filter_map(|range| {
+            let rank = format_rank(range.sample_format())?;
+            let rate = ENGINE_RATE.clamp(range.min_sample_rate(), range.max_sample_rate());
+            Some((range.channels(), rate, rank, range.sample_format()))
+        })
+        // Stereo beats mono, then fewer spare channels, then the closest rate.
+        .min_by_key(|(channels, rate, rank, _)| {
+            (*channels == 1, *channels, rate.abs_diff(ENGINE_RATE), *rank)
+        });
+    let (channels, sample_rate, format) = match best {
+        Some((channels, rate, _, format)) => (channels, rate, format),
+        None => {
+            let default = device
+                .default_output_config()
+                .map_err(|error| error.to_string())?;
+            if !holds_pair(pair, default.channels()) {
+                return Err(format!("it has no channels {pair}"));
+            }
+            (
+                default.channels(),
+                default.sample_rate(),
+                default.sample_format(),
+            )
         }
-        let channels = range.channels();
-        if channels == 0 {
-            continue;
-        }
-        let rate = ENGINE_RATE.clamp(min, max);
-        let channel_penalty: u64 = match channels {
-            2 => 0,
-            value if value > 2 => 1,
-            _ => 2,
-        };
-        let rate_penalty = u64::from(rate.abs_diff(ENGINE_RATE));
-        let score = channel_penalty * 1_000_000_000 + rate_penalty;
-        if best.is_none_or(|(best_score, _, _)| score < best_score) {
-            best = Some((score, channels, rate));
-        }
-    }
-    if let Some((_, channels, rate)) = best {
-        return Ok((channels, rate));
-    }
-    let default = device
-        .default_output_config()
-        .map_err(|error| format!("{error}"))?;
-    Ok((default.channels(), default.sample_rate()))
+    };
+    Ok((
+        cpal::StreamConfig {
+            channels,
+            sample_rate,
+            buffer_size: cpal::BufferSize::Default,
+        },
+        format,
+    ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamKey {
-    Main(u64),
-    Phones(u64),
-}
+// ---------------------------------------------------------------------------------------------
+// Error state
 
-// One sequence survives backend replacements. A phones-only switch must not
-// invalidate the main stream's error mailbox (or vice versa).
+/// Lock-free error state for one stream. The error callback writes it; the controller reads it.
+/// Every stream gets a new one, so a closed stream cannot report on its replacement.
 #[derive(Default)]
-struct Streams {
-    last_issued: u64,
-    main: Option<StreamKey>,
-    phones: Option<StreamKey>,
+struct StreamHealth {
+    /// First fatal `StreamErrorKind`, or `None`.
+    fault: AtomicU8,
+    /// Generation of the stream that reported `fault`.
+    generation: AtomicU64,
+    xruns: AtomicU32,
+    realtime_denied: AtomicBool,
+    device_changed: AtomicBool,
 }
 
-impl Streams {
-    fn issue(&mut self) -> u64 {
-        self.last_issued = self
-            .last_issued
-            .checked_add(1)
-            .expect("output generation exhausted");
-        self.last_issued
+impl StreamHealth {
+    /// Runs in the error callback: atomics only. Recoverable errors leave the stream playing.
+    fn record(&self, generation: u64, kind: StreamErrorKind) {
+        match kind {
+            StreamErrorKind::None => {}
+            StreamErrorKind::Xrun => {
+                self.xruns.fetch_add(1, ORDER);
+            }
+            StreamErrorKind::RealtimeDenied => self.realtime_denied.store(true, ORDER),
+            StreamErrorKind::DeviceChanged => self.device_changed.store(true, ORDER),
+            StreamErrorKind::DeviceNotAvailable
+            | StreamErrorKind::StreamInvalidated
+            | StreamErrorKind::Backend => {
+                // `cpal` runs one error callback at a time, so the first fault stays.
+                if self.fault.load(ORDER) == StreamErrorKind::None as u8 {
+                    self.generation.store(generation, ORDER);
+                    self.fault.store(kind as u8, Ordering::Release);
+                }
+            }
+        }
     }
 
-    fn revoke(&mut self, key: StreamKey) -> bool {
-        let binding = match key {
-            StreamKey::Main(_) => &mut self.main,
-            StreamKey::Phones(_) => &mut self.phones,
-        };
-        binding.take_if(|current| *current == key).is_some()
+    fn take_fault(&self, generation: u64) -> Option<StreamErrorKind> {
+        let kind = StreamErrorKind::from_u8(self.fault.swap(0, Ordering::Acquire));
+        (kind.is_fatal() && self.generation.load(ORDER) == generation).then_some(kind)
+    }
+}
+
+fn classify(kind: cpal::ErrorKind) -> StreamErrorKind {
+    match kind {
+        cpal::ErrorKind::Xrun => StreamErrorKind::Xrun,
+        cpal::ErrorKind::RealtimeDenied => StreamErrorKind::RealtimeDenied,
+        cpal::ErrorKind::DeviceChanged => StreamErrorKind::DeviceChanged,
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::HostUnavailable => {
+            StreamErrorKind::DeviceNotAvailable
+        }
+        cpal::ErrorKind::StreamInvalidated => StreamErrorKind::StreamInvalidated,
+        _ => StreamErrorKind::Backend,
+    }
+}
+
+fn fault_text(kind: StreamErrorKind) -> &'static str {
+    match kind {
+        StreamErrorKind::DeviceNotAvailable => "the device was disconnected",
+        StreamErrorKind::StreamInvalidated => "the device or its settings changed",
+        _ => "the audio driver reported an error",
     }
 }
 
@@ -284,76 +309,86 @@ pub(crate) enum OutputFailure {
     MainLost(String),
     MainEnded,
     PhonesLost(String),
+    BoothLost(String),
 }
 
 impl OutputFailure {
     pub fn pauses_transport(&self) -> bool {
-        !matches!(self, Self::PhonesLost(_))
+        matches!(self, Self::MainLost(_) | Self::MainEnded)
     }
 
     pub fn message(&self) -> String {
         match self {
             Self::MainLost(reason) => format!("Audio device lost: {reason}"),
             Self::MainEnded => "Audio ended".into(),
-            Self::PhonesLost(reason) => reason.clone(),
+            Self::PhonesLost(reason) | Self::BoothLost(reason) => reason.clone(),
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Render ownership
 
 type DspReturn = Receiver<StreamDsp>;
 
-/// Exclusive DSP ownership for one live output stream. While a stream is active the controller
-/// holds no handle to this value, so render callbacks never contend on a control-side DSP lock
-/// and can never fall back to silent output when another thread replaces a stream.
-struct StreamDsp {
-    shared: Arc<Shared>,
-    dsp: Mutex<Dsp>,
+/// The mixer and the matrix that routes it. This moves between the controller (no stream) and
+/// the one live main stream, so the two never share it.
+struct RenderCore {
+    dsp: Dsp,
+    matrix: OutputMatrix,
+    /// Mixer bus scratch, allocated once.
+    bus: Vec<f32>,
 }
 
-impl StreamDsp {
-    fn new(shared: Arc<Shared>, dsp: Dsp) -> Self {
-        Self {
-            shared,
-            dsp: Mutex::new(dsp),
+impl RenderCore {
+    fn render(&mut self, shared: &Shared, output: &mut [f32], channels: usize) {
+        let channels = channels.max(1);
+        self.matrix
+            .begin_block(channels, shared.params.get_bool(ParamId::CUE_SPLIT_MONO));
+        for block in output.chunks_mut(BLOCK_FRAMES * channels) {
+            let frames = block.len() / channels;
+            let bus = self
+                .bus
+                .get_mut(..frames * BUS_CHANNELS)
+                .unwrap_or_default();
+            if !bus.is_empty() {
+                self.dsp.render(shared, bus, BUS_CHANNELS);
+            }
+            self.matrix.write_block(bus, block, channels);
         }
+        let peaks = self.matrix.take_peaks();
+        shared.meters.publish_output_peaks(peaks.cue, peaks.booth);
     }
+}
 
-    fn render(&self, output: &mut [f32], channels: usize) {
-        // Only the sole owning stream enters here, so this lock is uncontended and cannot
-        // fail into silence. Recovery from a poisoned lock keeps teardown/reconfiguration sane.
-        let mut dsp = self
-            .dsp
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        dsp.render(&self.shared, output, channels);
-    }
-
-    fn into_dsp(self) -> Dsp {
-        self.dsp
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+struct StreamDsp {
+    shared: Arc<Shared>,
+    core: Box<RenderCore>,
 }
 
 /// Moves the exclusive DSP ownership back to the controller when a stream callback closure is
-/// dropped. Sending a reference through the pre-allocated handoff channel avoids freeing DSP
-/// buffers on the audio/driver worker thread during teardown.
+/// dropped. Sending it through the pre-allocated handoff channel avoids freeing DSP buffers on
+/// the audio/driver worker thread during teardown.
 struct RenderLease {
     stream: Option<StreamDsp>,
     retire: Option<SyncSender<StreamDsp>>,
 }
 
 impl RenderLease {
-    fn new(stream: StreamDsp, retire: SyncSender<StreamDsp>) -> Self {
-        Self {
-            stream: Some(stream),
-            retire: Some(retire),
-        }
+    fn new(stream: StreamDsp) -> (Self, DspReturn) {
+        let (retire_tx, retire_rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                stream: Some(stream),
+                retire: Some(retire_tx),
+            },
+            retire_rx,
+        )
     }
 
-    fn render(&self, output: &mut [f32], channels: usize) {
-        if let Some(stream) = &self.stream {
-            stream.render(output, channels);
+    fn render(&mut self, output: &mut [f32], channels: usize) {
+        if let Some(stream) = &mut self.stream {
+            stream.core.render(&stream.shared, output, channels);
         }
     }
 }
@@ -381,122 +416,319 @@ impl Drop for RenderLease {
     }
 }
 
-fn recover_returned_dsp(retire: &DspReturn) -> Option<Dsp> {
+fn recover_core(retire: &DspReturn) -> Option<Box<RenderCore>> {
     retire
         .recv_timeout(Duration::from_secs(1))
         .ok()
-        .map(StreamDsp::into_dsp)
+        .map(|stream| stream.core)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Opening streams
 
 enum Backend {
     Rune(AudioOutput),
-    Cpal { _stream: cpal::Stream },
+    Cpal(cpal::Stream),
 }
 
-type OpenedMain = (Backend, LostFlag, DspReturn);
-type OpenMainError = (String, Option<Box<Dsp>>);
-
-fn open_cpal_backend(
-    key: StreamKey,
-    shared: Arc<Shared>,
-    dsp: Dsp,
+/// Opens and starts an output stream. `render` fills interleaved `f32` blocks; devices that need
+/// another sample format get a conversion through a buffer allocated here.
+fn start_stream(
     endpoint: &cpal::Device,
     config: cpal::StreamConfig,
-) -> Result<OpenedMain, OpenMainError> {
-    let channels = usize::from(config.channels);
-    let lost = Arc::new(Mutex::new(None));
-    let error_lost = lost.clone();
-    let (retire_tx, retire_rx) = mpsc::sync_channel(1);
-    let lease = RenderLease::new(StreamDsp::new(shared, dsp), retire_tx);
-    let stream = match endpoint.build_output_stream::<f32, _, _>(
-        config,
-        move |output: &mut [f32], _| {
-            lease.render(output, channels);
-        },
-        move |error| {
-            let mut slot = error_lost
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if slot.is_none() {
-                *slot = Some((key, error.to_string()));
-            }
-        },
-        None,
-    ) {
-        Ok(stream) => stream,
-        Err(error) => {
-            return Err((
-                format!("{error}"),
-                recover_returned_dsp(&retire_rx).map(Box::new),
-            ));
-        }
-    };
-    if let Err(error) = stream.play() {
-        drop(stream);
-        return Err((
-            format!("{error}"),
-            recover_returned_dsp(&retire_rx).map(Box::new),
-        ));
+    format: SampleFormat,
+    generation: u64,
+    health: Arc<StreamHealth>,
+    mut render: impl FnMut(&mut [f32]) + Send + 'static,
+) -> Result<cpal::Stream, String> {
+    let on_error = move |error: cpal::Error| health.record(generation, classify(error.kind()));
+    let stream = match format {
+        SampleFormat::F32 => endpoint.build_output_stream::<f32, _, _>(
+            config,
+            move |output: &mut [f32], _| render(output),
+            on_error,
+            None,
+        ),
+        SampleFormat::I32 => converting_stream::<i32>(endpoint, config, on_error, render),
+        SampleFormat::I24 => converting_stream::<cpal::I24>(endpoint, config, on_error, render),
+        SampleFormat::I16 => converting_stream::<i16>(endpoint, config, on_error, render),
+        SampleFormat::F64 => converting_stream::<f64>(endpoint, config, on_error, render),
+        other => return Err(format!("sample format {other} is not supported")),
     }
-    Ok((Backend::Cpal { _stream: stream }, lost, retire_rx))
+    .map_err(|error| error.to_string())?;
+    stream.play().map_err(|error| error.to_string())?;
+    Ok(stream)
 }
 
-fn open_phone_stream(
-    key: StreamKey,
+fn converting_stream<T: SizedSample + FromSample<f32>>(
     endpoint: &cpal::Device,
-    consumer: Consumer<f32>,
-    channels: u16,
-    sample_rate: u32,
-) -> Result<(cpal::Stream, LostFlag), String> {
-    let lost = Arc::new(Mutex::new(None));
-    let error_lost = lost.clone();
-    let channel_count = usize::from(channels);
-    let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, sample_rate);
-    let stream = endpoint
-        .build_output_stream::<f32, _, _>(
-            cpal::StreamConfig {
-                channels,
-                sample_rate,
-                buffer_size: cpal::BufferSize::Default,
-            },
-            move |output: &mut [f32], _| receiver.render(output, channel_count),
-            move |error| {
-                let mut slot = error_lost
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if slot.is_none() {
-                    *slot = Some((key, error.to_string()));
+    config: cpal::StreamConfig,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+    mut render: impl FnMut(&mut [f32]) + Send + 'static,
+) -> Result<cpal::Stream, cpal::Error> {
+    let mut scratch = vec![0.0f32; BLOCK_FRAMES * usize::from(config.channels).max(1)];
+    endpoint.build_output_stream::<T, _, _>(
+        config,
+        move |output: &mut [T], _| {
+            for block in output.chunks_mut(scratch.len()) {
+                let mixed = scratch.get_mut(..block.len()).unwrap_or_default();
+                render(mixed);
+                for (sample, mixed) in block.iter_mut().zip(mixed) {
+                    *sample = T::from_sample(mixed.clamp(-1.0, 1.0));
                 }
-            },
-            None,
+            }
+        },
+        on_error,
+        None,
+    )
+}
+
+/// An open System Default stream, or the silent sink that replaces it.
+struct RuneOpened {
+    output: AudioOutput,
+    note: String,
+    silent: bool,
+    retire: Option<DspReturn>,
+    idle: Option<Box<RenderCore>>,
+}
+
+fn rune_spec() -> AudioOutputSpec {
+    AudioOutputSpec::new(rune::SampleFormat::F32, ENGINE_RATE, 2)
+}
+
+fn rune_render_spec(shared: Arc<Shared>, core: Box<RenderCore>) -> (AudioOutputSpec, DspReturn) {
+    let (lease, retire) = RenderLease::new(StreamDsp { shared, core });
+    // Rune asks for a shared callback. Only its one render thread ever locks this, so the lock
+    // always succeeds and never waits.
+    let lease = Mutex::new(lease);
+    let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
+        let channels = usize::from(info.channels()).max(1);
+        match lease.try_lock() {
+            Ok(mut lease) => lease.render(output, channels),
+            Err(_) => output.fill(0.0),
+        }
+        output.len() / channels
+    };
+    let spec = rune_spec()
+        .target_latency(Duration::from_millis(12))
+        .app_name("SLKTR")
+        .stream_name("SLKTR dub engine")
+        .on_render(render);
+    (spec, retire)
+}
+
+fn open_rune_default(shared: Arc<Shared>, core: Box<RenderCore>) -> RuneOpened {
+    let (spec, retire) = rune_render_spec(shared.clone(), core);
+    let error = match AudioOutput::open(spec) {
+        Ok(output) => {
+            output.play();
+            return RuneOpened {
+                output,
+                note: "Audio engine running".to_owned(),
+                silent: false,
+                retire: Some(retire),
+                idle: None,
+            };
+        }
+        Err(error) => error.to_string(),
+    };
+    let mut note = format!("Audio unavailable: {error}");
+    let mut idle = None;
+    if let Some(core) = recover_core(&retire) {
+        // Keep the mixer running on a silent clock, so the app still works without a device.
+        let (spec, retire) = rune_render_spec(shared, core);
+        match AudioOutput::open_silent(spec) {
+            Ok(output) => {
+                output.play();
+                return RuneOpened {
+                    output,
+                    note: format!("Silent output: {error}"),
+                    silent: true,
+                    retire: Some(retire),
+                    idle: None,
+                };
+            }
+            Err(error) => {
+                note = format!("Audio unavailable: {error}");
+                idle = recover_core(&retire);
+            }
+        }
+    }
+    RuneOpened {
+        output: AudioOutput::open_silent(rune_spec().on_render(|output, _| output.len() / 2))
+            .expect("the silent audio sink is always available"),
+        note,
+        silent: true,
+        retire: None,
+        idle,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routing rules
+
+/// A bus that may live on its own device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Cue,
+    Booth,
+}
+
+impl Role {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cue => "PHONES",
+            Self::Booth => "BOOTH",
+        }
+    }
+
+    fn unavailable(self, place: &str, reason: &str) -> String {
+        format!(
+            "{} OUT {place} unavailable ({reason}); using {}",
+            self.label(),
+            self.off()
         )
-        .map_err(|error| format!("{error}"))?;
-    stream.play().map_err(|error| format!("{error}"))?;
-    Ok((stream, lost))
+    }
+
+    fn off(self) -> &'static str {
+        match self {
+            Self::Cue => "OFF / SPLIT",
+            Self::Booth => "OFF",
+        }
+    }
+}
+
+/// Where one bus goes, given the open main device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Off,
+    Main(ChannelPair),
+    Separate,
+}
+
+impl Route {
+    /// A bus without a device, or naming the main device, shares the main stream.
+    fn of(assignment: Option<&OutputAssignment>, main: Option<&DeviceRef>) -> Self {
+        let Some(assignment) = assignment else {
+            return Self::Off;
+        };
+        let separate = assignment.device.as_ref().is_some_and(|device| {
+            !main.is_some_and(|main| device.matches(main.id.as_deref(), &main.name))
+        });
+        if separate {
+            Self::Separate
+        } else {
+            Self::Main(assignment.pair)
+        }
+    }
+
+    fn on_main(self) -> Option<ChannelPair> {
+        match self {
+            Self::Main(pair) => Some(pair),
+            _ => None,
+        }
+    }
+}
+
+fn cue_from_phones(phones: PhonesOutput) -> Option<OutputAssignment> {
+    match phones {
+        PhonesOutput::Off => None,
+        PhonesOutput::MainCh34 => Some(OutputAssignment {
+            device: None,
+            pair: ChannelPair::CH_3_4,
+        }),
+        PhonesOutput::Device(name) => Some(OutputAssignment {
+            device: Some(DeviceRef::from_name(name)),
+            pair: ChannelPair::CH_1_2,
+        }),
+    }
+}
+
+/// Decides when to try the wanted device again: once each time it comes back, and once after a
+/// healthy stream failed. A device that is present but refuses to open is not retried, because
+/// each attempt interrupts the fallback stream.
+#[derive(Default)]
+struct RestoreGate {
+    armed: bool,
+}
+
+impl RestoreGate {
+    fn should_try(&mut self, present: bool) -> bool {
+        if !present {
+            self.armed = true;
+            return false;
+        }
+        std::mem::take(&mut self.armed)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controller
+
+struct MainStream {
+    backend: Backend,
+    generation: u64,
+    health: Arc<StreamHealth>,
+    /// The named device in use; `None` for System Default.
+    selected: Option<DeviceRef>,
+    /// The real device behind `selected`, when known.
+    endpoint: Option<DeviceRef>,
+    /// Nothing is audible: no device could be opened.
+    silent: bool,
+    opened: Instant,
+}
+
+struct SeparateStream {
+    /// Held to keep the stream open.
+    _backend: Backend,
+    generation: u64,
+    health: Arc<StreamHealth>,
+    device: DeviceRef,
+    pair: ChannelPair,
+    opened: Instant,
+}
+
+/// What is playing now, for status displays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveOutputs {
+    pub main: Option<DeviceRef>,
+    pub plan: OutputPlan,
+    pub cue: Option<(DeviceRef, ChannelPair)>,
+    pub booth: Option<(DeviceRef, ChannelPair)>,
+    /// Main device buffer in frames, when the driver reports it.
+    pub buffer_frames: Option<u32>,
 }
 
 pub(crate) struct OutputController {
-    streams: Streams,
-    automatic_fallback: bool,
+    /// The user's choice. Fallback and recovery never change it.
+    wanted: AudioRoutingConfig,
+    hotplug: HotplugState,
     headless: bool,
-    backend: Option<Backend>,
-    selected: Option<String>,
-    endpoint_name: Option<String>,
-    main_channels: u16,
-    note: String,
-    lost: Option<LostFlag>,
-    phones_backend: Option<Backend>,
-    phones_selected: PhonesOutput,
-    phones_endpoint: Option<String>,
-    phones_note: String,
-    phones_lost: Option<LostFlag>,
-    cue_route: Arc<AtomicU8>,
-    cue_cmd_tx: Option<rtrb::Producer<Option<rtrb::Producer<f32>>>>,
-    cue_retire_rx: Option<rtrb::Consumer<rtrb::Producer<f32>>>,
-    /// Idle DSP ownership. `None` while a live main stream owns the DSP through `RenderLease`.
-    dsp: Option<Dsp>,
-    /// Handoff receiver for the DSP owned by the most recently retired main stream.
+    automatic_fallback: bool,
+    last_generation: u64,
+
+    main: Option<MainStream>,
+    cue: Option<SeparateStream>,
+    booth: Option<SeparateStream>,
+    plan: OutputPlan,
+    matrix: MatrixControl,
+    /// The mixer while no main stream owns it.
+    idle: Option<Box<RenderCore>>,
+    /// Handoff receiver for the mixer owned by the most recent main stream.
     main_retire: Option<DspReturn>,
+
+    note: String,
+    phones_note: String,
+    booth_note: String,
+
+    main_gate: RestoreGate,
+    cue_gate: RestoreGate,
+    booth_gate: RestoreGate,
+
+    // Totals from streams that are already closed.
+    past_xruns: u64,
+    past_realtime_denied: bool,
+    past_device_changed: bool,
 }
 
 impl OutputController {
@@ -509,266 +741,612 @@ impl OutputController {
     }
 
     fn closed(mut dsp: Dsp) -> Self {
-        let (cue_cmd_tx, cue_retire_rx) = dsp.take_cue_channels();
-        let cue_route = dsp.cue_route_handle();
+        // This route makes the mixer write a clean stereo master and a stereo cue, whatever the
+        // devices are. Routing, CUE SPLIT and the separate-device rings belong to the matrix, so
+        // the mixer's own cue ring stays unused.
+        dsp.cue_route_handle().store(CUE_ROUTE_MAIN_CH34, ORDER);
+        drop(dsp.take_cue_channels());
+        let plan = OutputPlan::stereo_default();
+        let (control, matrix) = output_matrix(plan, 1.0);
         Self {
-            streams: Streams::default(),
-            automatic_fallback: false,
+            wanted: AudioRoutingConfig::default(),
+            hotplug: HotplugState::Lost,
             headless: false,
-            backend: None,
-            selected: None,
-            endpoint_name: None,
-            main_channels: 0,
-            note: String::new(),
-            lost: None,
-            phones_backend: None,
-            phones_selected: PhonesOutput::Off,
-            phones_endpoint: None,
-            phones_note: "PHONES OFF / SPLIT".to_owned(),
-            phones_lost: None,
-            cue_route,
-            cue_cmd_tx,
-            cue_retire_rx,
-            dsp: Some(dsp),
+            automatic_fallback: false,
+            last_generation: 0,
+            main: None,
+            cue: None,
+            booth: None,
+            plan,
+            matrix: control,
+            idle: Some(Box::new(RenderCore {
+                dsp,
+                matrix,
+                bus: vec![0.0; BLOCK_FRAMES * BUS_CHANNELS],
+            })),
             main_retire: None,
+            note: String::new(),
+            phones_note: PHONES_OFF.to_owned(),
+            booth_note: String::new(),
+            main_gate: RestoreGate::default(),
+            cue_gate: RestoreGate::default(),
+            booth_gate: RestoreGate::default(),
+            past_xruns: 0,
+            past_realtime_denied: false,
+            past_device_changed: false,
         }
     }
 
-    #[cfg(test)]
-    fn idle_dsp_mut(&mut self) -> &mut Dsp {
-        self.dsp
-            .as_mut()
-            .expect("test controller has no live main stream")
+    fn issue_generation(&mut self) -> u64 {
+        self.last_generation += 1;
+        self.last_generation
     }
 
-    fn send_cue_producer(&mut self, producer: Option<rtrb::Producer<f32>>) {
-        if let Some(rx) = self.cue_retire_rx.as_mut() {
-            while rx.pop().is_ok() {}
-        }
-        if let Some(tx) = self.cue_cmd_tx.as_mut() {
-            let _ = tx.push(producer);
-        }
-    }
+    // --- Routing requests ---
 
+    /// Opens the routing from the older device-name and phones settings.
+    ///
+    /// Callers that change one setting repeat the active value of the other. Repeating is not a
+    /// choice, so it leaves that part of `wanted` alone, even during a fallback.
     pub(crate) fn reopen(
         &mut self,
         shared: Arc<Shared>,
         device_name: Option<String>,
         phones: PhonesOutput,
     ) {
-        self.stop();
+        let phones_chosen = phones != self.phones_output();
+        if phones_chosen {
+            self.wanted.cue = cue_from_phones(phones);
+        }
+        if !phones_chosen || device_name.as_deref() != self.selected() {
+            let current = self.wanted.master.device.take();
+            self.wanted.master.device = device_name.map(|name| {
+                current
+                    .filter(|device| device.name == name)
+                    .unwrap_or_else(|| DeviceRef::from_name(name))
+            });
+        }
         self.automatic_fallback = false;
-        if phones == PhonesOutput::MainCh34 {
-            // play() can invoke render before open_main returns.
-            self.cue_route.store(CUE_ROUTE_MAIN_CH34, ORDER);
-            match self.open_main(shared.clone(), device_name.clone(), true) {
-                Ok(()) => {
-                    self.phones_selected = PhonesOutput::MainCh34;
-                    self.phones_note = "PHONES OUT MAIN CH 3/4".to_owned();
-                    self.note = main_note(&self.selected, true);
-                    return;
-                }
-                Err(error) => {
-                    self.cue_route.store(CUE_ROUTE_OFF, ORDER);
-                    self.phones_note =
-                        format!("PHONES OUT MAIN CH 3/4 unavailable ({error}); using OFF / SPLIT");
-                }
-            }
-        }
-
-        if matches!(phones, PhonesOutput::Device(_)) {
-            // Keep split cue off the master during second endpoint startup.
-            self.cue_route.store(CUE_ROUTE_SEPARATE, ORDER);
-        }
-        self.open_main_fallback(shared, device_name);
-        if matches!(phones, PhonesOutput::Device(_)) {
-            self.set_phones(phones);
-        }
-    }
-
-    fn take_dsp(&mut self) -> Result<Dsp, String> {
-        self.dsp
-            .take()
-            .ok_or_else(|| "previous output stream is still retiring".to_owned())
-    }
-
-    fn open_main(
-        &mut self,
-        shared: Arc<Shared>,
-        device_name: Option<String>,
-        multichannel: bool,
-    ) -> Result<(), String> {
-        let key = StreamKey::Main(self.streams.issue());
-        match device_name.as_deref() {
-            Some(name) if !self.headless => {
-                let endpoint =
-                    resolve_endpoint(Some(name)).ok_or_else(|| "device not found".to_owned())?;
-                let config = select_main_config(&endpoint, if multichannel { 4 } else { 2 })?;
-                let dsp = self.take_dsp()?;
-                let (backend, lost, retire) =
-                    match open_cpal_backend(key, shared, dsp, &endpoint, config) {
-                        Ok(opened) => opened,
-                        Err((error, dsp)) => {
-                            self.dsp = dsp.map(|dsp| *dsp);
-                            return Err(error);
-                        }
-                    };
-                self.backend = Some(backend);
-                self.main_retire = Some(retire);
-                self.streams.main = Some(key);
-                self.selected = Some(name.to_owned());
-                self.endpoint_name = Some(name.to_owned());
-                self.main_channels = config.channels;
-                self.lost = Some(lost);
-                self.note = if multichannel {
-                    format!("OUT {name} (Main Ch 3/4)")
-                } else {
-                    format!("OUT {name}")
-                };
-                Ok(())
-            }
-            Some(_) => Err("named output unavailable in headless mode".to_owned()),
-            None if multichannel && !self.headless => {
-                let endpoint = cpal::default_host()
-                    .default_output_device()
-                    .ok_or_else(|| "no System Default output".to_owned())?;
-                let name = self::device_name(&endpoint);
-                let config = select_main_config(&endpoint, 4)?;
-                let dsp = self.take_dsp()?;
-                let (backend, lost, retire) =
-                    match open_cpal_backend(key, shared, dsp, &endpoint, config) {
-                        Ok(opened) => opened,
-                        Err((error, dsp)) => {
-                            self.dsp = dsp.map(|dsp| *dsp);
-                            return Err(error);
-                        }
-                    };
-                self.backend = Some(backend);
-                self.main_retire = Some(retire);
-                self.streams.main = Some(key);
-                self.selected = None;
-                self.endpoint_name = name;
-                self.main_channels = config.channels;
-                self.lost = Some(lost);
-                self.note = "OUT System Default (Main Ch 3/4)".to_owned();
-                Ok(())
-            }
-            None if multichannel => Err("Main Ch 3/4 unavailable in headless mode".to_owned()),
-            None => {
-                self.open_default(shared);
-                Ok(())
-            }
-        }
-    }
-
-    fn open_main_fallback(&mut self, shared: Arc<Shared>, device_name: Option<String>) {
-        if let Some(name) = device_name
-            && !self.headless
-        {
-            match self.open_main(shared.clone(), Some(name.clone()), false) {
-                Ok(()) => return,
-                Err(error) => {
-                    self.open_default(shared);
-                    self.note = format!("OUT {name} unavailable ({error}); using System Default");
-                    return;
-                }
-            }
-        }
-        self.open_default(shared);
-    }
-
-    fn open_default(&mut self, shared: Arc<Shared>) {
-        let key = StreamKey::Main(self.streams.issue());
-        let endpoint_name = cpal::default_host()
-            .default_output_device()
-            .and_then(|device| device_name(&device));
-        let Some(dsp) = self.dsp.take() else {
-            self.backend = None;
-            self.selected = None;
-            self.endpoint_name = endpoint_name;
-            self.main_channels = 0;
-            self.note = "Audio unavailable: previous output stream is still retiring".to_owned();
-            self.lost = None;
-            return;
-        };
-        let opened = open_rune_default(shared, dsp);
-        self.backend = Some(Backend::Rune(opened.output));
-        self.main_retire = opened.retire;
-        self.dsp = opened.idle_dsp;
-        self.streams.main = Some(key);
-        self.selected = None;
-        self.endpoint_name = endpoint_name;
-        self.main_channels = 2;
-        self.note = opened.note;
-        self.lost = None;
-    }
-
-    fn detach_phones(&mut self) {
-        if let Some(key) = self.streams.phones {
-            self.retire(key);
-        }
-        self.phones_selected = PhonesOutput::Off;
-        self.phones_endpoint = None;
-        self.phones_note = "PHONES OFF / SPLIT".to_owned();
-        self.phones_lost = None;
-    }
-
-    fn attach_phones(&mut self, name: String) -> Result<(), String> {
-        let key = StreamKey::Phones(self.streams.issue());
-        if self.headless {
-            return Err("unavailable in headless mode".into());
-        }
-        if self
-            .endpoint_name
-            .as_deref()
-            .is_some_and(|main| main == name.as_str())
-        {
-            return Err("current main OUT; choose Main Ch 3/4 or another device".into());
-        }
-        let host = cpal::default_host();
-        let endpoint = host
-            .output_devices()
-            .map_err(|error| format!("{error}"))?
-            .find(|device| device_name(device).as_deref() == Some(name.as_str()))
-            .ok_or_else(|| "device not found".to_owned())?;
-        let (channels, sample_rate) = select_phone_config(&endpoint)?;
-        let (producer, consumer) = cue_ring();
-        let (stream, lost) = open_phone_stream(key, &endpoint, consumer, channels, sample_rate)?;
-        self.send_cue_producer(Some(producer));
-        self.cue_route.store(CUE_ROUTE_SEPARATE, ORDER);
-        self.phones_backend = Some(Backend::Cpal { _stream: stream });
-        self.streams.phones = Some(key);
-        self.phones_selected = PhonesOutput::Device(name.clone());
-        self.phones_endpoint = Some(name.clone());
-        self.phones_lost = Some(lost);
-        self.phones_note = format!("PHONES OUT {name} ({sample_rate} Hz)");
-        Ok(())
-    }
-
-    /// Records a rejected phone choice without touching the main stream.
-    pub(crate) fn fall_back_phones(&mut self, note: String) {
-        self.detach_phones();
-        self.phones_note = note;
+        self.open_wanted(&shared);
     }
 
     /// Switches only the phone route. The main stream is untouched.
     pub(crate) fn set_phones(&mut self, phones: PhonesOutput) {
-        if let PhonesOutput::Device(name) = phones {
-            // Stage replacement while the old route is still dedicated. Otherwise
-            // the cue can leak onto the master during endpoint discovery.
-            if let Err(error) = self.attach_phones(name.clone()) {
-                self.fall_back_phones(format!(
-                    "PHONES OUT {name} unavailable ({error}); using OFF / SPLIT"
-                ));
-                self.cue_route.store(CUE_ROUTE_OFF, ORDER);
+        self.wanted.cue = cue_from_phones(phones);
+        self.refresh_role(Role::Cue);
+        self.update_state();
+    }
+
+    /// Turns the phone route off because the user's choice cannot work on the main device.
+    pub(crate) fn fall_back_phones(&mut self, note: String) {
+        self.wanted.cue = None;
+        self.close_separate(Role::Cue);
+        self.phones_note = note;
+        self.update_state();
+    }
+
+    /// Opens every wanted stream, falling back where a device is missing or refuses.
+    fn open_wanted(&mut self, shared: &Arc<Shared>) {
+        self.stop();
+        self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
+        match self.wanted.master.device.clone() {
+            None => self.open_system_default(shared),
+            Some(device) => {
+                let opened = if self.headless {
+                    Err("named output unavailable in headless mode".to_owned())
+                } else {
+                    devices::find_output_device(&device)
+                        .ok_or_else(|| "device not found".to_owned())
+                        .and_then(|endpoint| self.open_cpal_main(shared, &endpoint, true))
+                };
+                if let Err(error) = opened {
+                    self.open_rune_main(shared);
+                    self.note = format!(
+                        "OUT {} unavailable ({error}); using System Default",
+                        device.name
+                    );
+                }
             }
-        } else {
-            self.detach_phones();
+        }
+        self.refresh_role(Role::Cue);
+        self.refresh_role(Role::Booth);
+        self.update_state();
+    }
+
+    /// System Default: `cpal` when extra channels or a buffer size are wanted, otherwise Rune.
+    fn open_system_default(&mut self, shared: &Arc<Shared>) {
+        let mut problem = None;
+        if !self.headless
+            && let Some(endpoint) = devices::default_output_device()
+        {
+            let device = devices::device_ref(&endpoint);
+            let plan = self.plan_for(device.as_ref(), max_main_channels(&endpoint));
+            if plan.required_channels() > 2 || self.wanted.buffer_frames.is_some() {
+                match self.open_cpal_main(shared, &endpoint, false) {
+                    Ok(()) => return,
+                    Err(error) => problem = Some(error),
+                }
+            }
+        }
+        self.open_rune_main(shared);
+        if let Some(error) = problem {
+            self.note = format!("{} (requested layout failed: {error})", self.note);
         }
     }
 
+    fn assignment(&self, role: Role) -> Option<&OutputAssignment> {
+        match role {
+            Role::Cue => self.wanted.cue.as_ref(),
+            Role::Booth => self.wanted.booth.as_ref(),
+        }
+    }
+
+    /// The wanted routing on a main device with `channels` outputs. Pairs that do not fit are
+    /// dropped. Separate devices count as routed from the start, so CUE SPLIT stays off the
+    /// master while they open.
+    fn plan_for(&self, endpoint: Option<&DeviceRef>, channels: u16) -> OutputPlan {
+        let cue = Route::of(self.wanted.cue.as_ref(), endpoint);
+        let booth = Route::of(self.wanted.booth.as_ref(), endpoint);
+        OutputPlan::build(
+            channels,
+            self.wanted.master.pair,
+            cue.on_main(),
+            booth.on_main(),
+            cue == Route::Separate,
+            booth == Route::Separate,
+            true,
+        )
+    }
+
+    /// Queues `plan` for the audio thread, or applies it now when nothing is playing.
+    fn set_plan(&mut self, plan: OutputPlan) -> Result<(), String> {
+        self.plan = plan;
+        let sent = self.matrix.set_plan(plan);
+        self.settle_matrix();
+        sent.map_err(|_| STALLED.to_owned())
+    }
+
+    fn set_ring(&mut self, role: Role, ring: Option<rtrb::Producer<f32>>) -> Result<(), String> {
+        let sent = match role {
+            Role::Cue => self.matrix.set_cue_ring(ring),
+            Role::Booth => self.matrix.set_booth_ring(ring),
+        };
+        self.settle_matrix();
+        sent.map_err(|_| STALLED.to_owned())
+    }
+
+    fn settle_matrix(&mut self) {
+        if let Some(core) = &mut self.idle {
+            core.matrix.apply_commands();
+        }
+        self.matrix.collect_retired();
+    }
+
+    /// The current plan with one separate-device flag changed.
+    fn set_ring_flag(&mut self, role: Role, on: bool) -> Result<(), String> {
+        let plan = self.plan;
+        let (cue_ring, booth_ring) = match role {
+            Role::Cue => (on, plan.booth_ring),
+            Role::Booth => (plan.cue_ring, on),
+        };
+        self.set_plan(OutputPlan::build(
+            plan.channels,
+            plan.master,
+            plan.cue,
+            plan.booth,
+            cue_ring,
+            booth_ring,
+            true,
+        ))
+    }
+
+    // --- Main stream ---
+
+    fn open_cpal_main(
+        &mut self,
+        shared: &Arc<Shared>,
+        endpoint: &cpal::Device,
+        named: bool,
+    ) -> Result<(), String> {
+        let device = devices::device_ref(endpoint);
+        let needed = self
+            .plan_for(device.as_ref(), max_main_channels(endpoint))
+            .required_channels();
+        let (mut config, format) = select_main_config(endpoint, needed, self.wanted.buffer_frames)?;
+        // The first block can render before this function returns, so the plan goes first.
+        self.set_plan(self.plan_for(device.as_ref(), config.channels))?;
+
+        let generation = self.issue_generation();
+        let health = Arc::new(StreamHealth::default());
+        let channels = usize::from(config.channels);
+        let stream = loop {
+            let core = self
+                .idle
+                .take()
+                .ok_or_else(|| "previous output stream is still retiring".to_owned())?;
+            let (mut lease, retire) = RenderLease::new(StreamDsp {
+                shared: shared.clone(),
+                core,
+            });
+            let started = start_stream(
+                endpoint,
+                config,
+                format,
+                generation,
+                health.clone(),
+                move |output| lease.render(output, channels),
+            );
+            match started {
+                Ok(stream) => {
+                    self.main_retire = Some(retire);
+                    break stream;
+                }
+                Err(error) => {
+                    self.idle = recover_core(&retire);
+                    if config.buffer_size == cpal::BufferSize::Default {
+                        return Err(error);
+                    }
+                    // Better the driver's own buffer size than no sound.
+                    config.buffer_size = cpal::BufferSize::Default;
+                }
+            }
+        };
+        let name = match &device {
+            Some(device) if named => device.name.as_str(),
+            _ => "System Default",
+        };
+        self.note = match self.plan.cue {
+            Some(pair) => format!("OUT {name} (Main Ch {pair})"),
+            None => format!("OUT {name}"),
+        };
+        self.main = Some(MainStream {
+            backend: Backend::Cpal(stream),
+            generation,
+            health,
+            selected: device.clone().filter(|_| named),
+            endpoint: device,
+            silent: false,
+            opened: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// Opens System Default in stereo. Never fails: without a device it runs silently.
+    fn open_rune_main(&mut self, shared: &Arc<Shared>) {
+        let generation = self.issue_generation();
+        let endpoint =
+            devices::default_output_device().and_then(|device| devices::device_ref(&device));
+        let _ = self.set_plan(self.plan_for(endpoint.as_ref(), 2));
+        let Some(core) = self.idle.take() else {
+            self.note = "Audio unavailable: previous output stream is still retiring".to_owned();
+            return;
+        };
+        let opened = open_rune_default(shared.clone(), core);
+        self.main_retire = opened.retire;
+        self.idle = opened.idle;
+        self.note = opened.note;
+        self.main = Some(MainStream {
+            backend: Backend::Rune(opened.output),
+            generation,
+            health: Arc::default(),
+            selected: None,
+            endpoint,
+            silent: opened.silent,
+            opened: Instant::now(),
+        });
+    }
+
+    fn close_main(&mut self) {
+        if let Some(main) = self.main.take() {
+            self.absorb(&main.health);
+            if let Backend::Rune(output) = &main.backend {
+                output.finish();
+            }
+        }
+        // Reclaim the mixer only after the old callback closure has been dropped and handed it
+        // back, so old and new streams never render together and the next stream continues with
+        // the same mixer state.
+        if self.idle.is_none()
+            && let Some(retire) = self.main_retire.take()
+        {
+            match retire.recv_timeout(Duration::from_secs(2)) {
+                Ok(stream) => self.idle = Some(stream.core),
+                Err(mpsc::RecvTimeoutError::Timeout) => self.main_retire = Some(retire),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        self.settle_matrix();
+    }
+
+    /// Closes every stream. `wanted` is kept.
+    pub(crate) fn stop(&mut self) {
+        self.close_main();
+        self.close_separate(Role::Cue);
+        self.close_separate(Role::Booth);
+        self.hotplug = HotplugState::Lost;
+    }
+
+    /// Renders on the calling thread, after [`Self::stop`] has taken the mixer back.
+    #[cfg(test)]
+    pub(crate) fn render_stopped(&mut self, shared: &Shared, output: &mut [f32]) {
+        let core = self.idle.as_mut().expect("the mixer is still in use");
+        core.render(shared, output, 2);
+    }
+
+    // --- Cue and booth ---
+
+    fn separate(&mut self, role: Role) -> &mut Option<SeparateStream> {
+        match role {
+            Role::Cue => &mut self.cue,
+            Role::Booth => &mut self.booth,
+        }
+    }
+
+    fn set_role_note(&mut self, role: Role, note: String) {
+        match role {
+            Role::Cue => self.phones_note = note,
+            Role::Booth => self.booth_note = note,
+        }
+    }
+
+    /// Brings one bus in line with `wanted`, without touching the main stream.
+    fn refresh_role(&mut self, role: Role) {
+        let assignment = self.assignment(role).cloned().unwrap_or_default();
+        let endpoint = self.main.as_ref().and_then(|main| main.endpoint.as_ref());
+        let route = Route::of(self.assignment(role), endpoint);
+        let planned = match role {
+            Role::Cue => self.plan.cue,
+            Role::Booth => self.plan.booth,
+        };
+        let note = match (route, assignment.device) {
+            (Route::Separate, Some(device)) => {
+                match self.open_separate(role, &device, assignment.pair) {
+                    Ok(note) => note,
+                    Err(error) => {
+                        self.close_separate(role);
+                        role.unavailable(&device.name, &error)
+                    }
+                }
+            }
+            (Route::Main(pair), device) => {
+                self.close_separate(role);
+                match device {
+                    _ if planned == Some(pair) => {
+                        format!("{} OUT MAIN CH {pair}", role.label())
+                    }
+                    Some(device) => role.unavailable(
+                        &device.name,
+                        "current main OUT; choose Main Ch 3/4 or another device",
+                    ),
+                    None => {
+                        role.unavailable(&format!("MAIN CH {pair}"), "not available on main OUT")
+                    }
+                }
+            }
+            _ => {
+                self.close_separate(role);
+                match role {
+                    Role::Cue => PHONES_OFF.to_owned(),
+                    Role::Booth => String::new(),
+                }
+            }
+        };
+        self.set_role_note(role, note);
+    }
+
+    fn open_separate(
+        &mut self,
+        role: Role,
+        device: &DeviceRef,
+        pair: ChannelPair,
+    ) -> Result<String, String> {
+        if self.headless {
+            return Err("unavailable in headless mode".into());
+        }
+        let endpoint =
+            devices::find_output_device(device).ok_or_else(|| "device not found".to_owned())?;
+        let device = devices::device_ref(&endpoint).unwrap_or_else(|| device.clone());
+        let (config, format) = select_separate_config(&endpoint, pair)?;
+        let reopening = self.separate(role).as_ref();
+        if reopening.is_some_and(|stream| stream.device == device) {
+            // Some drivers cannot open one device twice.
+            self.close_separate(role);
+        }
+        let generation = self.issue_generation();
+        let health = Arc::new(StreamHealth::default());
+        let (producer, consumer) = cue_ring();
+        let mut receiver = CueReceiver::with_pair(consumer, ENGINE_RATE, config.sample_rate, pair);
+        let channels = usize::from(config.channels);
+        let stream = start_stream(
+            &endpoint,
+            config,
+            format,
+            generation,
+            health.clone(),
+            move |output| receiver.render(output, channels),
+        )?;
+        // When another device is replaced, its route stays dedicated until here, so cue never
+        // reaches the master in between.
+        self.set_ring(role, Some(producer))?;
+        self.set_ring_flag(role, true)?;
+        let place = if pair == ChannelPair::CH_1_2 {
+            device.name.clone()
+        } else {
+            format!("{} CH {pair}", device.name)
+        };
+        let old = self.separate(role).replace(SeparateStream {
+            _backend: Backend::Cpal(stream),
+            generation,
+            health,
+            device,
+            pair,
+            opened: Instant::now(),
+        });
+        if let Some(old) = old {
+            self.absorb(&old.health);
+        }
+        Ok(format!(
+            "{} OUT {place} ({} Hz)",
+            role.label(),
+            config.sample_rate
+        ))
+    }
+
+    fn close_separate(&mut self, role: Role) {
+        // If the audio thread has stalled these cannot be queued. That is harmless: a ring
+        // without a reader just fills up, and the next main stream gets a new plan.
+        let _ = self.set_ring_flag(role, false);
+        let _ = self.set_ring(role, None);
+        if let Some(stream) = self.separate(role).take() {
+            self.absorb(&stream.health);
+        }
+    }
+
+    // --- Failure and recovery ---
+
+    /// Keeps a closed stream's counters.
+    fn absorb(&mut self, health: &StreamHealth) {
+        self.past_xruns += u64::from(health.xruns.load(ORDER));
+        self.past_realtime_denied |= health.realtime_denied.load(ORDER);
+        self.past_device_changed |= health.device_changed.load(ORDER);
+    }
+
+    fn main_failure(&self) -> Option<OutputFailure> {
+        let main = self.main.as_ref()?;
+        if let Some(kind) = main.health.take_fault(main.generation) {
+            return Some(OutputFailure::MainLost(fault_text(kind).to_owned()));
+        }
+        let Backend::Rune(output) = &main.backend else {
+            return None;
+        };
+        match output.state() {
+            AudioOutputState::DeviceLost(reason) => {
+                Some(OutputFailure::MainLost(reason.to_string()))
+            }
+            AudioOutputState::Ended => Some(OutputFailure::MainEnded),
+            _ => None,
+        }
+    }
+
+    /// Returns the next fatal failure and closes the stream it belongs to. Recoverable errors
+    /// never appear here.
+    pub(crate) fn poll_failure(&mut self) -> Option<OutputFailure> {
+        if let Some(failure) = self.main_failure() {
+            let healthy = self
+                .main
+                .as_ref()
+                .is_some_and(|main| main.opened.elapsed() >= STABLE_RUN);
+            self.main_gate.armed = healthy;
+            // A healthy run also ends an earlier automatic fallback.
+            self.automatic_fallback &= !healthy;
+            self.close_main();
+            self.hotplug = HotplugState::Lost;
+            return Some(failure);
+        }
+        [Role::Cue, Role::Booth]
+            .into_iter()
+            .find_map(|role| self.separate_failure(role))
+    }
+
+    fn separate_failure(&mut self, role: Role) -> Option<OutputFailure> {
+        let stream = self.separate(role).as_ref()?;
+        let kind = stream.health.take_fault(stream.generation)?;
+        let armed = stream.opened.elapsed() >= STABLE_RUN;
+        let note = format!(
+            "{} OUT {} lost ({}); using {}",
+            role.label(),
+            stream.device.name,
+            fault_text(kind),
+            role.off()
+        );
+        self.close_separate(role);
+        self.set_role_note(role, note.clone());
+        self.update_state();
+        Some(match role {
+            Role::Cue => {
+                self.cue_gate.armed = armed;
+                OutputFailure::PhonesLost(note)
+            }
+            Role::Booth => {
+                self.booth_gate.armed = armed;
+                OutputFailure::BoothLost(note)
+            }
+        })
+    }
+
+    /// Restores sound after [`Self::poll_failure`]. `wanted` is not changed.
+    pub(crate) fn recover(&mut self, shared: Arc<Shared>, failure: &OutputFailure) {
+        if !failure.pauses_transport() {
+            return; // Closing the lost cue or booth stream already repaired the routing.
+        }
+        if self.automatic_fallback {
+            self.stop();
+            self.note = "System Default stopped; select an output to retry".into();
+            return;
+        }
+        self.automatic_fallback = true;
+        let Some(device) = self.wanted.master.device.clone() else {
+            self.open_wanted(&shared);
+            return;
+        };
+        self.stop();
+        self.open_rune_main(&shared);
+        self.note = format!("OUT {} lost; using System Default", device.name);
+        self.refresh_role(Role::Cue);
+        self.refresh_role(Role::Booth);
+        self.update_state();
+    }
+
+    fn main_satisfied(&self) -> bool {
+        self.main_plays_on(self.wanted.master.device.as_ref())
+    }
+
+    /// Whether sound comes out of `wanted`; `None` is System Default.
+    fn main_plays_on(&self, wanted: Option<&DeviceRef>) -> bool {
+        let Some(main) = self.main.as_ref().filter(|main| !main.silent) else {
+            return false;
+        };
+        match (wanted, &main.selected) {
+            (None, None) => true,
+            (Some(wanted), Some(active)) => wanted.matches(active.id.as_deref(), &active.name),
+            _ => false,
+        }
+    }
+
+    fn role_satisfied(&self, role: Role) -> bool {
+        let endpoint = self.main.as_ref().and_then(|main| main.endpoint.as_ref());
+        let (planned, separate) = match role {
+            Role::Cue => (self.plan.cue, self.cue.is_some()),
+            Role::Booth => (self.plan.booth, self.booth.is_some()),
+        };
+        match Route::of(self.assignment(role), endpoint) {
+            Route::Off => true,
+            Route::Main(pair) => planned == Some(pair),
+            Route::Separate => separate,
+        }
+    }
+
+    fn update_state(&mut self) {
+        self.hotplug = if self.main.as_ref().is_none_or(|main| main.silent) {
+            HotplugState::Lost
+        } else if self.main_satisfied()
+            && self.plan.master == self.wanted.master.pair
+            && self.role_satisfied(Role::Cue)
+            && self.role_satisfied(Role::Booth)
+        {
+            HotplugState::Ready
+        } else {
+            HotplugState::Fallback
+        };
+    }
+
+    // --- Status ---
+
+    /// The active named device; `None` for System Default. During a fallback this differs from
+    /// [`Self::wanted`], which is the one to save.
     pub(crate) fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
+        let device = self.main.as_ref()?.selected.as_ref()?;
+        Some(&device.name)
     }
 
     pub(crate) fn headless(&self) -> bool {
@@ -776,15 +1354,23 @@ impl OutputController {
     }
 
     pub(crate) fn endpoint_name(&self) -> Option<&str> {
-        self.endpoint_name.as_deref()
+        let device = self.main.as_ref()?.endpoint.as_ref()?;
+        Some(&device.name)
     }
 
     pub(crate) fn main_channels(&self) -> u16 {
-        self.main_channels
+        self.main.as_ref().map_or(0, |_| self.plan.channels)
     }
 
+    /// The active phone route in the older settings form, which knows only channels 3/4.
     pub(crate) fn phones_output(&self) -> PhonesOutput {
-        self.phones_selected.clone()
+        if let Some(stream) = &self.cue {
+            PhonesOutput::Device(stream.device.name.clone())
+        } else if self.main.is_some() && self.plan.cue.is_some() {
+            PhonesOutput::MainCh34
+        } else {
+            PhonesOutput::Off
+        }
     }
 
     pub(crate) fn phones_note(&self) -> String {
@@ -796,225 +1382,194 @@ impl OutputController {
         self.note.clone()
     }
 
-    /// Combined footer status: main endpoint plus dedicated phone route.
+    /// Combined footer status: main endpoint, phone route and booth route.
     pub(crate) fn status(&self) -> String {
-        if self.note.is_empty() {
-            self.phones_note.clone()
-        } else {
-            format!("{} · {}", self.note, self.phones_note)
+        [&self.note, &self.phones_note, &self.booth_note]
+            .into_iter()
+            .filter(|note| !note.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Multi-channel API for `Engine`, the `audio.*` IPC methods and the hot-plug poll.
+#[allow(
+    dead_code,
+    reason = "called once engine.rs and main.rs adopt AudioRoutingConfig"
+)]
+impl OutputController {
+    /// Applies a complete routing. Invalid settings are refused before any stream is touched.
+    /// Missing devices are not an error: they fall back, and [`Self::hotplug`] says so.
+    ///
+    /// The main stream restarts only when its device, buffer or channel layout changes.
+    pub(crate) fn apply_routing(
+        &mut self,
+        shared: Arc<Shared>,
+        config: AudioRoutingConfig,
+    ) -> Result<(), String> {
+        config.validate()?;
+        if let Some(rate) = config.sample_rate.filter(|rate| *rate != ENGINE_RATE) {
+            return Err(format!(
+                "sample rate {rate} Hz is not supported; the engine runs at {ENGINE_RATE} Hz"
+            ));
         }
+        let restarts_main = self.restarts_main(&config);
+        let old = std::mem::replace(&mut self.wanted, config);
+        self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
+        if restarts_main {
+            self.automatic_fallback = false;
+            self.open_wanted(&shared);
+            return Ok(());
+        }
+        if old.cue != self.wanted.cue || !self.role_satisfied(Role::Cue) {
+            self.refresh_role(Role::Cue);
+        }
+        if old.booth != self.wanted.booth || !self.role_satisfied(Role::Booth) {
+            self.refresh_role(Role::Booth);
+        }
+        self.update_state();
+        Ok(())
     }
 
-    // Each backend owns a fresh mailbox. Poll it together with its binding
-    // under the controller lock; callbacks never look up the current key.
-    fn failure(&self) -> Option<(StreamKey, OutputFailure)> {
-        let failure = self
-            .lost
-            .as_ref()
-            .and_then(|lost| lost.lock().unwrap_or_else(|e| e.into_inner()).take());
-        if let Some((key, message)) = failure {
-            return Some((key, OutputFailure::MainLost(message)));
-        }
-        if let (Some(key), Some(Backend::Rune(output))) = (self.streams.main, &self.backend) {
-            match output.state() {
-                AudioOutputState::DeviceLost(reason) => {
-                    return Some((key, OutputFailure::MainLost(reason.to_string())));
-                }
-                AudioOutputState::Ended => {
-                    return Some((key, OutputFailure::MainEnded));
-                }
-                _ => {}
-            }
-        }
-        let (key, message) = self
-            .phones_lost
-            .as_ref()?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()?;
-        let name = self.phones_endpoint.as_deref().unwrap_or("device");
-        Some((
-            key,
-            OutputFailure::PhonesLost(format!(
-                "PHONES OUT {name} lost ({message}); using OFF / SPLIT"
-            )),
-        ))
-    }
-
-    pub(crate) fn poll_failure(&mut self) -> Option<OutputFailure> {
-        let (key, failure) = self.failure()?;
-        if !self.retire(key) {
-            return None;
-        }
-        Some(failure)
-    }
-
-    pub(crate) fn recover(&mut self, shared: Arc<Shared>, failure: &OutputFailure) {
-        match failure {
-            OutputFailure::PhonesLost(message) => self.fall_back_phones(message.clone()),
-            _ if self.automatic_fallback => {
-                self.stop();
-                self.note = "System Default stopped; select an output to retry".into();
-            }
-            _ => {
-                self.reopen(shared, None, self.phones_output());
-                self.automatic_fallback = true;
-            }
-        }
-    }
-
-    fn reclaim_main_dsp(&mut self) {
-        if self.dsp.is_some() {
-            self.main_retire = None;
-            return;
-        }
-        let Some(retire) = self.main_retire.take() else {
-            return;
+    /// Whether [`Self::apply_routing`] would reopen the main stream for `config`.
+    fn restarts_main(&self, config: &AudioRoutingConfig) -> bool {
+        let endpoint = self.main.as_ref().and_then(|main| main.endpoint.as_ref());
+        let on_main = |config: &AudioRoutingConfig| {
+            [&config.cue, &config.booth].map(|bus| Route::of(bus.as_ref(), endpoint).on_main())
         };
-        match retire.recv_timeout(Duration::from_secs(2)) {
-            Ok(stream) => self.dsp = Some(stream.into_dsp()),
-            Err(mpsc::RecvTimeoutError::Timeout) => self.main_retire = Some(retire),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
-        }
+        !self.main_plays_on(config.master.device.as_ref())
+            || config.master != self.wanted.master
+            || config.buffer_frames != self.wanted.buffer_frames
+            || on_main(config) != on_main(&self.wanted)
     }
 
-    fn retire(&mut self, key: StreamKey) -> bool {
-        if !self.streams.revoke(key) {
+    /// Whether applying `config` cuts sound on any output, even for a moment.
+    pub(crate) fn interrupts_output(&self, config: &AudioRoutingConfig) -> bool {
+        self.restarts_main(config)
+            || config.cue != self.wanted.cue
+            || config.booth != self.wanted.booth
+    }
+
+    /// Changes the booth trim while playing, without a click.
+    pub(crate) fn set_booth_gain_db(&mut self, db: f32) {
+        self.wanted.set_booth_gain_db(db);
+        self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
+    }
+
+    /// Returns to the wanted devices when they are connected again. Call it every second or two
+    /// while [`Self::hotplug`] is not `Ready`, off the UI thread, with a fresh device list made
+    /// before taking the controller lock. Returns `true` when streams were changed.
+    pub(crate) fn restore(&mut self, shared: Arc<Shared>, devices: &[DeviceCapabilities]) -> bool {
+        if self.hotplug == HotplugState::Ready {
             return false;
         }
-        match key {
-            StreamKey::Main(_) => {
-                if let Some(Backend::Rune(output)) = &self.backend {
-                    output.finish();
-                }
-                self.backend = None;
-                self.lost = None;
-                if self.phones_selected == PhonesOutput::MainCh34 {
-                    self.cue_route.store(CUE_ROUTE_OFF, ORDER);
-                }
-                // Reclaim the exclusive DSP only after the old backend's callback closure has
-                // been dropped and handed ownership back, so old and new streams never render
-                // concurrently and the next stream starts with the existing DSP state.
-                self.reclaim_main_dsp();
-            }
-            StreamKey::Phones(_) => {
-                self.cue_route.store(CUE_ROUTE_OFF, ORDER);
-                self.send_cue_producer(None);
-                self.phones_backend = None;
-                self.phones_lost = None;
+        let present = |wanted: &DeviceRef| {
+            devices.iter().any(|device| {
+                device.output_channels > 0 && wanted.matches(Some(&device.id), &device.name)
+            })
+        };
+        if !self.main_satisfied() {
+            let present = match &self.wanted.master.device {
+                Some(device) => present(device),
+                None => devices.iter().any(|device| device.default_output),
+            };
+            if self.main_gate.should_try(present) {
+                self.hotplug = HotplugState::Recovering;
+                self.automatic_fallback = false;
+                self.open_wanted(&shared);
+                return true;
             }
         }
-        true
+        let mut changed = false;
+        for role in [Role::Cue, Role::Booth] {
+            // A pair missing on the main device cannot come back by itself.
+            let Some(device) = self
+                .assignment(role)
+                .and_then(|assignment| assignment.device.as_ref())
+            else {
+                continue;
+            };
+            if self.role_satisfied(role) {
+                continue;
+            }
+            let present = present(device);
+            let gate = match role {
+                Role::Cue => &mut self.cue_gate,
+                Role::Booth => &mut self.booth_gate,
+            };
+            if gate.should_try(present) {
+                self.refresh_role(role);
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_state();
+        }
+        changed
     }
 
-    pub(crate) fn stop(&mut self) {
-        if let Some(key) = self.streams.main {
-            self.retire(key);
-        } else {
-            self.reclaim_main_dsp();
+    /// The routing the user chose. This is the one to save.
+    pub(crate) fn wanted(&self) -> &AudioRoutingConfig {
+        &self.wanted
+    }
+
+    pub(crate) fn hotplug(&self) -> HotplugState {
+        self.hotplug
+    }
+
+    pub(crate) fn active(&self) -> ActiveOutputs {
+        let place = |stream: &SeparateStream| (stream.device.clone(), stream.pair);
+        ActiveOutputs {
+            main: self.main.as_ref().and_then(|main| main.endpoint.clone()),
+            plan: self.plan,
+            cue: self.cue.as_ref().map(place),
+            booth: self.booth.as_ref().map(place),
+            buffer_frames: self.main.as_ref().and_then(|main| match &main.backend {
+                Backend::Cpal(stream) => stream.buffer_size().ok(),
+                Backend::Rune(_) => None,
+            }),
         }
-        self.detach_phones();
+    }
+
+    fn healths(&self) -> impl Iterator<Item = &StreamHealth> {
+        let separate = [&self.cue, &self.booth].into_iter().flatten();
+        self.main
+            .iter()
+            .map(|main| &*main.health)
+            .chain(separate.map(|stream| &*stream.health))
+    }
+
+    /// Dropouts reported by `cpal` since the app started, on all outputs.
+    pub(crate) fn xrun_count(&self) -> u64 {
+        let live: u64 = self
+            .healths()
+            .map(|health| u64::from(health.xruns.load(ORDER)))
+            .sum();
+        self.past_xruns + live
+    }
+
+    /// Whether the system refused real-time priority for an output. Sound still plays.
+    pub(crate) fn realtime_denied(&self) -> bool {
+        self.past_realtime_denied
+            || self
+                .healths()
+                .any(|health| health.realtime_denied.load(ORDER))
+    }
+
+    /// Whether the system moved a stream since the last call. The device list needs a refresh.
+    pub(crate) fn take_device_changed(&mut self) -> bool {
+        let mut changed = std::mem::take(&mut self.past_device_changed);
+        for health in self.healths() {
+            changed |= health.device_changed.swap(false, ORDER);
+        }
+        changed
     }
 }
 
 impl Drop for OutputController {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-fn main_note(selected: &Option<String>, multichannel: bool) -> String {
-    match (selected, multichannel) {
-        (Some(name), true) => format!("OUT {name} (Main Ch 3/4)"),
-        (Some(name), false) => format!("OUT {name}"),
-        (None, true) => "OUT System Default (Main Ch 3/4)".to_owned(),
-        (None, false) => "Audio engine running".to_owned(),
-    }
-}
-
-struct RuneOpened {
-    output: AudioOutput,
-    note: String,
-    retire: Option<DspReturn>,
-    idle_dsp: Option<Dsp>,
-}
-
-fn open_rune_default(shared: Arc<Shared>, dsp: Dsp) -> RuneOpened {
-    let (retire_tx, retire_rx) = mpsc::sync_channel(1);
-    let lease = RenderLease::new(StreamDsp::new(shared.clone(), dsp), retire_tx);
-    let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
-        let channels = usize::from(info.channels());
-        lease.render(output, channels);
-        output.len() / channels.max(1)
-    };
-    let spec = AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-        .target_latency(Duration::from_millis(12))
-        .app_name("SLKTR")
-        .stream_name("SLKTR dub engine")
-        .on_render(render);
-
-    match AudioOutput::open(spec) {
-        Ok(output) => {
-            output.play();
-            RuneOpened {
-                output,
-                note: "Audio engine running".to_owned(),
-                retire: Some(retire_rx),
-                idle_dsp: None,
-            }
-        }
-        Err(error) => {
-            let Some(dsp) = recover_returned_dsp(&retire_rx) else {
-                let output = AudioOutput::open_silent(
-                    AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-                        .on_render(|output, _| output.len() / 2),
-                )
-                .expect("the silent audio sink is always available");
-                return RuneOpened {
-                    output,
-                    note: format!("Audio unavailable: {error}"),
-                    retire: None,
-                    idle_dsp: None,
-                };
-            };
-            let (retire_tx, retire_rx) = mpsc::sync_channel(1);
-            let lease = RenderLease::new(StreamDsp::new(shared, dsp), retire_tx);
-            let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
-                let channels = usize::from(info.channels());
-                lease.render(output, channels);
-                output.len() / channels.max(1)
-            };
-            let silent_spec = AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-                .target_latency(Duration::from_millis(12))
-                .app_name("SLKTR")
-                .stream_name("SLKTR dub engine")
-                .on_render(render);
-            match AudioOutput::open_silent(silent_spec) {
-                Ok(output) => {
-                    output.play();
-                    RuneOpened {
-                        output,
-                        note: format!("Silent output: {error}"),
-                        retire: Some(retire_rx),
-                        idle_dsp: None,
-                    }
-                }
-                Err(fallback_error) => {
-                    let idle_dsp = recover_returned_dsp(&retire_rx);
-                    let output = AudioOutput::open_silent(
-                        AudioOutputSpec::new(SampleFormat::F32, ENGINE_RATE, 2)
-                            .on_render(|output, _| output.len() / 2),
-                    )
-                    .expect("the silent audio sink is always available");
-                    RuneOpened {
-                        output,
-                        note: format!("Audio unavailable: {fallback_error}"),
-                        retire: None,
-                        idle_dsp,
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1055,7 +1610,8 @@ mod tests {
         let buses =
             std::array::from_fn(|_| InputBus::new(input_ring().1, Arc::new(InputStats::default())));
         let mic_bus = InputBus::new(input_ring().1, Arc::new(InputStats::default()));
-        let dsp = Dsp::new(buses, mic_bus);
+        let mut output = OutputController::closed(Dsp::new(buses, mic_bus));
+        let core = output.idle.take().unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let control_stop = stop.clone();
@@ -1094,8 +1650,10 @@ mod tests {
             }
         });
 
-        let (retire_tx, retire_rx) = mpsc::sync_channel(1);
-        let lease = RenderLease::new(StreamDsp::new(shared.clone(), dsp), retire_tx);
+        let (mut lease, retire_rx) = RenderLease::new(StreamDsp {
+            shared: shared.clone(),
+            core,
+        });
         let stream = std::thread::spawn(move || {
             let mut output = vec![0.0f32; 128 * 2];
             let mut silent_blocks = 0usize;
@@ -1124,8 +1682,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("stream teardown must hand DSP ownership back without freeing on the worker");
 
-        let (retire_tx, retire_rx) = mpsc::sync_channel(1);
-        let lease = RenderLease::new(returned, retire_tx);
+        let (mut lease, retire_rx) = RenderLease::new(returned);
         let mut output = vec![0.0f32; 128 * 2];
         let mut silent = 0usize;
         for block in 0..80 {
@@ -1144,79 +1701,144 @@ mod tests {
         assert!(retire_rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
-    #[test]
-    fn stale_teardown_cannot_clear_a_replacement_route_or_producer() {
-        let mut output = controller();
-        let old = StreamKey::Main(output.streams.issue());
-        output.streams.main = Some(old);
-        output.stop();
-        let main = StreamKey::Main(output.streams.issue());
-        output.streams.main = Some(main);
-        output.phones_selected = PhonesOutput::MainCh34;
-        output.cue_route.store(CUE_ROUTE_MAIN_CH34, ORDER);
-        assert!(!output.retire(old));
-        assert_eq!(output.cue_route.load(ORDER), CUE_ROUTE_MAIN_CH34);
-        output.stop();
-        assert_eq!(output.cue_route.load(ORDER), CUE_ROUTE_OFF);
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(Arc::new(crate::params::ParamStore::new())))
+    }
 
-        let main = StreamKey::Main(output.streams.issue());
-        output.streams.main = Some(main);
-        let stale = StreamKey::Phones(output.streams.issue());
-        output.streams.phones = Some(stale);
-        let old_errors = Arc::new(Mutex::new(None));
-        output.phones_lost = Some(old_errors.clone());
-        output.detach_phones();
-        let new = StreamKey::Phones(output.streams.issue());
-        output.streams.phones = Some(new);
+    #[test]
+    fn recoverable_errors_keep_the_stream_and_stale_faults_are_ignored() {
+        let mut output = controller();
+        let health = Arc::new(StreamHealth::default());
+        output.wanted.cue = cue_from_phones(PhonesOutput::Device("phones".into()));
+        output.cue = Some(SeparateStream {
+            _backend: Backend::Rune(
+                AudioOutput::open_silent(rune_spec().on_render(|out, _| out.len() / 2)).unwrap(),
+            ),
+            generation: 7,
+            health: health.clone(),
+            device: DeviceRef::from_name("phones"),
+            pair: ChannelPair::CH_1_2,
+            opened: Instant::now(),
+        });
         let (producer, consumer) = cue_ring();
-        output.idle_dsp_mut().set_cue_producer(Some(producer));
-        output.cue_route.store(CUE_ROUTE_SEPARATE, ORDER);
-        *old_errors.lock().unwrap() = Some((stale, "old endpoint".into()));
-        output.phones_lost = Some(old_errors);
+        output.set_ring(Role::Cue, Some(producer)).unwrap();
+        output.set_ring_flag(Role::Cue, true).unwrap();
+
+        for kind in [
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::RealtimeDenied,
+            cpal::ErrorKind::DeviceChanged,
+        ] {
+            health.record(7, classify(kind));
+        }
         assert!(output.poll_failure().is_none());
-        assert!(!output.retire(stale));
-        assert!(!consumer.is_abandoned());
-        assert_eq!(output.cue_route.load(ORDER), CUE_ROUTE_SEPARATE);
-        output.phones_lost = Some(Arc::new(Mutex::new(Some((new, "disconnected".into())))));
+        assert_eq!(output.xrun_count(), 2);
+        assert!(output.realtime_denied());
+        assert!(output.take_device_changed() && !output.take_device_changed());
+
+        // A fault from an older stream must not close this one.
+        health.record(6, StreamErrorKind::DeviceNotAvailable);
+        assert!(output.poll_failure().is_none());
+        assert!(output.plan.cue_ring && !consumer.is_abandoned());
+
+        let wanted = output.wanted.clone();
+        health.record(7, classify(cpal::ErrorKind::StreamInvalidated));
+        health.record(7, classify(cpal::ErrorKind::BackendError));
         let failure = output.poll_failure().unwrap();
         assert!(!failure.pauses_transport());
-        // Simulate one render tick draining the lock-free cue detach command and UI retirement.
-        let shared = Arc::new(Shared::new(Arc::new(crate::params::ParamStore::new())));
-        output.idle_dsp_mut().render(&shared, &mut [0.0; 8], 2);
-        if let Some(rx) = output.cue_retire_rx.as_mut() {
-            while rx.pop().is_ok() {}
-        }
-        assert!(consumer.is_abandoned());
-        assert_eq!(output.streams.main, Some(main));
-        output.lost = Some(Arc::new(Mutex::new(Some((
-            main,
-            "arbitrary backend error".into(),
-        )))));
-        assert!(output.poll_failure().unwrap().pauses_transport());
+        output.recover(shared(), &failure);
+        assert!(output.cue.is_none() && !output.plan.cue_ring);
+        assert!(consumer.is_abandoned(), "a dead route must free its ring");
+        assert_eq!(output.wanted, wanted, "a lost device is not a user choice");
+        assert_eq!(output.xrun_count(), 2, "closing a stream keeps its count");
         assert!(output.poll_failure().is_none());
+    }
+
+    #[test]
+    fn fallback_keeps_the_wanted_device_and_retries_once_per_return() {
+        let shared = shared();
+        let mut output = controller();
+        // Headless mode refuses named devices, which stands in for a missing interface.
+        output.headless = true;
+        output.reopen(shared.clone(), Some("Interface".into()), PhonesOutput::Off);
+        assert_eq!(output.selected(), None);
+        assert_ne!(output.hotplug(), HotplugState::Ready);
+
+        // The phones menu repeats the active device (System Default). That is not a choice.
+        output.reopen(shared.clone(), None, PhonesOutput::MainCh34);
+        let wanted = output.wanted().clone();
+        assert_eq!(
+            wanted.master.device,
+            Some(DeviceRef::from_name("Interface"))
+        );
+        assert_eq!(wanted.cue, cue_from_phones(PhonesOutput::MainCh34));
+
+        let present = [DeviceCapabilities {
+            id: "id".into(),
+            name: "Interface".into(),
+            host: "test".into(),
+            input_channels: 0,
+            output_channels: 4,
+            default_input: false,
+            default_output: false,
+            sample_rates: vec![ENGINE_RATE],
+            buffer_frames_min: None,
+            buffer_frames_max: None,
+        }];
+        assert!(
+            !output.restore(shared.clone(), &present),
+            "it just refused to open"
+        );
+        assert!(!output.restore(shared.clone(), &[]));
+        assert!(output.restore(shared.clone(), &present), "it came back");
+        assert!(
+            !output.restore(shared.clone(), &present),
+            "retrying would loop"
+        );
+        assert_eq!(*output.wanted(), wanted);
+
+        // Refused settings change nothing.
+        let mut unsupported = wanted.clone();
+        unsupported.sample_rate = Some(96_000);
+        assert!(output.apply_routing(shared, unsupported).is_err());
+        assert_eq!(*output.wanted(), wanted);
+    }
+
+    #[test]
+    fn large_and_partial_device_buffers_render_completely() {
+        let mut output = controller();
+        let core = output.idle.as_mut().unwrap();
+        // More than one mixer block, plus a broken last frame.
+        let mut buffer = vec![9.0f32; (BLOCK_FRAMES * 2 + 100) * 6 + 5];
+        core.render(&shared(), &mut buffer, 6);
+        assert!(buffer.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
     fn ended_fallback_stays_stopped_until_manual_retry() {
         let mut output = controller();
         output.automatic_fallback = true;
-        let shared = Arc::new(Shared::new(Arc::new(crate::params::ParamStore::new())));
+        let shared = shared();
         let failure = OutputFailure::MainEnded;
         assert!(failure.pauses_transport());
         output.recover(shared, &failure);
-        assert!(output.streams.main.is_none());
+        assert!(output.main.is_none());
         assert!(output.poll_failure().is_none());
         assert!(output.status().contains("select an output to retry"));
     }
 
     #[test]
-    fn output_devices_are_named_unique_and_ordered_default_first() {
+    fn output_devices_are_named_distinct_and_ordered_default_first() {
         let devices = output_devices();
-        let mut names = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         let mut seen_non_default = false;
         for device in &devices {
             assert!(!device.name().trim().is_empty());
-            assert!(names.insert(device.name().to_owned()), "duplicate output");
+            assert!(
+                seen.insert((device.id.clone(), device.name.clone())),
+                "duplicate output"
+            );
             if device.is_default() {
                 assert!(
                     !seen_non_default,

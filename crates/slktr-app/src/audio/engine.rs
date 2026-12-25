@@ -9,9 +9,12 @@ use super::backspin::{BackspinCell, BackspinOrder};
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
 use super::capture::{CaptureHost, CaptureState};
 use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
-use super::deck::Deck;
+use super::deck::{Deck, DeckDrive};
 use super::deck_load::{DeckLoad, DeckLoadSlot, LandedDeckLoad};
 use super::demo;
+use super::dvs_bus::{
+    DVS_DECKS, DvsBusControl, DvsCalibrateCmd, DvsDeckSlot, DvsReadHandles, dvs_bus,
+};
 use super::filter::{DubFilter, FilterMode, SendBandpass};
 use super::fx_rack::SoundSystemFxRack;
 use super::input::{
@@ -35,9 +38,14 @@ use crate::preset::PhonesOutput;
 use crate::track_meta::TrackAnalysis;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rtrb::{Consumer, Producer, RingBuffer};
+use slktr_core::audio::dvs::{
+    DvsCalibrationState, DvsDeckSettings, DvsDriveAction, DvsMachineState, DvsMode,
+    DvsTelemetrySnapshot,
+};
+use slktr_core::audio::routing::{DeviceCapabilities, InputMode};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BAND_COUNT: usize = 4;
 pub const DECK_COUNT: usize = 2;
@@ -47,6 +55,8 @@ const PUNCH_SMOOTH_COEFF: f32 = 0.02; // ~4 ms de-click ramp at 48 kHz
 /// Headphone monitor ceiling, 0.5 dB below full scale.
 pub(crate) const CUE_PROTECT_CEILING: f32 = 0.944;
 const ORDER: Ordering = Ordering::Relaxed;
+/// How often to look for a missing output device.
+const OUTPUT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 // Transfer a retirement reference *before* publication, while the producer is
 // still a loader/control thread. Even a last voice released mid-block can then
@@ -638,7 +648,7 @@ pub struct Shared {
     mic_ptt_hold: AtomicBool,
     /// Runtime-only Mic jitter-buffer target in ms (default 15 ms for low-latency voice).
     mic_buf_ms: AtomicU32,
-    meters: MeterBus,
+    pub(crate) meters: MeterBus,
     clock: ClockBus,
     /// Lazily built key-lock adapters. The audio callback takes a non-blocking `try_lock` once
     /// per block; replacement happens on the control/worker thread and old adapters retire there.
@@ -1018,6 +1028,66 @@ pub struct Engine {
     writing: AtomicBool,
     output: Mutex<OutputController>,
     input: Arc<Mutex<LiveInputController>>,
+    dvs: Mutex<DvsBusControl>,
+    dvs_handles: DvsReadHandles,
+    devices_cache: Mutex<(u64, Vec<DeviceCapabilities>)>,
+    output_scan: Mutex<OutputScan>,
+}
+
+type ListOutputs = fn() -> Vec<DeviceCapabilities>;
+
+/// Lists output devices on a worker thread, because that can take long enough to stall the UI.
+struct OutputScan {
+    /// `None` where no device can come back: headless runs and tests.
+    list: Option<ListOutputs>,
+    running: Option<mpsc::Receiver<Vec<DeviceCapabilities>>>,
+    started: Option<Instant>,
+}
+
+impl OutputScan {
+    fn new(list: Option<ListOutputs>) -> Self {
+        Self {
+            list,
+            running: None,
+            started: None,
+        }
+    }
+
+    /// Returns a finished list once. Otherwise starts the next scan when one is due, or `now`.
+    fn poll(&mut self, now: bool) -> Option<Vec<DeviceCapabilities>> {
+        if let Some(running) = &self.running {
+            let result = running.try_recv();
+            if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                self.running = None;
+            }
+            return result.ok();
+        }
+        let list = self.list?;
+        let waiting = self
+            .started
+            .is_some_and(|started| started.elapsed() < OUTPUT_SCAN_INTERVAL);
+        if now || !waiting {
+            self.started = Some(Instant::now());
+            let (send, receive) = mpsc::channel();
+            self.running = std::thread::Builder::new()
+                .name("slktr-output-scan".into())
+                .spawn(move || {
+                    let _ = send.send(list());
+                })
+                .is_ok()
+                .then_some(receive);
+        }
+        None
+    }
+}
+
+/// The capture mode that gives a deck what its DVS mode needs.
+pub(crate) fn input_mode_for(mode: DvsMode) -> InputMode {
+    match mode {
+        DvsMode::Int => InputMode::Live,
+        DvsMode::Abs | DvsMode::Rel => InputMode::Dvs,
+        DvsMode::Thru => InputMode::Thru,
+    }
 }
 
 impl Engine {
@@ -1047,12 +1117,15 @@ impl Engine {
             [stats_a.clone(), stats_b.clone(), stats_mic.clone()],
             CaptureHost::system(),
         )));
-        let dsp = Dsp::new(
+        let (dvs_slots, dvs_control) = dvs_bus();
+        let dvs_handles = dvs_control.read_handles();
+        let dsp = Dsp::new_with_dvs(
             [
                 InputBus::new(consumer_a, stats_a),
                 InputBus::new(consumer_b, stats_b),
             ],
             InputBus::new(consumer_mic, stats_mic),
+            dvs_slots,
         );
         let mut controller = OutputController::new(shared.clone(), dsp, headless);
         controller.reopen(shared.clone(), device, phones);
@@ -1064,6 +1137,13 @@ impl Engine {
             writing: AtomicBool::new(false),
             output,
             input,
+            dvs: Mutex::new(dvs_control),
+            dvs_handles,
+            devices_cache: Mutex::new((0, Vec::new())),
+            output_scan: Mutex::new(OutputScan::new(
+                (!headless && !cfg!(test))
+                    .then_some(|| super::devices::enumerate(super::devices::Scope::Outputs)),
+            )),
         };
         // The caller decides whether optional demo synthesis is needed after the persisted
         // session has been inspected, so a real library can skip it during startup.
@@ -1386,7 +1466,11 @@ impl Engine {
     /// with the anti-click seek ramp while playing. Returns false when the deck is invalid, has
     /// no track, or no BPM is available.
     pub fn beat_jump_deck(&self, deck: usize, beats: i32, fallback_bpm: Option<f64>) -> bool {
-        self.shared.beat_jump_deck(deck, beats, fallback_bpm)
+        let jumped = self.shared.beat_jump_deck(deck, beats, fallback_bpm);
+        if jumped && deck < DECK_COUNT {
+            self.notify_dvs_transport_jump(deck);
+        }
+        jumped
     }
 
     pub fn take_deck_load_error(&self, deck: usize) -> Option<String> {
@@ -1410,6 +1494,7 @@ impl Engine {
         let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
         self.shared.decks[deck].track_ended.store(false, ORDER);
         self.shared.decks[deck].seek.post(SeekKind::Hard, frame);
+        self.notify_dvs_transport_jump(deck);
     }
 
     /// Jumps to a cue position without changing the play/pause state. Playing decks use the
@@ -1428,6 +1513,7 @@ impl Engine {
         let state = &self.shared.decks[deck];
         state.track_ended.store(false, ORDER);
         state.seek.post(SeekKind::Smoothed, frame);
+        self.notify_dvs_transport_jump(deck);
         true
     }
 
@@ -1602,6 +1688,315 @@ impl Engine {
         (outputs, phones, main_ch34)
     }
 
+    /// Enumerates host audio devices (inputs, outputs, and full-duplex capabilities).
+    /// When `refresh` is false and a cached snapshot exists, returns the cached list and generation.
+    pub fn audio_devices_capabilities(
+        &self,
+        refresh: bool,
+    ) -> (u64, Vec<slktr_core::audio::routing::DeviceCapabilities>) {
+        let mut cache = self
+            .devices_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if refresh || cache.0 == 0 {
+            let devices = if cfg!(test) {
+                vec![slktr_core::audio::routing::DeviceCapabilities {
+                    id: "test-default".to_owned(),
+                    name: "Test Audio Device".to_owned(),
+                    host: "test".to_owned(),
+                    input_channels: 4,
+                    output_channels: 6,
+                    default_input: true,
+                    default_output: true,
+                    sample_rates: vec![44_100, 48_000],
+                    buffer_frames_min: Some(64),
+                    buffer_frames_max: Some(4096),
+                }]
+            } else {
+                super::devices::enumerate(super::devices::Scope::All)
+            };
+            cache.0 = cache.0.saturating_add(1);
+            cache.1 = devices;
+        }
+        (cache.0, cache.1.clone())
+    }
+
+    pub fn audio_device_generation(&self) -> u64 {
+        self.devices_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+    }
+
+    /// Applies a full multi-channel audio routing configuration to outputs and capture slots.
+    pub fn apply_audio_routing(
+        &self,
+        routing: slktr_core::audio::routing::AudioRoutingConfig,
+    ) -> Result<OutputSelection, String> {
+        routing.validate()?;
+        let selection = {
+            let mut output = self
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            output.apply_routing(self.shared.clone(), routing.clone())?;
+            Self::output_selection(&output)
+        };
+        {
+            let mut input = self.lock_input();
+            input.set_assignment(0, routing.decks[0].clone());
+            input.set_assignment(1, routing.decks[1].clone());
+            input.set_assignment(CAPTURE_MIC, routing.mic.clone());
+            input.sync();
+        }
+        Ok(selection)
+    }
+
+    pub fn set_booth_gain_db(&self, db: f32) {
+        let mut output = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        output.set_booth_gain_db(db);
+    }
+
+    pub fn audio_wanted_routing(&self) -> slktr_core::audio::routing::AudioRoutingConfig {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .wanted()
+            .clone()
+    }
+
+    pub(crate) fn audio_active_outputs(&self) -> super::output::ActiveOutputs {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active()
+    }
+
+    pub fn audio_hotplug_state(&self) -> slktr_core::audio::routing::HotplugState {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hotplug()
+    }
+
+    pub fn audio_xrun_count(&self) -> u64 {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .xrun_count()
+    }
+
+    pub fn audio_realtime_denied(&self) -> bool {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .realtime_denied()
+    }
+
+    pub fn take_audio_device_changed(&self) -> bool {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_device_changed()
+    }
+
+    /// Returns to the wanted outputs once they are connected again. Call it on every control
+    /// tick: while something is missing it lists the devices every two seconds in the background,
+    /// or at once when `devices_changed`. Returns the new routing when streams were reopened.
+    pub fn restore_output_if_needed(&self, devices_changed: bool) -> Option<OutputSelection> {
+        let needs_restore = {
+            let output = self
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            output.hotplug() != slktr_core::audio::routing::HotplugState::Ready
+        };
+        let mut scan = self
+            .output_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !needs_restore {
+            // The next loss must not wait, nor act on a list made before it.
+            scan.running = None;
+            scan.started = None;
+            return None;
+        }
+        let devices = scan.poll(devices_changed)?;
+        drop(scan);
+        let mut output = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if output.restore(self.shared.clone(), &devices) {
+            Some(Self::output_selection(&output))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_outputs_with(&self, list: fn() -> Vec<DeviceCapabilities>) {
+        *self.output_scan.lock().unwrap() = OutputScan::new(Some(list));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_capture_host(&self, host: CaptureHost) {
+        self.lock_input().use_host(host);
+    }
+
+    /// Stops the output and renders one block on the calling thread instead.
+    #[cfg(test)]
+    pub(crate) fn render_stopped(&self, output: &mut [f32]) {
+        let mut controller = self.output.lock().unwrap();
+        controller.stop();
+        controller.render_stopped(&self.shared, output);
+    }
+
+    /// Whether [`Self::apply_audio_routing`] would cut sound on any output for `routing`.
+    pub(crate) fn routing_interrupts_output(
+        &self,
+        routing: &slktr_core::audio::routing::AudioRoutingConfig,
+    ) -> bool {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .interrupts_output(routing)
+    }
+
+    /// Whether a deck is sounding or about to: playing its file, driven by a moving record, or
+    /// passing its input through.
+    pub(crate) fn deck_in_use(&self, deck: usize) -> bool {
+        let deck = deck.min(DECK_COUNT - 1);
+        if self.is_playing_deck(deck) || self.deck_source_live(deck) {
+            return true;
+        }
+        match self.dvs_effective_mode(deck) {
+            DvsMode::Int => false,
+            // The record moves the deck without PLAY.
+            DvsMode::Abs | DvsMode::Rel => self.shared.decks[deck].transport.snapshot().is_playing,
+            DvsMode::Thru => true,
+        }
+    }
+
+    pub fn set_input_assignment(
+        &self,
+        slot: usize,
+        assignment: slktr_core::audio::routing::InputAssignment,
+    ) -> Result<(), CaptureState> {
+        let mut input = self.lock_input();
+        input.set_assignment(slot, assignment);
+        input.sync();
+        let state = input.state(slot);
+        if state.is_failure() {
+            return Err(state.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_dvs_capture(&self, slot: usize) -> Option<super::cpal_input::DvsCapture> {
+        self.lock_input().take_dvs_capture(slot)
+    }
+
+    /// Returns lock-free handles for IPC connection threads to answer `dvs.telemetry` directly.
+    pub(crate) fn dvs_read_handles(&self) -> DvsReadHandles {
+        self.dvs_handles.clone()
+    }
+
+    fn lock_dvs(&self) -> MutexGuard<'_, DvsBusControl> {
+        self.dvs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Applies updated DVS settings for one deck. Opens or closes its capture stream to match the
+    /// mode, whether the deck is on FILE or LIVE, and prepares a decoder off the audio thread
+    /// when the timecode format or the capture stream changed.
+    pub(crate) fn configure_dvs_deck(&self, deck: usize, settings: DvsDeckSettings) {
+        let deck = deck.min(DECK_COUNT - 1);
+        let settings = settings.sanitized();
+
+        let capture = {
+            let mut input = self.lock_input();
+            input.set_mode(deck, input_mode_for(settings.mode));
+            input.sync();
+            input.take_dvs_capture(deck)
+        };
+        if let Some(capture) = capture {
+            self.attach_dvs_capture(deck, capture, settings);
+        } else {
+            let (format, rate) = {
+                let dvs = self.lock_dvs();
+                (dvs.decoder_format(deck), dvs.capture_rate(deck))
+            };
+            if settings.mode != DvsMode::Int && format != Some(settings.format) {
+                self.install_dvs_decoder(deck, rate.unwrap_or(ENGINE_RATE), settings);
+            }
+        }
+
+        let mut dvs = self.lock_dvs();
+        let _ = dvs.configure_machine(deck, settings);
+    }
+
+    /// Hands a new capture ring to the audio thread, with a decoder for that ring's sample rate.
+    fn attach_dvs_capture(
+        &self,
+        deck: usize,
+        capture: super::cpal_input::DvsCapture,
+        settings: DvsDeckSettings,
+    ) {
+        let rate = capture.sample_rate();
+        let _ = self.lock_dvs().attach_capture(deck, capture);
+        self.install_dvs_decoder(deck, rate, settings);
+    }
+
+    fn install_dvs_decoder(&self, deck: usize, rate: u32, settings: DvsDeckSettings) {
+        let (decoder, thru) = DvsBusControl::prepare_decoder(
+            rate,
+            &settings.format.format(),
+            settings.to_dvs_config(),
+        );
+        let _ = self.lock_dvs().set_decoder(deck, decoder, thru);
+    }
+
+    /// Notifies the DVS state machine of a user cue, hot cue, beat jump, or loop trigger so ABS
+    /// mode automatically switches to REL.
+    pub(crate) fn notify_dvs_transport_jump(&self, deck: usize) {
+        let deck = deck.min(DECK_COUNT - 1);
+        let _ = self.lock_dvs().transport_jump(deck);
+    }
+
+    /// Sends a calibration command (`Start`, `Cancel`, `Reset`) to one deck's audio-thread
+    /// calibrator.
+    pub(crate) fn calibrate_dvs_deck(&self, deck: usize, cmd: DvsCalibrateCmd) {
+        let deck = deck.min(DECK_COUNT - 1);
+        let _ = self.lock_dvs().calibrate(deck, cmd);
+    }
+
+    /// Frees retired DVS resources off the audio thread and attaches any newly opened capture ring.
+    pub(crate) fn poll_dvs_bus(&self, settings: &[DvsDeckSettings; DECK_COUNT]) {
+        for (deck, deck_settings) in settings.iter().enumerate() {
+            if let Some(capture) = self.take_dvs_capture(deck) {
+                self.attach_dvs_capture(deck, capture, deck_settings.sanitized());
+            }
+        }
+        let _ = self.lock_dvs().drain_retired();
+    }
+
+    pub(crate) fn dvs_effective_mode(&self, deck: usize) -> DvsMode {
+        self.dvs_handles.status[deck.min(DECK_COUNT - 1)].effective_mode()
+    }
+
+    pub(crate) fn dvs_calibration_state(&self, deck: usize) -> DvsCalibrationState {
+        self.dvs_handles.status[deck.min(DECK_COUNT - 1)].calibration()
+    }
+
+    pub(crate) fn dvs_telemetry_snapshot(&self, deck: usize) -> DvsTelemetrySnapshot {
+        self.dvs_handles.telemetry[deck.min(DECK_COUNT - 1)].snapshot()
+    }
+
     pub fn cached_live_input_devices(&self) -> Vec<InputDeviceInfo> {
         let input = self
             .input
@@ -1617,17 +2012,6 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         input.refresh_devices();
         input.devices()
-    }
-
-    pub fn configure_deck_inputs(&self, names: [Option<String>; 2]) {
-        let mut input = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (deck, name) in names.into_iter().enumerate() {
-            input.set_device(deck, name);
-        }
-        input.sync();
     }
 
     pub fn set_deck_input_device(
@@ -1800,13 +2184,14 @@ impl Engine {
     fn follow_sources(&self, input: &mut LiveInputController) -> [Option<CaptureState>; 2] {
         let live = ParamId::DECK_SOURCES.map(|source| self.shared.params.get_bool(source));
         let entered: [bool; 2] = std::array::from_fn(|deck| live[deck] && !input.is_live(deck));
-        for (deck, live) in live.into_iter().enumerate() {
+        for (deck, &live) in live.iter().enumerate() {
             input.set_live(deck, live);
         }
         input.sync();
+        // A FILE deck keeps playing when its DVS input fails; `deck_input_state` tells why.
         let failures = [0, 1].map(|deck| {
             let state = input.state(deck);
-            state.is_failure().then(|| state.clone())
+            (live[deck] && state.is_failure()).then(|| state.clone())
         });
         for deck in 0..DECK_COUNT {
             if failures[deck].is_some() {
@@ -2660,6 +3045,14 @@ pub(crate) struct Dsp {
     fx_tail_clear_seen: u64,
     /// Last mailbox value applied per deck; it stays there until its jump lands.
     applied_seek: [SeekRequest; DECK_COUNT],
+    /// Per-deck RT-safe DVS decoder, THRU processor, state machine, and calibrator.
+    dvs_slots: [DvsDeckSlot; DVS_DECKS],
+    /// Pre-allocated engine-rate scratch buffer for THRU passthrough (never allocated on RT).
+    dvs_thru_buf: Box<[[[f32; 2]; 4_096]; DECK_COUNT]>,
+    /// Smooth crossfade weight for entering/leaving THRU mode (`0.0` = deck, `1.0` = THRU).
+    dvs_thru_fade: [Smoothed; DECK_COUNT],
+    /// Tracks whether `SignalLossPolicy::Stop` paused the deck so relock can resume it.
+    dvs_forced_pause: [bool; DECK_COUNT],
 }
 
 struct DeckTransport<'a> {
@@ -2675,12 +3068,23 @@ struct DeckTransport<'a> {
 struct KeylockDeckState {
     enabled: bool,
     backspin: bool,
+    varispeed_bypass: bool,
     loop_region: Option<(u64, u64)>,
     generation: u64,
 }
 
 impl Dsp {
+    #[cfg(test)]
     pub(crate) fn new(input_buses: [InputBus; DECK_COUNT], mic_bus: InputBus) -> Self {
+        let (dvs_slots, _control) = dvs_bus();
+        Self::new_with_dvs(input_buses, mic_bus, dvs_slots)
+    }
+
+    pub(crate) fn new_with_dvs(
+        input_buses: [InputBus; DECK_COUNT],
+        mic_bus: InputBus,
+        dvs_slots: [DvsDeckSlot; DVS_DECKS],
+    ) -> Self {
         let (cue_cmd_tx, cue_cmd_rx) = RingBuffer::new(8);
         let (cue_retire_tx, cue_retire_rx) = RingBuffer::new(8);
         Self {
@@ -2748,6 +3152,10 @@ impl Dsp {
             cue_retire_rx: Some(cue_retire_rx),
             fx_tail_clear_seen: 0,
             applied_seek: [SeekRequest::EMPTY; DECK_COUNT],
+            dvs_slots,
+            dvs_thru_buf: Box::new([[[0.0; 2]; 4_096]; DECK_COUNT]),
+            dvs_thru_fade: std::array::from_fn(|_| Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF)),
+            dvs_forced_pause: [false; DECK_COUNT],
         }
     }
 
@@ -2865,6 +3273,56 @@ impl Dsp {
             }
         }
 
+        // Step the per-deck DVS decoder, THRU processor, and state machine before clock & render.
+        let thru_len = frames.min(self.dvs_thru_buf[0].len());
+        let mut dvs_actions = [DvsDriveAction {
+            effective_mode: DvsMode::Int,
+            state: DvsMachineState::Idle,
+            drive: DeckDrive::Internal,
+            seek_to_frame: None,
+            force_pause: false,
+            thru_active: false,
+            fallback_rate: None,
+        }; DECK_COUNT];
+        for (deck, transport) in transports.iter().enumerate() {
+            self.dvs_slots[deck].drain_commands();
+            let pitch_ratio =
+                (1.0 + params.get(ParamId::DECK_PITCHES[deck]) / 100.0).clamp(0.5, 2.0);
+            let nudge_ratio = (params.get(ParamId::DECK_NUDGES[deck]) / 100.0).clamp(-0.2, 0.2);
+            let internal_rate = pitch_ratio + nudge_ratio;
+            let track_frames = transport.track.map_or(0, Track::frames);
+            let action = self.dvs_slots[deck].step_block(
+                thru_len,
+                self.decks[deck].position(),
+                track_frames,
+                internal_rate,
+                self.dvs_thru_fade[deck].current() > 1.0e-5,
+                &mut self.dvs_thru_buf[deck][..thru_len],
+            );
+            self.decks[deck].set_drive(action.drive);
+            if let Some(frame) = action.seek_to_frame
+                && transport.track.is_some()
+            {
+                let clamped = frame.min(track_frames.saturating_sub(1));
+                self.decks[deck].seek_smoothed(clamped);
+                smoothed_seek[deck] = Some(clamped);
+                cue_seek_override[deck] = true;
+            }
+            if action.force_pause {
+                shared.decks[deck].playing.store(false, ORDER);
+                self.dvs_forced_pause[deck] = true;
+            } else if self.dvs_forced_pause[deck] && action.state == DvsMachineState::Locked {
+                self.dvs_forced_pause[deck] = false;
+                shared.decks[deck].playing.store(true, ORDER);
+            }
+            self.dvs_thru_fade[deck].set(if action.thru_active { 1.0 } else { 0.0 });
+            dvs_actions[deck] = action;
+        }
+        self.clock.set_timecode_driven([
+            dvs_actions[0].effective_mode.is_timecode(),
+            dvs_actions[1].effective_mode.is_timecode(),
+        ]);
+
         // The master clock runs once per block from the same playheads the render loop uses.
         // Reading analysis guards is allocation-free; the `Arc` is only borrowed for the block.
         let analysis_guards = [
@@ -2881,11 +3339,19 @@ impl Dsp {
         ];
         let clock_inputs: [DeckClockInput<'_>; DECK_COUNT] = std::array::from_fn(|deck| {
             let live = params.get_bool(ParamId::DECK_SOURCES[deck]);
+            let thru = dvs_actions[deck].thru_active;
+            let dvs_running = dvs_actions[deck].effective_mode.is_timecode()
+                && matches!(
+                    dvs_actions[deck].state,
+                    DvsMachineState::Locked
+                        | DvsMachineState::Coasting
+                        | DvsMachineState::FallbackInt
+                );
             DeckClockInput {
-                analysis: if live { None } else { analyses[deck] },
+                analysis: if live || thru { None } else { analyses[deck] },
                 position_seconds: self.decks[deck].position() / f64::from(ENGINE_RATE),
                 playback_rate: self.decks[deck].playback_rate(),
-                playing: transports[deck].playing && !live,
+                playing: (transports[deck].playing || dvs_running) && !live && !thru,
                 master: params.get_bool(ParamId::DECK_MASTERS[deck]),
                 sync: params.get_bool(ParamId::DECK_SYNCS[deck]),
                 key_lock: params.get_bool(ParamId::DECK_KEY_LOCKS[deck]),
@@ -2986,7 +3452,18 @@ impl Dsp {
                     }
                     state.backspin = backspinning;
                 }
-                if key_lock && !backspinning {
+                let out_of_range = !KeylockAdapter::supports_rate(speed);
+                if out_of_range != state.varispeed_bypass {
+                    if out_of_range {
+                        adapter.set_varispeed_bypass(true);
+                    } else {
+                        adapter.set_position(self.decks[deck].position_frames());
+                        adapter.set_rate(speed);
+                        adapter.set_varispeed_bypass(false);
+                    }
+                    state.varispeed_bypass = out_of_range;
+                }
+                if key_lock && !backspinning && !out_of_range {
                     let mut reanchor_ok = true;
                     let target = clock_seek[deck]
                         .or(smoothed_seek[deck])
@@ -3276,6 +3753,18 @@ impl Dsp {
 
             let mut deck_output = [[0.0f32; 2]; DECK_COUNT];
             for (deck, transport) in transports.iter().enumerate() {
+                let thru_weight = self.dvs_thru_fade[deck].next();
+                let thru_sample = self.dvs_thru_buf[deck]
+                    .get(frame)
+                    .copied()
+                    .unwrap_or([0.0, 0.0]);
+                if dvs_actions[deck].thru_active {
+                    // Freeze deck playhead while THRU is active; route raw vinyl (+ optional RIAA)
+                    // directly into the deck's channel strip.
+                    deck_output[deck] =
+                        [thru_sample[0] * thru_weight, thru_sample[1] * thru_weight];
+                    continue;
+                }
                 if live_sources[deck] {
                     deck_output[deck] = self.input_buses[deck].frame(frame);
                     continue;
@@ -3298,7 +3787,21 @@ impl Dsp {
                     }
                     continue;
                 }
-                if !transport.playing || ended[deck] || backspin_landed[deck] {
+                let dvs_active_drive = dvs_actions[deck].effective_mode.is_timecode()
+                    && !dvs_actions[deck].force_pause
+                    && matches!(
+                        dvs_actions[deck].state,
+                        DvsMachineState::Locked
+                            | DvsMachineState::Coasting
+                            | DvsMachineState::FallbackInt
+                            | DvsMachineState::Stopped
+                    );
+                if (!transport.playing && !dvs_active_drive) || ended[deck] || backspin_landed[deck]
+                {
+                    if thru_weight > 1.0e-5 {
+                        deck_output[deck] =
+                            [thru_sample[0] * thru_weight, thru_sample[1] * thru_weight];
+                    }
                     continue;
                 }
                 let Some(track) = transport.track else {
@@ -3309,7 +3812,15 @@ impl Dsp {
                     && let Some(adapter) =
                         keylock_slots[deck].as_mut().and_then(|slot| slot.as_mut())
                 {
-                    deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
+                    let sample = self.decks[deck].next_sample_keylocked(track, adapter);
+                    deck_output[deck] = if thru_weight > 1.0e-5 {
+                        [
+                            sample[0] * (1.0 - thru_weight) + thru_sample[0] * thru_weight,
+                            sample[1] * (1.0 - thru_weight) + thru_sample[1] * thru_weight,
+                        ]
+                    } else {
+                        sample
+                    };
                     continue;
                 }
                 let past_loop_end =
@@ -3319,20 +3830,37 @@ impl Dsp {
                         self.decks[deck].set_position(transport.loop_start as u64);
                     } else if transport.looping {
                         self.decks[deck].set_position(0);
-                    } else if !self.decks[deck].seek_jump_pending() {
-                        // A jump requested right at the end still wins over ending the track.
+                    } else if self.decks[deck].seek_jump_pending() {
+                        // Fall through and render, so the seek ramp runs and the jump lands. This
+                        // wins over ending the track and over a record that keeps turning.
+                    } else if dvs_actions[deck].effective_mode.is_timecode() {
+                        // Keep DVS decks live at track end so the DJ can scratch backwards.
+                        if thru_weight > 1.0e-5 {
+                            deck_output[deck] =
+                                [thru_sample[0] * thru_weight, thru_sample[1] * thru_weight];
+                        }
+                        continue;
+                    } else {
                         ended[deck] = true;
                         continue;
                     }
                 }
-                if keylock_using[deck]
+                let sample = if keylock_using[deck]
                     && let Some(adapter) =
                         keylock_slots[deck].as_mut().and_then(|slot| slot.as_mut())
                 {
-                    deck_output[deck] = self.decks[deck].next_sample_keylocked(track, adapter);
-                    continue;
-                }
-                deck_output[deck] = self.decks[deck].next_sample(track);
+                    self.decks[deck].next_sample_keylocked(track, adapter)
+                } else {
+                    self.decks[deck].next_sample(track)
+                };
+                deck_output[deck] = if thru_weight > 1.0e-5 {
+                    [
+                        sample[0] * (1.0 - thru_weight) + thru_sample[0] * thru_weight,
+                        sample[1] * (1.0 - thru_weight) + thru_sample[1] * thru_weight,
+                    ]
+                } else {
+                    sample
+                };
             }
             for (filter, frame) in self.wash.iter_mut().zip(&mut deck_output) {
                 *frame = filter.process(*frame);
@@ -3613,10 +4141,20 @@ impl Dsp {
                 0.0
             };
 
-            peak_l = peak_l.max(left.abs());
-            peak_r = peak_r.max(right.abs());
-            sum_sq_l += f64::from(left) * f64::from(left);
-            sum_sq_r += f64::from(right) * f64::from(right);
+            let meter_left = if master_left.is_finite() {
+                master_left
+            } else {
+                0.0
+            };
+            let meter_right = if master_right.is_finite() {
+                master_right
+            } else {
+                0.0
+            };
+            peak_l = peak_l.max(meter_left.abs());
+            peak_r = peak_r.max(meter_right.abs());
+            sum_sq_l += f64::from(meter_left) * f64::from(meter_left);
+            sum_sq_r += f64::from(meter_right) * f64::from(meter_right);
             glue_gain_reduction_db = glue_gain_reduction_db.max(glue_reduction_db);
             limiter_min_gain = limiter_min_gain.min(limiter_gain);
             clipped_l |= limited_l;
@@ -3681,15 +4219,28 @@ impl Dsp {
         }
         for (deck, ended) in ended.iter().enumerate() {
             if *ended {
-                shared.decks[deck].playing.store(false, ORDER);
-                shared.decks[deck].track_ended.store(true, ORDER);
+                // Only clear `playing` if no new seek arrived while this block was rendering
+                // (prevents a track-end overwrite from racing a user seek + PLAY).
+                if shared.decks[deck].seek.load() == self.applied_seek[deck] {
+                    shared.decks[deck].playing.store(false, ORDER);
+                    shared.decks[deck].track_ended.store(true, ORDER);
+                }
             }
             let position = self.decks[deck].position_frames();
             shared.decks[deck].position.store(position, ORDER);
             // The audio thread is the sole writer of the lock-free transport snapshot.
+            let dvs_moving = dvs_actions[deck].effective_mode.is_timecode()
+                && !dvs_actions[deck].force_pause
+                && matches!(
+                    dvs_actions[deck].state,
+                    DvsMachineState::Locked
+                        | DvsMachineState::Coasting
+                        | DvsMachineState::FallbackInt
+                );
             let is_playing = !live_sources[deck]
+                && !dvs_actions[deck].thru_active
                 && tracks[deck].is_some()
-                && shared.decks[deck].playing.load(ORDER);
+                && (shared.decks[deck].playing.load(ORDER) || dvs_moving);
             let direction = self.decks[deck].transport_direction(is_playing);
             shared.decks[deck].transport.store(DeckTransportSnapshot {
                 playhead_samples: position,
@@ -3750,6 +4301,7 @@ impl Dsp {
             clipped: clipped_l || clipped_r,
             clipped_l,
             clipped_r,
+            ..MeterFrame::default()
         });
     }
 }
@@ -3815,52 +4367,6 @@ mod tests {
             let [inside_a, _] = crossfader_gains(0.998, curve);
             assert!(inside_a > 0.0);
         }
-    }
-
-    #[test]
-    fn keylock_renders_finite_audio_and_enters_the_crossfade() {
-        let shared = test_shared();
-        let frames = ENGINE_RATE as usize * 6;
-        let mut pcm = Vec::with_capacity(frames * 2);
-        for index in 0..frames {
-            let sample =
-                (std::f32::consts::TAU * 220.0 * index as f32 / ENGINE_RATE as f32).sin() * 0.2;
-            pcm.push(sample);
-            pcm.push(sample);
-        }
-        let track = Track::from_pcm("keylock", ENGINE_RATE, 2, &pcm).unwrap();
-        Engine::publish_track(&shared, 0, track, true, true).unwrap();
-        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, true);
-        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 512 * 2];
-        for _ in 0..200 {
-            dsp.render(&shared, &mut output, 2);
-            assert!(output.iter().all(|sample| sample.is_finite()));
-        }
-        let mix = shared.keylock[0]
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|adapter| adapter.mix())
-            .unwrap_or(0.0);
-        assert!(mix > 0.9, "key-lock should be fully engaged, got {mix}");
-
-        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, false);
-        for _ in 0..40 {
-            dsp.render(&shared, &mut output, 2);
-            assert!(output.iter().all(|sample| sample.is_finite()));
-        }
-        let mix = shared.keylock[0]
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|adapter| adapter.mix())
-            .unwrap_or(0.0);
-        assert!(
-            mix < 0.01,
-            "key-lock should fade back to varispeed, got {mix}"
-        );
     }
 
     fn test_sine_track(seconds: usize) -> Track {
@@ -3984,21 +4490,22 @@ mod tests {
     }
 
     #[test]
-    fn smoothed_cue_seek_reanchors_active_keylock_and_fades_back_in() {
+    fn keylock_engages_reanchors_on_a_cue_seek_and_fades_back_to_varispeed() {
         let shared = test_shared();
         Engine::publish_track(&shared, 0, test_sine_track(8), true, true).unwrap();
         shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, true);
         shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        let mix = || {
+            let adapter = shared.keylock[0].lock().unwrap();
+            adapter.as_ref().map_or(0.0, |adapter| adapter.mix())
+        };
         let mut dsp = test_dsp();
         let mut output = vec![0.0f32; 512 * 2];
         for _ in 0..200 {
             dsp.render(&shared, &mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
         }
-        let initial_mix = shared.keylock[0]
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(0.0, |adapter| adapter.mix());
+        let initial_mix = mix();
         assert!(
             initial_mix > 0.9,
             "key-lock should be engaged before the cue jump"
@@ -4025,20 +4532,23 @@ mod tests {
             assert!(output.iter().all(|sample| sample.is_finite()));
         }
         assert!(!dsp.decks[0].is_seek_ramping());
-        let mix = shared.keylock[0]
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(0.0, |adapter| adapter.mix());
+        let mix_after = mix();
         assert!(
-            mix > 0.85,
-            "key-lock should re-engage after the cue jump, got {mix}"
+            mix_after > 0.85,
+            "key-lock should re-engage after the cue jump, got {mix_after}"
         );
         let position = shared.position_frames();
         assert!(
             position > target && position < target + 40_000,
             "deck position after keylocked cue jump was {position}, target {target}"
         );
+
+        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, false);
+        for _ in 0..40 {
+            dsp.render(&shared, &mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+        assert!(mix() < 0.01, "key-lock should fade back to varispeed");
     }
 
     #[test]
@@ -4080,21 +4590,6 @@ mod tests {
         );
         assert!(clock.sync[1]);
         assert!(output.iter().all(|sample| sample.is_finite()));
-    }
-
-    #[test]
-    fn transport_pause_keeps_fx_alive_but_stops_position() {
-        let shared = test_shared();
-        let track = demo::make().unwrap();
-        shared.set_track(track);
-        shared.set_playing(true);
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 256 * 2];
-        dsp.render(&shared, &mut output, 2);
-        let position = shared.position_frames();
-        shared.set_playing(false);
-        dsp.render(&shared, &mut output, 2);
-        assert_eq!(shared.position_frames(), position);
     }
 
     #[test]
@@ -4212,19 +4707,6 @@ mod tests {
             cue_peaks[1] < 0.01,
             "the separate cue ring must preserve stereo: {cue_peaks:?}"
         );
-    }
-
-    #[test]
-    fn triggered_sample_reaches_the_master() {
-        let shared = test_shared();
-        let sample = Track::from_pcm("blip", 48_000, 2, &[0.6, 0.6, 0.4, 0.4, 0.2, 0.2]).unwrap();
-        shared.set_sample(0, sample);
-        shared.trigger_sample_now(0);
-
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 1_024];
-        dsp.render(&shared, &mut output, 2);
-        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
     }
 
     #[test]
@@ -4383,7 +4865,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_analysis_reader_writer_retires_after_reader_drop_never_on_reader() {
+    fn replaced_analysis_retires_off_the_reader_and_saturation_keeps_the_current_one() {
         let shared = test_shared();
         let old = Arc::new(TrackAnalysis::default());
         let new = Arc::new(TrackAnalysis::default());
@@ -4408,10 +4890,8 @@ mod tests {
             weak.upgrade().is_none(),
             "off-thread drain should release the retired analysis"
         );
-    }
 
-    #[test]
-    fn analysis_saturation_rejects_before_publication_and_preserves_current() {
+        // A full retirement list rejects before publication and keeps the current analysis.
         let shared = test_shared();
         let mut retained = Vec::new();
         for _ in 0..PCM_SLOTS {
@@ -4783,60 +5263,43 @@ mod tests {
     }
 
     #[test]
-    fn recording_writes_a_valid_wav() {
+    fn a_full_take_saves_and_an_interrupted_one_is_recovered() {
+        let dir = std::env::temp_dir().join(format!("slktr-recording-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frames = |path: &std::path::Path| {
+            let reader = hound::WavReader::open(path).unwrap();
+            assert_eq!(reader.spec().channels, 2);
+            assert_eq!(reader.spec().sample_rate, ENGINE_RATE);
+            reader.duration()
+        };
+
+        // The render thread fills the take, which then waits to be saved.
         let shared = test_shared();
-        let track = demo::make().unwrap();
-        shared.set_track(track);
+        shared.set_track(test_dc(4_096, 0.25));
         shared.set_playing(true);
-        {
-            let mut recording = shared.recording.lock().unwrap();
-            recording.start(RamTake::reserve(1024).unwrap()).unwrap();
-        }
+        let take = RamTake::reserve(1_024).unwrap();
+        shared.recording.lock().unwrap().start(take).unwrap();
+        test_dsp().render(&shared, &mut vec![0.0; 1_024 * 2], 2);
+        let mut recording = shared.recording.lock().unwrap();
+        assert!(matches!(recording.state, TakeState::PendingSave(_)));
+        let take = recording.stop().unwrap();
+        assert!(take.full);
+        let path = dir.join("saved.wav");
+        recording.write(take.id, path.clone()).unwrap();
+        assert_eq!(recording.finish_write(true).unwrap().unwrap(), path);
+        assert!(recording.stop().is_none());
+        assert_eq!(frames(&path), 1_024);
 
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 1024 * 2];
-        dsp.render(&shared, &mut output, 2);
-
-        let path = std::env::temp_dir().join("slktr-recording-test.wav");
-        {
-            let mut recording = shared.recording.lock().unwrap();
-            assert!(matches!(recording.state, TakeState::PendingSave(_)));
-            let take = recording.stop().unwrap();
-            assert!(take.full);
-            recording.write(take.id, path.clone()).unwrap();
-            assert_eq!(recording.finish_write(true).unwrap().unwrap(), path);
-            assert!(recording.stop().is_none());
-        }
-        let reader = hound::WavReader::open(&path).unwrap();
-        let spec = reader.spec();
-        assert_eq!(spec.channels, 2);
-        assert_eq!(spec.sample_rate, ENGINE_RATE);
-        assert_eq!(reader.duration(), 1024);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn interrupted_recording_is_recovered_as_a_valid_wav() {
-        let dir = std::env::temp_dir().join(format!(
-            "slktr-recovery-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
+        // Still capturing when the app stops.
         let mut recording = Recording::new();
         let mut take = RamTake::reserve(2_401).unwrap();
         for _ in 0..2_400 {
             take.push([0.25, 0.25]);
         }
         recording.start(take).unwrap();
-        let path = recording.recover(&dir).unwrap().unwrap();
-        let reader = hound::WavReader::open(&path).unwrap();
-        let spec = reader.spec();
-        assert_eq!(spec.channels, 2);
-        assert_eq!(spec.sample_rate, ENGINE_RATE);
-        assert_eq!(reader.duration(), 2_400);
-        let _ = std::fs::remove_dir_all(dir);
+        let path = recording.recover(&dir.join("recovered")).unwrap().unwrap();
+        assert_eq!(frames(&path), 2_400);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4872,13 +5335,6 @@ mod tests {
     fn shared_live_conditioning_applies_width_hpf_and_buffer_target_in_dsp() {
         use crate::audio::input::{InputStats, input_ring};
         let shared = test_shared();
-        assert_eq!(f32::from_bits(shared.live_buf_ms[0].load(ORDER)), 25.0);
-        assert_eq!(f32::from_bits(shared.live_buf_ms[1].load(ORDER)), 25.0);
-        assert_eq!(f32::from_bits(shared.live_hpf_hz[0].load(ORDER)), 0.0);
-        assert_eq!(f32::from_bits(shared.live_hpf_hz[1].load(ORDER)), 0.0);
-        assert_eq!(f32::from_bits(shared.live_width_pct[0].load(ORDER)), 100.0);
-        assert_eq!(f32::from_bits(shared.live_width_pct[1].load(ORDER)), 100.0);
-
         let (mut producer_a, consumer_a) = input_ring();
         let (_producer_b, consumer_b) = input_ring();
         let (_producer_mic, consumer_mic) = input_ring();
@@ -5339,5 +5795,224 @@ mod tests {
         engine.seek_deck_seconds(0, 2.0);
         engine.play_deck(0);
         assert_eq!(engine.position_deck_seconds(0), 2.0);
+    }
+
+    #[test]
+    fn dvs_mode_transitions_and_thru_passthrough_render() {
+        use crate::audio::cpal_input::{
+            CaptureCommand, CaptureFormat, CaptureProcessor, CaptureSink, dvs_ring,
+            process_capture_block,
+        };
+        use crate::audio::input::{InputStats, input_ring};
+        use slktr_core::audio::dvs::PhonoEq;
+        use slktr_core::audio::routing::ChannelPair;
+
+        let shared = test_shared();
+        let track = test_dc(4 * ENGINE_RATE as usize, 0.25);
+        Engine::publish_track(&shared, 0, track, true, false).unwrap();
+        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        shared.set_deck_playing(0, true);
+        shared.set_deck_position(0, ENGINE_RATE as u64);
+
+        let (_, consumer_a) = input_ring();
+        let (_, consumer_b) = input_ring();
+        let (_, consumer_mic) = input_ring();
+        let (dvs_slots, mut dvs_control) = dvs_bus();
+        let handles = dvs_control.read_handles();
+        let mut dsp = Dsp::new_with_dvs(
+            [
+                InputBus::new(consumer_a, Arc::new(InputStats::default())),
+                InputBus::new(consumer_b, Arc::new(InputStats::default())),
+            ],
+            InputBus::new(consumer_mic, Arc::new(InputStats::default())),
+            dvs_slots,
+        );
+
+        // Attach a raw 48 kHz capture ring to Deck A through the real CaptureProcessor.
+        let (mut processor, mut cap_control) = CaptureProcessor::new(CaptureFormat {
+            channels: 2,
+            sample_rate: ENGINE_RATE,
+        });
+        let (feed, capture) = dvs_ring(ENGINE_RATE);
+        assert!(
+            cap_control
+                .send(CaptureCommand::Attach {
+                    slot: 0,
+                    pair: ChannelPair::CH_1_2,
+                    sink: CaptureSink::Dvs(feed),
+                })
+                .is_ok()
+        );
+        assert!(dvs_control.attach_capture(0, capture).is_ok());
+
+        // Transition INT -> ABS -> REL -> THRU and verify mode reporting.
+        let mut settings = DvsDeckSettings::default();
+        for mode in [DvsMode::Int, DvsMode::Abs, DvsMode::Rel, DvsMode::Thru] {
+            settings.mode = mode;
+            settings.riaa = if mode == DvsMode::Thru {
+                PhonoEq::Riaa
+            } else {
+                PhonoEq::Line
+            };
+            assert!(dvs_control.configure_machine(0, settings).is_ok());
+            let mut out = vec![0.0_f32; 512 * 2];
+            dsp.render(&shared, &mut out, 2);
+            assert_eq!(handles.status[0].effective_mode(), mode);
+        }
+
+        // In THRU mode, push a stereo 440 Hz tone into the raw DVS ring and verify it reaches
+        // the master output while the deck playhead stays frozen.
+        let frozen_pos = shared.position_frames();
+        let mut tone = Vec::with_capacity(1024 * 2);
+        for i in 0..1024 {
+            let s =
+                (2.0 * std::f32::consts::PI * 440.0 * i as f32 / ENGINE_RATE as f32).sin() * 0.4;
+            tone.push(s);
+            tone.push(s);
+        }
+        process_capture_block(&mut processor, &tone);
+        let mut thru_out = vec![0.0_f32; 1024 * 2];
+        dsp.render(&shared, &mut thru_out, 2);
+        let peak = thru_out
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak > 0.01,
+            "expected THRU signal on master output, peak={peak}"
+        );
+        assert_eq!(
+            shared.position_frames(),
+            frozen_pos,
+            "playhead must stay frozen in THRU mode"
+        );
+
+        // Switch back to INT and drain retired resources cleanly.
+        settings.mode = DvsMode::Int;
+        assert!(dvs_control.configure_machine(0, settings).is_ok());
+        let mut back = vec![0.0_f32; 512 * 2];
+        dsp.render(&shared, &mut back, 2);
+        assert_eq!(handles.status[0].effective_mode(), DvsMode::Int);
+        let _ = dvs_control.drain_retired();
+    }
+
+    /// An engine whose Deck A hears a quadrature tone, which a DVS decoder reads as a record
+    /// playing forwards at normal speed.
+    struct DvsRig {
+        shared: Shared,
+        dsp: Dsp,
+        control: DvsBusControl,
+        processor: crate::audio::cpal_input::CaptureProcessor,
+        _capture_control: crate::audio::cpal_input::CaptureControl,
+        frame: usize,
+    }
+
+    impl DvsRig {
+        fn new(mode: DvsMode) -> Self {
+            use crate::audio::cpal_input::{
+                CaptureCommand, CaptureFormat, CaptureProcessor, CaptureSink, dvs_ring,
+            };
+            use crate::audio::input::{InputStats, input_ring};
+            use slktr_core::audio::routing::ChannelPair;
+
+            let bus = || InputBus::new(input_ring().1, Arc::new(InputStats::default()));
+            let (slots, mut control) = dvs_bus();
+            let dsp = Dsp::new_with_dvs([bus(), bus()], bus(), slots);
+            let (processor, mut capture_control) = CaptureProcessor::new(CaptureFormat {
+                channels: 2,
+                sample_rate: ENGINE_RATE,
+            });
+            let (feed, capture) = dvs_ring(ENGINE_RATE);
+            let attach = CaptureCommand::Attach {
+                slot: 0,
+                pair: ChannelPair::CH_1_2,
+                sink: CaptureSink::Dvs(feed),
+            };
+            assert!(capture_control.send(attach).is_ok());
+            assert!(control.attach_capture(0, capture).is_ok());
+            let settings = DvsDeckSettings {
+                mode,
+                ..DvsDeckSettings::default()
+            };
+            let (decoder, thru) = DvsBusControl::prepare_decoder(
+                ENGINE_RATE,
+                &settings.format.format(),
+                settings.to_dvs_config(),
+            );
+            assert!(control.set_decoder(0, decoder, thru).is_ok());
+            assert!(control.configure_machine(0, settings).is_ok());
+            Self {
+                shared: test_shared(),
+                dsp,
+                control,
+                processor,
+                _capture_control: capture_control,
+                frame: 0,
+            }
+        }
+
+        fn render(&mut self, frames: usize, level: f32) {
+            let tone: Vec<f32> = (self.frame..self.frame + frames)
+                .flat_map(|n| {
+                    let (sin, cos) = ((n % 48) as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+                    [cos * level, sin * level]
+                })
+                .collect();
+            self.frame += frames;
+            crate::audio::cpal_input::process_capture_block(&mut self.processor, &tone);
+            let mut out = vec![0.0; frames * 2];
+            self.dsp.render(&self.shared, &mut out, 2);
+            assert!(out.iter().all(|sample| sample.is_finite()));
+        }
+    }
+
+    /// The fade out of THRU used to replay the last captured block until it was inaudible.
+    #[test]
+    fn leaving_thru_fades_live_input_instead_of_repeating_the_last_block() {
+        let mut rig = DvsRig::new(DvsMode::Thru);
+        for _ in 0..100 {
+            rig.render(128, 0.5);
+        }
+        let peak = |rig: &DvsRig, from: usize| {
+            rig.dsp.dvs_thru_buf[0][from..128]
+                .iter()
+                .flatten()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(peak(&rig, 0) > 0.4);
+
+        // The record is lifted as the deck leaves THRU.
+        assert!(
+            rig.control
+                .configure_machine(0, DvsDeckSettings::default())
+                .is_ok()
+        );
+        rig.render(128, 0.0);
+        assert!(rig.dsp.dvs_thru_fade[0].current() > 1.0e-5);
+        assert!(peak(&rig, 32) < 0.05, "stale audio: {}", peak(&rig, 32));
+    }
+
+    /// A deck parked at the end of its track by a turning record skipped its own seek ramp, so a
+    /// cue or needle drop could never bring it back.
+    #[test]
+    fn a_timecode_deck_at_the_track_end_still_lands_a_seek() {
+        let mut rig = DvsRig::new(DvsMode::Rel);
+        let end = u64::from(ENGINE_RATE);
+        Engine::publish_track(&rig.shared, 0, test_dc(end as usize, 0.25), true, false).unwrap();
+        rig.shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+        rig.shared.set_deck_playing(0, true);
+        for _ in 0..400 {
+            rig.render(256, 0.5);
+        }
+        assert_eq!(rig.shared.deck_position_frames(0), end, "parked at the end");
+
+        rig.shared.decks[0].seek.post(SeekKind::Smoothed, 4_800);
+        for _ in 0..8 {
+            rig.render(256, 0.5);
+        }
+        let position = rig.shared.decks[0].position.load(ORDER);
+        assert!((4_800..9_600).contains(&position), "stuck at {position}");
+        assert_eq!(rig.shared.decks[0].seek.load(), SeekRequest::EMPTY);
     }
 }

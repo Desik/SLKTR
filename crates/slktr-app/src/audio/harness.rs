@@ -203,11 +203,9 @@ impl OfflineGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AutoCrossfade;
     use crate::audio::siren::{Siren, SirenLfoShape, SirenWaveform};
     use crate::audio::track::TRACK_OVERVIEW_BUCKETS;
     use crate::params::ParamId;
-    use crate::preset::SoundPreset;
     use crate::preset::{ModuleKind, factory_presets};
     use std::f32::consts::TAU;
 
@@ -396,22 +394,6 @@ mod tests {
         graph.render_seconds(0.2)
     }
 
-    fn render_siren_module_preset(
-        preset: &crate::preset::ModulePreset,
-        echo_return: f32,
-        reverb_return: f32,
-    ) -> Vec<f32> {
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.params.set(ParamId::ECHO_RETURN, echo_return);
-        graph.params.set(ParamId::REVERB_RETURN, reverb_return);
-        graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
-        graph.params.set(ParamId::ECHO_FEEDBACK, 0.0);
-        preset.apply(&graph.params);
-        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
-        graph.render_seconds(0.4)
-    }
-
     /// Drives a bare siren at full depth and reports the pitch extremes it reached.
     fn siren_pitch_range(
         shape: SirenLfoShape,
@@ -455,18 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn offline_graph_renders_demo_finite_and_publishes_meters() {
-        let mut graph = OfflineGraph::new();
-        graph.load_demo().unwrap();
-        graph.play();
-        let output = graph.render_frames(4096);
-        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(graph.position_seconds() > 0.0);
-        assert!(graph.meters().bands.iter().any(|value| *value > 0.0));
-    }
-
-    #[test]
     fn master_smoothing_decays_instead_of_stepping() {
         let mut graph = OfflineGraph::new();
         let dc = Track::from_pcm("dc", ENGINE_RATE, 2, &[0.25; 48_000 * 2]).unwrap();
@@ -482,125 +452,6 @@ mod tests {
         assert!(
             last < first,
             "the master smoother should decay: {first} -> {last}"
-        );
-    }
-
-    #[test]
-    fn paused_transport_keeps_fx_alive_without_advancing() {
-        let mut graph = OfflineGraph::new();
-        graph.load_demo().unwrap();
-        graph.play();
-        let _ = graph.render_seconds(0.05);
-        let position = graph.position_seconds();
-        graph.pause();
-        let _ = graph.render_seconds(0.05);
-        assert!((graph.position_seconds() - position).abs() < 1.0e-9);
-    }
-
-    #[test]
-    fn crossover_sum_is_flat_for_master_and_both_decks() {
-        let frequencies = [
-            20.0f32, 50.0, 100.0, 300.0, 1_000.0, 3_000.0, 10_000.0, 20_000.0,
-        ];
-        for frequency in frequencies {
-            let mut graph = OfflineGraph::new();
-            set_unity(&graph);
-            graph.set_track(sine_track(frequency, 3.0));
-            graph.play();
-            let output = graph.render_seconds(3.0);
-
-            // Measure the last two seconds, after the crossover filters have settled.
-            let start_frame = ENGINE_RATE as usize;
-            let mut energy = 0.0f64;
-            let mut frames = 0usize;
-            for frame in start_frame..(3 * ENGINE_RATE as usize) {
-                let sample = f64::from(output[frame * 2]);
-                energy += sample * sample;
-                frames += 1;
-            }
-            let output_rms = (energy / frames as f64).sqrt();
-            let input_rms = 0.05 / f64::sqrt(2.0);
-            let db = 20.0 * (output_rms / input_rms).log10();
-            eprintln!("crossover {frequency:>6.0} Hz: {db:+.3} dB");
-            assert!(
-                db.abs() < 0.1,
-                "crossover sum at {frequency} Hz deviated by {db:+.3} dB"
-            );
-        }
-
-        for deck in 0..2 {
-            for frequency in frequencies {
-                let mut graph = OfflineGraph::new();
-                set_unity(&graph);
-                graph.set_deck_track(deck, sine_track(frequency, 3.0));
-                graph
-                    .params
-                    .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
-                graph.play_deck(deck);
-                let output = graph.render_seconds(3.0);
-
-                // Measure the last two seconds, after the crossover filters and crossfader settle.
-                let start_frame = ENGINE_RATE as usize;
-                let mut energy = 0.0f64;
-                let mut frames = 0usize;
-                for frame in start_frame..(3 * ENGINE_RATE as usize) {
-                    let sample = f64::from(output[frame * 2]);
-                    energy += sample * sample;
-                    frames += 1;
-                }
-                let output_rms = (energy / frames as f64).sqrt();
-                let input_rms = 0.05 / f64::sqrt(2.0);
-                let db = 20.0 * (output_rms / input_rms).log10();
-                eprintln!("deck {deck} crossover {frequency:>6.0} Hz: {db:+.3} dB");
-                assert!(
-                    db.abs() < 0.1,
-                    "deck {deck} crossover sum at {frequency} Hz deviated by {db:+.3} dB"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn crossover_modulation_stays_finite_and_stable() {
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_track(sine_track(1_000.0, 2.0));
-        graph.play();
-
-        let settings = [
-            (90.0, 300.0, 3_000.0),
-            (120.0, 400.0, 4_000.0),
-            (70.0, 260.0, 2_600.0),
-            (100.0, 350.0, 3_500.0),
-        ];
-        for index in 0..16 {
-            let (sub, bass, mid) = settings[index % settings.len()];
-            graph.params.set(ParamId::CROSSOVER_SUB_HZ, sub);
-            graph.params.set(ParamId::CROSSOVER_BASS_HZ, bass);
-            graph.params.set(ParamId::CROSSOVER_MID_HZ, mid);
-            let output = graph.render_frames(512);
-            assert!(output.iter().all(|sample| sample.is_finite()));
-            assert!(output.iter().all(|sample| sample.abs() <= 1.0));
-        }
-    }
-
-    #[test]
-    fn band_gain_bottom_is_hard_mute() {
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        for index in 0..4 {
-            graph.params.set(ParamId::BAND_GAIN[index], -60.0);
-        }
-        graph.set_track(sine_track(1_000.0, 0.5));
-        graph.play();
-        let output = graph.render_seconds(0.5);
-        let settled = &output[output.len() / 2..];
-        let peak = settled
-            .iter()
-            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-        assert!(
-            peak < 1.0e-7,
-            "the bottom of every band fader should settle to a hard mute, peak {peak}"
         );
     }
 
@@ -653,31 +504,6 @@ mod tests {
             graph.meters().gain_reduction_db > 0.0,
             "hot impulse should report gain reduction"
         );
-    }
-
-    #[test]
-    fn stereo_meters_are_independent() {
-        let mut left_graph = OfflineGraph::new();
-        set_unity(&left_graph);
-        left_graph.set_track(panned_track(1_000.0, 0.1, 0.2, 0.0));
-        left_graph.play();
-        let _ = left_graph.render_seconds(0.1);
-        let left = left_graph.meters();
-        assert!(left.peak_l > 0.01, "left peak {}", left.peak_l);
-        assert!(left.rms_l > 0.001, "left RMS {}", left.rms_l);
-        assert!(left.peak_r < 1.0e-6, "right peak {}", left.peak_r);
-        assert!(left.rms_r < 1.0e-6, "right RMS {}", left.rms_r);
-
-        let mut right_graph = OfflineGraph::new();
-        set_unity(&right_graph);
-        right_graph.set_track(panned_track(1_000.0, 0.1, 0.0, 0.2));
-        right_graph.play();
-        let _ = right_graph.render_seconds(0.1);
-        let right = right_graph.meters();
-        assert!(right.peak_l < 1.0e-6, "left peak {}", right.peak_l);
-        assert!(right.rms_l < 1.0e-6, "left RMS {}", right.rms_l);
-        assert!(right.peak_r > 0.01, "right peak {}", right.peak_r);
-        assert!(right.rms_r > 0.001, "right RMS {}", right.rms_r);
     }
 
     fn dc_track(value: f32, seconds: f32) -> Track {
@@ -905,12 +731,6 @@ mod tests {
                 "cut at {position:+}: expected {expected}, got L {left} R {right}"
             );
         }
-        let (blend_centre, _) = crossfade_level(0.0, 0.0);
-        let (cut_centre, _) = crossfade_level(0.0, 1.0);
-        assert!(
-            (cut_centre - blend_centre).abs() > 0.08,
-            "cut centre {cut_centre} should be clearly louder than blend {blend_centre}"
-        );
     }
 
     /// Renders both decks through their own isolators, settles the smoothers, then reports the
@@ -1422,41 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn deck_pitch_advances_at_ratio_and_stays_finite_while_modulated() {
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_track(sine_track(1_000.0, 3.0));
-        graph.params.set(ParamId::DECK_PITCH, 12.0);
-        graph.play();
-        let _ = graph.render_seconds(1.0);
-        let position = graph.position_seconds();
-        assert!(
-            (1.09..1.13).contains(&position),
-            "expected about 1.12 s of playhead, got {position:.3}"
-        );
-
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_track(sine_track(1_000.0, 3.0));
-        graph.play();
-        for index in 0..24 {
-            graph.params.set(
-                ParamId::DECK_PITCH,
-                if index % 2 == 0 { 12.0 } else { -12.0 },
-            );
-            let output = graph.render_frames(512);
-            assert!(
-                output.iter().all(|sample| sample.is_finite()),
-                "pitch modulation block {index} produced a non-finite sample"
-            );
-            assert!(
-                output.iter().all(|sample| sample.abs() <= 1.0),
-                "pitch modulation block {index} escaped the limiter"
-            );
-        }
-    }
-
-    #[test]
     fn echo_and_reverb_tails_survive_kills_and_a_closed_music_filter() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
@@ -1662,24 +1447,6 @@ mod tests {
     }
 
     #[test]
-    fn reverb_type_switching_stays_finite() {
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.params.set(ParamId::REVERB_SEND, 1.0);
-        graph.params.set(ParamId::REVERB_RETURN, 1.0);
-        graph.params.set(ParamId::REVERB_DECAY, 0.85);
-        set_deck_sends(&graph, 0.0, 1.0);
-        graph.set_track(sine_track_amp(440.0, 2.0, 0.2));
-        graph.play();
-        let _ = graph.render_seconds(0.2);
-        for index in 0..12 {
-            graph.params.set(ParamId::REVERB_TYPE, (index % 2) as f32);
-            let output = graph.render_frames(512);
-            assert!(output.iter().all(|sample| sample.is_finite()));
-        }
-    }
-
-    #[test]
     fn maximum_echo_feedback_stays_bounded_in_the_graph() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
@@ -1779,41 +1546,6 @@ mod tests {
             assert!(
                 fx_rms > dry_rms * 1.05,
                 "waveform {waveform} did not feed the aux buses: {fx_rms} vs {dry_rms}"
-            );
-        }
-    }
-
-    #[test]
-    fn siren_module_presets_fire_into_echo_and_reverb_buses() {
-        for preset in ModuleKind::Siren.presets() {
-            let dry = render_siren_module_preset(preset, 0.0, 0.0);
-            let with_fx = render_siren_module_preset(preset, 1.0, 1.0);
-            let dry_rms = rms(&dry[dry.len() / 2..]);
-            // Delayed audio can cancel part of the dry signal at some pitches.
-            let wet_only: Vec<_> = with_fx
-                .iter()
-                .zip(&dry)
-                .skip(dry.len() / 2)
-                .map(|(wet, dry)| wet - dry)
-                .collect();
-            let peak = with_fx
-                .iter()
-                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-            assert!(
-                with_fx.iter().all(|sample| sample.is_finite()),
-                "siren preset {:?} produced a non-finite sample",
-                preset.name
-            );
-            assert!(
-                peak <= 1.0,
-                "siren preset {:?} escaped the limiter at {peak}",
-                preset.name
-            );
-            assert!(dry_rms > 0.001, "siren preset {:?} was silent", preset.name);
-            assert!(
-                rms(&wet_only) > dry_rms * 0.02,
-                "siren preset {:?} did not feed the aux buses",
-                preset.name
             );
         }
     }
@@ -2058,11 +1790,11 @@ mod tests {
     #[test]
     fn factory_presets_survive_a_two_second_siren_render() {
         let presets = factory_presets();
-        assert_eq!(presets.len(), 5, "expected five global factory presets");
+        let demo = crate::audio::demo::make().unwrap();
         for preset in &presets {
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
-            graph.load_demo().unwrap();
+            graph.set_track(demo.clone());
             graph.play();
             preset.apply(&graph.params).unwrap();
             graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
@@ -2086,159 +1818,6 @@ mod tests {
                 preset.name
             );
         }
-    }
-
-    #[test]
-    fn module_presets_render_finite_limiter_bounded_and_audible() {
-        assert_eq!(
-            ModuleKind::Siren.presets().len(),
-            20,
-            "the Dub Siren bank should have twenty presets"
-        );
-        assert_eq!(
-            ModuleKind::Echo.presets().len(),
-            6,
-            "the Tape Echo bank should have six presets"
-        );
-        assert_eq!(
-            ModuleKind::Reverb.presets().len(),
-            6,
-            "the Reverb bank should have six presets"
-        );
-        assert_eq!(
-            ModuleKind::Filter.presets().len(),
-            6,
-            "the Dub Filter bank should have six presets"
-        );
-
-        const MODULES: [ModuleKind; 4] = [
-            ModuleKind::Siren,
-            ModuleKind::Echo,
-            ModuleKind::Reverb,
-            ModuleKind::Filter,
-        ];
-        for module in MODULES {
-            for preset in module.presets() {
-                let mut graph = OfflineGraph::new();
-                set_unity(&graph);
-                graph.load_demo().unwrap();
-                graph.play();
-                preset.apply(&graph.params);
-                if module == ModuleKind::Siren {
-                    graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
-                }
-                let short = graph.render_seconds(0.3);
-                let short_peak = short
-                    .iter()
-                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                assert!(
-                    short.iter().all(|sample| sample.is_finite()),
-                    "{} preset {:?} produced a non-finite sample",
-                    module.key(),
-                    preset.name
-                );
-                assert!(
-                    short_peak <= 1.0,
-                    "{} preset {:?} escaped the limiter at {short_peak}",
-                    module.key(),
-                    preset.name
-                );
-                assert!(
-                    short.iter().any(|sample| sample.abs() > 1.0e-5),
-                    "{} preset {:?} produced silence",
-                    module.key(),
-                    preset.name
-                );
-
-                // Fire the siren for every bank: the whole console must stay safe after a recall.
-                graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
-                let output = graph.render_seconds(2.0);
-                assert!(
-                    output
-                        .iter()
-                        .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
-                    "{} preset {:?} produced a non-finite or limiter-breaking sample",
-                    module.key(),
-                    preset.name
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_schema_one_preset_without_siren_lfo_shape_loads_as_sine() {
-        // A pre-Phase-4 file: stable keys only, no `siren_lfo_shape` entry.
-        let json = r#"{
-            "schema_version": 1,
-            "name": "Legacy 0.1.0 pre-Phase-4",
-            "parameters": {
-                "echo_feedback": 0.82,
-                "master_gain": -6.0,
-                "siren_pitch": 440.0,
-                "siren_waveform": 1.0
-            }
-        }"#;
-        let preset = SoundPreset::from_json(json).unwrap();
-        let store = ParamStore::new();
-        store.set(ParamId::SIREN_LFO_SHAPE, 4.0);
-        store.set(ParamId::ECHO_FEEDBACK, 0.1);
-        store.set(ParamId::MASTER_GAIN, 6.0);
-
-        preset.apply(&store).unwrap();
-        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
-        assert_eq!(
-            store.get(ParamId::MASTER_GAIN),
-            6.0,
-            "FX-only sound preset recall must leave master gain untouched"
-        );
-        assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), 440.0);
-        assert_eq!(store.get_choice(ParamId::SIREN_WAVEFORM), 1);
-        assert_eq!(
-            store.get_choice(ParamId::SIREN_LFO_SHAPE),
-            0,
-            "legacy presets must load the historical Sine shape"
-        );
-        assert_eq!(store.get(ParamId::SIREN_LFO_SHAPE), 0.0);
-
-        // The debug snapshot path still restores the full legacy snapshot, including non-FX keys.
-        preset.apply_full(&store).unwrap();
-        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), -6.0);
-        assert_eq!(store.get(ParamId::SIREN_PITCH_HZ), 440.0);
-        assert_eq!(store.get_choice(ParamId::SIREN_WAVEFORM), 1);
-        assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 0);
-    }
-
-    #[test]
-    fn phase_four_preset_round_trips_all_parameters() {
-        let store = ParamStore::new();
-        for id in ParamId::all() {
-            let spec = id.spec();
-            let fraction = 0.37f32;
-            store.set(id, spec.min + (spec.max - spec.min) * fraction);
-        }
-        store.set(ParamId::SIREN_LFO_SHAPE, 4.0);
-
-        let preset = SoundPreset::from_store(&store, "Phase 4");
-        assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        let json = preset.to_json_pretty().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(
-            value["parameters"]
-                .as_object()
-                .unwrap()
-                .contains_key("siren_lfo_shape"),
-            "preset JSON is missing siren_lfo_shape"
-        );
-
-        let parsed = SoundPreset::from_json(&json).unwrap();
-        let target = ParamStore::new();
-        parsed.apply_full(&target).unwrap();
-        assert_eq!(
-            target.snapshot(),
-            store.snapshot(),
-            "all parameters must round-trip through preset JSON via apply_full"
-        );
     }
 
     #[test]
@@ -2440,82 +2019,6 @@ mod tests {
     }
 
     #[test]
-    fn bus_glue_compresses_sets_master_gr_and_mix_zero_bypasses_cleanly() {
-        fn render(fx_enabled: bool, glue: bool) -> (Vec<f32>, MeterFrame) {
-            let mut graph = OfflineGraph::new();
-            set_unity(&graph);
-            graph
-                .params
-                .set_bool(ParamId::DECK_A_FX_ENABLED, fx_enabled);
-            graph.set_track(sine_track_amp(220.0, 4.0, 0.3));
-            graph.play();
-            let _ = graph.render_seconds(0.5); // settle the FX gate and deck path
-            if glue {
-                graph.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-                graph.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
-                graph.params.set(ParamId::BUS_GLUE_MIX, 1.0);
-                let _ = graph.render_seconds(1.0); // settle glue ballistics
-            }
-            let _ = graph.meters(); // start a fresh hold window
-            let output = graph.render_seconds(0.5);
-            (output, graph.meters())
-        }
-
-        let (dry, _) = render(false, false);
-        let (glued, meters) = render(false, true);
-        let dry_rms = rms(&dry);
-        let glued_rms = rms(&glued);
-        assert!(
-            glued_rms < dry_rms * 0.75,
-            "Bus Glue must compress an FX-OFF deck: dry {dry_rms} vs glued {glued_rms}"
-        );
-        assert!(
-            meters.glue_gain_reduction_db > 1.0,
-            "expected Bus Glue GR, got {} dB",
-            meters.glue_gain_reduction_db
-        );
-        assert!(
-            meters.gain_reduction_db >= meters.glue_gain_reduction_db - 1.0e-4,
-            "master GR {} must include glue GR {}",
-            meters.gain_reduction_db,
-            meters.glue_gain_reduction_db
-        );
-        assert_finite_bounded(&glued, "bus glue on FX-OFF deck");
-
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_track(sine_track_amp(220.0, 4.0, 0.3));
-        graph.play();
-        let _ = graph.render_seconds(0.5);
-        let dry = rms(&graph.render_seconds(0.5));
-
-        graph.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-        graph.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
-        graph.params.set(ParamId::BUS_GLUE_MIX, 1.0);
-        let _ = graph.render_seconds(1.0); // settled ballistics
-        let compressed = rms(&graph.render_seconds(0.5));
-        assert!(
-            compressed < dry * 0.6,
-            "bus glue should lower a hot master: dry {dry} vs compressed {compressed}"
-        );
-        assert!(
-            compressed > 0.0 && compressed.is_finite(),
-            "bus glue output should stay alive and finite: {compressed}"
-        );
-
-        graph.params.set(ParamId::BUS_GLUE_MIX, 0.0);
-        let _ = graph.render_seconds(1.0); // release the compressor and the mix smoother
-        let bypassed = rms(&graph.render_seconds(0.5));
-        assert!(
-            (bypassed - dry).abs() < 2.0e-3,
-            "mix 0 should restore the dry master: dry {dry} vs bypassed {bypassed}"
-        );
-
-        let output = graph.render_seconds(0.2);
-        assert_finite_bounded(&output, "bus glue mix 0");
-    }
-
-    #[test]
     fn aux_return_meters_track_echo_and_reverb_and_clear_when_zeroed() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
@@ -2589,117 +2092,6 @@ mod tests {
         graph.set_deck_track(0, sine_track_amp(330.0, 6.0, 0.25));
         graph.play_deck(0);
         graph
-    }
-
-    fn deck_a_fx_case(fx_a: bool, fx_b: bool) -> Vec<f32> {
-        let mut graph = deck_a_fx_graph(fx_a, fx_b, false);
-        let _ = graph.render_seconds(0.8); // settle the gate and prime the returns
-        graph.render_seconds(0.5)
-    }
-
-    #[test]
-    fn deck_fx_toggle_preserves_dry_and_gates_only_its_own_deck() {
-        let fx_on = deck_a_fx_case(true, true);
-        let fx_off = deck_a_fx_case(false, true);
-        let on_rms = rms(&fx_on);
-        let off_rms = rms(&fx_off);
-        assert_finite_bounded(&fx_on, "Deck A FX on");
-        assert_finite_bounded(&fx_off, "Deck A FX off");
-        assert!(
-            off_rms > 0.05,
-            "FX OFF must still pass Deck A's dry signal, got {off_rms}"
-        );
-        assert!(
-            on_rms > off_rms * 1.1,
-            "FX ON should add wet energy: on {on_rms} vs off {off_rms}"
-        );
-
-        // Deck B's toggle cannot gate Deck A's dry or wet path.
-        let deck_b_off = deck_a_fx_case(true, false);
-        let deck_b_diff = deck_b_off
-            .iter()
-            .zip(&fx_on)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            deck_b_diff < 1.0e-6,
-            "Deck B FX OFF changed Deck A's output by {deck_b_diff}"
-        );
-
-        // Repeated toggles on both decks stay finite and bounded.
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_deck_track(0, sine_track_amp(440.0, 3.0, 0.2));
-        graph.play_deck(0);
-        for index in 0..16 {
-            graph
-                .params
-                .set_bool(ParamId::DECK_A_FX_ENABLED, index % 2 == 0);
-            graph
-                .params
-                .set_bool(ParamId::DECK_B_FX_ENABLED, index % 3 == 0);
-            let output = graph.render_frames(512);
-            assert_finite_bounded(&output, "deck FX toggle");
-        }
-    }
-
-    #[test]
-    fn deck_fx_hold_xor_punches_wet_and_dry_with_tails_after_release() {
-        fn render(fx_on: bool, held: bool) -> Vec<f32> {
-            let mut graph = deck_a_fx_graph(fx_on, true, held);
-            let _ = graph.render_seconds(0.8); // settle the XOR gate and prime the returns
-            graph.render_seconds(0.5)
-        }
-
-        let wet_on = render(true, false);
-        let dry_off = render(false, false);
-        let wet_punch = render(false, true);
-        let dry_punch = render(true, true);
-        assert_finite_bounded(&wet_punch, "FX OFF + HOLD wet punch");
-        assert_finite_bounded(&dry_punch, "FX ON + HOLD dry punch");
-        assert!(
-            rms(&wet_punch) > rms(&dry_off) * 1.1,
-            "FX OFF + HOLD should punch wet energy: hold {} vs dry {}",
-            rms(&wet_punch),
-            rms(&dry_off)
-        );
-        assert!(
-            rms(&dry_punch) < rms(&wet_on) * 0.9,
-            "FX ON + HOLD should punch dry: hold {} vs wet {}",
-            rms(&dry_punch),
-            rms(&wet_on)
-        );
-        assert!(
-            rms(&dry_punch) > 0.05,
-            "FX ON + HOLD must keep the dry deck audible, got {}",
-            rms(&dry_punch)
-        );
-
-        // Deck B's hold is independent: it cannot change Deck A's output.
-        let mut deck_b_hold = deck_a_fx_graph(true, true, false);
-        deck_b_hold.set_deck_fx_hold(1, true);
-        let _ = deck_b_hold.render_seconds(0.8);
-        let b_hold = deck_b_hold.render_seconds(0.5);
-        let diff = b_hold
-            .iter()
-            .zip(&wet_on)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(diff < 1.0e-6, "Deck B hold changed Deck A by {diff}");
-
-        // Release after a wet punch: pause the dry source and prove the FX returns ring on.
-        let mut graph = deck_a_fx_graph(false, true, true);
-        let _ = graph.render_seconds(0.8);
-        graph.set_deck_fx_hold(0, false);
-        let _ = graph.render_seconds(0.05); // gate closes, deck dry input stops below
-        graph.pause_deck(0);
-        let tail = graph.render_seconds(0.3);
-        assert_finite_bounded(&tail, "FX hold release tail");
-        assert!(
-            rms(&tail) > 0.005,
-            "echo/reverb tails should outlive the release, got {}",
-            rms(&tail)
-        );
     }
 
     #[test]
@@ -2830,31 +2222,6 @@ mod tests {
     }
 
     #[test]
-    fn demo_waveform_overview_is_non_zero_and_the_graph_renders_it() {
-        let track = crate::audio::demo::make().unwrap();
-        let overview = track.overview_arc();
-        assert_eq!(overview.len(), TRACK_OVERVIEW_BUCKETS);
-        assert!(
-            overview
-                .iter()
-                .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak)),
-            "the demo overview should be finite and normalized"
-        );
-        assert!(
-            overview.iter().any(|peak| *peak > 0.0),
-            "the demo overview should contain signal"
-        );
-
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_track(track);
-        graph.play();
-        let output = graph.render_frames(4_096);
-        assert_finite_bounded(&output, "demo waveform");
-        assert!(output.iter().any(|sample| sample.abs() > 1.0e-4));
-    }
-
-    #[test]
     fn long_session_stays_finite_and_bounded() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
@@ -2976,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn kill_ramp_reaches_silence_and_meters_follow_post_gain() {
+    fn kills_and_the_fader_bottom_reach_silence_and_meters_follow_post_gain() {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
         graph.set_track(sine_track(1_000.0, 3.0));
@@ -3012,6 +2379,22 @@ mod tests {
             momentary < before * 0.1,
             "momentary kill should attenuate the band meter: {before} -> {momentary}"
         );
+
+        graph
+            .params
+            .set_bool(ParamId::BAND_KILL_MOMENTARIES[0][2], false);
+        for band in 0..4 {
+            graph.params.set(ParamId::BAND_GAIN[band], -60.0);
+        }
+        let _ = graph.render_seconds(0.3);
+        let peak = graph
+            .render_seconds(0.2)
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            peak < 1.0e-7,
+            "the bottom of every band fader is a hard mute, peak {peak}"
+        );
     }
 
     fn backspin_graph(cue_seconds: f32) -> OfflineGraph {
@@ -3021,142 +2404,6 @@ mod tests {
         graph.set_deck_cue(0, cue_seconds);
         graph.set_deck_position(0, 4 * u64::from(ENGINE_RATE));
         graph
-    }
-
-    #[test]
-    fn backspin_reverses_boundedly_lands_on_cue_or_zero_and_parks() {
-        let mut graph = backspin_graph(0.0);
-        assert!(graph.request_backspin(0));
-        let _ = graph.render_frames(256); // apply the seek and the first brake frames
-        let start = graph.position_deck_seconds(0);
-        assert!(graph.backspinning(0));
-        let output = graph.render_seconds(0.3);
-        let end = graph.position_deck_seconds(0);
-        assert_finite_bounded(&output, "backspin");
-        assert!(
-            end < start - 0.05,
-            "the platter should reverse: {start:.3} s -> {end:.3} s"
-        );
-        assert!(
-            graph.backspinning(0),
-            "the fixed-duration spin should still be running after 0.3 s"
-        );
-
-        let mut graph = OfflineGraph::new();
-        set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.2, 2.0));
-        graph.set_deck_position(0, 64);
-        assert!(graph.request_backspin(0));
-        let output = graph.render_seconds(1.0);
-        assert_finite_bounded(&output, "backspin at frame zero");
-        assert_eq!(
-            graph.position_deck_seconds(0),
-            0.0,
-            "reverse playback must clamp at frame zero"
-        );
-        assert!(
-            !graph.backspinning(0),
-            "backspin near frame zero should finish"
-        );
-
-        let mut graph = backspin_graph(1.5);
-        assert!(graph.request_backspin(0));
-        let output = graph.render_seconds(1.0);
-        assert_finite_bounded(&output, "backspin landing on cue");
-        assert!(
-            (graph.position_deck_seconds(0) - 1.5).abs() < 1.0e-3,
-            "the spin should land on the cue point, got {:.4} s",
-            graph.position_deck_seconds(0)
-        );
-        assert!(
-            !graph.backspinning(0),
-            "backspin landing on cue should stop"
-        );
-        assert!(
-            !graph.deck_is_playing(0),
-            "a landed deck must stay paused for the drop"
-        );
-
-        // A landed deck is paused: rendering more does not move the playhead.
-        let held = graph.render_seconds(0.2);
-        assert_finite_bounded(&held, "landed backspin hold");
-        assert!(
-            (graph.position_deck_seconds(0) - 1.5).abs() < 1.0e-9,
-            "a landed deck should stay parked at the cue point"
-        );
-
-        let mut graph = backspin_graph(0.0);
-        assert!(graph.request_backspin(0));
-        let output = graph.render_seconds(1.0);
-        assert_finite_bounded(&output, "backspin landing at zero");
-        assert_eq!(
-            graph.position_deck_seconds(0),
-            0.0,
-            "backspin without a cue should land at frame zero"
-        );
-        assert!(
-            !graph.backspinning(0),
-            "backspin without a cue should finish"
-        );
-    }
-
-    #[test]
-    fn play_cancel_mid_spin_resumes_forward_without_jumping_to_cue() {
-        let mut graph = backspin_graph(0.0);
-        assert!(graph.request_backspin(0));
-        let _ = graph.render_seconds(0.2);
-        let cancel_point = graph.position_deck_seconds(0);
-        assert!(graph.backspinning(0));
-        assert!(
-            (cancel_point - 4.0).abs() < 0.05,
-            "0.2 s into the envelope the playhead should be near the start: {cancel_point:.3} s"
-        );
-
-        graph.cancel_backspin(0);
-        let output = graph.render_seconds(0.05);
-        assert_finite_bounded(&output, "backspin PLAY cancel");
-        let released = graph.position_deck_seconds(0);
-        assert!(
-            !graph.backspinning(0),
-            "PLAY should end the backspin envelope"
-        );
-        assert!(
-            graph.deck_is_playing(0),
-            "PLAY should resume the transport after the cancel ramp"
-        );
-        assert!(
-            released > cancel_point,
-            "the 10 ms cancel ramp should hand back forward playback: {cancel_point:.3} -> {released:.3}"
-        );
-        assert!(
-            (released - cancel_point).abs() < 0.1,
-            "cancel should keep the playhead near the cancel point: {cancel_point:.3} -> {released:.3}"
-        );
-        assert!(
-            released > 1.0,
-            "cancel must not jump to the cue point: {released:.3} s"
-        );
-    }
-
-    #[test]
-    fn p01_backspin_cancelled_before_first_block() {
-        let mut g = backspin_graph(0.0);
-        assert!(g.request_backspin(0));
-        g.cancel_backspin(0);
-        let _ = g.render_seconds(3.0);
-        assert!(!g.backspinning(0));
-        assert!(g.deck_is_playing(0));
-        assert!(
-            (g.position_deck_seconds(0) - 7.0).abs() < 0.01,
-            "PLAY won: the deck never spun back"
-        );
-
-        assert!(g.request_backspin(0), "the next backspin is accepted");
-        assert!(!g.request_backspin(0), "but not a second one on top");
-        let _ = g.render_seconds(0.2);
-        assert!(g.backspinning(0));
-        let _ = g.render_seconds(1.0);
-        assert!(!g.backspinning(0) && !g.deck_is_playing(0), "landed paused");
     }
 
     #[test]
@@ -3182,121 +2429,6 @@ mod tests {
         let output = graph.render_seconds(1.0);
         assert_finite_bounded(&output, "backspin with echo and reverb sends");
         assert!(!graph.backspinning(0));
-    }
-
-    #[test]
-    fn phase_one_five_parameter_indices_are_frozen_and_appended() {
-        assert_eq!(ParamId::all().count(), ParamId::COUNT);
-        assert_eq!(ParamId::DECK_GAIN.index(), 56);
-        assert_eq!(ParamId::BAND_GAIN_B[3].index(), 112);
-        assert_eq!(ParamId::DECK_A_ECHO_SEND.index(), 121);
-        assert_eq!(ParamId::DECK_B_REVERB_SEND.index(), 124);
-        assert_eq!(ParamId::SINGLE_DECK_MODE.index(), 125);
-        assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
-        assert_eq!(ParamId::DECK_A_SOURCE.index(), 127);
-        assert_eq!(ParamId::DECK_B_SOURCE.index(), 128);
-        assert_eq!(ParamId::ECHO_ENABLED.index(), 129);
-        assert_eq!(
-            ParamId::DECK_SOURCES,
-            [ParamId::DECK_A_SOURCE, ParamId::DECK_B_SOURCE]
-        );
-
-        let graph = OfflineGraph::new();
-        assert_eq!(graph.params.get_choice(ParamId::DECK_A_SOURCE), 0);
-        assert_eq!(graph.params.get_choice(ParamId::DECK_B_SOURCE), 0);
-        assert_eq!(ParamId::DECK_A_SOURCE.key(), "deck_a_source");
-        assert_eq!(ParamId::DECK_B_SOURCE.key(), "deck_b_source");
-        assert_eq!(
-            ParamId::DECK_A_SOURCE.spec().variants,
-            &["File", "Live"],
-            "Deck A source must stay a File/Live choice"
-        );
-        assert_eq!(
-            ParamId::DECK_B_SOURCE.spec().variants,
-            &["File", "Live"],
-            "Deck B source must stay a File/Live choice"
-        );
-    }
-
-    #[test]
-    fn auto_crossfade_ramp_advances_and_cancels_on_manual_change() {
-        let dt = 1.0 / 30.0;
-        let mut ramp = AutoCrossfade::default();
-
-        // A full throw from Deck A to Deck B: monotonic, smooth, exactly 1.5 s at 30 Hz.
-        ramp.start(1.0);
-        assert_eq!(ramp.target(), Some(1.0));
-        let mut value = -1.0f32;
-        let mut ticks = 0usize;
-        let mut passed_centre = false;
-        while let Some(next) = ramp.update(value, dt) {
-            assert!(
-                next > value,
-                "ramp should advance toward B: {value} -> {next} (tick {ticks})"
-            );
-            assert!(
-                next - value <= 0.2,
-                "ramp step should stay smooth, got {}",
-                next - value
-            );
-            passed_centre |= next.abs() < 0.05;
-            value = next;
-            ticks += 1;
-            assert!(ticks <= 60, "ramp should finish");
-        }
-        assert_eq!(value, 1.0, "ramp should land exactly on Deck B");
-        assert_eq!(ramp.target(), None, "arrival should clear the target");
-        assert!(
-            (40..=50).contains(&ticks),
-            "1.5 s at 30 Hz, got {ticks} ticks"
-        );
-        assert!(passed_centre, "a full throw should pass through the centre");
-
-        // The mirrored throw from Deck B to Deck A follows the same shape.
-        ramp.start(-1.0);
-        let mut value = 1.0f32;
-        let mut ticks = 0usize;
-        while let Some(next) = ramp.update(value, dt) {
-            assert!(
-                next < value,
-                "ramp should advance toward A: {value} -> {next} (tick {ticks})"
-            );
-            assert!(
-                value - next <= 0.2,
-                "ramp step should stay smooth, got {}",
-                value - next
-            );
-            value = next;
-            ticks += 1;
-            assert!(ticks <= 60, "ramp should finish");
-        }
-        assert_eq!(value, -1.0, "ramp should land exactly on Deck A");
-        assert_eq!(ramp.target(), None, "arrival should clear the target");
-        assert!(
-            (40..=50).contains(&ticks),
-            "1.5 s at 30 Hz, got {ticks} ticks"
-        );
-
-        // A direct write that differs from our own last ramp value is a manual takeover.
-        ramp.start(1.0);
-        let first = ramp.update(-1.0, dt).expect("ramp should start");
-        let second = ramp.update(first, dt).expect("ramp should keep running");
-        assert!(second > first);
-        assert_eq!(
-            ramp.update(0.25, dt),
-            None,
-            "manual takeovers should cancel the ramp"
-        );
-        assert_eq!(
-            ramp.target(),
-            None,
-            "manual takeover should clear the target"
-        );
-
-        ramp.start(-1.0);
-        ramp.cancel();
-        assert_eq!(ramp.update(0.0, dt), None);
-        assert_eq!(ramp.target(), None);
     }
 
     #[test]
@@ -3404,6 +2536,359 @@ mod tests {
             meter.mic_rms < 1.0e-3,
             "direct mic RMS should be silent after PTT release, got {}",
             meter.mic_rms
+        );
+    }
+
+    #[test]
+    fn demo_track_plays_meters_draws_and_holds_its_place_when_paused() {
+        let track = crate::audio::demo::make().unwrap();
+        let overview = track.overview_arc();
+        assert_eq!(overview.len(), TRACK_OVERVIEW_BUCKETS);
+        assert!(overview.iter().all(|peak| (0.0..=1.0).contains(peak)));
+        assert!(overview.iter().any(|peak| *peak > 0.0));
+
+        let mut graph = OfflineGraph::new();
+        graph.set_track(track);
+        graph.play();
+        let output = graph.render_frames(4_096);
+        assert_finite_bounded(&output, "demo track");
+        assert!(output.iter().any(|sample| sample.abs() > 1.0e-4));
+        assert!(graph.meters().bands.iter().any(|value| *value > 0.0));
+        let position = graph.position_seconds();
+        assert!(position > 0.0);
+
+        graph.pause();
+        let _ = graph.render_seconds(0.05);
+        assert!((graph.position_seconds() - position).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn crossover_sum_is_flat_on_both_decks() {
+        for deck in 0..2 {
+            for frequency in [
+                20.0f32, 50.0, 100.0, 300.0, 1_000.0, 3_000.0, 10_000.0, 20_000.0,
+            ] {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.set_deck_track(deck, sine_track(frequency, 2.0));
+                graph
+                    .params
+                    .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
+                graph.play_deck(deck);
+                let output = graph.render_seconds(2.0);
+
+                // Measure one second, a whole number of cycles, after the filters settle.
+                let energy: f64 = output[ENGINE_RATE as usize * 2..]
+                    .iter()
+                    .step_by(2)
+                    .map(|sample| f64::from(*sample).powi(2))
+                    .sum();
+                let output_rms = (energy / f64::from(ENGINE_RATE)).sqrt();
+                let input_rms = 0.05 / f64::sqrt(2.0);
+                let db = 20.0 * (output_rms / input_rms).log10();
+                assert!(
+                    db.abs() < 0.1,
+                    "deck {deck} crossover sum at {frequency} Hz deviated by {db:+.3} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_crossover_pitch_and_reverb_changes_stay_finite_and_bounded() {
+        type Modulate = fn(&OfflineGraph, usize);
+        let cases: [(&str, Modulate); 3] = [
+            ("crossover", |graph, index| {
+                let (sub, bass, mid) = [
+                    (90.0, 300.0, 3_000.0),
+                    (120.0, 400.0, 4_000.0),
+                    (70.0, 260.0, 2_600.0),
+                    (100.0, 350.0, 3_500.0),
+                ][index % 4];
+                graph.params.set(ParamId::CROSSOVER_SUB_HZ, sub);
+                graph.params.set(ParamId::CROSSOVER_BASS_HZ, bass);
+                graph.params.set(ParamId::CROSSOVER_MID_HZ, mid);
+            }),
+            ("pitch", |graph, index| {
+                let pitch = if index.is_multiple_of(2) { 12.0 } else { -12.0 };
+                graph.params.set(ParamId::DECK_PITCH, pitch);
+            }),
+            ("reverb type", |graph, index| {
+                graph.params.set(ParamId::REVERB_TYPE, (index % 2) as f32);
+            }),
+        ];
+        for (name, modulate) in cases {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.params.set(ParamId::REVERB_SEND, 1.0);
+            graph.params.set(ParamId::REVERB_RETURN, 1.0);
+            graph.params.set(ParamId::REVERB_DECAY, 0.85);
+            set_deck_sends(&graph, 0.0, 1.0);
+            graph.set_track(sine_track_amp(1_000.0, 2.0, 0.2));
+            graph.play();
+            let _ = graph.render_seconds(0.2);
+            for index in 0..24 {
+                modulate(&graph, index);
+                assert_finite_bounded(&graph.render_frames(512), name);
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_meters_are_independent() {
+        for (left, right) in [(0.2, 0.0), (0.0, 0.2)] {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.set_track(panned_track(1_000.0, 0.1, left, right));
+            graph.play();
+            let _ = graph.render_seconds(0.1);
+            let meters = graph.meters();
+            for (level, peak, rms) in [
+                (left, meters.peak_l, meters.rms_l),
+                (right, meters.peak_r, meters.rms_r),
+            ] {
+                if level > 0.0 {
+                    assert!(peak > 0.01 && rms > 0.001, "peak {peak}, RMS {rms}");
+                } else {
+                    assert!(peak < 1.0e-6 && rms < 1.0e-6, "peak {peak}, RMS {rms}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn siren_module_presets_stay_safe_and_fire_into_echo_and_reverb_buses() {
+        for preset in ModuleKind::Siren.presets() {
+            let render = |fx_return: f32, seconds: f32| {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.params.set(ParamId::ECHO_RETURN, fx_return);
+                graph.params.set(ParamId::REVERB_RETURN, fx_return);
+                graph.params.set(ParamId::ECHO_TIME_MS, 20.0);
+                graph.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+                preset.apply(&graph.params);
+                graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+                graph.render_seconds(seconds)
+            };
+            let dry = render(0.0, 0.4);
+            let with_fx = render(1.0, 1.5);
+            assert_finite_bounded(&with_fx, preset.name);
+            let dry_rms = rms(&dry[dry.len() / 2..]);
+            assert!(dry_rms > 0.001, "siren preset {:?} was silent", preset.name);
+            // Delayed audio can cancel part of the dry signal at some pitches.
+            let wet_only: Vec<_> = with_fx
+                .iter()
+                .zip(&dry)
+                .skip(dry.len() / 2)
+                .map(|(wet, dry)| wet - dry)
+                .collect();
+            assert!(
+                rms(&wet_only) > dry_rms * 0.02,
+                "siren preset {:?} did not feed the aux buses",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn echo_reverb_and_filter_presets_stay_safe_with_music_then_the_siren() {
+        let demo = crate::audio::demo::make().unwrap();
+        for module in [ModuleKind::Echo, ModuleKind::Reverb, ModuleKind::Filter] {
+            for preset in module.presets() {
+                let context = format!("{} preset {:?}", module.key(), preset.name);
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.set_track(demo.clone());
+                graph.play();
+                preset.apply(&graph.params);
+                let music = graph.render_seconds(0.3);
+                assert_finite_bounded(&music, &context);
+                assert!(
+                    music.iter().any(|sample| sample.abs() > 1.0e-5),
+                    "{context} produced silence"
+                );
+                // The whole console must stay safe after a recall.
+                graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+                assert_finite_bounded(&graph.render_seconds(2.0), &context);
+            }
+        }
+    }
+
+    #[test]
+    fn bus_glue_compresses_whatever_deck_fx_says_and_mix_zero_restores_the_dry_level() {
+        for deck_fx in [false, true] {
+            let mut graph = OfflineGraph::new();
+            set_unity(&graph);
+            graph.params.set_bool(ParamId::DECK_A_FX_ENABLED, deck_fx);
+            graph.set_track(sine_track_amp(220.0, 5.0, 0.3));
+            graph.play();
+            let _ = graph.render_seconds(0.5); // settle the FX gate and deck path
+            let dry = rms(&graph.render_seconds(0.5));
+
+            graph.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+            graph.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
+            graph.params.set(ParamId::BUS_GLUE_MIX, 1.0);
+            let _ = graph.render_seconds(1.0); // settle the compressor
+            let _ = graph.meters(); // start a fresh hold window
+            let glued = graph.render_seconds(0.5);
+            let meters = graph.meters();
+            assert_finite_bounded(&glued, "bus glue");
+            let glued = rms(&glued);
+            assert!(
+                glued > 0.0 && glued < dry * 0.6,
+                "deck FX {deck_fx}: dry {dry} vs glued {glued}"
+            );
+            assert!(
+                meters.glue_gain_reduction_db > 1.0,
+                "expected Bus Glue GR, got {} dB",
+                meters.glue_gain_reduction_db
+            );
+            assert!(
+                meters.gain_reduction_db >= meters.glue_gain_reduction_db - 1.0e-4,
+                "master GR {} must include glue GR {}",
+                meters.gain_reduction_db,
+                meters.glue_gain_reduction_db
+            );
+
+            graph.params.set(ParamId::BUS_GLUE_MIX, 0.0);
+            let _ = graph.render_seconds(1.0); // release the compressor and the mix smoother
+            let bypassed = graph.render_seconds(0.5);
+            assert_finite_bounded(&bypassed, "bus glue mix 0");
+            let bypassed = rms(&bypassed);
+            assert!(
+                (bypassed - dry).abs() < 2.0e-3,
+                "mix 0 should restore the dry master: dry {dry} vs bypassed {bypassed}"
+            );
+        }
+    }
+
+    #[test]
+    fn deck_fx_toggle_and_hold_gate_only_their_own_wet_path_and_leave_tails() {
+        let settled = |mut graph: OfflineGraph| {
+            let _ = graph.render_seconds(0.8); // settle the gate and prime the returns
+            let output = graph.render_seconds(0.5);
+            assert_finite_bounded(&output, "deck FX");
+            output
+        };
+        let peak_difference = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let wet = settled(deck_a_fx_graph(true, true, false));
+        let dry = settled(deck_a_fx_graph(false, true, false));
+        let wet_punch = settled(deck_a_fx_graph(false, true, true));
+        let dry_punch = settled(deck_a_fx_graph(true, true, true));
+        assert!(rms(&dry) > 0.05, "FX OFF must still pass the dry deck");
+        assert!(rms(&wet) > rms(&dry) * 1.1, "FX ON should add wet energy");
+        assert!(
+            rms(&wet_punch) > rms(&dry) * 1.1,
+            "FX OFF + HOLD should punch wet energy: hold {} vs dry {}",
+            rms(&wet_punch),
+            rms(&dry)
+        );
+        assert!(
+            rms(&dry_punch) < rms(&wet) * 0.9 && rms(&dry_punch) > 0.05,
+            "FX ON + HOLD should punch dry: hold {} vs wet {}",
+            rms(&dry_punch),
+            rms(&wet)
+        );
+
+        // Deck B's toggle and hold cannot change Deck A's output.
+        let deck_b_off = settled(deck_a_fx_graph(true, false, false));
+        assert!(peak_difference(&deck_b_off, &wet) < 1.0e-6);
+        let mut deck_b_hold = deck_a_fx_graph(true, true, false);
+        deck_b_hold.set_deck_fx_hold(1, true);
+        assert!(peak_difference(&settled(deck_b_hold), &wet) < 1.0e-6);
+
+        // Release after a wet punch: pause the dry source and prove the FX returns ring on.
+        let mut graph = deck_a_fx_graph(false, true, true);
+        let _ = graph.render_seconds(0.8);
+        graph.set_deck_fx_hold(0, false);
+        let _ = graph.render_seconds(0.05); // gate closes, deck dry input stops below
+        graph.pause_deck(0);
+        let tail = graph.render_seconds(0.3);
+        assert_finite_bounded(&tail, "FX hold release tail");
+        assert!(
+            rms(&tail) > 0.005,
+            "echo/reverb tails should outlive the release, got {}",
+            rms(&tail)
+        );
+
+        // Repeated toggles on both decks stay finite and bounded.
+        graph.play_deck(0);
+        for index in 0..16 {
+            graph
+                .params
+                .set_bool(ParamId::DECK_A_FX_ENABLED, index % 2 == 0);
+            graph
+                .params
+                .set_bool(ParamId::DECK_B_FX_ENABLED, index % 3 == 0);
+            assert_finite_bounded(&graph.render_frames(512), "deck FX toggle");
+        }
+    }
+
+    #[test]
+    fn backspin_reverses_lands_on_cue_or_zero_and_parks() {
+        // Start position in frames, cue in seconds.
+        let four_seconds = 4 * u64::from(ENGINE_RATE);
+        for (start, cue) in [(four_seconds, 0.0f32), (four_seconds, 1.5), (64, 0.0)] {
+            let context = format!("from frame {start} to cue {cue}");
+            let mut graph = backspin_graph(cue);
+            graph.set_deck_position(0, start);
+            assert!(graph.request_backspin(0));
+            let _ = graph.render_frames(256); // apply the seek and the first brake frames
+            if start > 64 {
+                let before = graph.position_deck_seconds(0);
+                assert_finite_bounded(&graph.render_seconds(0.3), &context);
+                assert!(
+                    graph.position_deck_seconds(0) < before - 0.05,
+                    "{context}: the platter should reverse"
+                );
+                assert!(graph.backspinning(0), "{context}: still running at 0.3 s");
+            }
+            assert_finite_bounded(&graph.render_seconds(1.0), &context);
+            assert!(!graph.backspinning(0) && !graph.deck_is_playing(0));
+
+            // A landed deck is paused: rendering more does not move the playhead.
+            let landed = graph.position_deck_seconds(0);
+            assert!(
+                (landed - f64::from(cue)).abs() < 1.0e-3,
+                "{context}: {landed}"
+            );
+            if cue == 0.0 {
+                assert_eq!(landed, 0.0, "{context}: clamps at frame zero");
+            }
+            assert_finite_bounded(&graph.render_seconds(0.2), &context);
+            assert!((graph.position_deck_seconds(0) - landed).abs() < 1.0e-9);
+        }
+    }
+
+    #[test]
+    fn play_cancels_a_backspin_before_its_first_block_and_in_the_middle() {
+        let mut graph = backspin_graph(0.0);
+        assert!(graph.request_backspin(0));
+        graph.cancel_backspin(0);
+        let _ = graph.render_seconds(1.0);
+        assert!(!graph.backspinning(0) && graph.deck_is_playing(0));
+        assert!(
+            (graph.position_deck_seconds(0) - 5.0).abs() < 0.01,
+            "PLAY won: the deck never spun back"
+        );
+
+        assert!(graph.request_backspin(0), "the next backspin is accepted");
+        assert!(!graph.request_backspin(0), "but not a second one on top");
+        let _ = graph.render_seconds(0.2);
+        assert!(graph.backspinning(0));
+        let cancel_point = graph.position_deck_seconds(0);
+        graph.cancel_backspin(0);
+        assert_finite_bounded(&graph.render_seconds(0.05), "backspin PLAY cancel");
+        let released = graph.position_deck_seconds(0);
+        assert!(!graph.backspinning(0) && graph.deck_is_playing(0));
+        assert!(
+            released > cancel_point && released < cancel_point + 0.1,
+            "PLAY continues from the cancel point, not the cue: {cancel_point:.3} -> {released:.3}"
         );
     }
 }

@@ -1,7 +1,11 @@
 //! What a deck's capture stream is doing, and where capture streams come from.
 
-use rune::{AudioInputConfig, AudioInputDevice, AudioInputStream};
+use slktr_core::audio::routing::ChannelPair;
 use std::fmt;
+
+use super::cpal_input::{CaptureRequest, OpenCapture};
+use super::input::InputDeviceInfo;
+use super::track::ENGINE_RATE;
 
 /// One deck's capture stream. Everything but `Off` and `Open` ends LIVE mode for the deck.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -10,7 +14,12 @@ pub enum CaptureState {
     Off,
     Open {
         device: String,
-        /// The other deck listens to the same stream.
+        device_id: Option<String>,
+        /// The device channels this slot listens to.
+        pair: ChannelPair,
+        /// The device's own rate, before any conversion to the engine rate.
+        sample_rate: u32,
+        /// Another slot listens to the same stream.
         shared: bool,
         /// The chosen device is missing and the default stands in for it.
         fallback: bool,
@@ -23,6 +32,19 @@ pub enum CaptureState {
 }
 
 impl CaptureState {
+    /// An open stream on channels 1/2 at the engine rate, for previews and tests.
+    #[allow(dead_code)]
+    pub fn open(device: impl Into<String>, shared: bool, fallback: bool) -> Self {
+        Self::Open {
+            device: device.into(),
+            device_id: None,
+            pair: ChannelPair::CH_1_2,
+            sample_rate: ENGINE_RATE,
+            shared,
+            fallback,
+        }
+    }
+
     pub fn is_failure(&self) -> bool {
         matches!(self, Self::NoDevice | Self::Failed(_) | Self::Lost(_))
     }
@@ -42,10 +64,15 @@ impl fmt::Display for CaptureState {
             Self::Off => f.write_str("Input off"),
             Self::Open {
                 device,
+                pair,
                 shared,
                 fallback,
+                ..
             } => {
                 write!(f, "Input: {device}")?;
+                if *pair != ChannelPair::CH_1_2 {
+                    write!(f, " {pair}")?;
+                }
                 if *shared {
                     f.write_str(" (shared)")?;
                 }
@@ -61,11 +88,15 @@ impl fmt::Display for CaptureState {
     }
 }
 
-type OpenStream = dyn FnMut(AudioInputConfig) -> Result<AudioInputStream, String> + Send;
+#[cfg(test)]
+pub(crate) type TestCallback =
+    std::sync::Arc<std::sync::Mutex<Option<super::cpal_input::CaptureProcessor>>>;
+
+type OpenStream = dyn FnMut(&CaptureRequest) -> Result<OpenCapture, String> + Send;
 
 /// Lists and opens capture devices.
 pub struct CaptureHost {
-    pub(super) list: Box<dyn Fn() -> Vec<AudioInputDevice> + Send>,
+    pub(super) list: Box<dyn Fn() -> Vec<InputDeviceInfo> + Send>,
     pub(super) open: Box<OpenStream>,
 }
 
@@ -73,22 +104,57 @@ impl CaptureHost {
     #[cfg(not(test))]
     pub fn system() -> Self {
         Self {
-            list: Box::new(rune::list_audio_input_devices),
-            open: Box::new(|config| {
-                AudioInputStream::open(config).map_err(|error| error.to_string())
-            }),
+            list: Box::new(super::cpal_input::list_input_devices),
+            open: Box::new(super::cpal_input::open_capture),
         }
+    }
+
+    /// One stereo device whose callbacks the test runs itself, on the processor it left behind.
+    #[cfg(test)]
+    pub(crate) fn driven_by_test() -> (Self, TestCallback) {
+        use super::cpal_input::{CaptureFormat, CaptureProcessor};
+        let callback = TestCallback::default();
+        let opened = callback.clone();
+        let host = Self {
+            open: Box::new(move |_| {
+                let (processor, control) = CaptureProcessor::new(CaptureFormat {
+                    sample_rate: ENGINE_RATE,
+                    channels: 2,
+                });
+                *opened.lock().unwrap() = Some(processor);
+                Ok(OpenCapture {
+                    stream: Box::new(()),
+                    control,
+                })
+            }),
+            ..Self::system()
+        };
+        (host, callback)
     }
 
     /// Tests never open a real microphone: one silent device that always works.
     #[cfg(test)]
     pub fn system() -> Self {
+        use super::cpal_input::{CaptureFormat, CaptureProcessor};
         Self {
-            list: Box::new(|| vec![AudioInputDevice::new("test", "Test Input", true, 2, 48_000)]),
-            open: Box::new(|config| {
-                AudioInputStream::open_synthetic(config)
-                    .map(|(stream, _)| stream)
-                    .map_err(|error| error.to_string())
+            list: Box::new(|| {
+                vec![InputDeviceInfo {
+                    name: "Test Input".into(),
+                    is_default: true,
+                    id: Some("test".into()),
+                    channels: 2,
+                    sample_rate: ENGINE_RATE,
+                }]
+            }),
+            open: Box::new(|_| {
+                let (processor, control) = CaptureProcessor::new(CaptureFormat {
+                    sample_rate: ENGINE_RATE,
+                    channels: 2,
+                });
+                Ok(OpenCapture {
+                    stream: Box::new(processor),
+                    control,
+                })
             }),
         }
     }

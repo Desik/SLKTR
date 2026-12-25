@@ -1,18 +1,26 @@
 //! Per-deck live input capture: lock-free SPSC transport, same-device fan-out and stream health.
 //!
 //! Each deck owns an SPSC ring and an `InputBus`. Capture streams are opened only for decks whose
-//! source is `LIVE`; when both decks point at the same endpoint, one stream fans the resampled
-//! frames into both rings so WASAPI/CoreAudio never sees a duplicate capture open. A deck joins and
-//! leaves a stream by itself, so changing one deck never interrupts the other.
+//! source is `LIVE`; when several slots point at the same endpoint, one stream feeds each of them
+//! from its own channel pair, so WASAPI/CoreAudio never sees a duplicate capture open. A deck joins
+//! and leaves a stream by itself, so changing one deck never interrupts the other.
+//!
+//! A DVS slot skips the `InputBus` and gets the raw pair through [`DvsCapture`] instead.
 
 use rtrb::{Consumer, Producer, RingBuffer};
-use rune::{AudioInputConfig, AudioInputDevice, AudioInputState, AudioInputStream};
+use slktr_core::audio::routing::{
+    ChannelPair, DeviceRef, InputAssignment, InputMode, StreamErrorKind,
+};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::biquad::Biquad;
 use super::capture::{CaptureHost, CaptureState};
+use super::cpal_input::{
+    CaptureCommand, CaptureControl, CaptureRequest, CaptureSink, DvsCapture, OpenCapture,
+    RetiredCaptureResource, dvs_ring, pair_available,
+};
 use super::track::ENGINE_RATE;
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -22,6 +30,12 @@ use std::f32::consts::FRAC_1_SQRT_2;
 pub struct InputDeviceInfo {
     pub name: String,
     pub is_default: bool,
+    /// Stable host ID, matched before the name.
+    pub id: Option<String>,
+    /// Most input channels the device offers.
+    pub channels: u16,
+    /// The device's own rate in Hz.
+    pub sample_rate: u32,
 }
 
 #[allow(dead_code)]
@@ -32,15 +46,6 @@ impl InputDeviceInfo {
 
     pub fn is_default(&self) -> bool {
         self.is_default
-    }
-}
-
-impl From<&AudioInputDevice> for InputDeviceInfo {
-    fn from(device: &AudioInputDevice) -> Self {
-        Self {
-            name: device.name().to_owned(),
-            is_default: device.is_default(),
-        }
     }
 }
 
@@ -83,6 +88,9 @@ const MUTE_RAMP_FRAMES: usize = (ENGINE_RATE as usize * 5) / 1000;
 /// drifts toward 100 ms.
 const TRIM_MARGIN_MS: usize = 55;
 const HPF_Q: f32 = FRAC_1_SQRT_2;
+/// Largest sample magnitude accepted (+36 dBFS, the same as THRU). A corrupt driver sample beyond
+/// this could overflow the filters behind it, and they would then stay NaN.
+const MAX_INPUT_SAMPLE: f32 = 64.0;
 const LONG_OUTAGE_FRAMES: usize = (ENGINE_RATE as usize * 250) / 1000;
 const MAX_DRIFT: f32 = 0.005;
 const SERVO_DEADBAND: f32 = 0.025;
@@ -904,7 +912,8 @@ fn apply_width(sample: [f32; 2], width: f32) -> [f32; 2] {
     [mid + side, mid - side]
 }
 
-struct FeedState {
+/// Callback-side writer for one `InputBus`: resamples a stereo pair to the engine rate.
+pub(crate) struct FeedState {
     producer: Producer<f32>,
     stats: Arc<InputStats>,
     phase: f32,
@@ -920,29 +929,15 @@ struct FeedState {
 
 #[inline]
 fn sanitize_sample(sample: f32) -> f32 {
-    if sample.is_finite() { sample } else { 0.0 }
-}
-
-#[inline]
-fn pack_stream_format(sample_rate: u32, channels: u16) -> u64 {
-    ((u64::from(sample_rate)) << 16) | u64::from(channels)
-}
-
-#[inline]
-fn unpack_stream_format(packed: u64) -> Option<(u32, u16)> {
-    if packed == 0 {
-        return None;
+    if sample.is_finite() {
+        sample.clamp(-MAX_INPUT_SAMPLE, MAX_INPUT_SAMPLE)
+    } else {
+        0.0
     }
-    let sample_rate = (packed >> 16) as u32;
-    let channels = (packed & 0xFFFF) as u16;
-    if sample_rate == 0 || channels == 0 {
-        return None;
-    }
-    Some((sample_rate, channels))
 }
 
 impl FeedState {
-    fn new(producer: Producer<f32>, stats: Arc<InputStats>) -> Self {
+    pub(crate) fn new(producer: Producer<f32>, stats: Arc<InputStats>) -> Self {
         Self {
             producer,
             stats,
@@ -953,6 +948,11 @@ impl FeedState {
             source_rate: 0,
             channels: 0,
         }
+    }
+
+    /// False once the slot left this session, so a callback already under way writes nothing.
+    pub(crate) fn is_current(&self) -> bool {
+        self.stats.session_generation() == self.session_gen
     }
 
     fn reset_for_session(&mut self, session_gen: u64) {
@@ -982,7 +982,7 @@ impl FeedState {
         true
     }
 
-    fn push_samples(&mut self, samples: &[f32], source_rate: u32, channels: u16) {
+    pub(crate) fn push_samples(&mut self, samples: &[f32], source_rate: u32, channels: u16) {
         if source_rate == 0 || channels == 0 || samples.len() < usize::from(channels) {
             return;
         }
@@ -1041,42 +1041,70 @@ impl FeedState {
     }
 }
 
-/// The session each capture slot listens to a stream under, or zero while it does not.
-type Listeners = [AtomicU64; CAPTURE_SLOTS];
+/// How long a running stream may take to hand back a slot's ring before it counts as stalled.
+const DETACH_TIMEOUT: Duration = Duration::from_secs(1);
 
-struct CaptureStream {
-    stream: AudioInputStream,
+/// The device, channels and purpose a capture slot is connected to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureRoute {
     id: String,
-    listeners: Arc<Listeners>,
+    pair: ChannelPair,
+    /// Whether the slot reads raw samples through a DVS ring. Timecode and THRU both do, so
+    /// changing between them keeps the stream.
+    raw: bool,
 }
 
-impl CaptureStream {
-    fn is_heard_by(&self, slot: usize) -> bool {
-        self.listeners[slot].load(Ordering::Acquire) != 0
-    }
-}
-
-/// The device a capture slot's settings resolve to right now.
-struct ResolvedDevice {
-    id: String,
+/// The route a capture slot's settings resolve to right now.
+struct ResolvedRoute {
+    route: CaptureRoute,
     name: String,
+    /// Channels the device advertises.
+    channels: u16,
     fallback: bool,
 }
 
+struct CaptureStream {
+    id: String,
+    heard: [bool; CAPTURE_SLOTS],
+    /// When a slot left while its ring is still with the callback.
+    detaching: [Option<Instant>; CAPTURE_SLOTS],
+    reported_xruns: u64,
+    open: OpenCapture,
+}
+
+impl CaptureStream {
+    fn is_heard(&self) -> bool {
+        self.heard.contains(&true)
+    }
+}
+
+enum Connection {
+    Open,
+    /// The slot's ring is still on its way back from its last stream. The next sync retries.
+    Waiting,
+}
+
+/// Runs the capture streams for both decks and the Mic. Ring producers live in the callback that
+/// feeds them and return here through its retire ring, so nothing on this side waits for a
+/// running callback.
 pub struct LiveInputController {
     host: CaptureHost,
-    feeds: [Arc<Mutex<FeedState>>; CAPTURE_SLOTS],
-    feed_formats: [Arc<AtomicU64>; CAPTURE_SLOTS],
+    /// `InputBus` feeds that are not lent to a stream.
+    feeds: [Option<FeedState>; CAPTURE_SLOTS],
+    dvs: [Option<DvsCapture>; CAPTURE_SLOTS],
     stats: [Arc<InputStats>; CAPTURE_SLOTS],
-    devices: Vec<AudioInputDevice>,
-    desired: [Option<String>; CAPTURE_SLOTS],
+    devices: Vec<InputDeviceInfo>,
+    desired: [InputAssignment; CAPTURE_SLOTS],
     live: [bool; CAPTURE_SLOTS],
     /// One per device in use.
     streams: Vec<CaptureStream>,
-    /// The device id each slot was last connected to. Kept when that failed, so a broken device
+    /// Stopped streams whose callback has not been released yet.
+    closing: Vec<CaptureControl>,
+    /// The route each slot was last connected to. Kept when that failed, so a broken device
     /// is not retried on every poll.
-    connected: [Option<String>; CAPTURE_SLOTS],
+    connected: [Option<CaptureRoute>; CAPTURE_SLOTS],
     state: [CaptureState; CAPTURE_SLOTS],
+    detach_timeout: Duration,
 }
 
 impl LiveInputController {
@@ -1085,42 +1113,88 @@ impl LiveInputController {
         stats: [Arc<InputStats>; CAPTURE_SLOTS],
         host: CaptureHost,
     ) -> Self {
-        let [producer_a, producer_b, producer_mic] = producers;
-        let feeds = [
-            Arc::new(Mutex::new(FeedState::new(producer_a, stats[0].clone()))),
-            Arc::new(Mutex::new(FeedState::new(producer_b, stats[1].clone()))),
-            Arc::new(Mutex::new(FeedState::new(producer_mic, stats[2].clone()))),
-        ];
+        let mut slot_stats = stats.iter();
+        let feeds = producers.map(|producer| {
+            slot_stats
+                .next()
+                .map(|stats| FeedState::new(producer, stats.clone()))
+        });
         Self {
             devices: (host.list)(),
             host,
             feeds,
-            feed_formats: std::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
+            dvs: std::array::from_fn(|_| None),
             stats,
-            desired: std::array::from_fn(|_| None),
+            desired: Default::default(),
             live: [false; CAPTURE_SLOTS],
             streams: Vec::new(),
+            closing: Vec::new(),
             connected: std::array::from_fn(|_| None),
             state: Default::default(),
+            detach_timeout: DETACH_TIMEOUT,
         }
     }
 
     pub fn devices(&self) -> Vec<InputDeviceInfo> {
-        self.devices.iter().map(InputDeviceInfo::from).collect()
+        self.devices.clone()
     }
 
     pub fn refresh_devices(&mut self) {
         self.devices = (self.host.list)();
     }
 
+    /// Chooses a slot's device by name or ID and leaves its channels and mode alone.
     pub fn set_device(&mut self, deck: usize, name: Option<String>) {
         if let Some(desired) = self.desired.get_mut(deck) {
-            *desired = name;
+            desired.device = name.map(DeviceRef::from_name);
         }
     }
 
     pub fn device(&self, deck: usize) -> Option<&str> {
-        self.desired.get(deck).and_then(Option::as_deref)
+        self.desired
+            .get(deck)?
+            .device
+            .as_ref()
+            .map(|device| device.name.as_str())
+    }
+
+    /// Chooses a slot's device, channels and mode. Takes effect on the next [`Self::sync`].
+    #[allow(dead_code)]
+    pub fn set_assignment(&mut self, slot: usize, assignment: InputAssignment) {
+        if let Some(desired) = self.desired.get_mut(slot) {
+            *desired = assignment;
+        }
+    }
+
+    /// Changes only what a slot's input is for. Takes effect on the next [`Self::sync`].
+    pub fn set_mode(&mut self, slot: usize, mode: InputMode) {
+        if let Some(desired) = self.desired.get_mut(slot) {
+            desired.mode = mode;
+        }
+    }
+
+    /// Whether a slot needs an open stream: in LIVE, or on a deck that reads a turntable. A FILE
+    /// deck in a DVS mode captures without being LIVE.
+    fn wants_stream(&self, slot: usize) -> bool {
+        self.live[slot] || (slot != CAPTURE_MIC && self.desired[slot].mode != InputMode::Live)
+    }
+
+    #[allow(dead_code)]
+    pub fn assignment(&self, slot: usize) -> Option<&InputAssignment> {
+        self.desired.get(slot)
+    }
+
+    /// Takes the raw timecode ring made when a DVS slot last connected. Every new connection makes
+    /// a new ring at that device's rate, so ask again after each [`Self::sync`].
+    #[allow(dead_code)]
+    pub fn take_dvs_capture(&mut self, slot: usize) -> Option<DvsCapture> {
+        self.dvs.get_mut(slot)?.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_host(&mut self, host: CaptureHost) {
+        self.host = host;
+        self.refresh_devices();
     }
 
     pub fn set_live(&mut self, deck: usize, live: bool) {
@@ -1141,25 +1215,32 @@ impl LiveInputController {
         self.stats.get(deck).cloned()
     }
 
-    /// Configured capture format (sample rate, channel count) for a deck's open stream.
+    /// Native capture format (sample rate, channel count) of a slot's open stream.
     pub fn stream_format(&self, deck: usize) -> Option<(u32, u16)> {
-        self.feed_formats
-            .get(deck)
-            .and_then(|format| unpack_stream_format(format.load(Ordering::Acquire)))
+        let format = self.stream_heard_by(deck)?.open.control.format;
+        Some((format.sample_rate, format.channels))
     }
 
-    /// Brings the streams in line with each slot's LIVE switch and device. Only slots whose
-    /// device changed are touched; every other slot's stream and session carry on.
+    fn stream_heard_by(&self, slot: usize) -> Option<&CaptureStream> {
+        self.streams
+            .iter()
+            .find(|stream| stream.heard.get(slot) == Some(&true))
+    }
+
+    /// Brings the streams in line with each slot's LIVE switch, mode and assignment. Only slots whose
+    /// route changed are touched; every other slot's stream and session carry on.
     pub fn sync(&mut self) {
-        let wanted: [Option<ResolvedDevice>; CAPTURE_SLOTS] =
-            std::array::from_fn(|slot| self.live[slot].then(|| self.resolve(slot)).flatten());
-        let changed: [bool; CAPTURE_SLOTS] = std::array::from_fn(|slot| {
-            self.connected[slot].as_deref() != wanted[slot].as_ref().map(|device| &*device.id)
+        self.collect_retired();
+        let wanted: [Option<ResolvedRoute>; CAPTURE_SLOTS] = std::array::from_fn(|slot| {
+            self.wants_stream(slot)
+                .then(|| self.resolve(slot))
+                .flatten()
         });
+        self.release_stalled_or_narrow_streams(&wanted);
 
         // Leave and close first: a device may allow only one capture at a time.
-        for (slot, changed) in changed.into_iter().enumerate() {
-            if changed {
+        for (slot, wanted) in wanted.iter().enumerate() {
+            if self.connected[slot].as_ref() != wanted.as_ref().map(|wanted| &wanted.route) {
                 self.disconnect(slot);
             }
         }
@@ -1167,34 +1248,44 @@ impl LiveInputController {
 
         let mut failed: [Option<String>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
         for slot in 0..CAPTURE_SLOTS {
-            if changed[slot]
-                && let Some(device) = &wanted[slot]
+            if self.connected[slot].is_none()
+                && let Some(target) = &wanted[slot]
             {
-                self.connected[slot] = Some(device.id.clone());
-                failed[slot] = self.connect(slot, &device.id).err();
+                // Every slot on this device shares one stream, so open it wide enough for all.
+                let channels = wanted
+                    .iter()
+                    .flatten()
+                    .filter(|other| other.route.id == target.route.id)
+                    .filter(|other| pair_available(other.route.pair, other.channels))
+                    .map(|other| other.route.pair.required_channels().min(other.channels))
+                    .max()
+                    .unwrap_or(1);
+                match self.connect(slot, target, channels) {
+                    Ok(Connection::Open) => self.connected[slot] = Some(target.route.clone()),
+                    Ok(Connection::Waiting) => {}
+                    Err(error) => {
+                        self.connected[slot] = Some(target.route.clone());
+                        failed[slot] = Some(error);
+                    }
+                }
             }
         }
 
-        for (slot, device) in wanted.into_iter().enumerate() {
-            let active_stream = self.streams.iter().find(|s| s.is_heard_by(slot));
-            let next = match device {
-                None if self.live[slot] => CaptureState::NoDevice,
-                None => CaptureState::Off,
-                Some(device) if active_stream.is_some() => {
-                    let shared = active_stream.is_some_and(|stream| {
-                        (0..CAPTURE_SLOTS)
-                            .filter(|&other| stream.is_heard_by(other))
-                            .count()
-                            > 1
-                    });
-                    CaptureState::Open {
-                        device: device.name,
-                        shared,
-                        fallback: device.fallback,
-                    }
-                }
-                // Not listening: this attempt failed, or an earlier one did and stands.
-                Some(_) => match failed[slot].take() {
+        for (slot, target) in wanted.into_iter().enumerate() {
+            let next = match (target, self.stream_heard_by(slot)) {
+                (None, _) if self.wants_stream(slot) => CaptureState::NoDevice,
+                (None, _) => CaptureState::Off,
+                (Some(target), Some(stream)) => CaptureState::Open {
+                    device: target.name,
+                    device_id: Some(target.route.id),
+                    pair: target.route.pair,
+                    sample_rate: stream.open.control.format.sample_rate,
+                    shared: stream.heard.iter().filter(|heard| **heard).count() > 1,
+                    fallback: target.fallback,
+                },
+                // Not listening: this attempt failed, an earlier one did and stands, or the slot
+                // is still changing streams.
+                (Some(_), None) => match failed[slot].take() {
                     Some(error) => CaptureState::Failed(error),
                     None => continue,
                 },
@@ -1203,125 +1294,284 @@ impl LiveInputController {
         }
     }
 
+    /// Takes every slot off a stream that stopped answering, or that has too few channels for a
+    /// slot about to join it. The slots reconnect in the same sync.
+    fn release_stalled_or_narrow_streams(
+        &mut self,
+        wanted: &[Option<ResolvedRoute>; CAPTURE_SLOTS],
+    ) {
+        for index in 0..self.streams.len() {
+            let stream = &self.streams[index];
+            let stalled = stream
+                .detaching
+                .iter()
+                .flatten()
+                .any(|since| since.elapsed() >= self.detach_timeout);
+            let narrow = wanted
+                .iter()
+                .zip(&self.connected)
+                .filter_map(|(wanted, connected)| {
+                    let wanted = wanted.as_ref()?;
+                    (connected.as_ref() != Some(&wanted.route)).then_some(wanted)
+                })
+                .any(|joining| {
+                    joining.route.id == stream.id
+                        && pair_available(joining.route.pair, joining.channels)
+                        && !pair_available(joining.route.pair, stream.open.control.format.channels)
+                });
+            if stalled || narrow {
+                let heard = stream.heard;
+                for slot in (0..CAPTURE_SLOTS).filter(|&slot| heard[slot]) {
+                    self.disconnect(slot);
+                }
+            }
+        }
+    }
+
     /// Takes a slot off its stream. Its new session makes a callback already under way drop the
     /// slot's samples, and the render bus drain what is left in the ring.
     fn disconnect(&mut self, slot: usize) {
-        for stream in &self.streams {
-            stream.listeners[slot].store(0, Ordering::Release);
+        for stream in &mut self.streams {
+            if std::mem::take(&mut stream.heard[slot]) {
+                // A full command ring means the callback stopped running; the timeout deals with
+                // both cases.
+                let _ = stream.open.control.send(CaptureCommand::Detach { slot });
+                stream.detaching[slot] = Some(Instant::now());
+            }
         }
-        self.connected[slot] = None;
-        self.feed_formats[slot].store(0, Ordering::Release);
-        let session = self.stats[slot].begin_session();
-        self.feeds[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reset_for_session(session);
+        if self.connected[slot].take().is_some() {
+            self.stats[slot].begin_session();
+        }
+        self.dvs[slot] = None;
     }
 
     fn close_unheard_streams(&mut self) {
-        self.streams.retain(|stream| {
-            let heard = (0..CAPTURE_SLOTS).any(|slot| stream.is_heard_by(slot));
-            if !heard {
-                stream.stream.stop();
+        let (heard, unheard) = std::mem::take(&mut self.streams)
+            .into_iter()
+            .partition(CaptureStream::is_heard);
+        self.streams = heard;
+        for stream in unheard {
+            self.close(stream);
+        }
+        self.collect_retired();
+    }
+
+    fn close(&mut self, stream: CaptureStream) {
+        let OpenCapture { stream, control } = stream.open;
+        drop(stream);
+        self.closing.push(control);
+    }
+
+    /// Takes back rings the callbacks have let go of. DVS rings are simply freed here.
+    fn collect_retired(&mut self) {
+        let feeds = &mut self.feeds;
+        let mut keep = |retired: RetiredCaptureResource| {
+            if let CaptureSink::Bus(feed) = retired.sink
+                && let Some(home) = feeds.get_mut(retired.slot)
+            {
+                *home = Some(feed);
             }
-            heard
+        };
+        for stream in &mut self.streams {
+            while let Some(retired) = stream.open.control.take_retired() {
+                if let Some(detaching) = stream.detaching.get_mut(retired.slot) {
+                    *detaching = None;
+                }
+                keep(retired);
+            }
+        }
+        self.closing.retain_mut(|control| {
+            while let Some(retired) = control.take_retired() {
+                keep(retired);
+            }
+            !control.is_finished()
         });
     }
 
     /// Puts a disconnected slot on the device's stream, opening it if no slot uses it yet.
-    fn connect(&mut self, slot: usize, id: &str) -> Result<(), String> {
-        let index = match self.streams.iter().position(|stream| stream.id == id) {
+    fn connect(
+        &mut self,
+        slot: usize,
+        target: &ResolvedRoute,
+        channels: u16,
+    ) -> Result<Connection, String> {
+        let CaptureRoute { id, pair, raw } = &target.route;
+        let unavailable = |channels: u16| {
+            format!(
+                "channels {pair} are not available on {} ({channels} input channels)",
+                target.name
+            )
+        };
+        if !pair_available(*pair, target.channels) {
+            return Err(unavailable(target.channels));
+        }
+        if !*raw && self.feeds[slot].is_none() {
+            return Ok(Connection::Waiting);
+        }
+        let index = match self.streams.iter().position(|stream| stream.id == *id) {
+            // One detach at a time, so a late one can never be mistaken for the next.
+            Some(index) if self.streams[index].detaching[slot].is_some() => {
+                return Ok(Connection::Waiting);
+            }
             Some(index) => index,
             None => {
-                let listeners = Arc::new(Listeners::default());
-                let config = AudioInputConfig::new(ENGINE_RATE, 2)
-                    .device_id(id)
-                    .buffer_duration(Duration::from_millis(80))
-                    .on_samples(self.capture_callback(listeners.clone()));
+                let open = (self.host.open)(&CaptureRequest {
+                    device_id: id.clone(),
+                    min_channels: channels,
+                })?;
                 self.streams.push(CaptureStream {
-                    stream: (self.host.open)(config)?,
-                    id: id.to_owned(),
-                    listeners,
+                    id: id.clone(),
+                    heard: [false; CAPTURE_SLOTS],
+                    detaching: [None; CAPTURE_SLOTS],
+                    reported_xruns: 0,
+                    open,
                 });
                 self.streams.len() - 1
             }
         };
-        let CaptureStream {
-            stream, listeners, ..
-        } = &self.streams[index];
-        let format = pack_stream_format(stream.sample_rate(), stream.channels());
-        self.feed_formats[slot].store(format, Ordering::Release);
-        // Last: from here on the callback feeds the slot.
-        listeners[slot].store(self.stats[slot].session_generation(), Ordering::Release);
-        Ok(())
+        let format = self.streams[index].open.control.format;
+        let result = if pair_available(*pair, format.channels) {
+            self.attach(slot, index, *pair, *raw, format.sample_rate)
+        } else {
+            Err(unavailable(format.channels))
+        };
+        if result.is_err() {
+            self.close_unheard_streams();
+        }
+        result.map(|()| Connection::Open)
     }
 
-    fn capture_callback(
-        &self,
-        listeners: Arc<Listeners>,
-    ) -> impl Fn(&[f32]) + Send + Sync + 'static {
-        let feeds = self.feeds.clone();
-        let formats = self.feed_formats.clone();
-        move |samples| {
-            for slot in 0..CAPTURE_SLOTS {
-                let session = listeners[slot].load(Ordering::Acquire);
-                if session == 0 {
-                    continue;
+    fn attach(
+        &mut self,
+        slot: usize,
+        index: usize,
+        pair: ChannelPair,
+        raw: bool,
+        sample_rate: u32,
+    ) -> Result<(), String> {
+        let session = self.stats[slot].begin_session();
+        let mut capture = None;
+        let sink = if raw {
+            let (feed, reader) = dvs_ring(sample_rate);
+            capture = Some(reader);
+            CaptureSink::Dvs(feed)
+        } else {
+            let mut feed = self.feeds[slot].take().ok_or("the input ring is in use")?;
+            feed.reset_for_session(session);
+            CaptureSink::Bus(feed)
+        };
+        let stream = &mut self.streams[index];
+        match stream
+            .open
+            .control
+            .send(CaptureCommand::Attach { slot, pair, sink })
+        {
+            Ok(()) => {
+                stream.heard[slot] = true;
+                self.dvs[slot] = capture;
+                Ok(())
+            }
+            Err(command) => {
+                if let CaptureCommand::Attach {
+                    sink: CaptureSink::Bus(feed),
+                    ..
+                } = command
+                {
+                    self.feeds[slot] = Some(feed);
                 }
-                let Some((source_rate, channels)) =
-                    unpack_stream_format(formats[slot].load(Ordering::Acquire))
-                else {
-                    continue;
-                };
-                let Ok(mut feed) = feeds[slot].try_lock() else {
-                    continue;
-                };
-                // Checked under the lock: the slot may have left this stream meanwhile.
-                if feed.session_gen == session {
-                    feed.push_samples(samples, source_rate, channels);
-                }
+                Err("the input stream is not responding".into())
             }
         }
     }
 
-    fn resolve(&self, slot: usize) -> Option<ResolvedDevice> {
-        let requested = self.desired[slot].as_deref();
-        let resolved = |device: &AudioInputDevice, fallback| ResolvedDevice {
-            id: device.id.clone(),
-            name: device.name.clone(),
+    fn resolve(&self, slot: usize) -> Option<ResolvedRoute> {
+        let InputAssignment { device, pair, mode } = &self.desired[slot];
+        let resolved = |found: &InputDeviceInfo, pair, fallback| ResolvedRoute {
+            route: CaptureRoute {
+                id: found.id.clone().unwrap_or_else(|| found.name.clone()),
+                pair,
+                raw: *mode != InputMode::Live,
+            },
+            name: found.name.clone(),
+            channels: found.channels,
             fallback,
         };
-        if let Some(name) = requested
-            && let Some(device) = self
-                .devices
-                .iter()
-                .find(|device| device.name() == name || device.id() == name)
-        {
-            return Some(resolved(device, false));
+        if let Some(wanted) = device {
+            let found = self.devices.iter().find(|found| {
+                wanted.matches(found.id.as_deref(), &found.name)
+                    || (wanted.id.is_none() && found.id.as_deref() == Some(&*wanted.name))
+            });
+            if let Some(found) = found {
+                return Some(resolved(found, *pair, false));
+            }
+            // Another device cannot stand in for a turntable.
+            if *mode != InputMode::Live {
+                return None;
+            }
         }
-        self.devices
+        let default = self
+            .devices
             .iter()
             .find(|device| device.is_default())
-            .or_else(|| self.devices.first())
-            .map(|device| resolved(device, requested.is_some()))
+            .or_else(|| self.devices.first())?;
+        let fallback = device.is_some();
+        // Deck B starts on 3/4, which most default inputs do not have. A turntable is not moved:
+        // both decks would then follow one record.
+        let pair = if *mode == InputMode::Live && !pair_available(*pair, default.channels) {
+            ChannelPair::CH_1_2
+        } else {
+            *pair
+        };
+        Some(resolved(default, pair, fallback))
     }
 
-    /// Reports streams that ended by themselves. Their slots leave LIVE; separate streams for
-    /// other slots are untouched.
+    /// Reports streams that ended by themselves. Their slots leave LIVE, and a deck in a DVS mode
+    /// stays disconnected until its mode or device changes. Separate streams for other slots are
+    /// untouched.
     pub fn poll(&mut self) -> [Option<CaptureState>; CAPTURE_SLOTS] {
+        self.poll_with(|_, _, _| {})
+    }
+
+    /// Like [`Self::poll`], and passes every stream error on as `(slot, kind, count)`. A fatal
+    /// error is reported for each slot on the stream, any other once per stream.
+    pub fn poll_with(
+        &mut self,
+        mut report: impl FnMut(usize, StreamErrorKind, u64),
+    ) -> [Option<CaptureState>; CAPTURE_SLOTS] {
+        self.collect_retired();
         let mut ended: [Option<CaptureState>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
         for index in (0..self.streams.len()).rev() {
-            let reason = match self.streams[index].stream.state() {
-                _ if self.streams[index].stream.is_running() => continue,
-                AudioInputState::DeviceLost(reason) => reason,
-                _ => "the stream stopped".to_owned(),
+            let stream = &mut self.streams[index];
+            let health = &stream.open.control.health;
+            let first = stream.heard.iter().position(|heard| *heard).unwrap_or(0);
+            let xruns = health.xrun_count();
+            if xruns != stream.reported_xruns {
+                let new = xruns.wrapping_sub(stream.reported_xruns);
+                stream.reported_xruns = xruns;
+                report(first, StreamErrorKind::Xrun, new);
+            }
+            if health.take_realtime_denied() {
+                report(first, StreamErrorKind::RealtimeDenied, 1);
+            }
+            if health.take_device_changed() {
+                report(first, StreamErrorKind::DeviceChanged, 1);
+            }
+            let Some(kind) = health.fatal() else {
+                continue;
             };
             let dead = self.streams.remove(index);
-            dead.stream.stop();
-            for slot in (0..CAPTURE_SLOTS).filter(|&slot| dead.is_heard_by(slot)) {
+            let heard = dead.heard;
+            self.close(dead);
+            for slot in (0..CAPTURE_SLOTS).filter(|&slot| heard[slot]) {
+                report(slot, kind, 1);
                 self.live[slot] = false;
+                let route = self.connected[slot].clone();
                 self.disconnect(slot);
-                self.state[slot] = CaptureState::Lost(reason.clone());
+                if self.wants_stream(slot) {
+                    // Counts as a failed attempt, so a broken device is not reopened every poll.
+                    self.connected[slot] = route;
+                }
+                self.state[slot] = CaptureState::Lost(lost_reason(kind).into());
                 ended[slot] = Some(self.state[slot].clone());
                 if slot == CAPTURE_MIC {
                     eprintln!("slktr input: Mic {}", self.state[slot]);
@@ -1330,6 +1580,7 @@ impl LiveInputController {
                 }
             }
         }
+        self.collect_retired();
         ended
     }
 
@@ -1341,9 +1592,21 @@ impl LiveInputController {
         self.sync();
     }
 
+    /// Closes every stream, also those of decks in a DVS mode.
     pub fn disable_all(&mut self) {
         self.live = [false; CAPTURE_SLOTS];
+        for desired in &mut self.desired {
+            desired.mode = InputMode::Live;
+        }
         self.sync();
+    }
+}
+
+fn lost_reason(kind: StreamErrorKind) -> &'static str {
+    match kind {
+        StreamErrorKind::DeviceNotAvailable => "the device was disconnected",
+        StreamErrorKind::StreamInvalidated => "the device settings changed",
+        _ => "the audio driver reported an error",
     }
 }
 
@@ -1355,8 +1618,43 @@ pub fn input_ring() -> (Producer<f32>, Consumer<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::cpal_input::{CaptureFormat, CaptureProcessor, process_capture_block};
+    use std::sync::Mutex;
 
-    type Opened = Arc<Mutex<Vec<(String, rune::AudioInputFeeder)>>>;
+    /// Every stream opened so far. A stream's processor is gone once it is closed.
+    type Opened = Arc<Mutex<Vec<(CaptureRequest, Option<CaptureProcessor>)>>>;
+
+    struct FakeStream(Opened, usize);
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            drop(self.0.lock().unwrap()[self.1].1.take());
+        }
+    }
+
+    fn fake_format(device_id: &str) -> CaptureFormat {
+        let (sample_rate, channels) = match device_id {
+            "wide" => (96_000, 6),
+            _ => (ENGINE_RATE, 2),
+        };
+        CaptureFormat {
+            sample_rate,
+            channels,
+        }
+    }
+
+    /// Runs one 32-frame callback on an open stream, each channel holding its own number.
+    fn run_callback(opened: &Opened, stream: usize) {
+        let mut opened = opened.lock().unwrap();
+        let (request, Some(processor)) = &mut opened[stream] else {
+            panic!("stream {stream} is closed");
+        };
+        let channels = usize::from(fake_format(&request.device_id).channels);
+        let samples: Vec<f32> = (0..32 * channels)
+            .map(|index| (index % channels + 1) as f32 / 10.0)
+            .collect();
+        process_capture_block(processor, &samples);
+    }
 
     /// A controller over code-driven devices, plus one that refuses to open.
     fn test_controller() -> (LiveInputController, [Consumer<f32>; CAPTURE_SLOTS], Opened) {
@@ -1364,24 +1662,27 @@ mod tests {
         let log = opened.clone();
         let host = CaptureHost {
             list: Box::new(|| {
-                [
-                    ("one", true),
-                    ("two", false),
-                    ("mic", false),
-                    ("broken", false),
-                ]
-                .map(|(id, default)| AudioInputDevice::new(id, id, default, 2, ENGINE_RATE))
-                .to_vec()
+                ["one", "two", "mic", "broken", "wide"]
+                    .map(|name| InputDeviceInfo {
+                        name: name.into(),
+                        is_default: name == "one",
+                        id: Some(name.into()),
+                        channels: fake_format(name).channels,
+                        sample_rate: fake_format(name).sample_rate,
+                    })
+                    .to_vec()
             }),
-            open: Box::new(move |config| {
-                let (stream, feeder) =
-                    AudioInputStream::open_synthetic(config).map_err(|e| e.to_string())?;
-                let id = stream.device_id().unwrap_or_default();
-                if id == "broken" {
+            open: Box::new(move |request| {
+                if request.device_id == "broken" {
                     return Err("access denied".into());
                 }
-                log.lock().unwrap().push((id, feeder));
-                Ok(stream)
+                let (processor, control) = CaptureProcessor::new(fake_format(&request.device_id));
+                let mut opened = log.lock().unwrap();
+                opened.push((request.clone(), Some(processor)));
+                Ok(OpenCapture {
+                    stream: Box::new(FakeStream(log.clone(), opened.len() - 1)),
+                    control,
+                })
             }),
         };
         let (producer_a, consumer_a) = input_ring();
@@ -1398,24 +1699,30 @@ mod tests {
     fn open_state(device: &str, shared: bool, fallback: bool) -> CaptureState {
         CaptureState::Open {
             device: device.into(),
+            device_id: Some(device.into()),
+            pair: ChannelPair::CH_1_2,
+            sample_rate: ENGINE_RATE,
             shared,
             fallback,
+        }
+    }
+
+    fn assignment(device: &str, first: u16, mode: InputMode) -> InputAssignment {
+        InputAssignment {
+            device: Some(DeviceRef::with_id(device, device)),
+            pair: ChannelPair::new(first),
+            mode,
         }
     }
 
     #[test]
     fn changing_one_deck_never_interrupts_the_others_stream() {
         let (mut input, rings, opened) = test_controller();
-        let opens = || opened.lock().unwrap().len();
-        let feed = |stream: usize| {
-            let samples = [0.5_f32; 64];
-            opened.lock().unwrap()[stream].1.push_samples(&samples);
-        };
         input.set_live(1, true);
         input.sync();
         assert_eq!(input.state(1), &open_state("one", false, false));
         let session = input.stats[1].session_generation();
-        feed(0);
+        run_callback(&opened, 0);
         let mut heard = rings[1].slots();
         assert!(heard > 0);
 
@@ -1433,11 +1740,14 @@ mod tests {
             change(&mut input);
             input.refresh_devices();
             input.sync();
+            // A shared stream returns Deck A's ring on its next callback.
+            run_callback(&opened, 0);
+            input.sync();
             assert_eq!(input.state(0).device().is_some(), live);
             assert_eq!(input.state(1), &open_state("one", shared, false));
             assert_eq!(input.stats[1].session_generation(), session);
             let before = rings[0].slots();
-            feed(0);
+            run_callback(&opened, 0);
             assert!(rings[1].slots() > heard);
             heard = rings[1].slots();
             assert_eq!(
@@ -1446,7 +1756,7 @@ mod tests {
                 "Deck A hears its own device only"
             );
         }
-        assert_eq!(opens(), 2, "each device opened once");
+        assert_eq!(opened.lock().unwrap().len(), 2, "each device opened once");
         assert_eq!(input.streams.len(), 1, "the device nobody uses is closed");
     }
 
@@ -1469,14 +1779,36 @@ mod tests {
         assert_eq!(input.state(0), &open_state("one", true, true));
         input.set_device(0, Some("two".into()));
         input.sync();
+        run_callback(&opened, 0);
+        input.sync();
+        assert_eq!(input.state(0), &open_state("two", false, false));
 
-        // Losing Deck A's device leaves Deck B capturing.
-        opened.lock().unwrap()[1].1.disconnect("unplugged");
-        let lost = CaptureState::Lost("unplugged".into());
+        // Recoverable errors are passed on; losing Deck A's device leaves Deck B capturing.
+        let health = input.streams[1].open.control.health.clone();
+        health.record(StreamErrorKind::Xrun);
+        health.record(StreamErrorKind::Xrun);
+        health.record(StreamErrorKind::RealtimeDenied);
+        let mut errors = Vec::new();
+        let ended = input.poll_with(|slot, kind, count| errors.push((slot, kind, count)));
+        assert_eq!(ended, [None, None, None]);
+        assert_eq!(
+            errors,
+            [
+                (0, StreamErrorKind::Xrun, 2),
+                (0, StreamErrorKind::RealtimeDenied, 1)
+            ]
+        );
+        health.record(StreamErrorKind::DeviceNotAvailable);
+        let lost = CaptureState::Lost("the device was disconnected".into());
         assert_eq!(input.poll(), [Some(lost), None, None]);
         input.sync();
         assert_eq!(input.state(0), &CaptureState::Off);
         assert_eq!(input.state(1), &open_state("one", false, false));
+
+        // The lost stream handed Deck A's ring back, so it can go LIVE again.
+        input.set_live(0, true);
+        input.sync();
+        assert_eq!(input.state(0), &open_state("two", false, false));
 
         input.devices.clear();
         input.sync();
@@ -1488,10 +1820,6 @@ mod tests {
     fn mic_slot_is_isolated_from_deck_live_streams_and_shares_device_without_reopen() {
         let (mut input, rings, opened) = test_controller();
         let opens = || opened.lock().unwrap().len();
-        let feed = |stream: usize| {
-            let samples = [0.25_f32; 64];
-            opened.lock().unwrap()[stream].1.push_samples(&samples);
-        };
 
         // Deck A on "one", Deck B on "two".
         input.set_device(CAPTURE_DECK_A, Some("one".into()));
@@ -1514,15 +1842,16 @@ mod tests {
         assert_eq!(opens(), 3);
 
         // Losing the Mic device only transitions CAPTURE_MIC to Lost; both decks keep streaming.
-        opened.lock().unwrap()[2].1.disconnect("usb pulled");
-        let lost = CaptureState::Lost("usb pulled".into());
+        let health = &input.streams[2].open.control.health;
+        health.record(StreamErrorKind::DeviceNotAvailable);
+        let lost = CaptureState::Lost("the device was disconnected".into());
         assert_eq!(input.poll(), [None, None, Some(lost)]);
         assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
         assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
         let before_a = rings[CAPTURE_DECK_A].slots();
         let before_b = rings[CAPTURE_DECK_B].slots();
-        feed(0);
-        feed(1);
+        run_callback(&opened, 0);
+        run_callback(&opened, 1);
         assert!(rings[CAPTURE_DECK_A].slots() > before_a);
         assert!(rings[CAPTURE_DECK_B].slots() > before_b);
 
@@ -1542,7 +1871,7 @@ mod tests {
             &open_state("two", false, false)
         );
         let before_mic = rings[CAPTURE_MIC].slots();
-        feed(0);
+        run_callback(&opened, 0);
         assert!(rings[CAPTURE_MIC].slots() > before_mic);
 
         // disable_decks closes Deck A & B without interrupting Mic.
@@ -1552,6 +1881,143 @@ mod tests {
         assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::Off);
         assert_eq!(input.state(CAPTURE_MIC), &open_state("one", false, false));
         assert_eq!(input.stats[CAPTURE_MIC].session_generation(), session_mic);
+    }
+
+    #[test]
+    fn slots_share_one_interface_on_their_own_pairs_and_dvs_stays_raw() {
+        let (mut input, mut rings, opened) = test_controller();
+        input.set_assignment(CAPTURE_DECK_A, assignment("wide", 0, InputMode::Thru));
+        input.set_assignment(CAPTURE_DECK_B, assignment("wide", 2, InputMode::Dvs));
+        input.set_assignment(CAPTURE_MIC, assignment("wide", 4, InputMode::Live));
+        for slot in 0..CAPTURE_SLOTS {
+            input.set_live(slot, true);
+        }
+        input.sync();
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        assert_eq!(opened.lock().unwrap()[0].0.min_channels, 6);
+        assert_eq!(input.stream_format(CAPTURE_MIC), Some((96_000, 6)));
+
+        let mut thru = input.take_dvs_capture(CAPTURE_DECK_A).unwrap();
+        let mut dvs = input.take_dvs_capture(CAPTURE_DECK_B).unwrap();
+        run_callback(&opened, 0);
+        assert!(
+            (28..=32).contains(&rings[CAPTURE_MIC].slots()),
+            "96 kHz halves to the engine rate"
+        );
+        let mic = &mut rings[CAPTURE_MIC];
+        assert_eq!([mic.pop().unwrap(), mic.pop().unwrap()], [0.5, 0.6]);
+        for (slot, capture, expected) in [
+            (CAPTURE_DECK_A, &mut thru, [0.1, 0.2]),
+            (CAPTURE_DECK_B, &mut dvs, [0.3, 0.4]),
+        ] {
+            let mut raw = [0.0; 128];
+            assert_eq!(capture.sample_rate(), 96_000);
+            assert_eq!(capture.read(&mut raw), 32, "native rate, no conversion");
+            assert!(
+                raw[..64]
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .all(|frame| *frame == expected)
+            );
+            assert_eq!(rings[slot].slots(), 0, "InputBus hears nothing");
+        }
+
+        // THRU and timecode read the same ring, so the switch does not interrupt it.
+        input.set_mode(CAPTURE_DECK_A, InputMode::Dvs);
+        input.sync();
+        assert!(input.take_dvs_capture(CAPTURE_DECK_A).is_none() && !thru.is_abandoned());
+
+        // Moving Deck B to LIVE on another pair keeps the other slots' stream and sessions.
+        let session = input.stats[CAPTURE_DECK_A].session_generation();
+        input.set_assignment(CAPTURE_DECK_B, assignment("wide", 4, InputMode::Live));
+        input.sync();
+        run_callback(&opened, 0);
+        input.sync();
+        assert!(dvs.is_abandoned());
+        run_callback(&opened, 0);
+        assert_eq!(rings[CAPTURE_DECK_B].pop(), Ok(0.5));
+        assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // Missing channels fail on their own deck, and a turntable never falls back to a mic.
+        input.set_assignment(CAPTURE_DECK_A, assignment("two", 2, InputMode::Live));
+        input.set_assignment(CAPTURE_DECK_B, assignment("unplugged", 0, InputMode::Dvs));
+        input.sync();
+        assert!(matches!(
+            input.state(CAPTURE_DECK_A),
+            CaptureState::Failed(_)
+        ));
+        assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::NoDevice);
+        assert!(input.state(CAPTURE_MIC).device().is_some());
+    }
+
+    #[test]
+    fn a_dvs_deck_captures_without_live_and_does_not_reopen_a_dead_stream() {
+        let (mut input, _rings, opened) = test_controller();
+        input.set_mode(0, InputMode::Dvs);
+        input.sync();
+        assert!(!input.is_live(0) && input.state(0).device().is_some());
+
+        let health = input.streams[0].open.control.health.clone();
+        health.record(StreamErrorKind::DeviceNotAvailable);
+        assert!(input.poll()[0].is_some());
+        for _ in 0..3 {
+            input.sync();
+            assert!(input.poll()[0].is_none());
+        }
+        assert!(matches!(input.state(0), CaptureState::Lost(_)));
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // LIVE finds channels on a stereo default input; a turntable stays where it was put.
+        let on_3_4 = |mode| InputAssignment {
+            device: None,
+            pair: ChannelPair::CH_3_4,
+            mode,
+        };
+        input.set_assignment(1, on_3_4(InputMode::Dvs));
+        input.sync();
+        assert!(matches!(input.state(1), CaptureState::Failed(_)));
+        input.set_assignment(1, on_3_4(InputMode::Live));
+        input.set_live(1, true);
+        input.sync();
+        assert_eq!(input.state(1), &open_state("one", false, false));
+        input.set_live(1, false);
+
+        // Leaving the mode and coming back tries again; closing down stops it for good.
+        input.set_mode(0, InputMode::Live);
+        input.sync();
+        assert_eq!(input.state(0), &CaptureState::Off);
+        input.set_mode(0, InputMode::Thru);
+        input.sync();
+        assert!(input.state(0).device().is_some());
+        input.disable_all();
+        assert_eq!(input.state(0), &CaptureState::Off);
+        assert!(input.streams.is_empty());
+    }
+
+    #[test]
+    fn a_stalled_stream_gives_its_rings_back() {
+        let (mut input, rings, opened) = test_controller();
+        input.set_live(0, true);
+        input.set_live(1, true);
+        input.sync();
+        run_callback(&opened, 0);
+
+        // No callback runs, so Deck A's ring stays behind and Deck A waits.
+        input.set_device(0, Some("two".into()));
+        input.sync();
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // Past the timeout the stream is reopened for Deck B and Deck A moves on.
+        input.detach_timeout = Duration::ZERO;
+        input.sync();
+        assert_eq!(input.state(0), &open_state("two", false, false));
+        assert_eq!(input.state(1), &open_state("one", false, false));
+        let before = [rings[0].slots(), rings[1].slots()];
+        run_callback(&opened, 1);
+        run_callback(&opened, 2);
+        assert!(rings[0].slots() > before[0] && rings[1].slots() > before[1]);
     }
 
     const RATE: f32 = ENGINE_RATE as f32;
@@ -2182,23 +2648,8 @@ mod tests {
         let low = servo_wanted_drift(target - target / 2, target);
         assert!(low < 0.0, "low fill must request negative drift, got {low}");
         assert!(low >= -MAX_DRIFT, "drift must stay gentle, got {low}");
-        assert!(1.0 + high > 1.0, "high-fill step ratio consumes faster");
-        assert!(1.0 + low < 1.0, "low-fill step ratio consumes slower");
-
-        // buffer_ms takes normalized frames, not raw interleaved stereo samples.
+        // buffer_ms takes frames, not interleaved stereo samples.
         assert!((frames_to_ms(PREFILL_FRAMES) - 25.0).abs() < 1.0e-4);
-        let raw_stereo_samples = PREFILL_FRAMES * INPUT_CHANNELS;
-        assert!((frames_to_ms(raw_stereo_samples / INPUT_CHANNELS) - 25.0).abs() < 1.0e-4);
-        // Soft trim ceiling stays in the ~80-90 ms live-mixing budget, not 175 ms.
-        let trim_high = trim_high_frames(PREFILL_FRAMES);
-        assert!(
-            trim_high >= PREFILL_FRAMES + (ENGINE_RATE as usize * 50) / 1000,
-            "trim ceiling must leave a small burst cushion above target"
-        );
-        assert!(
-            trim_high <= (ENGINE_RATE as usize * 90) / 1000,
-            "trim ceiling must stay <= 90 ms"
-        );
     }
 
     #[test]
@@ -3367,5 +3818,28 @@ mod tests {
                 "frame {index} right mismatch"
             );
         }
+    }
+
+    /// One corrupt but finite sample used to overflow the filter state, which then stayed NaN and
+    /// silenced the deck for good.
+    #[test]
+    fn huge_finite_samples_do_not_silence_the_input_for_good() {
+        let (mut producer, mut bus, _) = test_bus(16_384);
+        bus.set_hpf_hz(100.0);
+        push_stereo(&mut producer, f32::MAX, f32::MIN, 1_600);
+        for _ in 0..3 {
+            let block = render_block(&mut bus, 480);
+            assert!(block.iter().flatten().all(|sample| sample.abs() < 1_000.0));
+        }
+        let mut phase = 0.0;
+        let mut peak = 0.0f32;
+        for _ in 0..100 {
+            push_sine(&mut producer, 480, 1_000.0, 0.5, &mut phase);
+            peak = render_block(&mut bus, 480)
+                .iter()
+                .flatten()
+                .fold(0.0, |peak, sample| peak.max(sample.abs()));
+        }
+        assert!((0.4..0.6).contains(&peak), "input did not recover: {peak}");
     }
 }

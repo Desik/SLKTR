@@ -9,7 +9,11 @@ pub use slktr_core::audio::{
 
 mod backspin;
 pub(crate) mod capture;
+pub(crate) mod control;
+pub(crate) mod cpal_input;
 pub(crate) mod deck_load;
+pub(crate) mod devices;
+pub(crate) mod dvs_bus;
 pub mod engine;
 #[cfg(test)]
 pub(crate) mod harness;
