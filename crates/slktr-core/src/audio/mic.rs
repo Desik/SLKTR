@@ -235,7 +235,10 @@ impl MicChannel {
             self.gate_gain = (self.gate_gain - self.gate_step).max(self.gate_target);
         }
 
-        let dry = [eq_l * self.gate_gain, eq_r * self.gate_gain];
+        let dry = [
+            sanitize(eq_l * self.gate_gain),
+            sanitize(eq_r * self.gate_gain),
+        ];
         let peak = dry[0].abs().max(dry[1].abs());
 
         // Talkover envelope follower reads post-HPF, post-EQ, post-gate Mic level.
@@ -268,10 +271,16 @@ impl MicChannel {
         } else {
             self.duck_release
         };
-        self.talkover_gain += duck_coeff * (target_duck - self.talkover_gain);
-        if (1.0 - self.talkover_gain).abs() < 1.0e-6 && target_duck >= 1.0 {
-            self.talkover_gain = 1.0;
-        }
+        let next_gain = self.talkover_gain + duck_coeff * (target_duck - self.talkover_gain);
+        // Snap when the remaining step underflows f32 ULP near 1.0 (notably at 44.1-96 kHz),
+        // so talkover always recovers to exact unity instead of stalling ~0.0003-0.0007 short.
+        self.talkover_gain = if next_gain == self.talkover_gain
+            || ((1.0 - next_gain).abs() < 1.0e-6 && target_duck >= 1.0)
+        {
+            target_duck
+        } else {
+            next_gain
+        };
         let duck_db = if self.talkover_gain < 0.999_9 {
             -20.0 * self.talkover_gain.max(1.0e-6).log10()
         } else {
@@ -281,8 +290,11 @@ impl MicChannel {
         // Post-fader, post-mute FX sends.
         let echo_gain = self.echo_send.next();
         let reverb_gain = self.reverb_send.next();
-        let echo_send = [dry[0] * echo_gain, dry[1] * echo_gain];
-        let reverb_send = [dry[0] * reverb_gain, dry[1] * reverb_gain];
+        let echo_send = [sanitize(dry[0] * echo_gain), sanitize(dry[1] * echo_gain)];
+        let reverb_send = [
+            sanitize(dry[0] * reverb_gain),
+            sanitize(dry[1] * reverb_gain),
+        ];
 
         MicOutput {
             dry,
@@ -307,7 +319,11 @@ pub fn clamp_mic_hpf_hz(hz: f32) -> f32 {
 
 #[inline]
 fn sanitize(sample: f32) -> f32 {
-    if sample.is_finite() { sample } else { 0.0 }
+    if sample.is_finite() && sample.abs() >= 1.0e-20 {
+        sample
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -510,5 +526,158 @@ mod tests {
             out.talkover_gain
         );
         assert!(out.duck_db < 0.05);
+    }
+
+    fn assert_clean_sample(sample: f32, context: &str) {
+        assert!(sample.is_finite(), "{context}: non-finite sample {sample}");
+        assert!(
+            !sample.is_subnormal(),
+            "{context}: subnormal/denormal sample {sample:e}"
+        );
+    }
+
+    fn assert_clean_mic_output(out: MicOutput, context: &str) {
+        assert_clean_sample(out.dry[0], context);
+        assert_clean_sample(out.dry[1], context);
+        assert_clean_sample(out.echo_send[0], context);
+        assert_clean_sample(out.echo_send[1], context);
+        assert_clean_sample(out.reverb_send[0], context);
+        assert_clean_sample(out.reverb_send[1], context);
+        assert_clean_sample(out.talkover_gain, context);
+        assert_clean_sample(out.peak, context);
+        assert_clean_sample(out.duck_db, context);
+        assert!(
+            (0.0..=1.000_1).contains(&out.talkover_gain),
+            "{context}: talkover_gain out of range {}",
+            out.talkover_gain
+        );
+        assert!(
+            out.duck_db >= 0.0 && out.duck_db <= 24.5,
+            "{context}: duck_db out of range {}",
+            out.duck_db
+        );
+    }
+
+    #[test]
+    fn rapid_hpf_toggles_and_denormal_inputs_stay_clean_across_sample_rates() {
+        const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
+        const HPF_SEQUENCE: [f32; 7] = [0.0, 20.0, 300.0, 0.0, 80.0, 250.0, 0.0];
+
+        for rate in RATES {
+            let params = ParamStore::new();
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            params.set_bool(ParamId::MIC_MUTE, false);
+            params.set(ParamId::MIC_GAIN_DB, 6.0);
+            params.set(ParamId::MIC_EQ_LOW_DB, -6.0);
+            params.set(ParamId::MIC_EQ_HIGH_DB, 6.0);
+            params.set(ParamId::MIC_ECHO_SEND, 0.75);
+            params.set(ParamId::MIC_REVERB_SEND, 0.5);
+            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+
+            let mut mic = MicChannel::new(rate);
+            let mut max_peak = 0.0f32;
+
+            // Toggle HPF rapidly every 64 frames across signal, denormals, NaN/Inf, and silence.
+            for block in 0..140 {
+                let hz = HPF_SEQUENCE[block % HPF_SEQUENCE.len()];
+                params.set(ParamId::MIC_HPF_HZ, hz);
+                mic.set_targets(&params, block % 3 == 0);
+
+                for frame in 0..64 {
+                    let idx = block * 64 + frame;
+                    let input = match block {
+                        0..=69 => {
+                            let s = (TAU * 150.0 * idx as f32 / rate).sin() * 0.6;
+                            [s, -s]
+                        }
+                        70..=89 => [1.0e-40_f32, -1.0e-42_f32],
+                        90..=99 => [f32::NAN, f32::INFINITY],
+                        _ => [0.0, 0.0],
+                    };
+                    let out = mic.process(input);
+                    assert_clean_mic_output(out, "rapid_hpf_toggles");
+                    max_peak = max_peak.max(out.peak);
+                }
+            }
+
+            assert!(
+                max_peak > 0.1 && max_peak < 16.0,
+                "rate={rate}: unexpected peak {max_peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn talkover_attack_hold_release_stable_under_impulse_spikes_and_silence_across_sample_rates() {
+        const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
+
+        for rate in RATES {
+            let params = ParamStore::new();
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            params.set_bool(ParamId::MIC_MUTE, false);
+            params.set(ParamId::MIC_HPF_HZ, 0.0);
+            params.set(ParamId::MIC_GAIN_DB, 0.0);
+            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+            params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -18.0);
+            params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
+
+            let mut mic = MicChannel::new(rate);
+            mic.set_targets(&params, false);
+
+            // Let gate ramp open cleanly on silence first.
+            let gate_frames = (0.02 * rate) as usize;
+            for _ in 0..gate_frames {
+                let out = mic.process([0.0, 0.0]);
+                assert_clean_mic_output(out, "talkover_warmup");
+                assert!((out.talkover_gain - 1.0).abs() < 1.0e-5);
+            }
+
+            // Sudden impulse burst (25 ms of high-amplitude spikes) must engage ducking smoothly.
+            let burst_frames = (0.025 * rate) as usize;
+            let mut min_gain_during_burst = 1.0f32;
+            let mut prev_gain = 1.0f32;
+            let mut max_step = 0.0f32;
+            for i in 0..burst_frames {
+                let spike = if i % 4 == 0 { 1.0 } else { 0.85 };
+                let out = mic.process([spike, spike]);
+                assert_clean_mic_output(out, "talkover_impulse_burst");
+                min_gain_during_burst = min_gain_during_burst.min(out.talkover_gain);
+                max_step = max_step.max((out.talkover_gain - prev_gain).abs());
+                prev_gain = out.talkover_gain;
+            }
+            assert!(
+                min_gain_during_burst < 0.45,
+                "rate={rate}: impulse burst should duck significantly, min_gain={min_gain_during_burst}"
+            );
+            assert!(
+                max_step < 0.01,
+                "rate={rate}: talkover attack must be smooth, max_step={max_step}"
+            );
+
+            // During the 120 ms hold window immediately following the burst, gain stays ducked.
+            let hold_check_frames = (0.08 * rate) as usize;
+            let mut out = MicOutput::default();
+            for _ in 0..hold_check_frames {
+                out = mic.process([0.0, 0.0]);
+                assert_clean_mic_output(out, "talkover_hold_window");
+            }
+            assert!(
+                out.talkover_gain < 0.45,
+                "rate={rate}: talkover should stay ducked during hold window, gain={}",
+                out.talkover_gain
+            );
+
+            // After sufficient silence (~4.5 s), talkover must recover to exact unity without denormals.
+            let release_frames = (4.5 * rate) as usize;
+            for _ in 0..release_frames {
+                out = mic.process([0.0, 0.0]);
+                assert_clean_mic_output(out, "talkover_release");
+            }
+            assert_eq!(
+                out.talkover_gain, 1.0,
+                "rate={rate}: talkover should snap cleanly back to 1.0"
+            );
+            assert_eq!(out.duck_db, 0.0);
+        }
     }
 }
