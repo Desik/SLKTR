@@ -12,17 +12,21 @@ use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
     TYPE_TRACK, label, mono, palette, panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
 use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
 use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
-use crate::drop_files::{TrackDragPayload, TrackDropTarget};
+use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
+use crate::midi::mapping::MidiAction;
 use crate::{LayoutMode, State};
+use slktr_core::tooltips::TooltipId;
 
 use crate::params::ParamId;
 use rune::{
     Color, Cursor, Drag, El, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col, el, row,
     text,
 };
+use slktr_core::audio::dvs::{DvsMachineState, DvsMode, LockState, PhonoEq};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,6 +46,17 @@ const OVERVIEW_COLUMNS: usize = 128;
 const HEADER_BUTTON_W: f32 = 44.0;
 const HEADER_BUTTON_H: f32 = 20.0;
 const HEADER_BUTTON_GAP: f32 = 4.0;
+/// Narrower FILE / LIVE switches while the header row also holds the DVS scope button.
+const HEADER_BUTTON_NARROW_W: f32 = 33.0;
+/// DVS mode pills (`THRU` is the widest word) and the scope button beside them.
+const DVS_PILL_W: f32 = 26.0;
+const DVS_THRU_W: f32 = 30.0;
+const DVS_SCOPE_W: f32 = 26.0;
+const DVS_PILL_GAP: f32 = 1.0;
+const DVS_TEXT: f32 = 9.0;
+/// Below this window width, two-deck panels cannot fit the artist, the DVS pills and the sync
+/// buttons on one row. The artist then follows the title.
+const NARROW_DUAL_W: f32 = 1700.0;
 /// Wider gap separating the FILE / LIVE / Instant Double group from the handoff / swap cluster.
 const HEADER_CLUSTER_GAP: f32 = 10.0;
 /// Compact directional handoff (`→●` / `●←`) and standby-swap (`↻`) icon button widths.
@@ -93,10 +108,6 @@ impl TitleMarquee {
 
     pub(crate) fn text_width(&self) -> f32 {
         self.text_width
-    }
-
-    pub(crate) fn container_width(&self) -> f32 {
-        self.container_width
     }
 
     /// Syncs the title identity, load generation, window width and measured text width.
@@ -199,12 +210,26 @@ fn title_text_style() -> TextStyle {
     TextStyle::new(TYPE_TRACK, 650.0)
 }
 
-/// Current Row 1 title text for a deck (LIVE input identity or loaded file name).
+/// Whether the two-deck header is too narrow for the artist and the DVS pills to share row 2.
+fn narrow_dual(state: &State) -> bool {
+    state.settings.dvs_enabled
+        && state.settings.layout == LayoutMode::DualDeck
+        && state.window_size()[0] < NARROW_DUAL_W
+}
+
+/// Current Row 1 title text for a deck (LIVE input identity or loaded file name). Narrow two-deck
+/// panels append the artist, whose place on row 2 goes to the DVS pills.
 pub(crate) fn deck_header_title(state: &State, deck: usize) -> String {
     if state.deck_source_live(deck) {
         state.live_input_identity(deck)
     } else {
-        deck::deck_name(state, deck).to_owned()
+        let name = deck::deck_name(state, deck);
+        let artist = state.deck_artist(deck);
+        if narrow_dual(state) && !artist.is_empty() {
+            format!("{name} · {artist}")
+        } else {
+            name.to_owned()
+        }
     }
 }
 
@@ -244,7 +269,7 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
     let p = palette(state.settings.theme);
     let accent = deck::deck_accent(p, deck);
     let compact = state.window_size()[0] < 1480.0;
-    let hovered = state.is_deck_track_drag_hovered(deck);
+    let hovered = state.is_deck_any_drag_hovered(deck);
     let mut panel = panel_col(p)
         .key(format!("dj-deck-{deck}-panel"))
         .w_full()
@@ -277,6 +302,22 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                 state.handle_track_drop(payload.clone(), target);
             },
         )
+        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            move |state: &mut State, paths: &[std::path::PathBuf], _: &mut rune::Tx| {
+                state.handle_file_drop(DropTarget::Deck(deck), paths);
+            },
+        )
+        .on_drop_rejected(
+            move |state: &mut State, paths: &[std::path::PathBuf], _: &mut rune::Tx| {
+                state.handle_rejected_drop(DropTarget::Deck(deck), paths);
+            },
+        )
+        .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
+            state.set_drag_hover(DropTarget::Deck(deck), over);
+        })
         .child(
             row()
                 .w_full()
@@ -368,7 +409,16 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                 .child(dj_side_controls(state, p, deck, accent)),
         );
     if hovered {
-        panel = panel.border(2.0, accent);
+        panel = panel.child(super::library_table::drop_highlight(
+            p,
+            format!("dj-deck-{deck}-drop-highlight"),
+            accent,
+            Some(if deck == 0 {
+                "DROP TO LOAD DECK A"
+            } else {
+                "DROP TO LOAD DECK B"
+            }),
+        ));
     }
     super::probe(
         panel,
@@ -388,9 +438,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
     let live = state.deck_source_live(deck);
     let title_color = if !live && empty_name { p.dim } else { p.ink };
     let title_text = deck_header_title(state, deck);
-    let title_width = measure_title_width(&title_text);
-    let container_width = state.deck_title_marquees[deck].container_width();
-    let overflowing = container_width > 0.0 && title_width > container_width;
+    let scrolling = state.deck_title_marquees[deck].offset(rune::is_headless()) > 0.0;
     let visual = state.cached_autodj_visual();
     let up_next = visual.up_next_deck == Some(deck.min(1)) && !state.deck_loading(deck);
     let handoff = visual.handoff[deck.min(1)];
@@ -406,6 +454,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
         .min_h(HEADER_ROW_H)
         .items_center()
         .clip_x()
+        .dynamic_tooltip(title_text.clone(), None)
         .on_layout(move |state: &mut State, rect: [f32; 4]| {
             state.set_deck_title_container_width(deck, rect[2]);
         })
@@ -414,7 +463,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
             deck,
             &title_text,
             title_color,
-            overflowing,
+            scrolling,
         ));
     row()
         .key(format!("dj-deck-{deck}-header"))
@@ -450,37 +499,45 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
                 .map(|active_beat| deck_countdown_pill(p, deck, active_beat)),
         )
         .children(single_mix.map(|mix| single_deck_mix_badge(p, deck, mix)))
+        .children(
+            state
+                .settings
+                .dvs_enabled
+                .then(|| dvs_scope_button(state, p, deck, accent)),
+        )
         .child(dj_header_controls(state, p, deck, accent))
 }
 
-/// Horizontally clipped title track. When the title overflows, a second copy sits one gap
-/// (`text_w + 48.0`) to the right and the track scrolls left via a live offset bound to the UI
-/// poll clock, so badging and controls to the right are never overlapped.
+/// Horizontally clipped title track. At rest a long title ends in an ellipsis. While it scrolls, a
+/// second copy sits one gap (`text_w + 48.0`) to the right and the track moves left via a live
+/// offset bound to the UI poll clock, so badging and controls to the right are never overlapped.
 fn dj_title_marquee(
     state: &State,
     deck: usize,
     title_text: &str,
     title_color: Color,
-    overflowing: bool,
+    scrolling: bool,
 ) -> El {
+    if !scrolling {
+        return label(title_text, TYPE_TRACK, 650.0, title_color)
+            .key(format!("dj-deck-{deck}-title"))
+            .truncate()
+            .min_w(0.0);
+    }
     let title_label = |suffix: &'static str| {
         label(title_text, TYPE_TRACK, 650.0, title_color)
             .key(format!("dj-deck-{deck}-title-{suffix}"))
             .nowrap()
             .shrink_by(0.0)
     };
-    let mut track = row()
+    row()
         .key(format!("dj-deck-{deck}-title-track"))
         .items_center()
         .gap(TITLE_MARQUEE_GAP)
         .shrink_by(0.0)
-        .child(title_label("a"));
-    if overflowing {
-        track = track
-            .live_offset(&state.live_deck_title_offset[deck])
-            .child(title_label("b"));
-    }
-    track
+        .live_offset(&state.live_deck_title_offset[deck])
+        .child(title_label("a"))
+        .child(title_label("b"))
 }
 
 /// Compact per-deck `4 · 3 · 2 · 1` final-bar countdown pill beside the handoff control.
@@ -627,7 +684,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .border(1.0, border_color)
         .hover_fill(handoff_colors.hover_fill)
         .hover_border(handoff_colors.hover_border)
-        .help(tooltip)
+        .tooltip_with_note(TooltipId::DeckHandoff, tooltip)
         .disabled(!interactive);
     if mixing && handoff.pulsing {
         next_button = next_button.live_opacity(&state.live_autodj_pulse);
@@ -684,7 +741,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         } else {
             p.control_hover_line
         })
-        .help(swap_tooltip)
+        .tooltip_with_note(TooltipId::DeckSwap, swap_tooltip)
         .disabled(swap_disabled)
         .opacity(if swap_disabled { 0.45 } else { 1.0 });
     if !swap_disabled {
@@ -729,7 +786,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .border(1.0, double_colors.border)
         .hover_fill(double_colors.hover_fill)
         .hover_border(double_colors.hover_border)
-        .help(double_tooltip)
+        .tooltip_with_note(TooltipId::DeckInstantDoubles, double_tooltip)
         .disabled(!can_double);
     if double_active {
         double_button = double_button.live_opacity(&state.live_autodj_pulse);
@@ -745,6 +802,11 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         double_button.child(rune::icon(&super::icons::DOUBLE_DISCS, 20.0).color(double_colors.ink));
 
     // FILE / LIVE form one tight segmented source switch on the left of the header controls.
+    let source_w = if narrow_dual(state) {
+        HEADER_BUTTON_NARROW_W
+    } else {
+        HEADER_BUTTON_W
+    };
     let source_group = row().gap(2.0).items_center().shrink_by(0.0).children(
         [
             deck_state_button(
@@ -755,7 +817,8 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 false,
                 accent,
                 move |state| state.request_deck_source(deck, false),
-            ),
+            )
+            .tooltip(TooltipId::DeckSourceFile),
             deck_state_button(
                 p,
                 format!("dj-deck-{deck}-source-live"),
@@ -764,11 +827,12 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 false,
                 accent,
                 move |state| state.request_deck_source(deck, true),
-            ),
+            )
+            .tooltip(TooltipId::DeckSourceLive),
         ]
         .map(|button| {
             button
-                .size(HEADER_BUTTON_W, HEADER_BUTTON_H)
+                .size(source_w, HEADER_BUTTON_H)
                 .px(0.0)
                 .py(0.0)
                 .center()
@@ -801,7 +865,231 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .child(action_group)
 }
 
-/// Artist and time, followed by phase, tempo, key and Q / KEY / SYNC / MASTER.
+/// What the DVS decoder is doing for a deck whose chosen mode is ABS or REL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DvsSignal {
+    /// Following the record, or the chosen mode does not use timecode.
+    Good,
+    /// Held at zero speed: the record is at rest, or the loss policy stopped the deck.
+    Stopped,
+    /// No usable timecode yet.
+    Acquiring,
+    /// Signal lost while moving; still running at the last speed.
+    Coasting,
+    /// Signal lost; the deck runs on its own pitch fader.
+    Fallback,
+}
+
+impl DvsSignal {
+    /// REL needs only the platter speed, so a missing position lock matters in ABS alone.
+    fn classify(
+        wanted: DvsMode,
+        effective: DvsMode,
+        machine: DvsMachineState,
+        lock: LockState,
+    ) -> Self {
+        if !wanted.is_timecode() {
+            return Self::Good;
+        }
+        if !effective.is_timecode() {
+            return Self::Acquiring;
+        }
+        match machine {
+            DvsMachineState::Coasting => Self::Coasting,
+            DvsMachineState::FallbackInt => Self::Fallback,
+            DvsMachineState::Stopped => Self::Stopped,
+            DvsMachineState::Locked if effective == DvsMode::Rel || lock != LockState::Unlocked => {
+                Self::Good
+            }
+            _ => Self::Acquiring,
+        }
+    }
+
+    fn of(state: &State, deck: usize) -> Self {
+        let deck = deck.min(1);
+        let handles = state.engine.dvs_read_handles();
+        Self::classify(
+            state.dvs_settings(deck).mode,
+            state.dvs_effective_mode(deck),
+            handles.status[deck].machine_state(),
+            handles.telemetry[deck].snapshot().lock,
+        )
+    }
+}
+
+/// How one mode pill is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DvsPill {
+    Off,
+    Active,
+    /// Chosen, but a cue jump switched the deck to REL.
+    SwitchedFrom,
+    /// REL, in use after that switch.
+    SwitchedTo,
+    Stopped,
+    Acquiring,
+    Lost,
+}
+
+impl DvsPill {
+    fn classify(mode: DvsMode, wanted: DvsMode, effective: DvsMode, signal: DvsSignal) -> Self {
+        let switched = wanted == DvsMode::Abs && effective == DvsMode::Rel;
+        if mode == wanted {
+            match signal {
+                DvsSignal::Acquiring => Self::Acquiring,
+                DvsSignal::Coasting | DvsSignal::Fallback => Self::Lost,
+                _ if switched => Self::SwitchedFrom,
+                DvsSignal::Stopped => Self::Stopped,
+                DvsSignal::Good => Self::Active,
+            }
+        } else if switched && mode == effective {
+            Self::SwitchedTo
+        } else {
+            Self::Off
+        }
+    }
+}
+
+fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> &'static str {
+    match (pill, signal) {
+        (_, DvsSignal::Coasting) if pill == DvsPill::Lost => {
+            "Signal lost · running at the last speed"
+        }
+        (DvsPill::Lost, _) => "Signal lost · fallback to INT",
+        (DvsPill::Acquiring, _) => "Acquiring timecode...",
+        (DvsPill::Stopped, _) => "Record stopped, or no signal",
+        (DvsPill::SwitchedFrom, _) => "A cue jump switched to REL · Press to return to the needle",
+        (DvsPill::SwitchedTo, _) => "In use since the last cue jump · Press to stay in REL",
+        (DvsPill::Off | DvsPill::Active, _) => match mode {
+            DvsMode::Int => "INT: SLKTR controls the deck",
+            DvsMode::Abs => "ABS: the deck follows the needle position",
+            DvsMode::Rel => "REL: the deck follows the record speed",
+            DvsMode::Thru => "THRU: pass the record straight to the mixer",
+        },
+    }
+}
+
+/// `INT` / `ABS` / `REL` / `THRU` mode switch for one deck.
+fn dvs_mode_pills(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    let wanted = state.dvs_settings(deck).mode;
+    let effective = state.dvs_effective_mode(deck);
+    let signal = DvsSignal::of(state, deck);
+    row()
+        .key(format!("dj-deck-{deck}-dvs-modes"))
+        .gap(DVS_PILL_GAP)
+        .items_center()
+        .shrink_by(0.0)
+        .children(
+            [
+                (DvsMode::Int, "INT", "int"),
+                (DvsMode::Abs, "ABS", "abs"),
+                (DvsMode::Rel, "REL", "rel"),
+                (DvsMode::Thru, "THRU", "thru"),
+            ]
+            .map(|(mode, caption, key)| {
+                let pill = DvsPill::classify(mode, wanted, effective, signal);
+                let lamp = if mode == DvsMode::Thru {
+                    p.amber
+                } else {
+                    accent
+                };
+                let (fill, border, ink) = match pill {
+                    DvsPill::Off => (p.panel_hi, p.line, p.muted),
+                    DvsPill::Active => (lamp, lamp, p.bg),
+                    DvsPill::SwitchedFrom => (p.panel_hi, lamp, lamp),
+                    DvsPill::SwitchedTo | DvsPill::Stopped => (lamp.alpha(0.25), lamp, p.ink),
+                    DvsPill::Acquiring => (p.amber.alpha(0.16), p.amber, p.amber),
+                    DvsPill::Lost => (p.red.alpha(0.20), p.red, p.red),
+                };
+                let help = dvs_pill_help(mode, pill, signal);
+                let off = pill == DvsPill::Off;
+                let tip = match mode {
+                    DvsMode::Int => TooltipId::DeckDvsInt,
+                    DvsMode::Abs => TooltipId::DeckDvsAbs,
+                    DvsMode::Rel => TooltipId::DeckDvsRel,
+                    DvsMode::Thru => TooltipId::DeckDvsThru,
+                };
+                let button = el()
+                    .key(format!("dj-deck-{deck}-dvs-{key}"))
+                    .role("button")
+                    .label(format!("DVS mode {caption}. {help}"))
+                    .checked(mode == wanted)
+                    .focusable(true)
+                    .size(
+                        if mode == DvsMode::Thru {
+                            DVS_THRU_W
+                        } else {
+                            DVS_PILL_W
+                        },
+                        HEADER_BUTTON_H,
+                    )
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(HARDWARE_RADIUS)
+                    .fill(fill)
+                    .border(1.0, border)
+                    .hover_fill(if off { p.control_hover } else { fill })
+                    .hover_border(if off { p.control_hover_line } else { border })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |state: &mut State| {
+                        let mut next = state.dvs_settings(deck);
+                        next.mode = mode;
+                        state.apply_dvs_settings(deck, next);
+                    })
+                    .child(label(caption, DVS_TEXT, 800.0, ink).nowrap().shrink_by(0.0))
+                    .learn_press(state, MidiAction::DeckDvsMode { deck, mode });
+                // Only a signal state adds anything to what the mode itself already says.
+                if matches!(pill, DvsPill::Off | DvsPill::Active) {
+                    button.tooltip(tip)
+                } else {
+                    button.tooltip_with_note(tip, help)
+                }
+            }),
+        )
+}
+
+/// Opens the deck's scope and calibration window. Always on row 1 before FILE / LIVE, in every
+/// layout, so choosing a mode never moves the controls beside it; lit once DVS or the phono preamp curve is in use.
+fn dvs_scope_button(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    let settings = state.dvs_settings(deck);
+    let in_use = settings.mode != DvsMode::Int || settings.riaa == PhonoEq::Riaa;
+    let help = "DVS scope and calibration";
+    el().key(format!("dj-deck-{deck}-dvs-scope"))
+        .role("button")
+        .label(help)
+        .focusable(true)
+        .size(DVS_SCOPE_W, HEADER_BUTTON_H)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, if in_use { accent.alpha(0.65) } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if in_use { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .tooltip(TooltipId::DeckDvsCalibrate)
+        .on_press(move |state: &mut State| state.open_dvs_calibration_modal(deck))
+        .child(
+            label(
+                "CAL",
+                DVS_TEXT,
+                800.0,
+                if in_use { accent } else { p.muted },
+            )
+            .nowrap()
+            .shrink_by(0.0),
+        )
+}
+
+/// The mode pills, or nothing while DVS is turned off.
+fn dvs_pills(state: &State, p: &Palette, deck: usize, accent: Color) -> Option<El> {
+    state
+        .settings
+        .dvs_enabled
+        .then(|| dvs_mode_pills(state, p, deck, accent))
+}
+
+/// Artist, DVS modes, then phase, tempo, key and Q / KEY / SYNC / MASTER.
 fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
     if state.deck_source_live(deck) {
         let name = state.live_preset_active[deck].map_or_else(
@@ -851,7 +1139,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .h(META_ROW_H)
             .items_center()
             .gap(5.)
-            .child(left)
+            .child(left.grow(1.0))
+            .children(dvs_pills(state, p, deck, accent))
             .child(
                 text(state.live_input_stats[deck].get().to_string())
                     .font(TextStyle::new(9., 600.).mono())
@@ -869,7 +1158,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
 
     let artist = state.deck_artist(deck);
     let mut left = row().grow(1.0).min_w(0.0).clip_x().items_center().gap(5.0);
-    if !artist.is_empty() {
+    if !artist.is_empty() && !narrow_dual(state) {
         left = left.child(
             row()
                 .min_w(0.0)
@@ -938,7 +1227,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .px(0.0)
             .py(0.0)
             .center()
-            .label("Quantize cues and loops (Shift: set downbeat)"),
+            .label("Quantize cues and loops (Shift: set downbeat)")
+            .tooltip_with_note(TooltipId::DeckQuantize, "Shift: set the downbeat."),
         )
         .child(
             deck_state_button(
@@ -956,7 +1246,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .min_h(20.0)
             .center()
             .label("Key lock")
-            .learn_press(state, ParamId::DECK_KEY_LOCKS[deck]),
+            .learn_press(state, ParamId::DECK_KEY_LOCKS[deck])
+            .tooltip(TooltipId::DeckKeyLock),
         )
         .child(
             deck_state_button(
@@ -974,7 +1265,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .min_h(20.0)
             .center()
             .label("Tempo and phase sync")
-            .learn_press(state, ParamId::DECK_SYNCS[deck]),
+            .learn_press(state, ParamId::DECK_SYNCS[deck])
+            .tooltip(TooltipId::DeckSync),
         )
         .child(
             deck_state_button(
@@ -992,7 +1284,11 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .min_h(20.0)
             .center()
             .label("Master clock")
-            .learn_press(state, ParamId::DECK_MASTERS[deck]),
+            .learn_press(state, ParamId::DECK_MASTERS[deck])
+            .dynamic_tooltip(
+                "Tempo master",
+                Some("Make this deck set the tempo that synced decks follow.".to_owned()),
+            ),
         );
 
     row()
@@ -1009,6 +1305,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
                 .items_center()
                 .gap(5.)
                 .shrink_by(0.0)
+                .children(dvs_pills(state, p, deck, accent))
                 .child(readouts)
                 .child(buttons),
         )
@@ -1814,7 +2111,10 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
             move |s, down| s.pitch_press(deck, direction, down),
         )
         .size(26., 26.)
-        .help("Step 0.1% · Hold to repeat · Shift + hold to bend")
+        .dynamic_tooltip(
+            if up { "Pitch up" } else { "Pitch down" },
+            Some("Step 0.1% · Hold to repeat · Shift + hold to bend".to_owned()),
+        )
     };
     let reset = tiny_button(
         p,
@@ -1828,7 +2128,7 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     .px(0.)
     .py(0.)
     .center()
-    .help("Reset pitch");
+    .tooltip(TooltipId::DeckPitchReset);
     let range = super::header::keycap(
         p,
         format!("pitch-range-{deck}"),
@@ -1841,6 +2141,7 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     .size(RIGHT_COLUMN_W, CONTROL_H_SMALL)
     .px(0.)
     .center()
+    .tooltip(TooltipId::DeckPitchRange)
     .on_press(move |s: &mut State| {
         if s.param(id).abs() <= 8. {
             s.wide_pitch[deck] = !wide;
@@ -1863,6 +2164,10 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     .wheel_position(
         move |s| s.deck_wave_zoom_fraction(deck),
         move |s, f| s.set_deck_wave_zoom_fraction(deck, f),
+    )
+    .dynamic_tooltip(
+        "Waveform zoom",
+        Some("Set how much of the track the large waveform shows.".to_owned()),
     );
     col()
         .w(RIGHT_COLUMN_W)
@@ -1966,6 +2271,7 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
             );
         })
         .wheel_edit(move |state, notches| wheel_pitch(state, deck, notches))
+        .tooltip(TooltipId::DeckPitchFader)
         .on_double_press(move |state: &mut State| state.set_param(id, 0.0))
         .child(
             el().absolute(10.0, 0.0)
@@ -2091,12 +2397,12 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
 
     let cancel = deck_drop_button(p, "deck-drop-cancel", "CANCEL", accent, false)
         .label("Cancel loading track (Esc)")
-        .help("Keep the current track (Esc)")
+        .dynamic_tooltip("Keep the current track (Esc)", None)
         .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_deck_drop());
     let load = deck_drop_button(p, "deck-drop-confirm", "LOAD", accent, true)
         .label("Load track")
-        .help("Replace the playing track")
+        .dynamic_tooltip("Replace the playing track", None)
         .on_press(|state: &mut State| state.confirm_pending_deck_drop());
     let actions = row()
         .w_full()
@@ -2181,12 +2487,12 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
 
     let cancel = deck_drop_button(p, "source-switch-cancel", "CANCEL", accent, false)
         .label("Cancel source switch (Esc)")
-        .help("Keep the current deck source (Esc)")
+        .dynamic_tooltip("Keep the current deck source (Esc)", None)
         .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_source_switch());
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
         .label("Confirm source switch")
-        .help("Switch the deck source")
+        .dynamic_tooltip("Switch the deck source", None)
         .on_press(|state: &mut State| state.confirm_pending_source_switch());
     let actions = row()
         .w_full()
@@ -2236,6 +2542,46 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 1.0e-3;
+
+    #[test]
+    fn dvs_pills_separate_auto_switch_from_signal_loss() {
+        use DvsMode::{Abs, Int, Rel, Thru};
+        let signal = DvsSignal::classify;
+        let pill = DvsPill::classify;
+        let locked = DvsMachineState::Locked;
+
+        // REL follows speed alone; ABS also needs the position on the record.
+        assert_eq!(
+            signal(Rel, Rel, locked, LockState::Unlocked),
+            DvsSignal::Good
+        );
+        assert_eq!(
+            signal(Abs, Abs, locked, LockState::Unlocked),
+            DvsSignal::Acquiring
+        );
+        // A cue jump in ABS is not a fault, even before the position is found again.
+        let jumped = signal(Abs, Rel, locked, LockState::Unlocked);
+        assert_eq!(jumped, DvsSignal::Good);
+        assert_eq!(pill(Abs, Abs, Rel, jumped), DvsPill::SwitchedFrom);
+        assert_eq!(pill(Rel, Abs, Rel, jumped), DvsPill::SwitchedTo);
+
+        // Losing the signal marks the chosen pill and never lights another one.
+        let lost = signal(Rel, Rel, DvsMachineState::FallbackInt, LockState::Unlocked);
+        assert_eq!(pill(Rel, Rel, Rel, lost), DvsPill::Lost);
+        assert_eq!(pill(Int, Rel, Rel, lost), DvsPill::Off);
+        assert_eq!(pill(Abs, Rel, Rel, lost), DvsPill::Off);
+
+        // The audio thread has not taken up the new mode yet.
+        let idle = DvsMachineState::Idle;
+        assert_eq!(
+            signal(Abs, Int, idle, LockState::Unlocked),
+            DvsSignal::Acquiring
+        );
+        for mode in [Int, Thru] {
+            let none = signal(mode, Int, idle, LockState::Unlocked);
+            assert_eq!(pill(mode, mode, Int, none), DvsPill::Active);
+        }
+    }
 
     #[test]
     fn title_marquee_holds_scrolls_wraps_resets_and_pins_headless() {

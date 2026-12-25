@@ -9,7 +9,8 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
     panel_col,
 };
-use crate::drop_files::TrackDragPayload;
+use super::tooltip::TooltipExt;
+use crate::drop_files::{DropTarget, TrackDragPayload, accepts_folder_or_audio};
 use crate::track_meta::{
     HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus, SortDirection,
 };
@@ -17,6 +18,7 @@ use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
 use rune::{
     Color, Cursor, Drag, El, GrowthSpec, Live, Phase, ScrollPos, ScrollSpec, Tx, col, el, row,
 };
+use slktr_core::tooltips::TooltipId;
 use std::borrow::Cow;
 
 /// Fixed header and row height so the header stays pixel-aligned with every virtual row.
@@ -273,6 +275,7 @@ fn sort_header(
         .key(format!("library-sort-{}", sort_slug(column)))
         .role("button")
         .label(format!("Sort by {caption}"))
+        .tooltip_with_note(TooltipId::LibrarySortColumn, caption)
         .focusable(true)
         .h(22.0)
         .min_h(22.0)
@@ -441,6 +444,10 @@ fn relink_button(p: &Palette, index: usize, width: f32) -> El {
     el().key(format!("library-row-{index}-relink"))
         .role("button")
         .label("Relink missing track")
+        .dynamic_tooltip(
+            "Relink missing track",
+            Some("Point to where the file is now.".to_owned()),
+        )
         .focusable(true)
         .w(width)
         .min_w(width)
@@ -581,7 +588,8 @@ fn render_row(state: &State, index: usize) -> El {
                     },
                 )
                 .w(load_a_w)
-                .min_w(24.),
+                .min_w(24.)
+                .tooltip_with_note(TooltipId::DeckLoadTrack, load_a_label),
             )
             .children((!single).then(|| {
                 row_action_button(
@@ -595,6 +603,7 @@ fn render_row(state: &State, index: usize) -> El {
                 )
                 .w(24.0)
                 .min_w(24.0)
+                .tooltip_with_note(TooltipId::DeckLoadTrack, "Load track to Deck B")
             }))
             .child(
                 row_action_button(
@@ -607,7 +616,11 @@ fn render_row(state: &State, index: usize) -> El {
                     move |state| state.library_toggle_row_prepare(index),
                 )
                 .w(32.0)
-                .min_w(32.0),
+                .min_w(32.0)
+                .dynamic_tooltip(
+                    "Prepare",
+                    Some("Add this track to Prepare, or remove it.".to_owned()),
+                ),
             )
     };
     let accessible = if artist_text.trim().is_empty() {
@@ -1117,25 +1130,59 @@ fn first_run_empty_state(p: &Palette) -> El {
             row()
                 .gap(6.0)
                 .items_center()
-                .child(empty_action_button(
-                    p,
-                    "library-empty-add-folder",
-                    &super::icons::FOLDER_PLUS,
-                    "ADD FOLDER",
-                    "Add folder to library",
-                    p.deck_a,
-                    |_, tx| choose_crate_folder(tx),
-                ))
-                .child(empty_action_button(
-                    p,
-                    "library-empty-import-crates",
-                    &super::icons::IMPORT,
-                    "IMPORT CRATES",
-                    "Import crates into library",
-                    p.deck_b,
-                    |_, tx| import_crate(tx),
-                )),
+                .child(
+                    empty_action_button(
+                        p,
+                        "library-empty-add-folder",
+                        &super::icons::FOLDER_PLUS,
+                        "ADD FOLDER",
+                        "Add folder to library",
+                        p.deck_a,
+                        |_, tx| choose_crate_folder(tx),
+                    )
+                    .tooltip(TooltipId::LibraryAddFolder),
+                )
+                .child(
+                    empty_action_button(
+                        p,
+                        "library-empty-import-crates",
+                        &super::icons::IMPORT,
+                        "IMPORT CRATES",
+                        "Import crates into library",
+                        p.deck_b,
+                        |_, tx| import_crate(tx),
+                    )
+                    .dynamic_tooltip("Import crates into library", None),
+                ),
         )
+}
+
+/// The shared drop-target highlight: a full-perimeter 2 px accent border over a light tint, with an
+/// optional centered caption. It is pinned over its parent, so it never moves the layout, and
+/// inert, so drags and presses reach the elements under it. Add it as the parent's last child.
+pub(super) fn drop_highlight(
+    p: &Palette,
+    key: impl Into<String>,
+    accent: Color,
+    caption: Option<&str>,
+) -> El {
+    el().key(key.into())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(accent.alpha(0.10))
+        .border(2.0, accent)
+        .radius(HARDWARE_RADIUS)
+        .inert()
+        .children(caption.map(|caption| {
+            el().px(12.0)
+                .py(6.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(HARDWARE_RADIUS)
+                .fill(p.bg.alpha(0.94))
+                .border(1.0, accent)
+                .child(label(caption, TYPE_BUTTON, 800.0, accent).nowrap())
+        }))
 }
 
 pub(crate) fn library_table(state: &State) -> El {
@@ -1203,8 +1250,32 @@ pub(crate) fn library_table(state: &State) -> El {
         .h_full()
         .min_h(0.0)
         .gap(0.0)
+        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_file_drop(DropTarget::LibraryTable, paths);
+            },
+        )
+        .on_drop_rejected(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_rejected_drop(DropTarget::LibraryTable, paths);
+            },
+        )
+        .on_drop_hover(|state: &mut State, over: bool, _: &mut Tx| {
+            state.set_drag_hover(DropTarget::LibraryTable, over);
+        })
         .child(table_header(state, p))
         .child(body)
+        .children(state.is_library_table_drag_hovered().then(|| {
+            drop_highlight(
+                p,
+                "library-table-drop-highlight",
+                p.deck_a,
+                Some("DROP AUDIO OR FOLDER TO IMPORT"),
+            )
+        }))
 }
 
 #[cfg(test)]

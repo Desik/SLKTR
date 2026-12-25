@@ -1,0 +1,1559 @@
+//! Audio I/O & Channel Matrix modal: output device, buffer size, and which channel pair every bus
+//! and capture slot uses.
+//!
+//! Edits stay in a draft until APPLY. Only fields that differ from the routing the modal opened
+//! with are sent, so a change made elsewhere meanwhile (CLI, MCP) is not reverted.
+
+#![forbid(unsafe_code)]
+
+use super::icons::CHEVRON_DOWN;
+use super::theme::{
+    HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE,
+    divider, label, mono, palette,
+};
+use super::tooltip::TooltipExt;
+use crate::State;
+use crate::ipc_host::AudioEngineState;
+use rune::{Anim, Color, Cursor, El, PointerPress, ScrollSpec, Tx, col, el, icon, row};
+use slktr_core::audio::routing::{AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment};
+use slktr_core::audio::track::ENGINE_RATE;
+use slktr_core::tooltips::TooltipId;
+use slktr_ipc::protocol::{
+    AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
+    HotplugState,
+};
+
+const MODAL_WIDTH: f32 = 680.0;
+const MODAL_MAX_HEIGHT: f32 = 640.0;
+/// Longer messages scroll, so they cannot crowd out the settings.
+const BANNER_MAX_H: f32 = 120.0;
+const BUTTON_H: f32 = 30.0;
+const FIELD_H: f32 = 24.0;
+const ROW_LABEL_W: f32 = 62.0;
+const DEVICE_W: f32 = 270.0;
+/// Devices with more pairs than this get one cycling button instead of a chip per pair.
+const MAX_PAIR_CHIPS: usize = 4;
+const STANDARD_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
+const BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
+
+/// One row of the matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Master,
+    Cue,
+    Booth,
+    DeckA,
+    DeckB,
+    Mic,
+}
+
+impl Slot {
+    const OUTPUTS: [Self; 3] = [Self::Master, Self::Cue, Self::Booth];
+    const INPUTS: [Self; 3] = [Self::DeckA, Self::DeckB, Self::Mic];
+
+    /// Matches `InputRoute::slot` for the capture slots.
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Master => "master",
+            Self::Cue => "cue",
+            Self::Booth => "booth",
+            Self::DeckA => "deck_a",
+            Self::DeckB => "deck_b",
+            Self::Mic => "mic",
+        }
+    }
+
+    const fn caption(self) -> &'static str {
+        match self {
+            Self::Master => "MASTER",
+            Self::Cue => "CUE",
+            Self::Booth => "BOOTH",
+            Self::DeckA => "DECK A",
+            Self::DeckB => "DECK B",
+            Self::Mic => "MIC",
+        }
+    }
+
+    const fn is_input(self) -> bool {
+        matches!(self, Self::DeckA | Self::DeckB | Self::Mic)
+    }
+}
+
+/// What a slot's device selector can be set to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeviceChoice {
+    Off,
+    /// The system default, or the master's device for Cue and Booth.
+    Default,
+    Device(DeviceRef),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AudioSettingsModal {
+    draft: AudioRoutingConfig,
+    /// The routing when the modal opened. Changes are measured against this, not against the
+    /// live status, which shows the substitute device during a fallback.
+    baseline: AudioRoutingConfig,
+    devices: AudioDevicesResult,
+    /// Slots moved off a pair that their device does not have: the old pair, then the new one.
+    clamped: Vec<(Slot, ChannelPair, ChannelPair)>,
+    pub(crate) error: Option<String>,
+    pub(crate) notice: Option<String>,
+}
+
+/// Every stereo pair of a device. A mono device still has 1/2, which plays or feeds both sides.
+fn channel_pairs(channels: u16) -> Vec<ChannelPair> {
+    (0..(channels / 2).max(1))
+        .map(|index| ChannelPair::new(index * 2))
+        .collect()
+}
+
+fn pair_available(pair: ChannelPair, channels: u16) -> bool {
+    pair.fits(channels) || (channels == 1 && pair == ChannelPair::CH_1_2)
+}
+
+fn device_ref(device: &AudioDevice) -> DeviceRef {
+    if device.id.is_empty() {
+        DeviceRef::from_name(&device.name)
+    } else {
+        DeviceRef::with_id(&device.id, &device.name)
+    }
+}
+
+/// Compares by stable ID when both have one, so an old name-only setting equals the same device
+/// picked from the list.
+fn same_device(a: Option<&DeviceRef>, b: Option<&DeviceRef>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.matches(b.id.as_deref(), &b.name),
+        _ => false,
+    }
+}
+
+fn capitalized(message: &str) -> String {
+    let mut chars = message.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+impl AudioSettingsModal {
+    pub(crate) fn from_state(state: &State, refresh_devices: bool) -> Self {
+        let devices = state.ipc_audio_devices(AudioDevicesParams {
+            refresh: refresh_devices,
+        });
+        Self::new(state.settings.audio_routing.clone(), devices)
+    }
+
+    fn new(routing: AudioRoutingConfig, devices: AudioDevicesResult) -> Self {
+        let mut modal = Self {
+            draft: routing.clone(),
+            baseline: routing,
+            devices,
+            clamped: Vec::new(),
+            error: None,
+            notice: None,
+        };
+        modal.clamp_pairs();
+        modal
+    }
+
+    /// Moves every slot whose connected device lacks the chosen pair to one it has. A bus with no
+    /// free pair stays as it is, and `channel_warning` explains it.
+    fn clamp_pairs(&mut self) {
+        for slot in Slot::OUTPUTS.into_iter().chain(Slot::INPUTS) {
+            if self.missing_pair(slot).is_none() {
+                continue;
+            }
+            let Some((_, old)) = Self::route(&self.draft, slot) else {
+                continue;
+            };
+            let clash = self.resolved().validate().is_err();
+            self.settle_pair(slot);
+            if !clash && self.resolved().validate().is_err() {
+                self.set_pair(slot, old);
+            } else if let Some((_, new)) = Self::route(&self.draft, slot) {
+                self.clamped.retain(|(known, ..)| *known != slot);
+                self.clamped.push((slot, old, new));
+            }
+        }
+    }
+
+    /// Set when a slot's connected device lacks the chosen pair.
+    fn missing_pair(&self, slot: Slot) -> Option<String> {
+        let (_, pair) = Self::route(&self.draft, slot)?;
+        let device = self.device(slot)?;
+        let channels = Self::channels_of(device, slot);
+        (!pair_available(pair, channels)).then(|| {
+            format!(
+                "{} is set to {pair}, but {} has {channels} {} channel(s).",
+                slot.caption(),
+                device.name,
+                if slot.is_input() { "input" } else { "output" },
+            )
+        })
+    }
+
+    /// The moved slots whose new pair the user has not changed since.
+    fn still_clamped(&self) -> impl Iterator<Item = (Slot, ChannelPair, ChannelPair)> + '_ {
+        self.clamped.iter().copied().filter(|(slot, _, new)| {
+            Self::route(&self.draft, *slot).is_some_and(|(_, pair)| pair == *new)
+        })
+    }
+
+    /// What the user should know about channels before APPLY. It does not stop APPLY.
+    fn channel_warning(&self) -> Option<String> {
+        let moved: Vec<String> = self
+            .still_clamped()
+            .map(|(slot, old, new)| format!("{} from {old} to {new}", slot.caption()))
+            .collect();
+        let mut lines = Vec::new();
+        if !moved.is_empty() {
+            lines.push(format!(
+                "Moved to channels the device has: {}. Press APPLY to save.",
+                moved.join(", ")
+            ));
+        }
+        lines.extend(
+            Slot::OUTPUTS
+                .into_iter()
+                .chain(Slot::INPUTS)
+                .filter(|slot| !self.touched(*slot))
+                .filter_map(|slot| self.missing_pair(slot)),
+        );
+        (!lines.is_empty()).then(|| lines.join(" "))
+    }
+
+    /// Scans the hardware again and says what changed. The draft is kept.
+    pub(crate) fn refresh_devices(&mut self, state: &State) {
+        let next = state.ipc_audio_devices(AudioDevicesParams { refresh: true });
+        let missing_from = |from: &[AudioDevice], other: &[AudioDevice]| -> Vec<String> {
+            from.iter()
+                .filter(|device| {
+                    !other
+                        .iter()
+                        .any(|known| known.id == device.id && known.name == device.name)
+                })
+                .map(|device| device.name.clone())
+                .collect()
+        };
+        let added = missing_from(&next.devices, &self.devices.devices);
+        let removed = missing_from(&self.devices.devices, &next.devices);
+        let mut notice = String::new();
+        if !added.is_empty() {
+            notice = format!("Connected: {}. ", added.join(", "));
+        }
+        if !removed.is_empty() {
+            notice.push_str(&format!("Disconnected: {}. ", removed.join(", ")));
+        }
+        if notice.is_empty() {
+            notice.push_str("No device changes. ");
+        }
+        let count = |channels: fn(&AudioDevice) -> u16| {
+            next.devices
+                .iter()
+                .filter(|device| channels(device) > 0)
+                .count()
+        };
+        notice.push_str(&format!(
+            "Available: {} out, {} in.",
+            count(|device| device.output_channels),
+            count(|device| device.input_channels)
+        ));
+        self.devices = next;
+        self.clamp_pairs();
+        self.notice = Some(notice);
+        self.error = None;
+    }
+
+    /// Pairs moved by `clamp_pairs` are not the user's edits, so losing them needs no warning.
+    fn has_unapplied_edits(&self) -> bool {
+        let mut modal = self.clone();
+        for (slot, old, _) in self.still_clamped() {
+            modal.set_pair(slot, old);
+        }
+        !modal.changed_params().is_empty()
+    }
+
+    // ── Reading the draft ───────────────────────────────────────────────────────────────
+
+    /// A slot's device and pair, or `None` when the bus is off.
+    fn route(config: &AudioRoutingConfig, slot: Slot) -> Option<(Option<&DeviceRef>, ChannelPair)> {
+        match slot {
+            Slot::Master => Some((config.master.device.as_ref(), config.master.pair)),
+            Slot::Cue => config
+                .cue
+                .as_ref()
+                .map(|cue| (cue.device.as_ref(), cue.pair)),
+            Slot::Booth => config
+                .booth
+                .as_ref()
+                .map(|booth| (booth.device.as_ref(), booth.pair)),
+            Slot::DeckA => Some((config.decks[0].device.as_ref(), config.decks[0].pair)),
+            Slot::DeckB => Some((config.decks[1].device.as_ref(), config.decks[1].pair)),
+            Slot::Mic => Some((config.mic.device.as_ref(), config.mic.pair)),
+        }
+    }
+
+    /// The connected device a slot would use, following the master's device and system defaults.
+    fn device(&self, slot: Slot) -> Option<&AudioDevice> {
+        let (wanted, _) = Self::route(&self.draft, slot)?;
+        if wanted.is_none() && matches!(slot, Slot::Cue | Slot::Booth) {
+            return self.device(Slot::Master);
+        }
+        self.devices
+            .devices
+            .iter()
+            .filter(|device| Self::channels_of(device, slot) > 0)
+            .find(|device| match wanted {
+                Some(wanted) => wanted.matches(Some(&device.id), &device.name),
+                None if slot.is_input() => device.default_input,
+                None => device.default_output,
+            })
+    }
+
+    const fn channels_of(device: &AudioDevice, slot: Slot) -> u16 {
+        if slot.is_input() {
+            device.input_channels
+        } else {
+            device.output_channels
+        }
+    }
+
+    fn channels(&self, slot: Slot) -> Option<u16> {
+        self.device(slot)
+            .map(|device| Self::channels_of(device, slot))
+    }
+
+    /// The pairs to offer. A chosen pair the device lacks stays in the list, so it can be seen.
+    fn pair_options(&self, slot: Slot) -> Vec<ChannelPair> {
+        let mut pairs = channel_pairs(self.channels(slot).unwrap_or(2));
+        if let Some((_, pair)) = Self::route(&self.draft, slot)
+            && !pairs.contains(&pair)
+        {
+            pairs.push(pair);
+        }
+        pairs
+    }
+
+    fn device_options(&self, slot: Slot) -> Vec<DeviceChoice> {
+        let follows_master = matches!(slot, Slot::Cue | Slot::Booth);
+        let master = self.device(Slot::Master);
+        let mut options = Vec::new();
+        if follows_master {
+            options.push(DeviceChoice::Off);
+        }
+        options.push(DeviceChoice::Default);
+        options.extend(
+            self.devices
+                .devices
+                .iter()
+                .filter(|device| Self::channels_of(device, slot) > 0)
+                .filter(|device| !(follows_master && master == Some(*device)))
+                .map(|device| DeviceChoice::Device(device_ref(device))),
+        );
+        options
+    }
+
+    /// The draft with System Default replaced by the device it means today, so a bus that names
+    /// that device outright counts as sharing it.
+    fn resolved(&self) -> AudioRoutingConfig {
+        let mut config = self.draft.clone();
+        if config.master.device.is_none() {
+            config.master.device = self.device(Slot::Master).map(device_ref);
+        }
+        config
+    }
+
+    /// Whether the user changed what this slot plays or records.
+    fn touched(&self, slot: Slot) -> bool {
+        let unchanged = match (
+            Self::route(&self.draft, slot),
+            Self::route(&self.baseline, slot),
+        ) {
+            (Some((device, pair)), Some((old_device, old_pair))) => {
+                pair == old_pair
+                    && same_device(device, old_device)
+                    && (device.is_some()
+                        || !matches!(slot, Slot::Cue | Slot::Booth)
+                        || !self.touched(Slot::Master))
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        !unchanged
+    }
+
+    /// What stops APPLY, in words for the user.
+    ///
+    /// A pair the device lacks is only reported for slots the user changed: saved routing for an
+    /// unplugged interface must not block an unrelated edit, and the engine handles it.
+    pub(crate) fn validation_error(&self) -> Option<String> {
+        let rate = self.draft.sample_rate.unwrap_or(ENGINE_RATE);
+        if rate != ENGINE_RATE {
+            return Some(format!(
+                "The engine runs at {}. Choose that sample rate.",
+                rate_label(ENGINE_RATE)
+            ));
+        }
+        for slot in Slot::OUTPUTS.into_iter().chain(Slot::INPUTS) {
+            if self.touched(slot)
+                && let Some(problem) = self.missing_pair(slot)
+            {
+                return Some(problem);
+            }
+        }
+        self.resolved()
+            .validate()
+            .err()
+            .map(|error| format!("{}.", capitalized(&error)))
+    }
+
+    /// How `audio.set` should be told about a device. It looks names and IDs up in the same list,
+    /// and keeps an unknown value as the name, so the name is used unless it is ambiguous or
+    /// reads as "use the default".
+    fn device_param(&self, device: Option<&DeviceRef>) -> String {
+        let Some(device) = device else {
+            return "default".to_owned();
+        };
+        let name = device.name.trim();
+        let ambiguous = name.is_empty()
+            || name != device.name
+            || name.eq_ignore_ascii_case("default")
+            || name.eq_ignore_ascii_case("system default")
+            || self
+                .devices
+                .devices
+                .iter()
+                .filter(|known| known.name == device.name)
+                .count()
+                > 1;
+        match &device.id {
+            Some(id) if ambiguous => id.clone(),
+            _ => device.name.clone(),
+        }
+    }
+
+    /// The changed fields, or `None` when there is nothing to do.
+    ///
+    /// With no edits but an output that is not `Ready`, this resends the master pair as it is.
+    /// That changes no setting and makes the engine try the wanted devices again.
+    pub(crate) fn build_audio_set_params(
+        &self,
+        status: &AudioStatusResult,
+    ) -> Option<AudioSetParams> {
+        let mut params = self.changed_params();
+        if params.is_empty() && status.hotplug != HotplugState::Ready {
+            params.master_pair = Some(self.draft.master.pair.label());
+        }
+        (!params.is_empty()).then_some(params)
+    }
+
+    fn changed_params(&self) -> AudioSetParams {
+        let changes = |slot: Slot| -> (Option<String>, Option<String>) {
+            let old = Self::route(&self.baseline, slot);
+            let Some((device, pair)) = Self::route(&self.draft, slot) else {
+                return (None, old.map(|_| "off".to_owned()));
+            };
+            let device_changed = match old {
+                Some((old_device, _)) => !same_device(device, old_device),
+                None => device.is_some(),
+            };
+            let pair_changed = old.is_none_or(|(_, old_pair)| old_pair != pair);
+            (
+                device_changed.then(|| self.device_param(device)),
+                pair_changed.then(|| pair.label()),
+            )
+        };
+        let (output_device, master_pair) = changes(Slot::Master);
+        let (cue_device, cue_pair) = changes(Slot::Cue);
+        let (booth_device, booth_pair) = changes(Slot::Booth);
+        let (deck_a_input_device, deck_a_input_pair) = changes(Slot::DeckA);
+        let (deck_b_input_device, deck_b_input_pair) = changes(Slot::DeckB);
+        let (mic_input_device, mic_input_pair) = changes(Slot::Mic);
+        AudioSetParams {
+            output_device,
+            sample_rate: self
+                .draft
+                .sample_rate
+                .filter(|rate| *rate != self.baseline.sample_rate.unwrap_or(ENGINE_RATE)),
+            buffer_frames: self
+                .draft
+                .buffer_frames
+                .filter(|_| self.draft.buffer_frames != self.baseline.buffer_frames),
+            master_pair,
+            cue_pair,
+            cue_device,
+            booth_pair,
+            booth_device,
+            deck_a_input_device,
+            deck_a_input_pair,
+            deck_b_input_device,
+            deck_b_input_pair,
+            mic_input_device,
+            mic_input_pair,
+            ..Default::default()
+        }
+    }
+
+    // ── Editing the draft ───────────────────────────────────────────────────────────────
+
+    fn set_route(&mut self, slot: Slot, device: Option<DeviceRef>, pair: ChannelPair) {
+        let draft = &mut self.draft;
+        match slot {
+            Slot::Master => draft.master = OutputAssignment { device, pair },
+            Slot::Cue => draft.cue = Some(OutputAssignment { device, pair }),
+            Slot::Booth => draft.booth = Some(OutputAssignment { device, pair }),
+            Slot::DeckA | Slot::DeckB | Slot::Mic => {
+                let input = match slot {
+                    Slot::DeckA => &mut draft.decks[0],
+                    Slot::DeckB => &mut draft.decks[1],
+                    _ => &mut draft.mic,
+                };
+                input.device = device;
+                input.pair = pair;
+            }
+        }
+    }
+
+    fn set_pair(&mut self, slot: Slot, pair: ChannelPair) {
+        if let Some((device, _)) = Self::route(&self.draft, slot) {
+            let device = device.cloned();
+            self.set_route(slot, device, pair);
+        }
+    }
+
+    fn set_device(&mut self, slot: Slot, choice: DeviceChoice) {
+        let device = match choice {
+            DeviceChoice::Off => {
+                match slot {
+                    Slot::Cue => self.draft.cue = None,
+                    Slot::Booth => self.draft.booth = None,
+                    _ => {}
+                }
+                return;
+            }
+            DeviceChoice::Default => None,
+            DeviceChoice::Device(device) => Some(device),
+        };
+        let pair = Self::route(&self.draft, slot).map_or(ChannelPair::CH_1_2, |(_, pair)| pair);
+        self.set_route(slot, device, pair);
+        self.settle_pair(slot);
+    }
+
+    /// Moves a slot to the first pair its new device has, for Cue and Booth the first free one.
+    /// With no free pair the clash stays, and `validation_error` explains it.
+    fn settle_pair(&mut self, slot: Slot) {
+        let Some(channels) = self.channels(slot) else {
+            return;
+        };
+        let usable = |modal: &Self| {
+            Self::route(&modal.draft, slot).is_some_and(|(_, pair)| {
+                pair_available(pair, channels)
+                    && (!matches!(slot, Slot::Cue | Slot::Booth)
+                        || modal.resolved().validate().is_ok())
+            })
+        };
+        if usable(self) {
+            return;
+        }
+        for pair in channel_pairs(channels) {
+            self.set_pair(slot, pair);
+            if usable(self) {
+                return;
+            }
+        }
+        self.set_pair(slot, ChannelPair::CH_1_2);
+    }
+
+    fn cycle_device(&mut self, slot: Slot, back: bool) {
+        let options = self.device_options(slot);
+        let current = Self::route(&self.draft, slot);
+        let position = options.iter().position(|option| match (option, current) {
+            (DeviceChoice::Off, None) => true,
+            (DeviceChoice::Default, Some((None, _))) => true,
+            (DeviceChoice::Device(option), Some((Some(device), _))) => {
+                same_device(Some(option), Some(device))
+            }
+            _ => false,
+        });
+        // A disconnected device is not in the list; leaving it starts at the first option.
+        let next = position.map_or(0, |index| step(index, options.len(), back));
+        self.set_device(slot, options[next].clone());
+    }
+
+    fn cycle_pair(&mut self, slot: Slot, back: bool) {
+        let options = self.pair_options(slot);
+        if let Some((_, pair)) = Self::route(&self.draft, slot)
+            && let Some(index) = options.iter().position(|option| *option == pair)
+        {
+            self.set_pair(slot, options[step(index, options.len(), back)]);
+        }
+    }
+
+    // ── Captions ────────────────────────────────────────────────────────────────────────
+
+    fn device_caption(&self, slot: Slot) -> String {
+        let Some((wanted, _)) = Self::route(&self.draft, slot) else {
+            return "Off".to_owned();
+        };
+        let device = self.device(slot);
+        if let Some(wanted) = wanted {
+            return match device {
+                Some(device) => {
+                    format!("{} · {} ch", device.name, Self::channels_of(device, slot))
+                }
+                None => format!("{} (not connected)", wanted.name),
+            };
+        }
+        if matches!(slot, Slot::Cue | Slot::Booth) {
+            return "Same as Master".to_owned();
+        }
+        match device {
+            Some(device) => format!(
+                "System Default: {} · {} ch",
+                device.name,
+                Self::channels_of(device, slot)
+            ),
+            None => "System Default".to_owned(),
+        }
+    }
+}
+
+fn step(index: usize, len: usize, back: bool) -> usize {
+    (index + if back { len - 1 } else { 1 }) % len
+}
+
+fn rate_label(rate: u32) -> String {
+    format!("{} kHz", f64::from(rate) / 1000.0)
+}
+
+impl State {
+    /// APPLY. The modal stays open with the reason when the settings are refused.
+    pub(crate) fn apply_audio_settings_modal(&mut self) {
+        let Some(modal) = self.audio_settings_editor() else {
+            return;
+        };
+        let result = match modal.validation_error() {
+            Some(error) => Err(error),
+            None => match modal.build_audio_set_params(&self.ipc_audio_status()) {
+                None => Ok("Audio settings unchanged.".to_owned()),
+                Some(params) => {
+                    let mut changed = false;
+                    // Pressing APPLY is the user's go-ahead, also while a deck plays.
+                    let params = AudioSetParams {
+                        force: Some(true),
+                        ..params
+                    };
+                    self.ipc_audio_set(params, &mut changed)
+                        .map(|_| format!("Audio settings applied. {}", self.output_status))
+                        .map_err(|error| error.message)
+                }
+            },
+        };
+        match result {
+            Ok(status) => {
+                self.close_editor();
+                self.status = status;
+            }
+            Err(error) => {
+                if let Some(modal) = self.audio_settings_editor_mut() {
+                    modal.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// A click beside the card closes it, unless that would lose edits.
+    fn press_audio_settings_backdrop(&mut self) {
+        match self.audio_settings_editor_mut() {
+            Some(modal) if modal.has_unapplied_edits() => {
+                modal.notice =
+                    Some("Your changes are not applied yet. Press APPLY or CANCEL.".to_owned());
+            }
+            _ => self.close_editor(),
+        }
+    }
+
+    fn rescan_audio_settings_modal(&mut self) {
+        let Some(mut modal) = self.audio_settings_editor().cloned() else {
+            return;
+        };
+        modal.refresh_devices(self);
+        if let Some(open) = self.audio_settings_editor_mut() {
+            *open = modal;
+        }
+    }
+
+    fn edit_audio_settings(&mut self, edit: impl FnOnce(&mut AudioSettingsModal)) {
+        if let Some(modal) = self.audio_settings_editor_mut() {
+            modal.error = None;
+            modal.notice = None;
+            edit(modal);
+        }
+    }
+}
+
+// ── Controls ────────────────────────────────────────────────────────────────────────────────
+
+fn button(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    primary: bool,
+    enabled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let accent = p.deck_a;
+    let button = el()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .h(BUTTON_H)
+        .min_h(BUTTON_H)
+        .px(14.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if primary { accent } else { p.panel_hi })
+        .border(1.0, if primary { accent } else { p.line })
+        .child(label(
+            caption,
+            TYPE_BUTTON,
+            800.0,
+            if primary { p.bg } else { p.ink },
+        ));
+    if !enabled {
+        return button.opacity(0.4).disabled(true);
+    }
+    button
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(if primary {
+            accent.alpha(0.86)
+        } else {
+            p.control_hover
+        })
+        .hover_border(if primary {
+            accent
+        } else {
+            p.control_hover_line
+        })
+        .press_fill(if primary { accent.alpha(0.82) } else { p.well })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+}
+
+/// One choice in a row of alternatives. `blocked` says why it cannot be chosen.
+#[allow(clippy::too_many_arguments)]
+fn chip(
+    p: &Palette,
+    key: String,
+    caption: &str,
+    accessible: String,
+    active: bool,
+    blocked: Option<String>,
+    tip: TooltipId,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let chip = el()
+        .key(key)
+        .role("button")
+        .label(accessible)
+        .checked(active)
+        .h(FIELD_H)
+        .min_h(FIELD_H)
+        .px(8.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { p.deck_a } else { p.panel_hi })
+        .border(1.0, if active { p.deck_a } else { p.line })
+        .child(mono(
+            caption.to_owned(),
+            TYPE_META,
+            750.0,
+            if active { p.bg } else { p.muted },
+        ));
+    if let Some(reason) = blocked {
+        return chip
+            .opacity(0.4)
+            .disabled(true)
+            .tooltip_with_note(tip, reason);
+    }
+    chip.focusable(true)
+        .press_on_return()
+        .hover_fill(if active { p.deck_a } else { p.control_hover })
+        .hover_border(if active {
+            p.deck_a
+        } else {
+            p.control_hover_line
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .tooltip(tip)
+}
+
+/// Click for the next option, right-click for the previous one.
+fn cycle_button(
+    p: &Palette,
+    key: String,
+    caption: &str,
+    accessible: String,
+    ink: Color,
+    tip: TooltipId,
+    cycle: impl Fn(&mut AudioSettingsModal, bool) + Clone + 'static,
+) -> El {
+    let back = cycle.clone();
+    row()
+        .key(key)
+        .role("button")
+        .label(accessible)
+        .tooltip_with_note(
+            tip,
+            format!("{caption}\nClick: next · right-click: previous"),
+        )
+        .focusable(true)
+        .press_on_return()
+        .h(FIELD_H)
+        .min_h(FIELD_H)
+        .items_center()
+        .justify_between()
+        .gap(4.0)
+        .px(8.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .press_fill(p.well)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| {
+            state.edit_audio_settings(|modal| cycle(modal, false));
+        })
+        .on_secondary_press(move |state: &mut State, _: PointerPress, _: &mut Tx| {
+            state.edit_audio_settings(|modal| back(modal, true));
+        })
+        .child(
+            label(caption, TYPE_BUTTON_SMALL, 650.0, ink)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(icon(&CHEVRON_DOWN, ICON_SM).color(p.dim).shrink_by(0.0))
+}
+
+fn badge(p: &Palette, caption: String, ink: Color) -> El {
+    el().h(18.0)
+        .min_h(18.0)
+        .px(6.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(mono(caption, TYPE_META, 700.0, ink))
+}
+
+fn setting_row(p: &Palette, caption: &str) -> El {
+    row()
+        .w_full()
+        .h(FIELD_H)
+        .min_h(FIELD_H)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(5.0)
+        .child(
+            label(caption, TYPE_META, 750.0, p.muted)
+                .w(ROW_LABEL_W)
+                .shrink_by(0.0),
+        )
+}
+
+fn section_title(p: &Palette, title: &str, hint: &str) -> El {
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(8.0)
+        .pt(4.0)
+        .child(label(title, TYPE_BUTTON_SMALL, 800.0, p.ink).shrink_by(0.0))
+        .child(label(hint, TYPE_META, 550.0, p.dim).truncate().min_w(0.0))
+}
+
+fn device_button(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
+    let caption = modal.device_caption(slot);
+    let off = AudioSettingsModal::route(&modal.draft, slot).is_none();
+    cycle_button(
+        p,
+        format!("audio-settings-{}-device", slot.id()),
+        &caption,
+        format!("{} device: {caption}, click to cycle", slot.caption()),
+        if off { p.dim } else { p.ink },
+        TooltipId::AudioSettingsDevice,
+        move |modal, back| modal.cycle_device(slot, back),
+    )
+}
+
+fn pair_selector(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
+    let selector = row().items_center().gap(3.0).shrink_by(0.0);
+    let Some((_, current)) = AudioSettingsModal::route(&modal.draft, slot) else {
+        return selector;
+    };
+    let pairs = modal.pair_options(slot);
+    if pairs.len() > MAX_PAIR_CHIPS {
+        return selector.child(
+            cycle_button(
+                p,
+                format!("audio-settings-{}-pair", slot.id()),
+                &format!("CH {current}"),
+                format!("{} channels {current}, click to cycle", slot.caption()),
+                p.deck_a,
+                TooltipId::AudioSettingsChannelPair,
+                move |modal, back| modal.cycle_pair(slot, back),
+            )
+            .w(92.0),
+        );
+    }
+    let channels = modal.channels(slot);
+    selector.children(pairs.into_iter().map(|pair| {
+        let missing = channels.filter(|channels| !pair_available(pair, *channels));
+        chip(
+            p,
+            format!("audio-settings-{}-pair-{}", slot.id(), pair.first),
+            &pair.label(),
+            format!("{} channels {pair}", slot.caption()),
+            pair == current,
+            missing.map(|channels| format!("This device has only {channels} channel(s).")),
+            TooltipId::AudioSettingsChannelPair,
+            move |state| state.edit_audio_settings(|modal| modal.set_pair(slot, pair)),
+        )
+    }))
+}
+
+fn matrix_row(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
+    let mut matrix = setting_row(p, slot.caption());
+    // The master's device has its own row above the matrix.
+    if slot != Slot::Master {
+        matrix = matrix.child(
+            device_button(p, modal, slot)
+                .w(DEVICE_W)
+                .min_w(DEVICE_W)
+                .shrink_by(0.0),
+        );
+    }
+    matrix.child(pair_selector(p, modal, slot))
+}
+
+fn input_badge(p: &Palette, status: &AudioStatusResult, slot: Slot) -> Option<El> {
+    let route = status.inputs.iter().find(|route| route.slot == slot.id())?;
+    let mode = route.mode.to_uppercase();
+    Some(match route.sample_rate {
+        Some(rate) if route.active => badge(p, format!("{mode} · {}", rate_label(rate)), p.green),
+        _ => badge(p, format!("{mode} · IDLE"), p.dim),
+    })
+}
+
+// ── Sections ────────────────────────────────────────────────────────────────────────────────
+
+fn status_badges(p: &Palette, engine: AudioEngineState, status: &AudioStatusResult) -> El {
+    let (running, running_ink) = match engine {
+        AudioEngineState::Running => ("RUNNING", p.green),
+        AudioEngineState::Stalled => ("NOT RESPONDING", p.amber),
+        AudioEngineState::Stopped => ("STOPPED", p.red),
+    };
+    let buffer = match (status.buffer_frames, status.output_latency_ms) {
+        (Some(frames), Some(ms)) => format!("{frames} FRAMES · {ms:.1} ms"),
+        (Some(frames), None) => format!("{frames} FRAMES"),
+        _ => "BUFFER AUTO".to_owned(),
+    };
+    let (hotplug, hotplug_ink) = match status.hotplug {
+        HotplugState::Ready => ("READY", p.green),
+        HotplugState::Fallback => ("FALLBACK", p.amber),
+        HotplugState::Lost => ("LOST", p.red),
+        HotplugState::Recovering => ("RESTORING", p.amber),
+    };
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(5.0)
+        .child(badge(p, running.to_owned(), running_ink).key("audio-settings-engine"))
+        .child(badge(
+            p,
+            format!(
+                "ENGINE {} · DEVICE {}",
+                rate_label(status.engine_sample_rate),
+                rate_label(status.device_sample_rate)
+            ),
+            p.muted,
+        ))
+        .child(badge(p, buffer, p.muted))
+        .child(if status.full_duplex {
+            badge(p, "FULL-DUPLEX".to_owned(), p.green)
+        } else {
+            badge(p, "OUTPUT ONLY".to_owned(), p.dim)
+        })
+        .child(badge(p, format!("HOT-PLUG {hotplug}"), hotplug_ink))
+}
+
+fn banner(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -> Option<El> {
+    let mut lines: Vec<(Color, &str)> = Vec::new();
+    if let Some(error) = &modal.error {
+        lines.push((p.red, error));
+    }
+    if let Some(error) = &status.last_error {
+        lines.push((p.red, error));
+    }
+    match status.hotplug {
+        HotplugState::Ready => {}
+        HotplugState::Fallback => lines.push((
+            p.amber,
+            "A chosen output is not available, so SLKTR uses a substitute. Your choice is kept.",
+        )),
+        HotplugState::Lost => lines.push((
+            p.red,
+            "Audio output lost. Reconnect the device, or choose another one and press APPLY.",
+        )),
+        HotplugState::Recovering => {
+            lines.push((p.amber, "Reconnecting to the chosen output."));
+        }
+    }
+    if status.device_generation != modal.devices.generation {
+        lines.push((
+            p.amber,
+            "The device list has changed. Press RESCAN DEVICES to update it.",
+        ));
+    }
+    if let Some(notice) = &modal.notice {
+        lines.push((p.muted, notice));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(
+        col()
+            .key("audio-settings-banner")
+            .w_full()
+            .max_h(BANNER_MAX_H)
+            .shrink_by(0.0)
+            .scroll(ScrollSpec::default())
+            .gap(3.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, lines[0].0)
+            .children(
+                lines
+                    .into_iter()
+                    .map(|(ink, line)| label(line, TYPE_BUTTON_SMALL, 600.0, ink).wrap().w_full()),
+            ),
+    )
+}
+
+fn engine_section(p: &Palette, modal: &AudioSettingsModal) -> El {
+    let device = modal.device(Slot::Master);
+    let mut output =
+        setting_row(p, "OUTPUT").child(device_button(p, modal, Slot::Master).grow(1.0).min_w(0.0));
+    if let Some(device) = device {
+        output = output.child(badge(p, device.host.to_uppercase(), p.muted));
+    }
+
+    let rate = modal.draft.sample_rate.unwrap_or(ENGINE_RATE);
+    let supported = |candidate: &u32| {
+        device.is_none_or(|device| {
+            device.sample_rates.is_empty() || device.sample_rates.contains(candidate)
+        })
+    };
+    let rates = setting_row(p, "RATE").children(
+        STANDARD_RATES
+            .into_iter()
+            .filter(|candidate| *candidate == ENGINE_RATE || supported(candidate))
+            .map(|candidate| {
+                chip(
+                    p,
+                    format!("audio-settings-rate-{candidate}"),
+                    &rate_label(candidate),
+                    format!("Sample rate {}", rate_label(candidate)),
+                    candidate == rate,
+                    (candidate != ENGINE_RATE)
+                        .then(|| format!("The engine runs at {}.", rate_label(ENGINE_RATE))),
+                    TooltipId::AudioSettingsSampleRate,
+                    move |state| {
+                        state.edit_audio_settings(|modal| {
+                            modal.draft.sample_rate = Some(candidate);
+                        });
+                    },
+                )
+            }),
+    );
+
+    let min = device.and_then(|device| device.buffer_frames_min);
+    let max = device.and_then(|device| device.buffer_frames_max);
+    let mut buffers = setting_row(p, "BUFFER").children(BUFFER_SIZES.into_iter().map(|frames| {
+        let fits = min.is_none_or(|min| frames >= min) && max.is_none_or(|max| frames <= max);
+        chip(
+            p,
+            format!("audio-settings-buffer-{frames}"),
+            &frames.to_string(),
+            format!("Buffer size {frames} frames"),
+            modal.draft.buffer_frames == Some(frames),
+            (!fits).then(|| "This device does not support this buffer size.".to_owned()),
+            TooltipId::AudioSettingsBufferSize,
+            move |state| {
+                state.edit_audio_settings(|modal| modal.draft.buffer_frames = Some(frames));
+            },
+        )
+    }));
+    let hint = match modal.draft.buffer_frames {
+        None => "Automatic: the device chooses".to_owned(),
+        Some(frames) => format!(
+            "{frames} frames = {:.1} ms",
+            f64::from(frames) * 1000.0 / f64::from(ENGINE_RATE)
+        ),
+    };
+    buffers = buffers.child(label(&hint, TYPE_META, 550.0, p.dim).pl(4.0));
+
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(5.0)
+        .child(section_title(p, "OUTPUT DEVICE & ENGINE", ""))
+        .child(output)
+        .child(rates)
+        .child(buffers)
+}
+
+fn output_section(p: &Palette, modal: &AudioSettingsModal) -> El {
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(5.0)
+        .child(section_title(
+            p,
+            "OUTPUT CHANNELS",
+            "Buses on the same device need their own channel pair.",
+        ))
+        .children(
+            Slot::OUTPUTS
+                .into_iter()
+                .map(|slot| matrix_row(p, modal, slot)),
+        )
+}
+
+fn input_section(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -> El {
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(5.0)
+        .child(section_title(
+            p,
+            "INPUT CHANNELS",
+            "Decks and Mic can share one device.",
+        ))
+        .children(Slot::INPUTS.into_iter().map(|slot| {
+            let mut input = matrix_row(p, modal, slot).child(el().grow(1.0).min_w(0.0));
+            if let Some(badge) = input_badge(p, status, slot) {
+                input = input.child(badge);
+            }
+            input
+        }))
+}
+
+pub(crate) fn audio_settings_modal(state: &State, window_controls: El) -> Option<El> {
+    let modal = state.audio_settings_editor()?;
+    let p = palette(state.settings.theme);
+    let status = state.ipc_audio_status();
+    let problem = modal.validation_error();
+    let warning = modal.channel_warning();
+    let title = "AUDIO I/O & CHANNEL MATRIX";
+
+    let close = el()
+        .key("audio-settings-close")
+        .role("button")
+        .label("Close audio settings")
+        .tooltip(TooltipId::AudioSettingsCancel)
+        .focusable(true)
+        .press_on_return()
+        .size(FIELD_H, FIELD_H)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .on_press(|state: &mut State| state.close_editor())
+        .child(label("×", 15.0, 800.0, p.ink));
+    let header = row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(6.0)
+        .child(
+            label(title, TYPE_PANEL_TITLE, 800.0, p.ink)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(close);
+
+    let body = col()
+        .key("audio-settings-body")
+        .w_full()
+        .min_h(0.0)
+        .shrink_by(1.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default())
+        .child(engine_section(p, modal))
+        .child(divider(p).shrink_by(0.0))
+        .child(output_section(p, modal))
+        .child(divider(p).shrink_by(0.0))
+        .child(input_section(p, modal, &status));
+
+    let footer = row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(8.0)
+        .child(
+            button(
+                p,
+                "audio-settings-rescan",
+                "RESCAN DEVICES",
+                false,
+                true,
+                State::rescan_audio_settings_modal,
+            )
+            .tooltip(TooltipId::AudioSettingsRefresh),
+        )
+        .child(el().grow(1.0).min_w(0.0))
+        .child(
+            button(
+                p,
+                "audio-settings-cancel",
+                "CANCEL",
+                false,
+                true,
+                State::close_editor,
+            )
+            .tooltip(TooltipId::AudioSettingsCancel),
+        )
+        .child(
+            button(
+                p,
+                "audio-settings-apply",
+                "APPLY",
+                true,
+                problem.is_none(),
+                State::apply_audio_settings_modal,
+            )
+            .tooltip(TooltipId::AudioSettingsApply),
+        );
+
+    let mut card = col()
+        .key("audio-settings-card")
+        .w(MODAL_WIDTH)
+        .min_w(MODAL_WIDTH)
+        .max_h(MODAL_MAX_HEIGHT.min(super::modal_max_height(state)))
+        .px(20.0)
+        .py(14.0)
+        .gap(8.0)
+        .items_start()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel)
+        .border(1.0, p.line)
+        .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
+        // Blank parts of the card must not count as the backdrop.
+        .on_background_press(|_: &mut State| {})
+        .child(header)
+        .child(status_badges(p, state.audio_engine_state(), &status));
+    if let Some(banner) = banner(p, modal, &status) {
+        card = card.child(banner);
+    }
+    card = card.child(body);
+    if let Some(warning) = &warning {
+        card = card.child(
+            label(warning, TYPE_BUTTON_SMALL, 600.0, p.amber)
+                .key("audio-settings-warning")
+                .wrap()
+                .w_full()
+                .shrink_by(0.0),
+        );
+    }
+    // Outside the scrolling body, so the reason APPLY is off is always in view.
+    if let Some(problem) = &problem {
+        card = card.child(
+            label(problem, TYPE_BUTTON_SMALL, 600.0, p.red)
+                .key("audio-settings-problem")
+                .wrap()
+                .w_full()
+                .shrink_by(0.0),
+        );
+    }
+    let card = card.child(divider(p).shrink_by(0.0)).child(footer);
+
+    // The backdrop is the modal, not the card, so the window buttons can sit inside it. They
+    // cover the ones in the header and stay usable while the editor blocks everything else.
+    Some(
+        el().key("audio-settings-overlay")
+            .role("dialog")
+            .label(title)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .center()
+            .px(24.0)
+            .py(24.0)
+            .fill(Color::BLACK.alpha(0.72))
+            // A fade would show the decks through the card while it opens or closes.
+            .transition_motion(Anim::INSTANT, Anim::INSTANT)
+            .instant_entrances()
+            .modal(false, |state: &mut State| state.close_editor())
+            .on_background_press(State::press_audio_settings_backdrop)
+            .child(card)
+            .child(window_controls.pin(
+                None,
+                Some(super::WINDOW_CONTROLS_TOP),
+                Some(super::WINDOW_CONTROLS_RIGHT),
+                None,
+            )),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, name: &str, inputs: u16, outputs: u16) -> AudioDevice {
+        AudioDevice {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            host: "test".to_owned(),
+            input_channels: inputs,
+            output_channels: outputs,
+            default_input: id == "main",
+            default_output: id == "main",
+            sample_rates: vec![44_100, 48_000],
+            buffer_frames_min: None,
+            buffer_frames_max: None,
+        }
+    }
+
+    fn modal(routing: AudioRoutingConfig) -> AudioSettingsModal {
+        AudioSettingsModal::new(
+            routing,
+            AudioDevicesResult {
+                generation: 1,
+                devices: vec![
+                    device("main", "Interface", 6, 6),
+                    device("twin-1", "Twin", 2, 2),
+                    device("twin-2", "Twin", 2, 2),
+                    device("phones", "Headphones", 0, 2),
+                ],
+            },
+        )
+    }
+
+    fn status(hotplug: HotplugState) -> AudioStatusResult {
+        AudioStatusResult {
+            running: true,
+            output: None,
+            output_id: None,
+            engine_sample_rate: ENGINE_RATE,
+            device_sample_rate: ENGINE_RATE,
+            buffer_frames: None,
+            output_latency_ms: None,
+            full_duplex: false,
+            booth_gain_db: 0.0,
+            routes: Vec::new(),
+            inputs: Vec::new(),
+            hotplug,
+            device_generation: 1,
+            xruns: 0,
+            last_error: None,
+        }
+    }
+
+    fn output(device: Option<DeviceRef>, pair: ChannelPair) -> Option<OutputAssignment> {
+        Some(OutputAssignment { device, pair })
+    }
+
+    #[test]
+    fn pair_list_covers_whole_pairs_and_keeps_a_missing_choice_visible() {
+        let labels = |channels| -> Vec<String> {
+            channel_pairs(channels)
+                .into_iter()
+                .map(ChannelPair::label)
+                .collect()
+        };
+        assert_eq!(labels(6), ["1/2", "3/4", "5/6"]);
+        assert_eq!(labels(5), ["1/2", "3/4"]);
+        assert_eq!(labels(1), ["1/2"], "a mono input feeds both sides");
+        assert_eq!(channel_pairs(u16::MAX).len(), 32_767);
+
+        let mut modal = modal(AudioRoutingConfig::default());
+        modal.draft.master.pair = ChannelPair::new(8);
+        assert!(
+            modal
+                .pair_options(Slot::Master)
+                .contains(&ChannelPair::new(8))
+        );
+    }
+
+    #[test]
+    fn collisions_are_found_through_system_default_and_devices_settle_on_free_pairs() {
+        let mut modal = modal(AudioRoutingConfig::default());
+        assert_eq!(modal.validation_error(), None);
+
+        // The master is on System Default, which is this very device.
+        let interface = DeviceRef::with_id("main", "Interface");
+        modal.draft.cue = output(Some(interface), ChannelPair::CH_1_2);
+        assert!(modal.draft.validate().is_ok(), "core cannot know this");
+        assert!(modal.validation_error().is_some());
+
+        modal.set_device(Slot::Cue, DeviceChoice::Default);
+        modal.set_device(Slot::Booth, DeviceChoice::Default);
+        assert_eq!(modal.draft.cue.as_ref().unwrap().pair, ChannelPair::CH_3_4);
+        assert_eq!(
+            modal.draft.booth.as_ref().unwrap().pair,
+            ChannelPair::CH_5_6
+        );
+        assert_eq!(modal.validation_error(), None);
+
+        modal.set_pair(Slot::Booth, ChannelPair::CH_3_4);
+        assert!(modal.validation_error().is_some());
+
+        // A stereo master leaves no room for the buses that follow it.
+        modal.set_device(
+            Slot::Master,
+            DeviceChoice::Device(DeviceRef::with_id("phones", "Headphones")),
+        );
+        assert!(modal.validation_error().unwrap().contains("CUE"));
+    }
+
+    #[test]
+    fn saved_routing_for_missing_channels_does_not_block_other_edits() {
+        let mut routing = AudioRoutingConfig::default();
+        routing.decks[1].device = Some(DeviceRef::with_id("twin-1", "Twin"));
+        routing.decks[1].pair = ChannelPair::CH_5_6;
+        let mut modal = modal(routing);
+        assert_eq!(modal.validation_error(), None);
+        modal.set_pair(Slot::DeckB, ChannelPair::CH_3_4);
+        assert!(modal.validation_error().unwrap().contains("DECK B"));
+    }
+
+    /// Deck B is saved on 3/4 by default, which a stereo interface does not have.
+    #[test]
+    fn pairs_beyond_the_device_are_clamped_and_saved_by_apply() {
+        let stereo = || AudioDevicesResult {
+            generation: 1,
+            devices: vec![device("main", "Stereo", 2, 2)],
+        };
+        let mut modal = AudioSettingsModal::new(AudioRoutingConfig::default(), stereo());
+        assert_eq!(modal.draft.decks[1].pair, ChannelPair::CH_1_2);
+        assert_eq!(modal.pair_options(Slot::DeckB), [ChannelPair::CH_1_2]);
+        assert!(modal.channel_warning().unwrap().contains("DECK B"));
+        assert_eq!(modal.validation_error(), None);
+        assert!(!modal.has_unapplied_edits(), "the user changed nothing");
+        let params = modal.build_audio_set_params(&status(HotplugState::Ready));
+        assert_eq!(params.unwrap().deck_b_input_pair.as_deref(), Some("1/2"));
+        modal.set_device(Slot::Mic, DeviceChoice::Device(DeviceRef::from_name("X")));
+        assert!(modal.has_unapplied_edits());
+
+        // Moving Cue to the only pair would take the master's channels, so it stays and warns.
+        let routing = AudioRoutingConfig {
+            cue: output(None, ChannelPair::CH_3_4),
+            ..Default::default()
+        };
+        let modal = AudioSettingsModal::new(routing, stereo());
+        assert_eq!(modal.draft.cue.as_ref().unwrap().pair, ChannelPair::CH_3_4);
+        assert!(modal.channel_warning().unwrap().contains("CUE is set to"));
+        assert_eq!(modal.validation_error(), None);
+    }
+
+    /// The badge said STOPPED beside "Audio engine running" when no IPC server was up.
+    #[test]
+    fn engine_state_matches_the_footer_without_an_ipc_server() {
+        let mut state = State::new();
+        state.stop_ipc();
+        let audible = !state.output_status.starts_with("Silent output")
+            && !state.output_status.starts_with("Audio unavailable");
+        let shown = |state: &State| state.audio_engine_state() == AudioEngineState::Running;
+        assert_eq!(shown(&state), audible);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while audible && !state.ipc_audio_status().running {
+            assert!(std::time::Instant::now() < deadline, "never sampled");
+            state.drain_ipc();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(shown(&state), audible);
+    }
+
+    #[test]
+    fn only_changed_fields_are_sent() {
+        let ready = status(HotplugState::Ready);
+        let routing = AudioRoutingConfig {
+            // Saved by an older version, without an ID.
+            cue: output(
+                Some(DeviceRef::from_name("Headphones")),
+                ChannelPair::CH_1_2,
+            ),
+            booth: output(None, ChannelPair::CH_3_4),
+            ..Default::default()
+        };
+        let mut modal = modal(routing);
+        assert_eq!(modal.build_audio_set_params(&ready), None);
+        modal.set_device(
+            Slot::Cue,
+            DeviceChoice::Device(DeviceRef::with_id("phones", "Headphones")),
+        );
+        modal.draft.sample_rate = Some(ENGINE_RATE);
+        assert_eq!(
+            modal.build_audio_set_params(&ready),
+            None,
+            "the same settings, written differently"
+        );
+        assert_eq!(
+            modal.build_audio_set_params(&status(HotplugState::Lost)),
+            Some(AudioSetParams {
+                master_pair: Some("1/2".to_owned()),
+                ..Default::default()
+            }),
+            "APPLY retries a lost output"
+        );
+
+        modal.set_device(Slot::Cue, DeviceChoice::Default);
+        modal.set_device(Slot::Booth, DeviceChoice::Off);
+        modal.set_device(
+            Slot::DeckA,
+            DeviceChoice::Device(DeviceRef::with_id("twin-2", "Twin")),
+        );
+        modal.draft.buffer_frames = Some(256);
+        assert_eq!(
+            modal.build_audio_set_params(&ready),
+            Some(AudioSetParams {
+                buffer_frames: Some(256),
+                cue_device: Some("default".to_owned()),
+                cue_pair: Some("5/6".to_owned()),
+                booth_pair: Some("off".to_owned()),
+                deck_a_input_device: Some("twin-2".to_owned()),
+                ..Default::default()
+            })
+        );
+    }
+
+    /// APPLY is a deliberate choice, so the `audio.set` guard for playing decks must not stop it.
+    #[test]
+    fn apply_works_while_a_deck_plays() {
+        let mut state = State::new();
+        state.engine.load_demo_deck(0).unwrap();
+        state.engine.play_deck(0);
+        state.open_audio_settings_modal();
+        state.edit_audio_settings(|modal| modal.draft.buffer_frames = Some(1024));
+        state.apply_audio_settings_modal();
+        assert!(state.audio_settings_editor().is_none(), "still open");
+        assert_eq!(state.settings.audio_routing.buffer_frames, Some(1024));
+    }
+}

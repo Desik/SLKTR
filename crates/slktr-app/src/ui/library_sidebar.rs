@@ -8,18 +8,22 @@ use super::theme::{
     HARDWARE_RADIUS, ICON_MD, ICON_SM, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono,
     palette, panel_col,
 };
-use crate::drop_files::{DropTarget, accepts_folder_or_audio};
+use super::tooltip::TooltipExt;
+use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
 use crate::{LibraryMenu, State};
 use rune::{
     Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text_input,
 };
+use slktr_core::tooltips::TooltipId;
 
 /// Shared focus target for the inline new-crate / rename-crate text field.
 pub(crate) const CRATE_EDIT_INPUT_KEY: &str = "library-new-crate-input";
 
 /// Compact sidebar row height; keeps dense trees readable at 720 pt.
 const SIDEBAR_ROW_H: f32 = 26.0;
+/// Vertical space between rows of one section.
+const SIDEBAR_ROW_GAP: f32 = 2.0;
 /// Per-level tree indent for imported playlists and nested folders.
 const TREE_INDENT: f32 = 10.0;
 const TREE_INDENT_MAX_DEPTH: usize = 8;
@@ -128,6 +132,7 @@ fn nav_row(
         );
     }
     shell
+        .dynamic_tooltip(caption, Some(format!("{count} tracks")))
         .child(
             label(
                 caption,
@@ -211,6 +216,7 @@ fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRow
     }
 
     row_el
+        .dynamic_tooltip(item.label.clone(), Some(format!("{} tracks", item.count)))
         .child(
             label(
                 &item.label,
@@ -290,11 +296,74 @@ fn collection_section(state: &State, p: &Palette) -> El {
         )
 }
 
+/// One custom crate row as a drop target for desktop files and in-app track drags. `gap` is the
+/// space below the row. It belongs to the target, so a drag moving between adjacent crates never
+/// crosses a strip that would hand the drop to the sidebar behind them.
+fn crate_drop_row(state: &State, p: &Palette, item: &LibrarySidebarItem, gap: f32) -> El {
+    let mut row = nav_row(state, p, item.selection.clone(), &item.label, item.count);
+    if state.is_user_crate_drag_hovered(&item.label) {
+        row = row
+            .fill(p.deck_a.alpha(0.22))
+            .hover_fill(p.deck_a.alpha(0.22))
+            .border(2.0, p.deck_a);
+    }
+    let files_name = item.label.clone();
+    let rejected_name = item.label.clone();
+    let file_hover_name = item.label.clone();
+    let track_hover_name = item.label.clone();
+    let track_name = item.label.clone();
+    col()
+        .key(format!("library-sidebar-crate-drop-{}", item.label))
+        .w_full()
+        .h(SIDEBAR_ROW_H + gap)
+        .min_h(SIDEBAR_ROW_H + gap)
+        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            move |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_file_drop(DropTarget::UserCrate(files_name.clone()), paths);
+            },
+        )
+        .on_drop_rejected(
+            move |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_rejected_drop(DropTarget::UserCrate(rejected_name.clone()), paths);
+            },
+        )
+        .on_drop_hover(move |state: &mut State, over: bool, _: &mut Tx| {
+            state.set_drag_hover(DropTarget::UserCrate(file_hover_name.clone()), over);
+        })
+        .accepts_payload(|_: &State, payload: &rune::DragPayload| payload.is::<TrackDragPayload>())
+        .on_payload_hover(
+            move |state: &mut State, hover: &rune::PayloadHover, _: &mut Tx| {
+                if hover.over() {
+                    state.set_track_drag_hover(Some(TrackDropTarget::UserCrate(
+                        track_hover_name.clone(),
+                    )));
+                } else if state.is_user_crate_track_drag_hovered(&track_hover_name) {
+                    state.set_track_drag_hover(None);
+                }
+            },
+        )
+        .on_payload_drop_as(
+            move |state: &mut State, payload: &TrackDragPayload, _, _: &mut Tx| {
+                state.handle_track_drop(
+                    payload.clone(),
+                    TrackDropTarget::UserCrate(track_name.clone()),
+                );
+            },
+        )
+        .child(row)
+}
+
 fn crates_section(state: &State, p: &Palette) -> El {
     let crates = state.library_custom_crates();
     let creating = state.library_creating_crate;
     let renaming = state.library_renaming.as_deref();
-    let mut section = col().w_full().gap(2.0).child(section_header(p, "CRATES"));
+    let mut section = col()
+        .w_full()
+        .gap(SIDEBAR_ROW_GAP)
+        .child(section_header(p, "CRATES"));
     if creating && renaming.is_none() {
         section = section.child(crate_edit_row(state, p, false));
     }
@@ -304,20 +373,24 @@ fn crates_section(state: &State, p: &Palette) -> El {
             section = section.child(empty_hint(p, "No crates yet"));
         }
     } else {
-        for item in &crates {
+        // Each row carries the gap below it, so the list itself has none.
+        let mut rows = col().key("library-sidebar-crate-rows").w_full();
+        for (index, item) in crates.iter().enumerate() {
+            let gap = if index + 1 < crates.len() {
+                SIDEBAR_ROW_GAP
+            } else {
+                0.0
+            };
             if creating && renaming == Some(item.label.as_str()) {
-                section = section.child(crate_edit_row(state, p, true));
+                rows = rows
+                    .child(crate_edit_row(state, p, true))
+                    .child(el().h(gap).min_h(gap));
                 renamed_inline = true;
             } else {
-                section = section.child(nav_row(
-                    state,
-                    p,
-                    item.selection.clone(),
-                    &item.label,
-                    item.count,
-                ));
+                rows = rows.child(crate_drop_row(state, p, item, gap));
             }
         }
+        section = section.child(rows);
     }
     if creating && renaming.is_some() && !renamed_inline {
         section = section.child(crate_edit_row(state, p, true));
@@ -338,7 +411,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
                 "library-sidebar-new-smart-crate",
                 &PLUS,
                 "Create new Smart Crate",
-                "New Smart Crate",
+                TooltipId::LibraryNewSmartCrate,
                 |state, tx| {
                     state.open_smart_crate_modal_create();
                     tx.focus(super::smart_crate_modal::SMART_CRATE_NAME_KEY, true);
@@ -358,6 +431,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
             let menu = LibraryMenu::SmartCrate(smart_crate.id.clone());
             section = section.child(
                 sidebar_row_shell(p, key, accessible, selected)
+                    .dynamic_tooltip(smart_crate.name.clone(), Some(format!("{count} tracks")))
                     .on_press(move |state: &mut State| {
                         state.library_select_sidebar(selection_for_press.clone());
                     })
@@ -424,7 +498,7 @@ fn header_icon_button(
     key: &'static str,
     glyph: &'static Icon,
     accessible: &'static str,
-    help: &'static str,
+    tip: TooltipId,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     el().key(key)
@@ -444,12 +518,39 @@ fn header_icon_button(
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
         .child(icon(glyph, ICON_MD).color(p.muted))
-        .help(help)
+        .tooltip(tip)
+}
+
+/// Makes `target` import desktop files and folders into the library. The sidebar and its splitter
+/// share it, so the strip between the sidebar and the table is no dead zone.
+fn library_drop_target(target: El) -> El {
+    target
+        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_file_drop(DropTarget::Crate(0), paths);
+            },
+        )
+        .on_drop_rejected(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
+                state.handle_rejected_drop(DropTarget::Crate(0), paths);
+            },
+        )
+        .on_drop_hover(|state: &mut State, over: bool, _: &mut Tx| {
+            state.set_drag_hover(DropTarget::Crate(0), over);
+        })
 }
 
 pub(crate) fn library_sidebar(state: &State) -> El {
     let p = palette(state.settings.theme);
-    let drop_hover = state.drag_hover_target(DropTarget::Crate(0));
+    // A hovered crate row shows its own highlight, so the sidebar behind it stays plain.
+    let drop_hover = state.drag_hover_target(DropTarget::Crate(0))
+        && !state
+            .library_custom_crates()
+            .iter()
+            .any(|item| state.is_user_crate_drag_hovered(&item.label));
     let width = state.effective_sidebar_width();
 
     let header = row()
@@ -468,7 +569,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             "library-sidebar-new-crate",
             &NEW_CRATE,
             "Create new crate",
-            "New crate (+ CRATE)",
+            TooltipId::LibraryNewCrate,
             |state, tx| {
                 state.begin_crate_edit(None, Vec::new());
                 tx.focus(CRATE_EDIT_INPUT_KEY, true);
@@ -479,11 +580,11 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             "library-sidebar-add-folder",
             &FOLDER_PLUS,
             "Add folder to library",
-            "Add folder (+ FOLDER)",
+            TooltipId::LibraryAddFolder,
             |_, tx| choose_crate_folder(tx),
         ));
 
-    panel_col(p)
+    library_drop_target(panel_col(p))
         .key("library-sidebar")
         .w(width)
         .min_w(f32::from(crate::preset::SIDEBAR_WIDTH_MIN))
@@ -496,22 +597,6 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             if drop_hover { 2.0 } else { 1.0 },
             if drop_hover { p.deck_a } else { p.line },
         )
-        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
-            paths.iter().any(|path| accepts_folder_or_audio(path))
-        })
-        .on_drop_files(
-            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
-                state.handle_file_drop(DropTarget::Crate(0), paths);
-            },
-        )
-        .on_drop_rejected(
-            |state: &mut State, paths: &[std::path::PathBuf], _: &mut Tx| {
-                state.handle_rejected_drop(DropTarget::Crate(0), paths);
-            },
-        )
-        .on_drop_hover(|state: &mut State, over: bool, _: &mut Tx| {
-            state.set_drag_hover(DropTarget::Crate(0), over);
-        })
         .child(header)
         .child(divider(p))
         .child(
@@ -532,7 +617,8 @@ pub(crate) fn library_sidebar(state: &State) -> El {
 
 pub(crate) fn sidebar_splitter(state: &State) -> El {
     let p = palette(state.settings.theme);
-    el().key("library-sidebar-splitter")
+    library_drop_target(el())
+        .key("library-sidebar-splitter")
         .role("separator")
         .label("Resize library sidebar, double-click to reset")
         .w(6.0)

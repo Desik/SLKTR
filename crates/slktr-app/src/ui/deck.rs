@@ -10,6 +10,7 @@ use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON_SMALL, TYPE_META, label,
     palette,
 };
+use super::tooltip::TooltipExt;
 use crate::audio::input::{
     INPUT_WAVEFORM_BINS, MAX_LIVE_BUFFER_MS, MAX_LIVE_HPF_HZ, MIN_LIVE_BUFFER_MS, MIN_LIVE_HPF_HZ,
 };
@@ -22,6 +23,7 @@ use rune::{
     Color, Cursor, Drag, El, Icon, LoopSpec, Phase, Shape, TextStyle, canvas_with,
     canvas_with_live, col, el, icon, row, text,
 };
+use slktr_core::tooltips::TooltipId;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -898,6 +900,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     if !live {
         play = play.learn_press(state, MidiAction::DeckPlayPause(deck));
     }
+    play = play.tooltip(TooltipId::DeckPlay);
 
     let mut cue = file_only(
         labeled_icon_button(
@@ -922,6 +925,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     if !live {
         cue = cue.learn_press(state, MidiAction::DeckCue(deck));
     }
+    cue = cue.tooltip(TooltipId::DeckCue);
 
     let rewind = if compact {
         file_only(
@@ -968,6 +972,10 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             }),
         )
     };
+    let rewind = rewind.dynamic_tooltip(
+        "Return to start",
+        Some("Jump back to the start of the track.".to_owned()),
+    );
     let previous = file_only(
         labeled_icon_button(
             p,
@@ -986,6 +994,8 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         }),
     );
 
+    let previous = previous.dynamic_tooltip("Previous crate track", None);
+
     let next = file_only(
         labeled_icon_button_trailing(
             p,
@@ -1003,6 +1013,8 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             }
         }),
     );
+
+    let next = next.dynamic_tooltip("Next crate track", None);
 
     // The primary transport group is capped at ~60% of the deck row width on wide windows and
     // shrinks cleanly on narrow ones; PLAY takes a slightly larger share while CUE / PREV / NEXT
@@ -1035,7 +1047,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         .key(format!("deck-{deck}-loop"))
         .role("button")
         .label(format!("Auto-loop {count} beats"))
-        .help("Toggle auto-loop at the armed length (Shift: toggle latch)")
+        .tooltip_with_note(TooltipId::DeckAutoLoop, "Shift: toggle latch.")
         .focusable(true)
         .size(LOOP_CENTER_W, CONTROL_H_SMALL)
         .px(0.0)
@@ -1095,7 +1107,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             .py(0.0)
             .shrink_by(0.0)
             .center()
-            .help("Halve loop (Shift: set loop A)"),
+            .tooltip(TooltipId::DeckLoopHalve),
         ))
         .child(loop_button)
         .child(file_only(
@@ -1118,7 +1130,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             .py(0.0)
             .shrink_by(0.0)
             .center()
-            .help("Double loop (Shift: set loop B)"),
+            .tooltip(TooltipId::DeckLoopDouble),
         ));
     row()
         .w_full()
@@ -1274,6 +1286,16 @@ pub(super) fn hot_cue_grid_strip(
         } else if enabled {
             pad = pad.learn_press(state, MidiAction::HotCue { deck, slot });
         }
+        pad = pad.tooltip_with_note(
+            TooltipId::DeckHotCue,
+            match cue {
+                Some(cue) => format!(
+                    "{} · Shift or right-click: clear",
+                    cue.label.as_deref().unwrap_or("cue")
+                ),
+                None => "Empty: click to save a cue here.".to_owned(),
+            },
+        );
         strip = strip.child(pad);
     }
 
@@ -1301,7 +1323,7 @@ pub(super) fn hot_cue_grid_strip(
                     state.beat_jump(deck, -beats);
                 },
             )
-            .help("Beat jump back by the armed size")
+            .tooltip(TooltipId::DeckBeatJumpBack)
             .size(JUMP_STEP_W, HOT_CUE_STRIP_H)
             .shrink_by(0.0)
             .px(0.0)
@@ -1328,7 +1350,10 @@ pub(super) fn hot_cue_grid_strip(
                 .cursor(Cursor::Pointer)
                 .disabled(!jump_enabled)
                 .opacity(jump_opacity)
-                .help("Beat jump size (click: 4→8→16, right-click: back)")
+                .tooltip_with_note(
+                    TooltipId::DeckBeatJumpSize,
+                    "Click: 4→8→16 · Right-click: back",
+                )
                 .child(label(
                     &jump_size_text,
                     TYPE_BUTTON_SMALL,
@@ -1354,7 +1379,7 @@ pub(super) fn hot_cue_grid_strip(
                     state.beat_jump(deck, beats);
                 },
             )
-            .help("Beat jump forward by the armed size")
+            .tooltip(TooltipId::DeckBeatJumpForward)
             .size(JUMP_STEP_W, HOT_CUE_STRIP_H)
             .shrink_by(0.0)
             .px(0.0)
@@ -1412,7 +1437,10 @@ fn live_clip_pill(state: &State, deck: usize) -> El {
         .fill(if clip { p.red } else { p.well })
         .border(1.0, if clip { p.red } else { p.line })
         .center()
-        .help("Latched live input clip; click the OK/DROPS badge to reset.")
+        .dynamic_tooltip(
+            "Live input clip",
+            Some("Stays lit after a clip. Click the OK/DROPS badge to reset.".to_owned()),
+        )
         .child(label(
             "CLIP",
             8.0,
@@ -1453,9 +1481,12 @@ fn live_health_badge(state: &State, deck: usize) -> El {
         .label(format!(
             "Live input health {caption}: {underruns} underruns, {overruns} overruns. Activate to reset."
         ))
-        .help(format!(
-            "Live input health: UR {underruns} · OR {overruns} ({underruns} underruns, {overruns} overruns). Click to reset counters and clip latch."
-        ))
+        .dynamic_tooltip(
+            "Live input health",
+            Some(format!(
+                "{underruns} underruns, {overruns} overruns. Click to reset counters and clip latch."
+            )),
+        )
         .focusable(true)
         .h(CONTROL_H_SMALL)
         .px(6.0)
@@ -1608,11 +1639,14 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
     } else {
         "Live input OFF (standby); activate to turn ON"
     })
-    .help(if live_on {
-        "Turn live input OFF (standby)"
-    } else {
-        "Turn live input ON"
-    });
+    .dynamic_tooltip(
+        if live_on {
+            "Turn live input OFF (standby)"
+        } else {
+            "Turn live input ON"
+        },
+        None,
+    );
     let mute = tiny_button(
         p,
         format!("deck-{deck}-live-mute"),
@@ -1635,11 +1669,17 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
     } else {
         "Mute live input"
     })
-    .help(if !live_on {
-        "MUTE is available when the live input is ON"
-    } else {
-        "Silence this deck's live input while keeping the capture stream warm"
-    })
+    .dynamic_tooltip(
+        "Mute live input",
+        Some(
+            if !live_on {
+                "Available when the live input is ON."
+            } else {
+                "Silence this deck's live input without stopping it."
+            }
+            .to_owned(),
+        ),
+    )
     .disabled(!live_on)
     .opacity(if live_on { 1.0 } else { LIVE_DISABLED_OPACITY });
     let device = dropdown_trigger(state, p, DropdownId::DeckInput(deck), accent, 280.0)
@@ -1837,7 +1877,7 @@ fn live_knob(
                 .origin(0.5, 0.5)
                 .rotate(angle),
         );
-    col()
+    let knob = col()
         .key(key)
         .role("slider")
         .label(format!(
@@ -1893,7 +1933,22 @@ fn live_knob(
             LiveKnobKind::Hpf => state.set_live_hpf_hz(deck, 0.0),
             LiveKnobKind::Width => state.set_live_width_pct(deck, 100.0),
             LiveKnobKind::Buf => state.set_live_buf_ms(deck, 25.0),
-        })
+        });
+    match kind {
+        LiveKnobKind::Gain => knob.tooltip(TooltipId::MixerChannelGain),
+        LiveKnobKind::Hpf => knob.dynamic_tooltip(
+            "Live low cut",
+            Some("Remove the deepest sounds from the live input.".to_owned()),
+        ),
+        LiveKnobKind::Width => knob.dynamic_tooltip(
+            "Live stereo width",
+            Some("Make the live input narrower or wider.".to_owned()),
+        ),
+        LiveKnobKind::Buf => knob.dynamic_tooltip(
+            "Live buffer",
+            Some("Use less for less delay, or more to stop crackles.".to_owned()),
+        ),
+    }
 }
 
 /// 2x2 live knob block: GAIN / HPF on the top row, WIDTH / BUF on the bottom row, separated by
@@ -2023,19 +2078,14 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
         })
         .hover_border(if active { color } else { color.alpha(0.75) })
         .cursor(Cursor::Pointer)
-        .help(if save_armed {
-            format!(
-                "Overwrite live preset {} ({}) with the current BUF/HPF/WIDTH.",
-                slot + 1,
-                preset.label
-            )
-        } else {
-            format!(
-                "Recall live preset {}: {} ({subline}).",
-                slot + 1,
-                preset.label
-            )
-        })
+        .dynamic_tooltip(
+            format!("Live preset {}: {}", slot + 1, preset.label),
+            Some(if save_armed {
+                "Overwrite it with the current BUF/HPF/WIDTH.".to_owned()
+            } else {
+                format!("Recall it ({subline}).")
+            }),
+        )
         .on_press(move |state: &mut State| state.press_live_preset(deck, slot))
         .child(
             row()
@@ -2126,11 +2176,17 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     .py(0.0)
     .center()
     .label("Save current live settings to a preset")
-    .help(if save_armed {
-        "Preset save armed: click a pad to overwrite it with the current BUF/HPF/WIDTH. Click SAVE again to cancel."
-    } else {
-        "Arm preset overwrite: the next pad click stores current BUF/HPF/WIDTH in that slot."
-    });
+    .dynamic_tooltip(
+        "Save live preset",
+        Some(
+            if save_armed {
+                "Click a pad to overwrite it with the current BUF/HPF/WIDTH. Click SAVE again to cancel."
+            } else {
+                "The next pad click stores the current BUF/HPF/WIDTH in that slot."
+            }
+            .to_owned(),
+        ),
+    );
     let reset = action(
         format!("deck-{deck}-live-preset-reset"),
         "RESET",
@@ -2150,11 +2206,17 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     .py(0.0)
     .center()
     .label("Reset live knobs to flat defaults and clear preset selection")
-    .help(if can_reset {
-        "Reset GAIN +0.0 dB, HPF OFF, WIDTH 100%, BUF 25 ms and clear the active preset."
-    } else {
-        "Reset is available when a live knob is off its flat default or a preset is selected."
-    })
+    .dynamic_tooltip(
+        "Reset live knobs",
+        Some(
+            if can_reset {
+                "GAIN +0.0 dB, HPF OFF, WIDTH 100%, BUF 25 ms, and no active preset."
+            } else {
+                "Available when a knob is changed or a preset is selected."
+            }
+            .to_owned(),
+        ),
+    )
     .disabled(!can_reset)
     .opacity(if can_reset { 1.0 } else { 0.42 });
     row()

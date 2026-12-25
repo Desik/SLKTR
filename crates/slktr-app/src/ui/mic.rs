@@ -13,12 +13,14 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
     panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::audio::capture::CaptureState;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::{DropdownId, State};
 use rune::{Color, El, TextStyle, col, el, row, text};
+use slktr_core::tooltips::TooltipId;
 
 /// Fixed strip height for the horizontal Mic Channel preamp bar.
 pub(crate) const MIC_STRIP_H: f32 = 68.0;
@@ -164,7 +166,8 @@ pub(crate) fn mic_strip(state: &State) -> El {
             .px(0.0)
             .py(0.0)
             .center()
-            .learn_press(state, ParamId::MIC_MUTE),
+            .learn_press(state, ParamId::MIC_MUTE)
+            .tooltip(TooltipId::MixerMicMute),
         )
         .child(
             momentary_button(
@@ -180,7 +183,7 @@ pub(crate) fn mic_strip(state: &State) -> El {
             .px(0.0)
             .py(0.0)
             .center()
-            .help("Push-to-Talk (momentary, overrides MUTE while held)")
+            .tooltip_with_note(TooltipId::MixerMicPtt, "Overrides MUTE while held.")
             .learn_press(state, MidiAction::MicPtt),
         );
 
@@ -241,7 +244,11 @@ pub(crate) fn mic_strip(state: &State) -> El {
                     .px(0.0)
                     .py(0.0)
                     .center()
-                    .learn_press(state, ParamId::MIC_TALKOVER_ENABLED),
+                    .learn_press(state, ParamId::MIC_TALKOVER_ENABLED)
+                    .dynamic_tooltip(
+                        "Talkover",
+                        Some("Turn the music down while you speak.".to_owned()),
+                    ),
                 )
                 .child(talkover_status),
         )

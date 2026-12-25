@@ -4,8 +4,10 @@
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label, palette,
 };
+use super::tooltip::TooltipExt;
 use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, State};
 use rune::{Color, Cursor, El, col, el, row};
+use slktr_core::tooltips::TooltipId;
 
 const EXIT_MODAL_WIDTH: f32 = 430.0;
 const EXIT_BUTTON_W: f32 = 96.0;
@@ -119,17 +121,18 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
     };
     let (cancel, confirm) = if stop {
         (
-            modal_button(p, "stop-cancel", "CANCEL", false),
+            modal_button(p, "stop-cancel", "CANCEL", false).tooltip(TooltipId::ExitModalCancel),
             modal_button(p, "stop-confirm", "STOP", true)
+                .tooltip(TooltipId::FooterStopAll)
                 .on_press(|state: &mut State| state.resolve_stop(true)),
         )
     } else {
         let cancel = modal_button(p, "exit-confirm-cancel", "CANCEL", false)
             .label("Cancel closing SLKTR (Esc)")
-            .help("Keep SLKTR open (Esc)");
+            .tooltip(TooltipId::ExitModalCancel);
         let exit = modal_button(p, "exit-confirm-exit", "EXIT", true)
             .label("Exit SLKTR")
-            .help("Close SLKTR and stop the audio engine")
+            .tooltip(TooltipId::ExitModalConfirm)
             .on_press(|state: &mut State, tx: &mut rune::Tx| {
                 state.confirm_exit_confirmation();
                 tx.close_window();

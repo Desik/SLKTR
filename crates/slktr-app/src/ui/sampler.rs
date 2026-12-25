@@ -8,12 +8,14 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette,
     panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::audio::sampler::{PAD_COUNT, PadPlayMode};
 use crate::drop_files::{DropTarget, accepts_audio_file};
 use crate::midi::mapping::MidiAction;
 use crate::params::{ParamId, format_gain_db};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Live, col, el, row};
+use slktr_core::tooltips::TooltipId;
 use std::path::PathBuf;
 
 /// One panel height with no extra window height: a 24 pt header and a 116 pt body row.
@@ -231,6 +233,14 @@ fn sample_pad(state: &State, index: usize) -> El {
         );
 
     el().key(format!("sample-{index}"))
+        .tooltip_with_note(
+            TooltipId::SamplerPad,
+            if loaded {
+                format!("Pad {:02}: {name}", index + 1)
+            } else {
+                format!("Pad {:02}: empty", index + 1)
+            },
+        )
         .role("button")
         .label(if loaded {
             format!("Pad {:02}: {name}", index + 1)
@@ -253,7 +263,13 @@ fn sample_pad(state: &State, index: usize) -> El {
             p.well
         })
         .border(
-            if drop_hover || highlighted { 1.5 } else { 1.0 },
+            if drop_hover {
+                2.0
+            } else if highlighted {
+                1.5
+            } else {
+                1.0
+            },
             if drop_hover {
                 accent
             } else if highlighted {
@@ -262,7 +278,9 @@ fn sample_pad(state: &State, index: usize) -> El {
                 p.line
             },
         )
-        .hover_border(if drop_hover || highlighted {
+        .hover_border(if drop_hover {
+            accent
+        } else if highlighted {
             highlight_color
         } else {
             p.control_hover_line
@@ -403,33 +421,36 @@ fn inspector_header(state: &State, p: &Palette, selected: usize) -> El {
                 .items_center()
                 .gap(4.0)
                 .shrink_by(0.0)
-                .child(bay_button(
-                    p,
-                    "pad-cue",
-                    "CUE",
-                    cueing,
-                    p.blue,
-                    true,
-                    move |state| state.toggle_pad_cue(selected),
-                ))
-                .child(bay_button_tx(
-                    p,
-                    "load-pad",
-                    "LOAD",
-                    false,
-                    p.green,
-                    false,
-                    move |state, tx| choose_sample(tx, state.selected_pad),
-                ))
-                .child(bay_button(
-                    p,
-                    "clear-pad",
-                    "CLR",
-                    false,
-                    p.red,
-                    true,
-                    |state| state.clear_sample(state.selected_pad),
-                )),
+                .child(
+                    bay_button(p, "pad-cue", "CUE", cueing, p.blue, true, move |state| {
+                        state.toggle_pad_cue(selected)
+                    })
+                    .dynamic_tooltip(
+                        "Cue pad",
+                        Some("Hear this pad in your headphones.".to_owned()),
+                    ),
+                )
+                .child(
+                    bay_button_tx(
+                        p,
+                        "load-pad",
+                        "LOAD",
+                        false,
+                        p.green,
+                        false,
+                        move |state, tx| choose_sample(tx, state.selected_pad),
+                    )
+                    .dynamic_tooltip(
+                        "Load sample",
+                        Some("Choose a sound file for this pad.".to_owned()),
+                    ),
+                )
+                .child(
+                    bay_button(p, "clear-pad", "CLR", false, p.red, true, |state| {
+                        state.clear_sample(state.selected_pad)
+                    })
+                    .tooltip(TooltipId::SamplerPadClear),
+                ),
         )
 }
 
@@ -491,11 +512,8 @@ fn waveform(state: &State, p: &Palette) -> El {
         .grow(1.0)
         .min_h(32.0)
         .radius(HARDWARE_RADIUS)
-        .fill(if drop_hover { accent.alpha(0.18) } else { p.bg })
-        .border(
-            if drop_hover { 1.5 } else { 1.0 },
-            if drop_hover { accent } else { p.line },
-        )
+        .fill(p.bg)
+        .border(1.0, p.line)
         .clip_x()
         .cursor(Cursor::Pointer)
         .accepts_drag(|_: &State, paths: &[PathBuf]| {
@@ -512,7 +530,15 @@ fn waveform(state: &State, p: &Palette) -> El {
             },
         )
         .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
-            state.set_drag_hover(DropTarget::SamplePad(selected), over);
+            if over {
+                state.set_drag_hover(DropTarget::SamplePad(selected), true);
+            } else {
+                // The selected pad can change during the drag (a MIDI hit), so the pad lit on
+                // entry may not be this one. Only one target is hovered at a time.
+                for pad in 0..PAD_COUNT {
+                    state.set_drag_hover(DropTarget::SamplePad(pad), false);
+                }
+            }
         });
 
     if loaded && let Some(buckets) = overview {
@@ -610,7 +636,10 @@ fn waveform(state: &State, p: &Palette) -> El {
                     ))),
             );
     }
-    well
+    // Drawn last, so the waveform and START dimming cannot cover the border.
+    well.children(drop_hover.then(|| {
+        super::library_table::drop_highlight(p, "pad-waveform-drop-highlight", accent, None)
+    }))
 }
 
 fn inspector_knob<F>(
@@ -667,13 +696,21 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
                 p.green,
                 move |state| state.set_pad_play_mode(selected, PadPlayMode::OneShot),
             )
-            .learn_press(state, play_mode),
+            .learn_press(state, play_mode)
+            .dynamic_tooltip(
+                "One shot",
+                Some("Play the sound once per press.".to_owned()),
+            ),
         )
         .child(
             seg_button(p, "pad-play-loop", "LOOP", looping, p.green, move |state| {
                 state.set_pad_play_mode(selected, PadPlayMode::Loop)
             })
-            .learn_press(state, play_mode),
+            .learn_press(state, play_mode)
+            .dynamic_tooltip(
+                "Loop",
+                Some("Repeat the sound until you stop it.".to_owned()),
+            ),
         );
 
     let gain = inspector_knob(
@@ -765,7 +802,11 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     state.toggle_sampler_through_kills();
                 }
             })
-            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS),
+            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS)
+            .dynamic_tooltip(
+                "Direct",
+                Some("Send samples past the isolator cuts.".to_owned()),
+            ),
         )
         .child(
             seg_button(p, "sampler-thru", "THRU KILLS", through, p.amber, |state| {
@@ -773,7 +814,11 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     state.toggle_sampler_through_kills();
                 }
             })
-            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS),
+            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS)
+            .dynamic_tooltip(
+                "Through kills",
+                Some("Send samples through the isolator cuts.".to_owned()),
+            ),
         );
 
     let header = row()
@@ -797,52 +842,82 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     row()
                         .items_center()
                         .gap(3.0)
-                        .child(bay_button_tx(
-                            p,
-                            "sample-kit-new",
-                            "NEW",
-                            false,
-                            p.green,
-                            false,
-                            |_, tx| super::actions::new_sample_kit(tx),
-                        ))
-                        .child(bay_button_tx(
-                            p,
-                            "sample-kit-load",
-                            "LOAD",
-                            false,
-                            p.blue,
-                            false,
-                            |_, tx| super::actions::load_sample_kit(tx),
-                        ))
-                        .child(bay_button_tx(
-                            p,
-                            "sample-kit-save",
-                            "SAVE",
-                            false,
-                            p.blue,
-                            false,
-                            |state, tx| super::actions::save_sample_kit_as(state, tx),
-                        ))
-                        .child(bay_button(
-                            p,
-                            "sample-kit-reset",
-                            "RESET",
-                            false,
-                            p.amber,
-                            false,
-                            State::reset_sample_kit,
-                        )),
+                        .child(
+                            bay_button_tx(
+                                p,
+                                "sample-kit-new",
+                                "NEW",
+                                false,
+                                p.green,
+                                false,
+                                |_, tx| super::actions::new_sample_kit(tx),
+                            )
+                            .dynamic_tooltip(
+                                "New sample kit",
+                                Some("Start an empty set of pads.".to_owned()),
+                            ),
+                        )
+                        .child(
+                            bay_button_tx(
+                                p,
+                                "sample-kit-load",
+                                "LOAD",
+                                false,
+                                p.blue,
+                                false,
+                                |_, tx| super::actions::load_sample_kit(tx),
+                            )
+                            .dynamic_tooltip(
+                                "Load sample kit",
+                                Some("Open a saved set of pads.".to_owned()),
+                            ),
+                        )
+                        .child(
+                            bay_button_tx(
+                                p,
+                                "sample-kit-save",
+                                "SAVE",
+                                false,
+                                p.blue,
+                                false,
+                                |state, tx| super::actions::save_sample_kit_as(state, tx),
+                            )
+                            .dynamic_tooltip(
+                                "Save sample kit",
+                                Some("Save these pads as a kit.".to_owned()),
+                            ),
+                        )
+                        .child(
+                            bay_button(
+                                p,
+                                "sample-kit-reset",
+                                "RESET",
+                                false,
+                                p.amber,
+                                false,
+                                State::reset_sample_kit,
+                            )
+                            .dynamic_tooltip(
+                                "Reset sample kit",
+                                Some("Go back to the built-in pads.".to_owned()),
+                            ),
+                        ),
                 )
-                .child(bay_button(
-                    p,
-                    "sampler-edit-mode",
-                    "EDIT PAD",
-                    state.pad_edit_mode,
-                    p.amber,
-                    true,
-                    State::toggle_pad_edit_mode,
-                ))
+                .child(
+                    bay_button(
+                        p,
+                        "sampler-edit-mode",
+                        "EDIT PAD",
+                        state.pad_edit_mode,
+                        p.amber,
+                        true,
+                        State::toggle_pad_edit_mode,
+                    )
+                    .dynamic_tooltip(
+                        "Edit pads",
+                        Some("Touch a pad to select it without playing it.".to_owned()),
+                    ),
+                )
                 .child(label(
                     if state.pad_edit_mode {
                         "TOUCH PAD TO SELECT"
@@ -860,15 +935,21 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                 .gap(8.0)
                 .child(label("ROUTE", TYPE_META, 700.0, p.dim))
                 .child(route_switch)
-                .child(bay_button(
-                    p,
-                    "sampler-stop-all",
-                    "STOP ALL",
-                    false,
-                    p.red,
-                    true,
-                    State::stop_all_samples,
-                )),
+                .child(
+                    bay_button(
+                        p,
+                        "sampler-stop-all",
+                        "STOP ALL",
+                        false,
+                        p.red,
+                        true,
+                        State::stop_all_samples,
+                    )
+                    .dynamic_tooltip(
+                        "Stop all samples",
+                        Some("Stop every sample that is playing.".to_owned()),
+                    ),
+                ),
         );
 
     let body = row()

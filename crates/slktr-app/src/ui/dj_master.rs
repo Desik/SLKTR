@@ -5,12 +5,14 @@
 use super::controls::{KnobLayout, knob, master_channel_meter, stacked_compact_knob};
 use super::learn::LearnControl;
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label, palette, panel_col};
+use super::tooltip::TooltipExt;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::preset::LayoutMode;
 use crate::{MasterSideMode, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
+use slktr_core::tooltips::TooltipId;
 
 /// Fixed outer width of the unified master module, matched by the lower COLOR/GLUE bay.
 pub(super) const PANEL_WIDTH: f32 = 292.0;
@@ -109,6 +111,7 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
         } else {
             "Deck B FX HOLD (momentary)"
         })
+        .tooltip(TooltipId::MixerChannelFxPunch)
         .focusable(true)
         .size(width, height)
         .shrink_by(0.0)
@@ -139,6 +142,7 @@ fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
         .key(format!("dj-master-deck-{deck}-fx"))
         .role("button")
         .label(if deck == 0 { "Deck A FX" } else { "Deck B FX" })
+        .tooltip(TooltipId::MixerChannelFxSend)
         .checked(enabled)
         .focusable(true)
         .size(22.0, 20.0)
@@ -331,6 +335,7 @@ fn phones(state: &State, p: &Palette, d: usize) -> El {
     })
     .role("button")
     .label(if d == 0 { "Cue deck A" } else { "Cue deck B" })
+    .tooltip(TooltipId::MixerChannelCue)
     .checked(on)
     .focusable(true)
     .cursor(Cursor::Pointer)
@@ -361,6 +366,8 @@ fn cue_pills(state: &State, p: &Palette) -> El {
             CUE_PILL_H,
             |s| s.toggle_cue_split(),
         )
+        .label("Split cue")
+        .tooltip(TooltipId::MixerSplitCue)
         .w(44.)
         .learn_press(state, ParamId::CUE_SPLIT_MONO),
     )
@@ -443,6 +450,7 @@ pub(crate) fn dj_master_panel(state: &State) -> El {
     let left_col = if single_deck && state.visible_single_deck != 0 {
         side_column(state, p, 0)
             .disabled(true)
+            .inert()
             .opacity(INACTIVE_DECK_OPACITY)
     } else {
         side_column(state, p, 0)
@@ -450,6 +458,7 @@ pub(crate) fn dj_master_panel(state: &State) -> El {
     let right_col = if single_deck && state.visible_single_deck != 1 {
         side_column(state, p, 1)
             .disabled(true)
+            .inert()
             .opacity(INACTIVE_DECK_OPACITY)
     } else {
         side_column(state, p, 1)

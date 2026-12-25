@@ -11,9 +11,11 @@ use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
     panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::State;
 use crate::preset::LayoutMode;
 use rune::{Color, Cursor, El, TextStyle, el, row, text_input};
+use slktr_core::tooltips::TooltipId;
 
 /// Fixed strip height, matching the toolbar slot beneath the Deck A / Master / Deck B row.
 pub(super) const TOOLBAR_H: f32 = 44.0;
@@ -56,6 +58,7 @@ where
     el().key(key)
         .role("button")
         .label(accessible)
+        .dynamic_tooltip(accessible, None)
         .checked(active)
         .focusable(true)
         .h(CONTROL_H_SMALL)
@@ -82,6 +85,7 @@ fn search_clear_button(p: &Palette) -> El {
     el().key("library-search-clear")
         .role("button")
         .label("Clear library search")
+        .tooltip(TooltipId::LibrarySearchClear)
         .focusable(true)
         .size(18.0, 18.0)
         .min_w(18.0)
@@ -126,7 +130,8 @@ fn search_well(state: &State, p: &Palette) -> El {
                 .py(4.0)
                 .fill(Color::TRANSPARENT)
                 .on_edit(|state: &mut State| &mut state.library_search_edit)
-                .on_input_change(|state: &mut State, _| state.library_search_changed()),
+                .on_input_change(|state: &mut State, _| state.library_search_changed())
+                .tooltip(TooltipId::LibrarySearch),
         );
     if has_text {
         well = well.child(search_clear_button(p));
@@ -218,7 +223,7 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         p.deck_a,
         if c { 26. } else { 48. },
     )
-    .help("Queue (F12)")
+    .tooltip(TooltipId::LibraryQueueToggle)
     .on_press(State::toggle_queue_panel);
     let badge = el()
         .px(3.)
@@ -240,12 +245,15 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                 &super::icons::FOLDER_PLUS,
                 62.,
             )
-            .help("Add folder (F8)")
+            .tooltip(TooltipId::LibraryAddFolder)
             .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx)),
         )
         .child(
             action("library-import", "IMPORT", &super::icons::IMPORT, 54.)
-                .help("Import crate (F9)")
+                .dynamic_tooltip(
+                    "Import crate (F9)",
+                    Some("Bring crates from other DJ software into the library.".to_owned()),
+                )
                 .on_press(|_: &mut State, tx: &mut rune::Tx| import_crate(tx)),
         )
         .child(
@@ -259,11 +267,14 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                 },
                 60.,
             )
-            .help(if active {
-                "Cancel analysis (F10)"
-            } else {
-                "Analyze tracks (F10)"
-            })
+            .tooltip_with_note(
+                TooltipId::LibraryAnalyze,
+                if active {
+                    "Click to cancel."
+                } else {
+                    "Click to start."
+                },
+            )
             .on_press(State::toggle_analysis),
         )
         .child(queue)

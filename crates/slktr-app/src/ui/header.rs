@@ -12,11 +12,13 @@ use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
     TYPE_BUTTON, TYPE_META, label, mono, palette, panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::overlays::HamburgerPane;
 use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
+use slktr_core::tooltips::TooltipId;
 
 static SLKTR_MARK: Icon = Icon::svg(
     "slktr-mark",
@@ -64,6 +66,7 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
     el().key("header-hamburger")
         .role("button")
         .label("Audio routing and general menu")
+        .tooltip(TooltipId::HamburgerMenu)
         .checked(open)
         .focusable(true)
         .size(26.0, HEADER_CONTROL_H)
@@ -101,7 +104,6 @@ pub(super) fn keycap(
         .key(key)
         .role("button")
         .label(caption)
-        .help(caption)
         .checked(active)
         .focusable(true)
         .size(width, 22.)
@@ -147,7 +149,6 @@ fn accent_keycap(
         .key(key)
         .role("button")
         .label(caption)
-        .help(caption)
         .checked(active)
         .focusable(true)
         .size(width, HEADER_CONTROL_H)
@@ -182,12 +183,13 @@ fn auto_split_control(state: &State, p: &Palette) -> El {
         p.green,
         40.,
     )
+    .tooltip(TooltipId::AutoDjToggle)
     .on_press(State::toggle_auto_dj);
     let trigger = el()
         .key("auto-settings-trigger")
         .role("button")
         .label("AutoDJ settings")
-        .help("AutoDJ settings")
+        .tooltip(TooltipId::AutoDjSettings)
         .checked(open)
         .focusable(true)
         .size(18.0, HEADER_CONTROL_H)
@@ -240,7 +242,7 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
     };
     let mix = keycap(p, "mix-toggle", "M I X", None, lit, p.amber, 40.)
         .label("MIX")
-        .help(tooltip)
+        .tooltip_with_note(TooltipId::MixToggle, tooltip)
         .on_press(State::mix_button_press)
         .on_secondary_press(
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
@@ -249,7 +251,7 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .key("autodj-trigger")
         .role("button")
         .label("Mix settings")
-        .help("Mix settings")
+        .tooltip(TooltipId::MixSettings)
         .checked(open)
         .focusable(true)
         .size(18.0, HEADER_CONTROL_H)
@@ -314,7 +316,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                 .items_center()
                 .gap(2.0)
                 .shrink_by(0.0)
-                .child(brand(p))
+                .child(brand(p, state))
                 .child(hamburger_button(p, state)),
         )
         .child(
@@ -332,6 +334,8 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.deck_b,
                         if c { 29. } else { 48. },
                     )
+                    .label("Single-deck layout")
+                    .tooltip(TooltipId::LayoutSingleDeck)
                     .on_press(|s: &mut State| s.set_layout(LayoutMode::SingleDeck)),
                 )
                 .child(
@@ -344,6 +348,8 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.deck_b,
                         if c { 29. } else { 48. },
                     )
+                    .label("Dual-deck layout")
+                    .tooltip(TooltipId::LayoutDualDeck)
                     .on_press(|s: &mut State| s.set_layout(LayoutMode::DualDeck)),
                 ),
         )
@@ -362,6 +368,8 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.amber,
                         if c { 34. } else { 60. },
                     )
+                    .label("Selector mode")
+                    .tooltip(TooltipId::ConsoleSelector)
                     .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Selector)),
                 )
                 .child(
@@ -374,6 +382,8 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.amber,
                         if c { 29. } else { 54. },
                     )
+                    .label("DJ mode")
+                    .tooltip(TooltipId::ConsoleMaster)
                     .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Dj)),
                 ),
         )
@@ -388,8 +398,8 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
             row()
                 .key("header-crossfader-curve")
                 .role("button")
-                .label(caption)
-                .help("Crossfader curve: Blend / Cut / Linear")
+                .label(format!("Crossfader curve: {caption}"))
+                .tooltip(TooltipId::MixerCrossfaderCurve)
                 .checked(curve != 0)
                 .focusable(true)
                 .size(width, HEADER_CONTROL_H)
@@ -409,7 +419,11 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
         }))
         .child(auto_mix)
 }
-fn brand(p: &Palette) -> El {
+fn brand(p: &Palette, state: &State) -> El {
+    let badge = match state.available_update() {
+        Some((version, url)) => super::update_badge::update_available_pill(p, version, url),
+        None => version_badge(p),
+    };
     row()
         .gap(2.0)
         .items_center()
@@ -420,7 +434,7 @@ fn brand(p: &Palette) -> El {
                 .font(TextStyle::new(TYPE_BRAND - 2.0, 900.0).family(Family::Named("OpenMono")))
                 .color(p.ink),
         )
-        .child(version_badge(p))
+        .child(badge)
 }
 
 /// Subtle hardware pill toggle switch `FX (●   ) ISO` abutting the Master module edge:
@@ -500,6 +514,10 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
 
     let control = row()
         .key(format!("header-master-deck-{deck}-toggle"))
+        .dynamic_tooltip(
+            format!("Deck {} side of Master", if deck == 0 { "A" } else { "B" }),
+            Some("Show this deck's effect sends or its isolator.".to_owned()),
+        )
         .h(22.0)
         .gap(4.0)
         .items_center()
@@ -519,12 +537,12 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
 const WINDOW_CONTROLS_W: f32 = 70.0;
 
 pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) -> El {
-    let button = |glyph: &'static Icon, caption: &'static str| {
+    let button = |glyph: &'static Icon, caption: &'static str, tip: TooltipId| {
         header_button(
             el().key(glyph.name)
                 .role("button")
                 .label(caption)
-                .help(caption)
+                .tooltip(tip)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .radius(HARDWARE_RADIUS)
@@ -537,15 +555,15 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
         )
     };
     let zoom = if maximized || fullscreen {
-        button(&WINDOW_RESTORE, "Restore")
+        button(&WINDOW_RESTORE, "Restore", TooltipId::WindowMaximize)
     } else {
-        button(&WINDOW_MAXIMIZE, "Maximize")
+        button(&WINDOW_MAXIMIZE, "Maximize", TooltipId::WindowMaximize)
     };
     row()
         .gap(2.0)
         .shrink_by(0.0)
         .child(
-            button(&WINDOW_MINIMIZE, "Minimize")
+            button(&WINDOW_MINIMIZE, "Minimize", TooltipId::WindowMinimize)
                 .on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()),
         )
         .child(zoom.on_press(move |_: &mut State, tx: &mut rune::Tx| {
@@ -556,7 +574,7 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
             }
         }))
         .child(
-            button(&CLOSE, "Close")
+            button(&CLOSE, "Close", TooltipId::WindowClose)
                 .hover_fill(p.red.alpha(0.4))
                 .hover_border(p.red)
                 .on_press(|state: &mut State, tx: &mut rune::Tx| {
@@ -604,7 +622,10 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 p.deck_b,
                 72.,
             )
-            .help("Library (Tab)")
+            .dynamic_tooltip(
+                "Show library (Tab)",
+                Some("Open or close the track library.".to_owned()),
+            )
             .on_press(State::toggle_dj_library),
         )
         .child(
@@ -616,7 +637,10 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 p.amber,
                 78.,
             )
-            .help("Console / Effects rack (F1)")
+            .dynamic_tooltip(
+                "Show console (F1)",
+                Some("Open or close the console and effects rack.".to_owned()),
+            )
             .on_press(State::toggle_fx_console),
         )
         .child(
@@ -628,7 +652,10 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 p.violet,
                 52.,
             )
-            .help("Mic channel strip")
+            .dynamic_tooltip(
+                "Show microphone",
+                Some("Open or close the microphone controls.".to_owned()),
+            )
             .on_press(State::toggle_mic_panel),
         )
         .child(
@@ -640,7 +667,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 p.amber,
                 74.,
             )
-            .help("Sampler (F2)")
+            .tooltip(TooltipId::SamplerToggle)
             .on_press(State::toggle_sampler_panel),
         );
     let preset = super::presets::preset_strip(state, c);
@@ -654,7 +681,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         p.learn,
         if c { 26. } else { 36. },
     )
-    .help("MIDI learn (F6)")
+    .tooltip(TooltipId::MidiLearn)
     .on_press(State::toggle_midi_learn);
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let mut end = row().items_center().shrink_by(0.).gap(8.).child(skin);
@@ -668,7 +695,6 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
     row()
         .items_center()
         .justify_end()
-        .grow(1.)
         .min_w(0.)
         .h_full()
         .clip_x()
@@ -717,7 +743,7 @@ pub(crate) fn right_header_wing(state: &State, c: bool, controls: El) -> El {
         "header-right-wing",
         line(8.0)
             .child(recessed_side_toggle(p, state, 1))
-            .child(right_group(state, p, c))
+            .child(right_group(state, p, c).grow(1.))
             .child(controls.ml(-2.)),
     )
 }
@@ -730,7 +756,8 @@ pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> E
             .child(left_group(p, state, c))
             .child(el().grow(1.))
             .child(recessed_side_toggle(p, state, state.visible_single_deck))
-            .child(right_group(state, p, c).grow(0.))
+            // Never `.grow(0.)`: growing sets a zero width to start from, which hides the group.
+            .child(right_group(state, p, c))
             .child(controls.ml(-6.)),
     )
 }
@@ -841,7 +868,8 @@ fn reset_library_confirm_row(p: &Palette) -> El {
                     state.close_hamburger();
                 },
             )
-            .px(6.0),
+            .px(6.0)
+            .tooltip(TooltipId::ResetLibrary),
         )
         .child(
             tiny_button(
@@ -854,7 +882,8 @@ fn reset_library_confirm_row(p: &Palette) -> El {
                     state.arm_library_reset(false);
                 },
             )
-            .px(5.0),
+            .px(5.0)
+            .dynamic_tooltip("Keep the library", None),
         )
 }
 
@@ -885,6 +914,8 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
     } else {
         "LIVE"
     };
+
+    let dvs = state.settings.dvs_enabled;
 
     let audio_section = col()
         .w_full()
@@ -917,39 +948,88 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         .gap(6.0)
         .child(super::controls::popover_section_header(p, "GENERAL"))
         .child(super::autodj_popover::curve_controls(state))
-        .child(menu_action_row(
+        .child(super::tooltip::tooltip_mode_row(state, p))
+        .child(
+            menu_action_row(
+                p,
+                "hamburger-toggle-fullscreen",
+                "TOGGLE FULLSCREEN (F11)",
+                Some(fs_badge),
+                |state, tx| {
+                    tx.toggle_full_screen();
+                    state.close_hamburger();
+                },
+            )
+            .tooltip(TooltipId::FullscreenToggle),
+        )
+        .child(
+            menu_action_row(
+                p,
+                "hamburger-audio-settings",
+                "AUDIO I/O & CHANNEL MATRIX",
+                Some((engine_summary, p.green)),
+                |state, tx| {
+                    // Otherwise the closing menu fades out on top of the window it opened.
+                    tx.instant();
+                    state.open_audio_settings_modal();
+                },
+            )
+            .tooltip(TooltipId::AudioMatrix),
+        )
+        .child(
+            menu_action_row(
+                p,
+                "hamburger-dvs-enabled",
+                "ENABLE DVS",
+                Some(if dvs { ("ON", p.amber) } else { ("OFF", p.dim) }),
+                |state, _| state.set_dvs_enabled(!state.settings.dvs_enabled),
+            )
+            .checked(dvs)
+            .tooltip(TooltipId::DvsEnableToggle),
+        )
+        .child(if dvs {
+            menu_action_row(
+                p,
+                "hamburger-dvs-calibration",
+                "DVS SCOPE & CALIBRATION",
+                Some(("DVS", p.amber)),
+                |state, tx| {
+                    tx.instant();
+                    state.open_dvs_calibration_modal(0);
+                },
+            )
+            .tooltip(TooltipId::DvsScopeOpen)
+        } else {
+            menu_action_row(
+                p,
+                "hamburger-dvs-calibration",
+                "DVS SCOPE & CALIBRATION",
+                Some(("DVS", p.dim)),
+                |_, _| {},
+            )
+            .disabled(true)
+            .opacity(0.42)
+            .tooltip_with_note(TooltipId::DvsScopeOpen, "Turn on ENABLE DVS first.")
+        })
+        .child(
+            menu_action_row(
+                p,
+                "hamburger-rescan-devices",
+                "RESCAN DEVICES",
+                Some(("SCAN", p.muted)),
+                |state, _| {
+                    state.refresh_output_devices();
+                    state.rescan_midi();
+                },
+            )
+            .tooltip(TooltipId::AudioSettingsRefresh),
+        )
+        .child(super::update_badge::general_menu_update_section(
             p,
-            "hamburger-toggle-fullscreen",
-            "TOGGLE FULLSCREEN (F11)",
-            Some(fs_badge),
-            |state, tx| {
-                tx.toggle_full_screen();
-                state.close_hamburger();
-            },
-        ))
-        .child(menu_action_row(
-            p,
-            "hamburger-audio-settings",
-            "AUDIO ENGINE SETTINGS",
-            Some((engine_summary, p.green)),
-            |state, _| {
-                state.status = format!(
-                    "Audio engine: {} · Phones: {}",
-                    state.output_status,
-                    state.phones_output_label()
-                );
-                state.close_hamburger();
-            },
-        ))
-        .child(menu_action_row(
-            p,
-            "hamburger-rescan-devices",
-            "RESCAN DEVICES",
-            Some(("SCAN", p.muted)),
-            |state, _| {
-                state.refresh_output_devices();
-                state.rescan_midi();
-            },
+            state.settings.check_for_updates,
+            state.update.checking,
+            state.update.latest_version.as_deref(),
+            state.update.update_available,
         ));
 
     let library_section = col()
@@ -968,6 +1048,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
                     state.arm_library_reset(true);
                 },
             )
+            .tooltip(TooltipId::ResetLibrary)
         });
 
     let card = super::controls::popover_shell("hamburger-menu-popover", p, MENU_W)

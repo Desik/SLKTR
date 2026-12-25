@@ -2,11 +2,13 @@
 //! the global header, deck bay, FX rack, master strip, sampler and footer.
 
 pub(crate) mod actions;
+pub(crate) mod audio_settings;
 mod autodj_popover;
 mod controls;
 mod deck;
 pub(crate) mod dj_deck;
 mod dj_master;
+pub(crate) mod dvs_scope;
 mod exit_modal;
 mod footer;
 mod header;
@@ -23,6 +25,8 @@ mod sampler;
 pub(crate) mod smart_crate_modal;
 mod theme;
 mod toolbar_strip;
+pub(crate) mod tooltip;
+mod update_badge;
 
 use crate::preset::LayoutMode;
 use crate::{MIN_WINDOW_SIZE, State};
@@ -62,6 +66,12 @@ fn dropdown_overlay(state: &State) -> Option<El> {
             .child(scrim)
             .child(menu.el.absolute(menu_x, menu_y)),
     )
+}
+
+/// Tallest editor card that keeps the overlay's 24 pt margin, for windows shorter than the minimum
+/// on small or scaled displays.
+fn modal_max_height(state: &State) -> f32 {
+    (state.window_size()[1] - 48.0).max(0.0)
 }
 
 pub(crate) const INLINE_SAMPLER_HEIGHT: f32 = 860.0;
@@ -424,11 +434,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
         );
     }
+    // Editors draw above every popover, and Rune ignores input outside the front modal. Opening an
+    // editor closes the open popover, and a dropdown used inside one must be its child.
     // Editors first: a confirmation is always drawn above them.
     if let Some(modal) = smart_crate_modal::smart_crate_modal(state, window_controls()) {
         root = root.child(modal);
     }
     if let Some(modal) = smart_crate_modal::track_tag_modal(state, window_controls()) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = audio_settings::audio_settings_modal(state, window_controls()) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = dvs_scope::dvs_calibration_modal(state, window_controls()) {
         root = root.child(modal);
     }
     if state.pending_source_switch().is_some()
@@ -445,6 +463,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         && let Some(modal) = exit_modal::exit_confirm_modal(state)
     {
         root = root.child(modal);
+    }
+    // Last, so the card draws above every popover and modal.
+    if let Some(tip) = tooltip::overlay(state) {
+        root = root.child(tip);
     }
     root
 }

@@ -5,9 +5,11 @@ use super::theme::{
     HARDWARE_RADIUS, ICON_MD, ICON_SM, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META,
     TYPE_PANEL_TITLE, label, mono, palette,
 };
+use super::tooltip::TooltipExt;
 use crate::smart_crate::{MatchMode, TextMatchOp, evaluate_smart_crate};
 use crate::{SmartCrateRuleDraft, SmartCrateRuleField, State};
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, text_input};
+use slktr_core::tooltips::TooltipId;
 
 pub(crate) const SMART_CRATE_NAME_KEY: &str = "smart-crate-name-input";
 pub(crate) const TRACK_TAG_GENRE_KEY: &str = "track-tag-genre-input";
@@ -392,7 +394,7 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
             }
         })
         .child(label("×", 15.0, 800.0, p.red))
-        .help("Remove rule");
+        .tooltip(TooltipId::SmartCrateRemoveRule);
 
     row()
         .key(format!("smart-crate-rule-{index}"))
@@ -607,6 +609,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
 
     let add_rule = row()
         .key("smart-crate-add-rule")
+        .tooltip(TooltipId::SmartCrateAddRule)
         .role("button")
         .label("Add rule")
         .focusable(true)
@@ -651,20 +654,26 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
     }
     footer = footer
         .child(el().grow(1.0).min_w(0.0))
-        .child(modal_button(
-            p,
-            "smart-crate-cancel",
-            "CANCEL",
-            ModalButtonKind::Neutral,
-            State::close_editor,
-        ))
-        .child(modal_button(
-            p,
-            "smart-crate-save",
-            "SAVE",
-            ModalButtonKind::Primary,
-            State::save_smart_crate_modal,
-        ));
+        .child(
+            modal_button(
+                p,
+                "smart-crate-cancel",
+                "CANCEL",
+                ModalButtonKind::Neutral,
+                State::close_editor,
+            )
+            .tooltip(TooltipId::SmartCrateCancel),
+        )
+        .child(
+            modal_button(
+                p,
+                "smart-crate-save",
+                "SAVE",
+                ModalButtonKind::Primary,
+                State::save_smart_crate_modal,
+            )
+            .tooltip(TooltipId::SmartCrateSave),
+        );
 
     let mut card = col()
         .key("smart-crate-card")
@@ -729,6 +738,7 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         .child(el().size(8.0, 8.0).shrink_by(0.0).radius(1.0).fill(p.amber))
         .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink));
     let subtitle = label(&modal.title, TYPE_BUTTON_SMALL, 650.0, p.muted)
+        .dynamic_tooltip(modal.title.clone(), None)
         .truncate()
         .w_full();
 

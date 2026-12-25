@@ -7,15 +7,18 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono, palette,
     panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::State;
 use crate::autodj::QueuePreloadBadge;
-use crate::drop_files::{TrackDragPayload, TrackDropTarget};
+use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
+use slktr_core::tooltips::TooltipId;
 
 pub(super) fn splitter(state: &State) -> El {
     use rune::{Drag, Phase};
     let p = palette(state.settings.theme);
-    el().key("queue-splitter")
+    queue_drop_target(el())
+        .key("queue-splitter")
         .role("separator")
         .label("Resize queue, double-click to reset")
         .w(6.)
@@ -171,6 +174,79 @@ fn queue_insert_index(index: usize, point: rune::PointerEvent) -> usize {
     }
 }
 
+/// Drops `payload` into the queue at `insert_index`. AutoDJ can take tracks off the queue while a
+/// row is being dragged, which shifts every index, so a queue row is found again by its path. If
+/// the dragged row itself has left the queue, the drop does nothing.
+fn drop_on_queue(state: &mut State, payload: &TrackDragPayload, insert_index: usize) {
+    let mut payload = payload.clone();
+    if let TrackDragPayload::QueueItem {
+        source_index, path, ..
+    } = &mut payload
+    {
+        let prepare = &state.library.prepare;
+        if prepare.get(*source_index) != Some(&*path) {
+            let Some(current) = prepare.iter().position(|queued| queued == &*path) else {
+                state.set_track_drag_hover(None);
+                return;
+            };
+            *source_index = current;
+        }
+    }
+    state.handle_track_drop(payload, TrackDropTarget::Queue { insert_index });
+}
+
+/// Makes `target` append to the queue: desktop files, and in-app tracks that no row under it took.
+/// The panel and its splitter share it, so the strip between the table and the queue is no dead
+/// zone.
+fn queue_drop_target(target: El) -> El {
+    target
+        .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
+            paths.iter().any(|path| accepts_folder_or_audio(path))
+        })
+        .on_drop_files(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut rune::Tx| {
+                state.handle_file_drop(DropTarget::Queue, paths);
+            },
+        )
+        .on_drop_rejected(
+            |state: &mut State, paths: &[std::path::PathBuf], _: &mut rune::Tx| {
+                state.handle_rejected_drop(DropTarget::Queue, paths);
+            },
+        )
+        .on_drop_hover(|state: &mut State, over: bool, _: &mut rune::Tx| {
+            state.set_drag_hover(DropTarget::Queue, over);
+        })
+        .accepts_payload(|_: &State, payload: &rune::DragPayload| payload.is::<TrackDragPayload>())
+        .on_payload_hover(
+            |state: &mut State, hover: &rune::PayloadHover, _: &mut rune::Tx| {
+                if hover.over() {
+                    let insert_index = state.library_prepare_count();
+                    state.set_track_drag_hover(Some(TrackDropTarget::Queue { insert_index }));
+                } else {
+                    clear_queue_hover(state);
+                }
+            },
+        )
+        .on_payload_drop_as(
+            |state: &mut State,
+             payload: &TrackDragPayload,
+             _: rune::PointerEvent,
+             _: &mut rune::Tx| {
+                let end = state.library_prepare_count();
+                drop_on_queue(state, payload, end);
+            },
+        )
+}
+
+/// A track drag left a queue target. Rune reports a leave before the next target's enter, so this
+/// never clears a newer highlight. It ignores the index, because the queue can grow or shrink
+/// during the drag.
+fn clear_queue_hover(state: &mut State) {
+    if state.queue_drop_insert_index().is_some() {
+        state.set_track_drag_hover(None);
+    }
+}
+
 /// Horizontal 2 px insertion line shown while dragging a track over the queue: top edge of a row
 /// (insert before it) or bottom edge of the last row (append after it).
 fn queue_insert_line(p: &Palette, at_top: bool) -> El {
@@ -212,13 +288,8 @@ fn queue_row_slot(
                     state.set_track_drag_hover(Some(TrackDropTarget::Queue {
                         insert_index: queue_insert_index(index, point),
                     }));
-                } else if hover.left()
-                    && matches!(
-                        state.queue_drop_insert_index(),
-                        Some(current) if current == index || current == index + 1
-                    )
-                {
-                    state.set_track_drag_hover(None);
+                } else if hover.left() {
+                    clear_queue_hover(state);
                 }
             },
         )
@@ -227,8 +298,7 @@ fn queue_row_slot(
                   payload: &TrackDragPayload,
                   point: rune::PointerEvent,
                   _: &mut rune::Tx| {
-                let insert_index = queue_insert_index(index, point);
-                state.handle_track_drop(payload.clone(), TrackDropTarget::Queue { insert_index });
+                drop_on_queue(state, payload, queue_insert_index(index, point));
             },
         )
         .child(queue_row(single, single_target, p, pulse, index, item));
@@ -268,7 +338,7 @@ fn queue_row(
     .truncate()
     .grow(1.0)
     .min_w(0.0)
-    .help(item.title.clone());
+    .dynamic_tooltip(item.title.clone(), None);
     let meta_text = match (item.bpm.is_empty(), item.key.is_empty()) {
         (true, true) => "—".to_owned(),
         (false, true) => item.bpm.clone(),
@@ -301,25 +371,31 @@ fn queue_row(
                 .truncate()
                 .shrink_by(0.),
         )
-        .child(row_action_button(
-            p,
-            format!("queue-row-{index}-load-a"),
-            if single_b { "B" } else { "A" },
-            format!(
-                "Load {} to Deck {}",
-                item.title,
-                if single_b { "B" } else { "A" }
+        .child(
+            row_action_button(
+                p,
+                format!("queue-row-{index}-load-a"),
+                if single_b { "B" } else { "A" },
+                format!(
+                    "Load {} to Deck {}",
+                    item.title,
+                    if single_b { "B" } else { "A" }
+                ),
+                if single_b { p.deck_b } else { p.deck_a },
+                move |state| {
+                    let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
+                        state.visible_single_deck.min(1)
+                    } else {
+                        0
+                    };
+                    state.queue_load_to_deck(index, target);
+                },
+            )
+            .tooltip_with_note(
+                TooltipId::DeckLoadTrack,
+                if single_b { "Deck B" } else { "Deck A" },
             ),
-            if single_b { p.deck_b } else { p.deck_a },
-            move |state| {
-                let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
-                    state.visible_single_deck.min(1)
-                } else {
-                    0
-                };
-                state.queue_load_to_deck(index, target);
-            },
-        ))
+        )
         .children((!single).then(|| {
             row_action_button(
                 p,
@@ -329,11 +405,13 @@ fn queue_row(
                 p.deck_b,
                 move |state| state.queue_load_to_deck(index, 1),
             )
+            .tooltip_with_note(TooltipId::DeckLoadTrack, "Deck B")
         }))
         .child(
             el().key(format!("queue-row-{index}-remove"))
                 .role("button")
                 .label(format!("Remove {} from queue", item.title))
+                .tooltip(TooltipId::QueueRemoveItem)
                 .focusable(true)
                 .size(16., 18.)
                 .shrink_by(0.)
@@ -389,17 +467,20 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 true,
                 State::trigger_autodj_next,
             )
-            .help("AutoDJ NEXT · transition immediately (F5)"),
+            .tooltip(TooltipId::QueueAutoDjNext),
         )
-        .child(header_button(
-            p,
-            "queue-clear",
-            "CLEAR",
-            "Clear all tracks from queue",
-            p.muted,
-            false,
-            State::queue_clear,
-        ));
+        .child(
+            header_button(
+                p,
+                "queue-clear",
+                "CLEAR",
+                "Clear all tracks from queue",
+                p.muted,
+                false,
+                State::queue_clear,
+            )
+            .tooltip(TooltipId::QueueClear),
+        );
 
     let mut list = col()
         .key("queue-panel-list")
@@ -465,8 +546,8 @@ pub(crate) fn queue_panel(state: &State) -> El {
         );
     }
 
-    let drop_active = drop_insert.is_some();
-    let mut panel = panel_col(p)
+    let drop_active = state.is_queue_any_drag_hovered();
+    queue_drop_target(panel_col(p))
         .key("queue-panel")
         .w(state.effective_queue_width())
         .min_w(state.effective_queue_width())
@@ -474,41 +555,169 @@ pub(crate) fn queue_panel(state: &State) -> El {
         .h_full()
         .min_h(0.0)
         .gap(6.0)
-        .border(1.0, if drop_active { p.amber } else { p.line })
-        .accepts_payload(|_: &State, payload: &rune::DragPayload| payload.is::<TrackDragPayload>())
-        .on_payload_hover(
-            move |state: &mut State, hover: &rune::PayloadHover, _: &mut rune::Tx| {
-                if hover.over() {
-                    state.set_track_drag_hover(Some(TrackDropTarget::Queue {
-                        insert_index: count,
-                    }));
-                } else if hover.left() && state.queue_drop_insert_index() == Some(count) {
-                    state.set_track_drag_hover(None);
-                }
-            },
-        )
-        .on_payload_drop_as(
-            move |state: &mut State,
-                  payload: &TrackDragPayload,
-                  _: rune::PointerEvent,
-                  _: &mut rune::Tx| {
-                state.handle_track_drop(
-                    payload.clone(),
-                    TrackDropTarget::Queue {
-                        insert_index: count,
-                    },
-                );
-            },
-        );
-    if drop_active {
-        panel = panel.child(
-            el().key("queue-drop-highlight")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(p.amber.alpha(0.07))
-                .border(2.0, p.amber)
-                .radius(HARDWARE_RADIUS)
-                .inert(),
-        );
+        .child(header)
+        .child(divider(p))
+        .child(list)
+        .children(drop_active.then(|| {
+            super::library_table::drop_highlight(
+                p,
+                "queue-drop-highlight",
+                p.amber,
+                // A track drag shows its insertion line instead of a caption that would hide it.
+                drop_insert.is_none().then_some("DROP TO QUEUE"),
+            )
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crate_list::CrateEntry;
+    use std::path::PathBuf;
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    fn rect(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is on screen"))
+            .rect
     }
-    panel.child(header).child(divider(p)).child(list)
+
+    fn middle([x, y, w, h]: [f32; 4]) -> (f32, f32) {
+        (x + w * 0.5, y + h * 0.5)
+    }
+
+    fn move_to(rt: &mut rune::Runtime<State>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.frame(FRAME);
+        rt.frame(FRAME);
+    }
+
+    fn pick_up(rt: &mut rune::Runtime<State>, key: &str) {
+        let [x, y, w, h] = rect(rt, key);
+        let at = (x + w * 0.3, y + h * 0.5);
+        move_to(rt, at);
+        rt.pointer_down(at.0, at.1);
+        rt.frame(FRAME);
+        move_to(rt, (at.0 + 12.0, at.1));
+        assert!(rt.is_app_dragging(), "{key} can be dragged");
+    }
+
+    /// Releases the drag at `at`. No highlight may outlive it.
+    fn let_go(rt: &mut rune::Runtime<State>, at: (f32, f32)) {
+        rt.pointer_up(at.0, at.1);
+        rt.frame(FRAME);
+        rt.frame(FRAME);
+        assert!(!rt.is_app_dragging());
+        assert_eq!(rt.state.track_drag_hover, None);
+    }
+
+    /// Drives the real view: the decks and the seams between the library panels take a drag, and no
+    /// highlight outlives it.
+    #[test]
+    fn library_drags_have_no_dead_zones_or_stuck_highlights() {
+        let dir = std::env::temp_dir().join(format!("slktr-drag-zones-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracks: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("{i}.wav"))).collect();
+        for track in &tracks {
+            std::fs::write(track, b"audio").unwrap();
+        }
+        let mut rt = crate::app().headless_runtime((1360.0, 1400.0), rune::Env::default());
+        rt.update(|state, _| {
+            state
+                .params
+                .set_bool(crate::ParamId::SINGLE_DECK_MODE, false);
+            state.library_visible = true;
+            state.queue_panel_open = true;
+            state.library = crate::library::LibraryState::new();
+            state.library.entries = tracks
+                .iter()
+                .map(|track| CrateEntry::from_path(track.clone()).unwrap())
+                .collect();
+            for name in ["Dub", "Roots"] {
+                assert!(state.library.create_custom_crate(name));
+            }
+            state.library.add_to_prepare(tracks[1..2].to_vec());
+            state.rebuild_library_cache();
+        });
+        rt.frame(FRAME);
+        rt.frame(FRAME);
+
+        // Desktop files.
+        let files = vec![tracks[0].clone()];
+        let splitters = ["library-sidebar-splitter", "queue-splitter"].map(|key| rect(&rt, key));
+        let seams = splitters.into_iter().flat_map(|[x, y, w, h]| {
+            (-4..=4).map(move |step| (x + w * 0.5 + step as f32 * 2.0, y + h * 0.5))
+        });
+        let decks = ["dj-deck-0-panel", "dj-deck-1-panel"].map(|key| rect(&rt, key));
+        let decks = decks.into_iter().flat_map(|[x, y, w, h]| {
+            (1..5).flat_map(move |i| {
+                (1..5).map(move |j| (x + w * i as f32 / 5.0, y + h * j as f32 / 5.0))
+            })
+        });
+        for at in seams.chain(decks) {
+            rt.drag_files(files.clone(), Some(at));
+            rt.frame(FRAME);
+            if !rt.state.drag_hover.any() {
+                // Rune holds a step for one frame when the tree has just changed.
+                rt.frame(FRAME);
+            }
+            assert!(rt.state.drag_hover.any(), "{at:?} is a dead zone");
+        }
+        rt.drag_files_leave();
+        rt.frame(FRAME);
+        assert!(!rt.state.drag_hover.any());
+
+        // A library track. The queue grows while it is over the splitter, which used to leave the
+        // queue lit after the drag moved on.
+        let splitter = middle(rect(&rt, "queue-splitter"));
+        let [x, y, w, h] = rect(&rt, "library-sidebar-crate-drop-Dub");
+        // The strip under the row still belongs to it.
+        let crate_gap = (x + w * 0.5, y + h - 0.5);
+        let neutral = middle(rect(&rt, "library-sidebar-header"));
+        pick_up(&mut rt, "lib-local-0");
+        move_to(&mut rt, splitter);
+        assert_eq!(rt.state.queue_drop_insert_index(), Some(1));
+        rt.update(|state, _| {
+            state.library.add_to_prepare(tracks[2..3].to_vec());
+            state.rebuild_library_cache();
+        });
+        rt.frame(FRAME);
+        move_to(&mut rt, neutral);
+        assert_eq!(rt.state.track_drag_hover, None);
+        move_to(&mut rt, crate_gap);
+        assert!(rt.state.is_user_crate_drag_hovered("Dub"));
+        move_to(&mut rt, splitter);
+        assert!(!rt.state.is_user_crate_drag_hovered("Dub"));
+        let_go(&mut rt, splitter);
+        let queued = [1, 2, 0].map(|i: usize| tracks[i].clone());
+        assert_eq!(rt.state.library.prepare, queued);
+
+        pick_up(&mut rt, "lib-local-0");
+        move_to(&mut rt, crate_gap);
+        let_go(&mut rt, crate_gap);
+        assert_eq!(rt.state.library.custom_crates[0].tracks, tracks[..1]);
+
+        // A queue row dropped on the lower half of the last row goes to the end.
+        let [x, y, w, h] = rect(&rt, "queue-item-2");
+        let end = (x + w * 0.3, y + h * 0.8);
+        pick_up(&mut rt, "queue-item-0");
+        move_to(&mut rt, end);
+        assert_eq!(rt.state.queue_drop_insert_index(), Some(3));
+        let_go(&mut rt, end);
+        let reordered = [2, 0, 1].map(|i: usize| tracks[i].clone());
+        assert_eq!(rt.state.library.prepare, reordered);
+
+        // Losing the pointer mid-drag cancels it.
+        let deck = middle(rect(&rt, "dj-deck-1-panel"));
+        pick_up(&mut rt, "queue-item-0");
+        move_to(&mut rt, deck);
+        assert!(rt.state.is_deck_any_drag_hovered(1));
+        rt.cancel_pointer();
+        rt.frame(FRAME);
+        assert_eq!(rt.state.track_drag_hover, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

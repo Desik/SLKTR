@@ -10,6 +10,7 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_META,
     TYPE_PANEL_TITLE, TYPE_SECTION_TITLE, TYPE_VALUE, divider, label, mono, palette, panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::audio::Band;
 use crate::audio::tape_echo::division_seconds;
 use crate::held::HeldControl;
@@ -20,6 +21,7 @@ use crate::params::{
 use crate::preset::{LayoutMode, ModuleKind};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
+use slktr_core::tooltips::TooltipId;
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
@@ -175,12 +177,14 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .size(38.0, 20.0)
                     .padding(0.0)
                     .center()
-                    .help(format!(
-                        "Kill {} (Deck {}: {} in 2-Deck mode)",
-                        band.label(),
-                        if deck == 0 { "A" } else { "B" },
-                        if deck == 0 { "1-4" } else { "5-8" },
-                    ))
+                    .tooltip_with_note(
+                        TooltipId::MixerIsoKill,
+                        format!(
+                            "Deck {} {}",
+                            if deck == 0 { "A" } else { "B" },
+                            band.label()
+                        ),
+                    )
                     .learn_press(state, ParamId::BAND_KILLS[deck][index]),
                 )
                 .child(
@@ -199,7 +203,11 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .size(38.0, 20.0)
                     .padding(0.0)
                     .center()
-                    .learn_press(state, ParamId::BAND_KILL_MOMENTARIES[deck][index]),
+                    .learn_press(state, ParamId::BAND_KILL_MOMENTARIES[deck][index])
+                    .tooltip_with_note(
+                        TooltipId::MixerIsoKill,
+                        "Hold to cut, release to bring it back.",
+                    ),
                 ),
         )
 }
@@ -304,6 +312,7 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
             state.set_param(id, gain_db_from_fader(position));
         })
         .wheel_gain(id)
+        .tooltip(TooltipId::MixerChannelFader)
         .on_double_press(move |state: &mut State| {
             state.set_param(id, id.spec().default);
         })
@@ -657,13 +666,21 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
             tiny_button(p, "echo-tap", "TAP", false, p.green, |state| {
                 state.tap_tempo()
             })
-            .learn_press(state, MidiAction::TapTempo),
+            .learn_press(state, MidiAction::TapTempo)
+            .dynamic_tooltip(
+                "Tap tempo",
+                Some("Tap in time with the music to set the tempo.".to_owned()),
+            ),
         )
         .child(
             tiny_button(p, "echo-sync", "SYNC", sync, p.green, |state| {
                 state.toggle_echo_sync()
             })
-            .learn_press(state, ParamId::ECHO_SYNC),
+            .learn_press(state, ParamId::ECHO_SYNC)
+            .dynamic_tooltip(
+                "Echo sync",
+                Some("Lock the echo time to the beat.".to_owned()),
+            ),
         )
         .child(
             tiny_button(
@@ -674,21 +691,33 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
                 p.green,
                 |state| state.cycle_echo_division(),
             )
-            .learn_press(state, ParamId::ECHO_DIVISION),
+            .learn_press(state, ParamId::ECHO_DIVISION)
+            .tooltip_with_note(
+                TooltipId::FxTapeEchoTime,
+                "Beat length used when SYNC is on.",
+            ),
         )
         .child(
             tiny_button(p, "echo-clock-sync", "CLK", clock_sync, p.green, |state| {
                 state.toggle_echo_clock_sync()
             })
             .label("Lock Tape Echo to the master clock")
-            .learn_press(state, ParamId::ECHO_CLOCK_SYNC),
+            .learn_press(state, ParamId::ECHO_CLOCK_SYNC)
+            .dynamic_tooltip(
+                "Echo clock",
+                Some("Follow the tempo of the master clock.".to_owned()),
+            ),
         )
         .child(
             tiny_button(p, "echo-ping-pong", "PP", ping_pong, p.green, |state| {
                 state.toggle_param(ParamId::ECHO_PING_PONG)
             })
             .label("Toggle Tape Echo Ping-Pong stereo cross-coupling")
-            .learn_press(state, ParamId::ECHO_PING_PONG),
+            .learn_press(state, ParamId::ECHO_PING_PONG)
+            .dynamic_tooltip(
+                "Ping-pong echo",
+                Some("Bounce the repeats between left and right.".to_owned()),
+            ),
         )
         .child(mono(
             format!("{display_ms:.0}ms"),
@@ -801,7 +830,11 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     .px(0.0)
     .py(0.0)
     .center()
-    .learn_press(state, ParamId::REVERB_TYPE);
+    .learn_press(state, ParamId::REVERB_TYPE)
+    .dynamic_tooltip(
+        "Reverb type",
+        Some("Switch between spring and room reverb.".to_owned()),
+    );
 
     let kill_button = tiny_button(
         p,
@@ -816,7 +849,11 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     .py(0.0)
     .center()
     .label("Kill / bypass master wet FX return")
-    .learn_press(state, ParamId::FX_RETURN_KILL);
+    .learn_press(state, ParamId::FX_RETURN_KILL)
+    .dynamic_tooltip(
+        "Effects kill",
+        Some("Silence all effect returns.".to_owned()),
+    );
 
     card_root([
         module_header(state, p, "REVERB", ModuleKind::Reverb, p.violet),
@@ -918,6 +955,7 @@ fn filter_mode_row(state: &State, p: &Palette, mode: usize, width: f32) -> El {
         .px(0.0)
         .center()
         .learn_press(state, ParamId::FILTER_MODE)
+        .tooltip(TooltipId::FxDubFilterMode)
     }))
 }
 
@@ -934,6 +972,10 @@ fn filter_routing_button(state: &State, p: &Palette, master: bool, width: f32) -
     .px(0.0)
     .center()
     .learn_press(state, ParamId::DUB_FILTER_ROUTING)
+    .dynamic_tooltip(
+        "Filter routing",
+        Some("Filter the music only, or the whole master.".to_owned()),
+    )
 }
 
 /// The centred CUT/RES pair shared by both Dub Filter layouts.
@@ -1052,7 +1094,8 @@ fn aux_send_row(
                         }
                     },
                 )
-                .learn_press(state, punch_id),
+                .learn_press(state, punch_id)
+                .tooltip_with_note(TooltipId::FxAuxPunch, tag),
             ),
         )
 }
@@ -1166,7 +1209,8 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
                 TYPE_BUTTON,
                 |state, active| state.hold_with_pointer(HeldControl::Siren, active),
             ))
-            .learn_press(state, ParamId::SIREN_TRIGGER),
+            .learn_press(state, ParamId::SIREN_TRIGGER)
+            .tooltip(TooltipId::FxDubSirenTrigger),
         )
         .child(
             siren_action_button(tiny_button(
@@ -1177,7 +1221,11 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
                 p.red,
                 |state| state.toggle_siren_latch(),
             ))
-            .learn_press(state, ParamId::SIREN_LATCH),
+            .learn_press(state, ParamId::SIREN_LATCH)
+            .dynamic_tooltip(
+                "Siren latch",
+                Some("Keep the siren sounding until you click again.".to_owned()),
+            ),
         )
         .child(
             siren_action_button(tiny_button(
@@ -1188,21 +1236,25 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
                 p.red,
                 |state| state.cycle_siren_waveform(),
             ))
-            .learn_press(state, ParamId::SIREN_WAVEFORM),
+            .learn_press(state, ParamId::SIREN_WAVEFORM)
+            .tooltip(TooltipId::FxDubSirenMode),
         )
         .child(
             col()
                 .items_center()
                 .gap(1.0)
                 .child(label("LFO", TYPE_META, 700.0, p.dim))
-                .child(siren_action_button(tiny_button(
-                    p,
-                    "siren-lfo-shape",
-                    SIREN_LFO_LABELS[shape],
-                    shape != 0,
-                    p.red,
-                    |state| state.cycle_siren_lfo_shape(),
-                )))
+                .child(
+                    siren_action_button(tiny_button(
+                        p,
+                        "siren-lfo-shape",
+                        SIREN_LFO_LABELS[shape],
+                        shape != 0,
+                        p.red,
+                        |state| state.cycle_siren_lfo_shape(),
+                    ))
+                    .tooltip_with_note(TooltipId::FxDubSirenMode, "Shape of the wobble."),
+                )
                 .learn_press(state, ParamId::SIREN_LFO_SHAPE),
         )
 }

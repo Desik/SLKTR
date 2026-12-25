@@ -8,10 +8,12 @@ use super::learn::LearnControl;
 use super::theme::{
     FOOTER_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_FOOTER, TYPE_META, label, mono, palette,
 };
+use super::tooltip::TooltipExt;
 use crate::audio::engine::RECORD_MAX_SECONDS;
 use crate::midi::mapping::MidiAction;
 use crate::{RecordingUi, State};
 use rune::{Cursor, El, TextStyle, el, icon, row, text};
+use slktr_core::tooltips::TooltipId;
 
 /// Height of the chips inside the bar.
 const CHIP_H: f32 = 18.0;
@@ -20,11 +22,13 @@ fn recording_controls(state: &State, p: &Palette) -> El {
     let active = match state.recording {
         RecordingUi::Pending(id) => {
             let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
-                .label("Save recording");
+                .label("Save recording")
+                .tooltip(TooltipId::FooterRecordSave);
             let discard = el()
                 .key("record-discard")
                 .role("button")
                 .label("Discard recording")
+                .tooltip(TooltipId::FooterRecordDiscard)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .radius(HARDWARE_RADIUS)
@@ -59,11 +63,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
         p.red,
         56.0,
     )
-    .help(if active {
-        "Stop recording (M)"
-    } else {
-        "Record audio (M)"
-    })
+    .tooltip(TooltipId::FooterRecordToggle)
     .on_press(State::toggle_recording)
     .learn_press(state, MidiAction::ToggleRecord)
 }
@@ -74,7 +74,7 @@ fn global_stop(state: &State, p: &Palette) -> El {
     keycap(p, "global-stop", "STOP AUDIO", None, false, p.amber, 78.0)
         .fill(p.amber.alpha(0.14))
         .border(1.0, p.amber)
-        .help(format!("Stop all audio ({})", crate::GLOBAL_STOP_SHORTCUT))
+        .tooltip(TooltipId::FooterStopAll)
         .on_press(State::request_stop)
         .learn_press(state, MidiAction::GlobalStop)
 }
@@ -134,9 +134,10 @@ pub(crate) fn footer(state: &State) -> El {
                 .radius(HARDWARE_RADIUS)
                 .fill(colour.alpha(0.14))
                 .child(
-                    mono(autodj_text, TYPE_META, 750.0, colour)
+                    mono(autodj_text.clone(), TYPE_META, 750.0, colour)
                         .max_w(220.0)
-                        .truncate(),
+                        .truncate()
+                        .dynamic_tooltip(autodj_text, None),
                 ),
         );
     }
@@ -180,34 +181,38 @@ pub(crate) fn footer(state: &State) -> El {
     } else {
         state.status.as_str()
     };
-    bar.child(
-        text(status_text)
-            .key("status")
-            .font(TextStyle::new(TYPE_FOOTER, 500.0))
-            .color(p.muted)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    )
-    .child(
-        row()
-            .key("telemetry")
-            .shrink_by(0.0)
-            .gap(7.0)
-            .items_center()
-            .child(
-                text(state.midi.status())
-                    .font(TextStyle::new(TYPE_META, 500.0))
-                    .color(p.dim)
-                    .truncate()
-                    .max_w(if narrow { 170.0 } else { 230.0 }),
-            )
-            .child(
-                label(&state.output_status, TYPE_META, 500.0, p.dim)
-                    .truncate()
-                    .max_w(if narrow { 270.0 } else { 430.0 }),
-            ),
-    )
-    .child(recording)
-    .child(global_stop(state, p).ml(4.0))
+    let mut status = text(status_text)
+        .key("status")
+        .font(TextStyle::new(TYPE_FOOTER, 500.0))
+        .color(p.muted)
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0);
+    if !status_text.is_empty() {
+        status = status.dynamic_tooltip(status_text, None);
+    }
+    bar.child(status)
+        .child(
+            row()
+                .key("telemetry")
+                .shrink_by(0.0)
+                .gap(7.0)
+                .items_center()
+                .child(
+                    text(state.midi.status())
+                        .font(TextStyle::new(TYPE_META, 500.0))
+                        .color(p.dim)
+                        .truncate()
+                        .max_w(if narrow { 170.0 } else { 230.0 })
+                        .dynamic_tooltip(state.midi.status(), None),
+                )
+                .child(
+                    label(&state.output_status, TYPE_META, 500.0, p.dim)
+                        .truncate()
+                        .max_w(if narrow { 270.0 } else { 430.0 })
+                        .dynamic_tooltip(state.output_status.clone(), None),
+                ),
+        )
+        .child(recording)
+        .child(global_stop(state, p).ml(4.0))
 }

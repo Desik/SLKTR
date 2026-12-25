@@ -14,6 +14,7 @@ use super::theme::{
     ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB,
     TYPE_VALUE,
 };
+use super::tooltip::TooltipExt;
 use crate::SegmentMeter;
 use crate::State;
 use crate::audio::Band;
@@ -27,6 +28,7 @@ use rune::{
     Color, Cursor, Drag, El, Icon, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col,
     el, icon, row, text,
 };
+use slktr_core::tooltips::{TooltipId, tooltip_for};
 
 static KNOB_SCALE: Icon = Icon {
     name: "slktr-knob-scale",
@@ -96,6 +98,7 @@ where
     el().key(key)
         .role("button")
         .label(direction.label())
+        .dynamic_tooltip(direction.label(), None)
         .focusable(true)
         .w(21.0)
         .h(PRESET_CONTROL_H)
@@ -192,7 +195,7 @@ pub(super) fn power_button(
     enabled: bool,
     accent: Color,
 ) -> El {
-    button_face(p, key, title, enabled, accent)
+    param_tooltip(button_face(p, key, title, enabled, accent), id)
         .role("switch")
         .checked(enabled)
         .size(18.0, 18.0)
@@ -443,6 +446,71 @@ where
         .child(icon(glyph, ICON_MD).color(if active { p.bg } else { p.muted }))
 }
 
+/// A tooltip that names the current choice and explains it with `id`'s localized text.
+fn named_tooltip(element: El, state: &State, title: String, id: TooltipId) -> El {
+    let detail = tooltip_for(id, state.settings.locale).detail;
+    element.dynamic_tooltip(title, Some(detail.to_owned()))
+}
+
+/// The tooltip for a control bound to `id`. Every knob, band fader and power switch goes
+/// through here, so callers of those helpers must not attach a second tooltip.
+fn param_tooltip(element: El, id: ParamId) -> El {
+    use TooltipId as Tip;
+    // Bands run from sub (0) to high (3).
+    const BANDS: [TooltipId; 4] = [
+        TooltipId::MixerIsoLow,
+        TooltipId::MixerIsoMidLow,
+        TooltipId::MixerIsoMid,
+        TooltipId::MixerIsoHigh,
+    ];
+    let band = ParamId::BAND_GAINS
+        .iter()
+        .find_map(|bands| bands.iter().position(|band| *band == id));
+    if let Some(index) = band {
+        return element.tooltip(BANDS[index]);
+    }
+    if ParamId::DECK_GAINS.contains(&id) {
+        return element.tooltip(Tip::DeckTrimGain);
+    }
+    if ParamId::SAMPLE_GAIN.contains(&id) {
+        return element.tooltip(Tip::SamplerGain);
+    }
+    let tip = match id {
+        ParamId::MASTER_GAIN => Tip::MixerMasterGain,
+        ParamId::PHONES_LEVEL => Tip::MixerPhonesGain,
+        ParamId::CUE_MIX => Tip::MixerCueMix,
+        ParamId::MIC_ENABLED => Tip::MixerMicMute,
+        ParamId::MIC_GAIN_DB => Tip::MixerMicGain,
+        ParamId::MIC_HPF_HZ => return element.tooltip_with_note(Tip::MixerMicTone, "Low cut"),
+        ParamId::MIC_EQ_LOW_DB => return element.tooltip_with_note(Tip::MixerMicTone, "Low tone"),
+        ParamId::MIC_EQ_HIGH_DB => {
+            return element.tooltip_with_note(Tip::MixerMicTone, "High tone");
+        }
+        ParamId::MIC_ECHO_SEND => return element.tooltip_with_note(Tip::MixerMicFxSend, "Echo"),
+        ParamId::MIC_REVERB_SEND => {
+            return element.tooltip_with_note(Tip::MixerMicFxSend, "Reverb");
+        }
+        ParamId::ECHO_ENABLED => Tip::FxTapeEchoToggle,
+        ParamId::ECHO_TIME_MS => Tip::FxTapeEchoTime,
+        ParamId::ECHO_FEEDBACK => Tip::FxTapeEchoFeedback,
+        ParamId::ECHO_RETURN => Tip::FxTapeEchoMix,
+        ParamId::ECHO_SEND_BANDPASS_HZ | ParamId::ECHO_SEND_BANDPASS_Q => Tip::FxTapeEchoFilter,
+        ParamId::REVERB_ENABLED => Tip::FxReverbToggle,
+        ParamId::REVERB_DECAY => Tip::FxReverbDecay,
+        ParamId::REVERB_DAMPING => Tip::FxReverbDamp,
+        ParamId::REVERB_RETURN => Tip::FxReverbMix,
+        ParamId::FILTER_ENABLED => Tip::FxDubFilterToggle,
+        ParamId::FILTER_CUTOFF_HZ => Tip::FxDubFilterFreq,
+        ParamId::FILTER_RESONANCE => Tip::FxDubFilterRes,
+        ParamId::AUX_PUNCH_ENABLED => Tip::FxAuxPunch,
+        ParamId::SIREN_PITCH_HZ => Tip::FxDubSirenFreq,
+        ParamId::SIREN_RATE_HZ => Tip::FxDubSirenRate,
+        ParamId::SIREN_DEPTH => Tip::FxDubSirenDepth,
+        _ => return element.dynamic_tooltip(id.name(), None),
+    };
+    element.tooltip(tip)
+}
+
 /// Control travel per wheel notch: 50 notches cover the full range.
 const WHEEL_STEP: f32 = 0.02;
 /// Shift makes each notch this much smaller.
@@ -451,7 +519,7 @@ const WHEEL_FINE: f32 = 0.1;
 const WHEEL_NOTCH_POINTS: f32 = 100.0;
 
 /// Notches the wheel turned, positive for up, already scaled for Shift.
-fn wheel_notches(event: &WheelEvent) -> f32 {
+pub(super) fn wheel_notches(event: &WheelEvent) -> f32 {
     // Windows turns Shift + wheel sideways; `ticks` and `unrouted_dy` keep the vertical turn.
     let notches = event
         .ticks
@@ -545,6 +613,8 @@ impl WheelControl for El {
             if event.touch {
                 return false;
             }
+            // Returning `true` stops the chain before the tooltip's own wheel handler.
+            state.tooltip.dismiss();
             // Coasting after the fingers lift must not keep turning a control.
             let notches = if event.momentum || state.wheel_edits_blocked() {
                 0.0
@@ -717,7 +787,7 @@ where
         }
     };
 
-    control
+    let control = control
         .learn_area(super::learn::selection(state, id))
         .key(key)
         .role("slider")
@@ -738,7 +808,8 @@ where
         .wheel_param(id)
         .on_double_press(move |state: &mut State| {
             state.set_param(id, spec.default);
-        })
+        });
+    param_tooltip(control, id)
 }
 
 pub(crate) fn param_knob(
@@ -1154,7 +1225,8 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
 
     let meter = segmented_vertical(p, &state.live_band_segments[deck][index], 6.0, 48.0).h_full();
 
-    el().key(format!("fader-{deck}-{index}"))
+    let fader = el()
+        .key(format!("fader-{deck}-{index}"))
         .role("slider")
         .label(format!(
             "Deck {} {} gain",
@@ -1195,7 +1267,8 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .child(thumb)
         .child(unity_mark)
         .child(unity_label)
-        .child(meter.absolute(54.0, 0.0))
+        .child(meter.absolute(54.0, 0.0));
+    param_tooltip(fader, id)
 }
 
 /// One master channel strip: clickable `CLIP` latch, vertical segmented LED ladder and `L`/`R`
@@ -1222,6 +1295,7 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         })
         .role("button")
         .label(clip_label)
+        .dynamic_tooltip(clip_label, Some("Clear the clip warning light.".to_owned()))
         .focusable(true)
         .size(clip_pill_w, 14.0)
         .min_w(clip_pill_w)
@@ -1436,6 +1510,7 @@ fn crossfader_side_button(
     el().key(key)
         .role("button")
         .label(label)
+        .tooltip_with_note(TooltipId::MixerCrossfader, label)
         .focusable(true)
         .w(CROSSFADER_BUTTON_SIZE)
         .h(CROSSFADER_BUTTON_SIZE)
@@ -1500,6 +1575,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
             }
         })
         .wheel_param(ParamId::CROSSFADER)
+        .tooltip(TooltipId::MixerCrossfader)
         .on_double_press(State::reset_crossfader)
         .child(
             el().absolute(0.0, track_y)
@@ -1874,7 +1950,7 @@ fn dropdown_trigger_impl(
     let mut trigger = row()
         .key(format!("dropdown-trigger-{}", id.index()))
         .role("button")
-        .label(label)
+        .label(label.clone())
         .focusable(true)
         .h(height)
         .min_h(height)
@@ -1893,10 +1969,21 @@ fn dropdown_trigger_impl(
         .on_layout(move |state: &mut State, rect: [f32; 4]| {
             state.set_dropdown_anchor(id, rect);
         });
+    // Long device and preset names are cut off on the trigger, so the tooltip spells them out.
+    trigger = match id {
+        DropdownId::SoundPreset => trigger.tooltip_with_note(TooltipId::PresetMenu, value.clone()),
+        DropdownId::Skin => trigger.tooltip_with_note(TooltipId::ThemeToggle, value.clone()),
+        DropdownId::ModulePreset(_) => trigger.dynamic_tooltip(label, None),
+        DropdownId::SampleKit => named_tooltip(trigger, state, label, TooltipId::SamplerBank),
+        DropdownId::Output
+        | DropdownId::PhonesOutput
+        | DropdownId::DeckInput(_)
+        | DropdownId::MicInput => {
+            named_tooltip(trigger, state, label, TooltipId::AudioSettingsDevice)
+        }
+    };
     if id == DropdownId::SoundPreset {
-        trigger = trigger
-            .help(format!("Preset menu (F7) · {value}"))
-            .justify_center();
+        trigger = trigger.justify_center();
         return if state.window_size()[0] < super::FULL_HEADER_WIDTH {
             trigger.child(icon(&super::icons::PRESET, ICON_LG).color(p.muted))
         } else {
@@ -2146,6 +2233,7 @@ fn dropdown_row(
         .key(format!("dropdown-row-{}-{index}", id.index()))
         .role("button")
         .label(label.clone())
+        .dynamic_tooltip(label.clone(), None)
         .focusable(true)
         .w_full()
         .h(DROPDOWN_ROW_H)
@@ -2203,6 +2291,8 @@ pub(crate) fn dropdown_menu(state: &State) -> Option<DropdownMenu> {
         .fill(p.panel_hi)
         .border(1.0, accent)
         .radius(HARDWARE_RADIUS)
+        // The padding and gaps between rows are part of the menu, not the scrim behind it.
+        .on_background_press(|_: &mut State| {})
         .child(list);
 
     Some(DropdownMenu { el, width, height })
@@ -2269,23 +2359,31 @@ mod tests {
             Self(rt)
         }
 
-        fn rect(&self, key: &str) -> [f32; 4] {
+        fn rects(&self) -> std::collections::HashMap<String, [f32; 4]> {
             self.0
                 .elements()
-                .iter()
-                .find(|element| element.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("no {key}"))
-                .rect
+                .into_iter()
+                .filter_map(|element| Some((element.key?.to_string(), element.rect)))
+                .collect()
         }
 
-        fn wheel(&mut self, key: &str, event: WheelEvent) {
+        fn rect(&self, key: &str) -> [f32; 4] {
+            self.rects()
+                .remove(key)
+                .unwrap_or_else(|| panic!("no {key}"))
+        }
+
+        /// Turns the wheel over a control; several events arrive within one frame.
+        fn wheel<const N: usize>(&mut self, key: &str, events: [WheelEvent; N]) {
             let [x, y, w, h] = self.rect(key);
             let (x, y) = (x + w * 0.5, y + h * 0.5);
             self.0.pointer_move(x, y);
-            self.0.wheel_event(event.at(x, y));
+            // A new gesture picks its own target. Waiting out the last one costs many frames.
+            self.0.wheel_began();
+            for event in events {
+                self.0.wheel_event(event.at(x, y));
+            }
             self.0.frame(FRAME);
-            // Long enough for the next event to start a new gesture.
-            self.0.frame(0.11);
         }
     }
 
@@ -2340,55 +2438,125 @@ mod tests {
         for (key, read, position, step) in controls {
             let at = |rig: &Rig| position(read(&rig.0.state));
             let start = at(&rig);
-            rig.wheel(key, notch(1.0, false));
+            // Events in one frame each build on the one before.
+            rig.wheel(key, [notch(1.0, false), notch(1.0, false)]);
             let up = at(&rig);
-            assert!((up - start - step).abs() < 1.0e-4, "{key}: {start} {up}");
-            rig.wheel(key, notch(-1.0, true));
+            assert!(
+                (up - start - step * 2.0).abs() < 1.0e-4,
+                "{key}: {start} {up}"
+            );
+            rig.wheel(key, [notch(-1.0, true)]);
             let fine = at(&rig);
             assert!(
                 (up - fine - step * WHEEL_FINE).abs() < 1.0e-4,
                 "{key}: {up} {fine}"
             );
-            // Events in one frame each build on the one before.
-            let [x, y, w, h] = rig.rect(key);
-            let at_centre = |up| notch(up, false).at(x + w * 0.5, y + h * 0.5);
-            rig.0.wheel_event(at_centre(-1.0));
-            rig.0.wheel_event(at_centre(-1.0));
-            rig.0.frame(FRAME);
-            rig.0.frame(0.11);
-            assert!((fine - at(&rig) - step * 2.0).abs() < 1.0e-4, "{key}");
-            rig.wheel(key, notch(500.0, false));
+            rig.wheel(key, [notch(500.0, false)]);
             let top = at(&rig);
-            rig.wheel(key, notch(1.0, false));
-            assert_eq!(at(&rig), top, "{key} stops at its limit");
-            rig.wheel(key, notch(-1.0, false));
+            // Turning on past the limit must not have to be unwound first.
+            rig.wheel(key, [notch(1.0, false), notch(-1.0, false)]);
             assert!((top - at(&rig) - step).abs() < 1.0e-4, "{key} comes back");
         }
     }
 
+    /// Mic, FX and LIVE controls. Both high-pass knobs jump between OFF and 20 Hz.
     #[test]
-    fn wheel_is_ignored_behind_a_modal_and_during_midi_learn() {
-        let blocks: [fn(&mut State); 4] = [
-            |state| state.ask(PendingModal::Stop),
-            State::open_smart_crate_modal_create,
-            State::toggle_midi_learn,
-            |state| {
-                state.toggle_hamburger();
-                state.arm_library_reset(true);
-            },
+    fn wheel_edits_mic_fx_and_live_knobs_and_steps_high_pass_out_of_off() {
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.library_visible = false;
+            state.mic_visible = true;
+            state.fx_visible = true;
+            state.params.set(ParamId::MIC_HPF_HZ, 0.0);
+            state.params.set(ParamId::DECK_SOURCES[0], 1.0);
+        });
+        type Read = fn(&State) -> f32;
+        let filters: [(&str, Read); 2] = [
+            ("mic-hpf", |s| s.param(ParamId::MIC_HPF_HZ)),
+            ("deck-0-live-hpf", |s| s.live_hpf_hz[0]),
         ];
-        for (index, block) in blocks.into_iter().enumerate() {
-            let mut rig = Rig::new((1600.0, 960.0), |state| {
-                state.library_visible = false;
-            });
-            let id = ParamId::DECK_GAINS[0];
+        for (key, read) in filters {
+            assert_eq!(read(&rig.0.state), 0.0, "{key}");
+            // Even a Shift-fine notch up from OFF steps straight to 20 Hz.
+            rig.wheel(key, [notch(1.0, true)]);
+            assert_eq!(read(&rig.0.state), 20.0, "{key}");
+            rig.wheel(key, [notch(1.0, false)]);
+            assert!(read(&rig.0.state) > 20.0, "{key}");
+            rig.wheel(key, [notch(-1.0, false), notch(-1.0, false)]);
+            assert_eq!(read(&rig.0.state), 0.0, "{key} snaps back to OFF");
+        }
+        for (key, id) in MIC_AND_FX_KNOBS {
             let before = rig.0.state.param(id);
-            rig.0.update(|state, _| block(state));
-            assert!(rig.0.state.wheel_edits_blocked(), "block {index}");
+            let up = if before < id.spec().max { 1.0 } else { -1.0 };
+            rig.wheel(key, [notch(up, false)]);
+            assert_ne!(rig.0.state.param(id), before, "{key} ignored the wheel");
+        }
+    }
+
+    const MIC_AND_FX_KNOBS: [(&str, ParamId); 14] = [
+        ("mic-gain", ParamId::MIC_GAIN_DB),
+        ("mic-hpf", ParamId::MIC_HPF_HZ),
+        ("mic-eq-low", ParamId::MIC_EQ_LOW_DB),
+        ("mic-eq-high", ParamId::MIC_EQ_HIGH_DB),
+        ("mic-talkover-depth", ParamId::MIC_TALKOVER_DEPTH_DB),
+        ("mic-talkover-threshold", ParamId::MIC_TALKOVER_THRESHOLD_DB),
+        ("mic-echo-send", ParamId::MIC_ECHO_SEND),
+        ("mic-reverb-send", ParamId::MIC_REVERB_SEND),
+        ("dj-master-mic", ParamId::MIC_GAIN_DB),
+        ("echo-saturation", ParamId::ECHO_SATURATION),
+        ("echo-to-reverb", ParamId::ECHO_TO_REVERB_SEND),
+        ("reverb-pre-delay", ParamId::REVERB_PRE_DELAY_MS),
+        ("fx-return-hpf", ParamId::FX_RETURN_HPF_HZ),
+        ("fx-return-level", ParamId::FX_RETURN_LEVEL),
+    ];
+
+    /// Nothing covers the knobs during MIDI Learn, so every one is tried there. Each other block
+    /// is tried on one knob per panel.
+    #[test]
+    fn wheel_is_ignored_behind_modals_armed_reset_and_midi_learn() {
+        type Toggle = fn(&mut State);
+        let blocks: [(&str, Toggle, Toggle); 4] = [
+            ("MIDI Learn", State::toggle_midi_learn, |s| {
+                assert_eq!(s.learn.armed(), None, "the wheel never arms Learn");
+                s.toggle_midi_learn();
+            }),
+            (
+                "confirm modal",
+                |s| s.ask(PendingModal::Stop),
+                |s| s.modal = None,
+            ),
+            ("editor modal", State::open_smart_crate_modal_create, |s| {
+                s.modal = None
+            }),
+            (
+                "armed RESET LIBRARY",
+                |s| {
+                    s.toggle_hamburger();
+                    s.arm_library_reset(true);
+                },
+                State::close_hamburger,
+            ),
+        ];
+        let mut knobs = vec![("dj-deck-0-gain", ParamId::DECK_GAINS[0])];
+        knobs.extend(MIC_AND_FX_KNOBS);
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.library_visible = false;
+            state.mic_visible = true;
+            state.fx_visible = true;
+        });
+        for (block, open, close) in blocks {
+            rig.0.update(|state, _| open(state));
+            assert!(rig.0.state.wheel_edits_blocked(), "{block}");
             rig.0.frame(FRAME);
-            rig.wheel("dj-deck-0-gain", notch(1.0, false));
-            assert_eq!(rig.0.state.param(id), before, "block {index}");
-            assert_eq!(rig.0.state.learn.armed(), None, "the wheel never arms");
+            for &(key, id) in &knobs {
+                let before = rig.0.state.param(id);
+                let up = if before < id.spec().max { 1.0 } else { -1.0 };
+                rig.wheel(key, [notch(up, false)]);
+                assert_eq!(rig.0.state.param(id), before, "{key} behind {block}");
+            }
+            knobs
+                .retain(|(key, _)| ["dj-deck-0-gain", "mic-gain", "echo-saturation"].contains(key));
+            rig.0.update(|state, _| close(state));
+            assert!(!rig.0.state.wheel_edits_blocked(), "{block} closed");
         }
     }
 
@@ -2402,17 +2570,18 @@ mod tests {
         let id = ParamId::DECK_GAINS[0];
         let key = "dj-deck-0-gain";
         let resting = rig.rect(key);
-        rig.wheel(key, notch(-1.0, false));
+        rig.wheel(key, [notch(-1.0, false)]);
         let lowered = rig.0.state.param(id);
         assert!(lowered < 0.0);
         // At its lowest value, or blocked by Learn, the knob still takes the wheel.
         rig.0.update(|state, _| state.params.set(id, id.spec().min));
-        rig.wheel(key, notch(-1.0, false));
+        rig.wheel(key, [notch(-1.0, false)]);
+        rig.0.frame(0.11);
         assert_eq!(rig.rect(key), resting);
         rig.0.update(|state, _| state.toggle_midi_learn());
         rig.0.frame(FRAME);
         let learning = rig.rect(key);
-        rig.wheel(key, notch(-1.0, false));
+        rig.wheel(key, [notch(-1.0, false)]);
         assert_eq!(rig.rect(key), learning);
         rig.0.update(|state, _| state.toggle_midi_learn());
         rig.0.frame(FRAME);
@@ -2420,133 +2589,11 @@ mod tests {
         let [x, y, ..] = rig.rect("console-scroll");
         let at = (x + 2.0, y + 2.0);
         rig.0.pointer_move(at.0, at.1);
+        rig.0.wheel_began();
         rig.0
             .wheel_event(WheelEvent::new(0.0, -100.0).precise(true).at(at.0, at.1));
         rig.0.frame(FRAME);
         assert!(rig.rect(key)[1] < resting[1]);
-    }
-
-    #[test]
-    fn wheel_brings_the_live_high_pass_out_of_off() {
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.params.set(ParamId::DECK_SOURCES[0], 1.0);
-        });
-        let key = "deck-0-live-hpf";
-        assert_eq!(rig.0.state.live_hpf_hz[0], 0.0);
-        rig.wheel(key, notch(1.0, true));
-        assert_eq!(rig.0.state.live_hpf_hz[0], 20.0);
-        rig.wheel(key, notch(1.0, false));
-        assert!(rig.0.state.live_hpf_hz[0] > 20.0);
-        rig.wheel(key, notch(-1.0, false));
-        rig.wheel(key, notch(-1.0, false));
-        assert_eq!(rig.0.state.live_hpf_hz[0], 0.0);
-    }
-
-    #[test]
-    fn wheel_steps_mic_hpf_from_off_to_20hz_and_edits_new_mic_and_fx_knobs() {
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.library_visible = false;
-            state.mic_visible = true;
-            state.fx_visible = true;
-            state.params.set(ParamId::MIC_HPF_HZ, 0.0);
-        });
-        let hpf = "mic-hpf";
-        assert_eq!(rig.0.state.param(ParamId::MIC_HPF_HZ), 0.0);
-        // Even a Shift-fine notch up from OFF steps straight to 20 Hz.
-        rig.wheel(hpf, notch(1.0, true));
-        assert_eq!(rig.0.state.param(ParamId::MIC_HPF_HZ), 20.0);
-        rig.wheel(hpf, notch(1.0, false));
-        assert!(rig.0.state.param(ParamId::MIC_HPF_HZ) > 20.0);
-        // Scrolling back below 20 Hz snaps cleanly to OFF (0.0 Hz).
-        rig.wheel(hpf, notch(-1.0, false));
-        rig.wheel(hpf, notch(-1.0, false));
-        assert_eq!(rig.0.state.param(ParamId::MIC_HPF_HZ), 0.0);
-
-        for (key, id) in [
-            ("mic-gain", ParamId::MIC_GAIN_DB),
-            ("mic-eq-low", ParamId::MIC_EQ_LOW_DB),
-            ("mic-echo-send", ParamId::MIC_ECHO_SEND),
-            ("echo-saturation", ParamId::ECHO_SATURATION),
-            ("echo-to-reverb", ParamId::ECHO_TO_REVERB_SEND),
-            ("reverb-pre-delay", ParamId::REVERB_PRE_DELAY_MS),
-            ("fx-return-hpf", ParamId::FX_RETURN_HPF_HZ),
-            ("fx-return-level", ParamId::FX_RETURN_LEVEL),
-        ] {
-            let before = rig.0.state.param(id);
-            let dir = if id == ParamId::FX_RETURN_LEVEL {
-                -1.0
-            } else {
-                1.0
-            };
-            rig.wheel(key, notch(dir, false));
-            assert_ne!(
-                rig.0.state.param(id),
-                before,
-                "{key} should respond to wheel"
-            );
-        }
-    }
-
-    #[test]
-    fn wheel_blocks_all_new_mic_and_fx_knobs_behind_modals_reset_and_learn() {
-        type BlockFn = fn(&mut State);
-        let blocks: [(&str, BlockFn); 4] = [
-            ("confirm modal", |s| s.ask(PendingModal::Stop)),
-            ("editor modal", State::open_smart_crate_modal_create),
-            ("MIDI Learn", State::toggle_midi_learn),
-            ("armed RESET LIBRARY", |s| {
-                s.toggle_hamburger();
-                s.arm_library_reset(true);
-            }),
-        ];
-        let knobs: [(&str, ParamId); 14] = [
-            ("mic-gain", ParamId::MIC_GAIN_DB),
-            ("mic-hpf", ParamId::MIC_HPF_HZ),
-            ("mic-eq-low", ParamId::MIC_EQ_LOW_DB),
-            ("mic-eq-high", ParamId::MIC_EQ_HIGH_DB),
-            ("mic-talkover-depth", ParamId::MIC_TALKOVER_DEPTH_DB),
-            ("mic-talkover-threshold", ParamId::MIC_TALKOVER_THRESHOLD_DB),
-            ("mic-echo-send", ParamId::MIC_ECHO_SEND),
-            ("mic-reverb-send", ParamId::MIC_REVERB_SEND),
-            ("dj-master-mic", ParamId::MIC_GAIN_DB),
-            ("echo-saturation", ParamId::ECHO_SATURATION),
-            ("echo-to-reverb", ParamId::ECHO_TO_REVERB_SEND),
-            ("reverb-pre-delay", ParamId::REVERB_PRE_DELAY_MS),
-            ("fx-return-hpf", ParamId::FX_RETURN_HPF_HZ),
-            ("fx-return-level", ParamId::FX_RETURN_LEVEL),
-        ];
-
-        for (block_name, block) in blocks {
-            let mut rig = Rig::new((1600.0, 960.0), |state| {
-                state.library_visible = false;
-                state.mic_visible = true;
-                state.fx_visible = true;
-                state.params.set(ParamId::MIC_HPF_HZ, 0.0);
-            });
-            rig.0.update(|state, _| block(state));
-            assert!(rig.0.state.wheel_edits_blocked(), "{block_name}");
-            rig.0.frame(FRAME);
-
-            for (key, id) in knobs {
-                let before = rig.0.state.param(id);
-                let dir = if id == ParamId::FX_RETURN_LEVEL {
-                    -1.0
-                } else {
-                    1.0
-                };
-                rig.wheel(key, notch(dir, false));
-                assert_eq!(
-                    rig.0.state.param(id),
-                    before,
-                    "{key} must ignore wheel while blocked by {block_name}"
-                );
-            }
-            assert_eq!(
-                rig.0.state.learn.armed(),
-                None,
-                "wheel must never arm MIDI Learn ({block_name})"
-            );
-        }
     }
 
     fn rect_inside(child: [f32; 4], parent: [f32; 4], eps: f32) -> bool {
@@ -2564,30 +2611,11 @@ mod tests {
 
     #[test]
     fn mic_fx_and_master_layouts_fit_without_overflow_or_overlap_at_min_window_size() {
-        let (win_w, win_h) = crate::MIN_WINDOW_SIZE;
-        let window_rect = [0.0, 0.0, win_w, win_h];
-
-        for layout in [
-            crate::preset::LayoutMode::DualDeck,
-            crate::preset::LayoutMode::SingleDeck,
-        ] {
-            for library_visible in [false, true] {
-                let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
-                    state.settings.layout = layout;
-                    state.library_visible = library_visible;
-                    state.mic_visible = true;
-                    state.fx_visible = true;
-                });
-                // Extra frame after layout settles.
-                rig.0.frame(FRAME);
-
-                // 1. Mic Channel strip and all its controls stay within strip bounds with zero overlap.
-                let mic_strip = rig.rect("mic-channel-strip");
-                assert!(
-                    rect_inside(mic_strip, window_rect, 1.0),
-                    "{layout:?} lib={library_visible}: mic-channel-strip overflowed window: {mic_strip:?}"
-                );
-                let mic_controls = [
+        // The panel that must hold the controls (the whole window when empty), then the controls.
+        let groups: [(&str, &[&str]); 3] = [
+            (
+                "mic-channel-strip",
+                &[
                     "mic-enabled",
                     "mic-capture-badge",
                     "mic-gain",
@@ -2602,34 +2630,11 @@ mod tests {
                     "mic-echo-send",
                     "mic-reverb-send",
                     "mic-level-meter",
-                ];
-                let mic_rects: Vec<(&str, [f32; 4])> =
-                    mic_controls.iter().map(|&k| (k, rig.rect(k))).collect();
-                for (key, rect) in &mic_rects {
-                    assert!(
-                        rect[2] > 0.0 && rect[3] > 0.0,
-                        "{layout:?} lib={library_visible}: {key} collapsed: {rect:?}"
-                    );
-                    assert!(
-                        rect_inside(*rect, mic_strip, 1.5),
-                        "{layout:?} lib={library_visible}: {key} {rect:?} overflowed mic-channel-strip {mic_strip:?}"
-                    );
-                }
-                for i in 0..mic_rects.len() {
-                    for j in (i + 1)..mic_rects.len() {
-                        assert!(
-                            !rects_overlap(mic_rects[i].1, mic_rects[j].1, 0.5),
-                            "{layout:?} lib={library_visible}: {} {:?} overlapped {} {:?}",
-                            mic_rects[i].0,
-                            mic_rects[i].1,
-                            mic_rects[j].0,
-                            mic_rects[j].1
-                        );
-                    }
-                }
-
-                // 2. Sound System FX Rack (Tape Echo & Reverb / FX Return) controls fit without overlap.
-                let fx_controls = [
+                ],
+            ),
+            (
+                "",
+                &[
                     "echo-time",
                     "echo-feedback",
                     "echo-tone",
@@ -2651,68 +2656,63 @@ mod tests {
                     "fx-return-level",
                     "reverb-type",
                     "fx-return-kill",
-                ];
-                let fx_rects: Vec<(&str, [f32; 4])> =
-                    fx_controls.iter().map(|&k| (k, rig.rect(k))).collect();
-                for (key, rect) in &fx_rects {
-                    assert!(
-                        rect[2] > 0.0 && rect[3] > 0.0,
-                        "{layout:?} lib={library_visible}: {key} collapsed: {rect:?}"
-                    );
-                    assert!(
-                        rect_inside(*rect, window_rect, 1.0),
-                        "{layout:?} lib={library_visible}: {key} {rect:?} overflowed window {window_rect:?}"
-                    );
-                }
-                for i in 0..fx_rects.len() {
-                    for j in (i + 1)..fx_rects.len() {
-                        assert!(
-                            !rects_overlap(fx_rects[i].1, fx_rects[j].1, 0.5),
-                            "{layout:?} lib={library_visible}: {} {:?} overlapped {} {:?}",
-                            fx_rects[i].0,
-                            fx_rects[i].1,
-                            fx_rects[j].0,
-                            fx_rects[j].1
-                        );
-                    }
-                }
-
-                // 3. Unified Master panel center controls stay within dj-master bounds with zero overlap.
-                let master = rig.rect("dj-master");
-                assert!(
-                    rect_inside(master, window_rect, 1.0),
-                    "{layout:?} lib={library_visible}: dj-master overflowed window: {master:?}"
-                );
-                let master_controls = [
+                ],
+            ),
+            (
+                "dj-master",
+                &[
                     "dj-master-gr",
                     "dj-master-gain",
                     "dj-master-mic",
                     "dj-phones-level",
                     "dj-master-cue-mix",
                     "dj-master-cue-split",
-                ];
-                let master_rects: Vec<(&str, [f32; 4])> =
-                    master_controls.iter().map(|&k| (k, rig.rect(k))).collect();
-                for (key, rect) in &master_rects {
+                ],
+            ),
+        ];
+        let (win_w, win_h) = crate::MIN_WINDOW_SIZE;
+        let window = [0.0, 0.0, win_w, win_h];
+        for layout in [
+            crate::preset::LayoutMode::DualDeck,
+            crate::preset::LayoutMode::SingleDeck,
+        ] {
+            for library_visible in [false, true] {
+                let case = format!("{layout:?} lib={library_visible}");
+                let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+                    state.settings.layout = layout;
+                    state.library_visible = library_visible;
+                    state.mic_visible = true;
+                    state.fx_visible = true;
+                });
+                // Extra frame after layout settles.
+                rig.0.frame(FRAME);
+                let rects = rig.rects();
+                let rect =
+                    |key: &str| *rects.get(key).unwrap_or_else(|| panic!("{case}: no {key}"));
+                for (panel, keys) in groups {
+                    let (bounds, slack) = if panel.is_empty() {
+                        (window, 1.0)
+                    } else {
+                        (rect(panel), 1.5)
+                    };
                     assert!(
-                        rect[2] > 0.0 && rect[3] > 0.0,
-                        "{layout:?} lib={library_visible}: {key} collapsed: {rect:?}"
+                        rect_inside(bounds, window, 1.0),
+                        "{case}: {panel} {bounds:?} overflowed the window"
                     );
-                    assert!(
-                        rect_inside(*rect, master, 1.5),
-                        "{layout:?} lib={library_visible}: {key} {rect:?} overflowed dj-master {master:?}"
-                    );
-                }
-                for i in 0..master_rects.len() {
-                    for j in (i + 1)..master_rects.len() {
+                    for (index, key) in keys.iter().enumerate() {
+                        let own = rect(key);
+                        assert!(own[2] > 0.0 && own[3] > 0.0, "{case}: {key} collapsed");
                         assert!(
-                            !rects_overlap(master_rects[i].1, master_rects[j].1, 0.5),
-                            "{layout:?} lib={library_visible}: {} {:?} overlapped {} {:?}",
-                            master_rects[i].0,
-                            master_rects[i].1,
-                            master_rects[j].0,
-                            master_rects[j].1
+                            rect_inside(own, bounds, slack),
+                            "{case}: {key} {own:?} overflowed {panel} {bounds:?}"
                         );
+                        for other in &keys[index + 1..] {
+                            assert!(
+                                !rects_overlap(own, rect(other), 0.5),
+                                "{case}: {key} {own:?} overlapped {other} {:?}",
+                                rect(other)
+                            );
+                        }
                     }
                 }
             }

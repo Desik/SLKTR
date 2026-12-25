@@ -9,6 +9,7 @@ use super::controls::{
     popover_divider, popover_section_header, popover_segmented_button, popover_shell,
 };
 use super::theme::{HARDWARE_RADIUS, Palette, label, mono, palette};
+use super::tooltip::TooltipExt;
 use crate::HeaderPopover;
 use crate::State;
 use crate::autodj::{
@@ -16,6 +17,7 @@ use crate::autodj::{
 };
 use crate::overlays::Popover;
 use rune::{Color, Cursor, El, col, el, row};
+use slktr_core::tooltips::TooltipId;
 
 /// Popover card width; right-aligned to the trigger and clamped inside the window. Wide enough
 /// for the AUTO type-list descriptions to read on one line while keeping the MIX rows balanced.
@@ -53,6 +55,7 @@ fn type_row(
         .key(key)
         .role("button")
         .label(option.label())
+        .dynamic_tooltip(option.label(), Some(description.to_owned()))
         .checked(active)
         .focusable(true)
         .w_full()
@@ -119,6 +122,7 @@ pub(super) fn curve_controls(state: &State) -> El {
                     },
                 )
                 .min_w(46.0)
+                .tooltip(TooltipId::MixerCrossfaderCurve)
             }),
     );
     row()
@@ -180,12 +184,17 @@ fn auto_card(state: &State, p: &Palette) -> El {
                 p.green,
                 |state: &mut State| state.set_trim_silence(!state.autodj.config.trim_silence),
             )
-            .min_w(44.0),
+            .min_w(44.0)
+            .dynamic_tooltip(
+                "Trim silence",
+                Some("Skip the silence at the start and end of tracks.".to_owned()),
+            ),
         );
 
     let next_label = state.autodj.next_label(state);
     let footer = row().w_full().items_center().gap(6.0).child(
-        mono(next_label, 9.0, 700.0, p.ink)
+        mono(next_label.clone(), 9.0, 700.0, p.ink)
+            .dynamic_tooltip(next_label, None)
             .truncate()
             .grow(1.0)
             .min_w(0.0),
@@ -221,6 +230,7 @@ fn mix_card(state: &State, p: &Palette) -> El {
             )
             .grow(1.0)
             .min_w(0.0)
+            .tooltip_with_note(TooltipId::MixSettings, option.label())
         }),
     );
 
@@ -238,7 +248,8 @@ fn mix_card(state: &State, p: &Palette) -> El {
                 move |state: &mut State| state.set_transition_length(target),
             )
             .grow(1.0)
-            .min_w(0.0),
+            .min_w(0.0)
+            .tooltip_with_note(TooltipId::MixSettings, target.label()),
         );
     }
     length_row = length_row.child(el().w(1.0).h(16.0).mx(2.0).fill(p.line).shrink_by(0.0));
@@ -254,7 +265,8 @@ fn mix_card(state: &State, p: &Palette) -> El {
                 move |state: &mut State| state.set_transition_length(target),
             )
             .grow(1.0)
-            .min_w(0.0),
+            .min_w(0.0)
+            .tooltip_with_note(TooltipId::MixSettings, target.label()),
         );
     }
 
@@ -277,6 +289,7 @@ fn mix_card(state: &State, p: &Palette) -> El {
             )
             .grow(1.0)
             .min_w(0.0)
+            .tooltip_with_note(TooltipId::MixSettings, option.label())
         }),
     );
 
