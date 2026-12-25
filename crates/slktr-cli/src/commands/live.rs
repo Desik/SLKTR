@@ -8,7 +8,7 @@ use slktr_ipc::protocol::{
     AppPing, AppStatus, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad,
     DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus, DeckTogglePlay, FxSet,
     FxSetParams, FxStatus, InstantDoubleParams, LibraryReload, Method, MicSet, MicSetParams,
-    MicStatus, NoParams,
+    MicStatus, NoParams, UpdateCheck, UpdateStatus,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -27,6 +27,23 @@ pub fn ping(ctx: &Context) -> CliResult {
 
 pub fn status(ctx: &Context) -> CliResult {
     ctx.out.emit(&call::<AppStatus>(ctx, &NoParams {})?)
+}
+
+/// With `check`, waits for the app to finish; its download gives up after 4 seconds.
+pub fn update(ctx: &Context, check: bool) -> CliResult {
+    let mut status = if check {
+        call::<UpdateCheck>(ctx, &NoParams {})?
+    } else {
+        call::<UpdateStatus>(ctx, &NoParams {})?
+    };
+    for _ in 0..30 {
+        if !(check && status.checking) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        status = call::<UpdateStatus>(ctx, &NoParams {})?;
+    }
+    ctx.out.emit(&status)
 }
 
 pub fn reload(ctx: &Context) -> CliResult {

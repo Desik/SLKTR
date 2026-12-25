@@ -15,8 +15,10 @@ use slktr_ipc::protocol::{
     APP_TIMEOUT, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
     DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
     FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, MicCaptureKind, MicSetParams,
-    MicStatusResult, NoParams, PingResult, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus,
-    RpcError,
+    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
+    MidiPortsParams, MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams,
+    MidiPresetSaveParams, MidiPresetSaveResult, MidiSetParams, MidiStatusResult, NoParams,
+    PingResult, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::Read;
@@ -294,6 +296,37 @@ fn fx_status() -> FxStatusResult {
     }
 }
 
+fn midi_status() -> MidiStatusResult {
+    serde_json::from_value(json!({
+        "input_port": "Mixer", "wanted_input_port": null, "input_status": "connected",
+        "output_port": null, "wanted_output_port": "Lights", "output_status": "missing",
+        "feedback_enabled": true, "soft_takeover": false, "active_preset": "Club",
+        "binding_count": 40, "led_rule_count": 1, "dropped_in": 0, "dropped_out": 2,
+        "learn_active": false
+    }))
+    .unwrap()
+}
+
+fn midi_learn() -> MidiLearnStatusResult {
+    serde_json::from_value(json!({
+        "active": true, "armed_target": "param:x", "last_mapped_target": "action:play:a",
+        "last_mapped_source": "CC 19", "saved": true, "timeout_remaining_ms": 9500
+    }))
+    .unwrap()
+}
+
+fn midi_presets() -> MidiPresetListResult {
+    serde_json::from_value(json!({
+        "active": "Club",
+        "presets": [
+            {"name": "Default", "builtin": true, "description": "Any controller",
+             "binding_count": 1, "led_rule_count": 0},
+            {"name": "Club", "builtin": false, "binding_count": 40, "led_rule_count": 1}
+        ]
+    }))
+    .unwrap()
+}
+
 fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
     Ok(match command {
         AppCommand::AppPing(_) => Reply::Ping(PingResult {
@@ -326,6 +359,23 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
             Reply::MicStatus(Box::new(mic_status()))
         }
         AppCommand::FxStatus(_) | AppCommand::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
+        AppCommand::MidiPorts(_) => Reply::MidiPorts(MidiPortsResult {
+            inputs: vec!["Mixer".into()],
+            outputs: vec!["Lights".into()],
+        }),
+        AppCommand::MidiStatus(_) | AppCommand::MidiSet(_) | AppCommand::MidiPresetLoad(_) => {
+            Reply::MidiStatus(Box::new(midi_status()))
+        }
+        AppCommand::MidiLearnStart(_)
+        | AppCommand::MidiLearnCancel(_)
+        | AppCommand::MidiLearnBind(_)
+        | AppCommand::MidiLearnStatus(_) => Reply::MidiLearnStatus(Box::new(midi_learn())),
+        AppCommand::MidiPresetList(_) => Reply::MidiPresetList(midi_presets()),
+        AppCommand::MidiPresetSave(params) => Reply::MidiPresetSave(MidiPresetSaveResult {
+            name: params.name.clone(),
+            binding_count: 40,
+            led_rule_count: 1,
+        }),
         AppCommand::LibraryReload(_) => Reply::Reload(ReloadResult {
             tracks: 3,
             crates: 2,
@@ -865,169 +915,210 @@ fn live_commands_reach_the_app() {
 }
 
 #[test]
-fn mic_and_fx_commands_reach_the_app() {
+fn mic_fx_and_midi_commands_reach_the_app() {
     let sandbox = Sandbox::new();
     let (_server, name, seen) = serve(answer);
-    let run = |args: &[&str]| sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], args);
+    let run = |line: &str, extra: &[&str]| {
+        let args: Vec<&str> = line
+            .split_whitespace()
+            .chain(extra.iter().copied())
+            .collect();
+        sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], &args)
+    };
 
-    let mic_json = run(&["mic", "status", "--json"]).json();
-    assert_eq!(mic_json["enabled"], true);
-    assert_eq!(mic_json["capture_state"], "open");
-    assert_eq!(take(&seen), [AppCommand::MicStatus(NoParams {})]);
-
-    let mic_set = run(&[
-        "mic",
-        "set",
-        "--enabled",
-        "true",
-        "--device",
-        "USB Mic",
-        "--gain",
-        "-6",
-        "--hpf",
-        "90",
-        "--eq-low",
-        "2",
-        "--eq-high",
-        "-1",
-        "--mute",
-        "false",
-        "--talkover",
-        "true",
-        "--talkover-depth",
-        "-12",
-        "--talkover-threshold",
-        "-28",
-        "--echo-send",
-        "0.3",
-        "--reverb-send",
-        "0.2",
-        "--json",
-    ])
-    .json();
-    assert_eq!(mic_set["device"], "USB Mic");
-    assert_eq!(
-        take(&seen),
-        [AppCommand::MicSet(MicSetParams {
-            enabled: Some(true),
-            device: Some("USB Mic".into()),
-            gain_db: Some(-6.0),
-            hpf_hz: Some(90.0),
-            eq_low_db: Some(2.0),
-            eq_high_db: Some(-1.0),
-            mute: Some(false),
-            talkover_enabled: Some(true),
-            talkover_depth_db: Some(-12.0),
-            talkover_threshold_db: Some(-28.0),
-            echo_send: Some(0.3),
-            reverb_send: Some(0.2),
-        })]
-    );
-
-    let fx_json = run(&["fx", "status", "--json"]).json();
-    assert_eq!(fx_json["echo"]["division"], "1/8d");
-    assert_eq!(fx_json["reverb"]["kind"], "room");
-    assert_eq!(take(&seen), [AppCommand::FxStatus(NoParams {})]);
-
-    let fx_set = run(&[
-        "fx",
-        "set",
-        "--echo-time",
-        "375",
-        "--echo-sync",
-        "true",
-        "--echo-division",
-        "1/8d",
-        "--echo-feedback",
-        "0.65",
-        "--echo-tone",
-        "0.5",
-        "--echo-filter",
-        "2500",
-        "--echo-saturation",
-        "0.4",
-        "--echo-ping-pong",
-        "true",
-        "--echo-to-reverb",
-        "0.35",
-        "--reverb-kind",
-        "room",
-        "--reverb-decay",
-        "0.7",
-        "--reverb-damping",
-        "0.4",
-        "--reverb-tone",
-        "0.6",
-        "--reverb-pre-delay",
-        "25",
-        "--return-level",
-        "0.9",
-        "--return-hpf",
-        "120",
-        "--return-kill",
-        "false",
-        "--deck-a-echo",
-        "0.4",
-        "--deck-b-reverb",
-        "0.25",
-        "--mic-echo",
-        "0.3",
-        "--siren-reverb",
-        "0.5",
-        "--json",
-    ])
-    .json();
-    assert_eq!(fx_set["master_return"]["hpf_hz"], 120.0);
-    assert_eq!(
-        take(&seen),
-        [AppCommand::FxSet(FxSetParams {
-            echo_time_ms: Some(375.0),
-            echo_sync: Some(true),
-            echo_division: Some(EchoDivision::DottedEighth),
-            echo_feedback: Some(0.65),
-            echo_tone: Some(0.5),
-            echo_filter_hz: Some(2_500.0),
-            echo_saturation: Some(0.4),
-            echo_ping_pong: Some(true),
-            echo_to_reverb_send: Some(0.35),
-            reverb_kind: Some(ReverbKind::Room),
-            reverb_decay: Some(0.7),
-            reverb_damping: Some(0.4),
-            reverb_tone: Some(0.6),
-            reverb_pre_delay_ms: Some(25.0),
-            return_level: Some(0.9),
-            return_hpf_hz: Some(120.0),
-            return_kill: Some(false),
-            deck_a_echo_send: Some(0.4),
-            deck_b_reverb_send: Some(0.25),
-            mic_echo_send: Some(0.3),
-            siren_reverb_send: Some(0.5),
-            ..Default::default()
-        })]
-    );
+    let mic_set = "mic set --enabled true --device Booth --gain -6 --hpf 90 --eq-low 2 \
+                   --eq-high -1 --mute false --talkover true --talkover-depth -12 \
+                   --talkover-threshold -28 --echo-send 0.3 --reverb-send 0.2";
+    let fx_set = "fx set --echo-enabled true --echo-time 375 --echo-sync true \
+                  --echo-division 1/8d --echo-feedback 0.65 --echo-tone 0.5 --echo-filter 2500 \
+                  --echo-saturation 0.4 --echo-ping-pong true --echo-to-reverb 0.35 \
+                  --echo-return 1.25 --reverb-enabled false --reverb-kind room \
+                  --reverb-decay 0.7 --reverb-damping 0.45 --reverb-tone 0.6 \
+                  --reverb-pre-delay 25 --reverb-return 1.5 --return-level 0.9 \
+                  --return-hpf 120 --return-kill false --deck-a-echo 0.11 --deck-a-reverb 0.12 \
+                  --deck-b-echo 0.13 --deck-b-reverb 0.14 --mic-echo 0.15 --mic-reverb 0.16 \
+                  --siren-echo 0.17 --siren-reverb 0.18";
+    // Each line, the one command it sends, and a member of the reply it prints.
+    for (line, sent, member, value) in [
+        (
+            "mic status",
+            AppCommand::MicStatus(NoParams {}),
+            "/capture_state",
+            json!("open"),
+        ),
+        (
+            mic_set,
+            AppCommand::MicSet(MicSetParams {
+                enabled: Some(true),
+                device: Some("Booth".into()),
+                gain_db: Some(-6.0),
+                hpf_hz: Some(90.0),
+                eq_low_db: Some(2.0),
+                eq_high_db: Some(-1.0),
+                mute: Some(false),
+                talkover_enabled: Some(true),
+                talkover_depth_db: Some(-12.0),
+                talkover_threshold_db: Some(-28.0),
+                echo_send: Some(0.3),
+                reverb_send: Some(0.2),
+            }),
+            "/device",
+            json!("USB Mic"),
+        ),
+        (
+            "fx status",
+            AppCommand::FxStatus(NoParams {}),
+            "/echo/division",
+            json!("1/8d"),
+        ),
+        (
+            fx_set,
+            AppCommand::FxSet(FxSetParams {
+                echo_enabled: Some(true),
+                echo_time_ms: Some(375.0),
+                echo_sync: Some(true),
+                echo_division: Some(EchoDivision::DottedEighth),
+                echo_feedback: Some(0.65),
+                echo_tone: Some(0.5),
+                echo_filter_hz: Some(2_500.0),
+                echo_saturation: Some(0.4),
+                echo_ping_pong: Some(true),
+                echo_to_reverb_send: Some(0.35),
+                echo_return_level: Some(1.25),
+                reverb_enabled: Some(false),
+                reverb_kind: Some(ReverbKind::Room),
+                reverb_decay: Some(0.7),
+                reverb_damping: Some(0.45),
+                reverb_tone: Some(0.6),
+                reverb_pre_delay_ms: Some(25.0),
+                reverb_return_level: Some(1.5),
+                return_level: Some(0.9),
+                return_hpf_hz: Some(120.0),
+                return_kill: Some(false),
+                deck_a_echo_send: Some(0.11),
+                deck_a_reverb_send: Some(0.12),
+                deck_b_echo_send: Some(0.13),
+                deck_b_reverb_send: Some(0.14),
+                mic_echo_send: Some(0.15),
+                mic_reverb_send: Some(0.16),
+                siren_echo_send: Some(0.17),
+                siren_reverb_send: Some(0.18),
+            }),
+            "/master_return/hpf_hz",
+            json!(120.0),
+        ),
+        (
+            "midi ports --refresh",
+            AppCommand::MidiPorts(MidiPortsParams { refresh: true }),
+            "/outputs/0",
+            json!("Lights"),
+        ),
+        (
+            "midi status",
+            AppCommand::MidiStatus(NoParams {}),
+            "/input_port",
+            json!("Mixer"),
+        ),
+        (
+            "midi set --input auto --output Lights --feedback on --soft-takeover off",
+            AppCommand::MidiSet(MidiSetParams {
+                input_port: Some("auto".into()),
+                output_port: Some("Lights".into()),
+                feedback_enabled: Some(true),
+                soft_takeover: Some(false),
+            }),
+            "/active_preset",
+            json!("Club"),
+        ),
+        (
+            "midi learn start param:x --timeout 5000",
+            AppCommand::MidiLearnStart(MidiLearnStartParams {
+                target: "param:x".into(),
+                timeout_ms: Some(5000),
+            }),
+            "/armed_target",
+            json!("param:x"),
+        ),
+        (
+            "midi learn cancel",
+            AppCommand::MidiLearnCancel(NoParams {}),
+            "/saved",
+            json!(true),
+        ),
+        // The other options are covered next to `bind_params`.
+        (
+            "midi learn bind param:x --cc 19",
+            AppCommand::MidiLearnBind(MidiLearnBindParams {
+                target: "param:x".into(),
+                cc: Some(19),
+                ..Default::default()
+            }),
+            "/last_mapped_source",
+            json!("CC 19"),
+        ),
+        (
+            "midi learn status",
+            AppCommand::MidiLearnStatus(NoParams {}),
+            "/timeout_remaining_ms",
+            json!(9500),
+        ),
+        (
+            "midi preset list",
+            AppCommand::MidiPresetList(NoParams {}),
+            "/presets/1/name",
+            json!("Club"),
+        ),
+        (
+            "midi preset load Club",
+            AppCommand::MidiPresetLoad(MidiPresetLoadParams {
+                name: "Club".into(),
+            }),
+            "/active_preset",
+            json!("Club"),
+        ),
+        (
+            "midi preset save Mine --overwrite",
+            AppCommand::MidiPresetSave(MidiPresetSaveParams {
+                name: "Mine".into(),
+                overwrite: true,
+            }),
+            "/name",
+            json!("Mine"),
+        ),
+    ] {
+        let reply = run(line, &["--json"]).json();
+        assert_eq!(reply.pointer(member), Some(&value), "{line}: {reply}");
+        assert_eq!(take(&seen), [sent], "{line}");
+    }
 
     // `mic set` and `fx set` require at least one option.
-    for bad in [&["mic", "set", "--json"][..], &["fx", "set", "--json"]] {
-        assert_eq!(run(bad).json_error(2)["kind"], "usage", "{bad:?}");
+    for bad in ["mic set", "fx set"] {
+        let error = run(bad, &["--json"]).json_error(2);
+        assert_eq!(error["kind"], "usage", "{bad}");
     }
     assert!(take(&seen).is_empty());
 
-    let human_status = run(&["status"]).ok();
-    assert!(
-        human_status.stdout.contains("Mic\n"),
-        "{}",
-        human_status.stdout
-    );
-    assert!(
-        human_status.stdout.contains("FX Rack\n"),
-        "{}",
-        human_status.stdout
-    );
-    let human_mic = run(&["mic", "status"]).ok();
-    assert!(human_mic.stdout.contains("USB Mic"), "{}", human_mic.stdout);
-    let human_fx = run(&["fx", "status"]).ok();
-    assert!(human_fx.stdout.contains("Tape Echo"), "{}", human_fx.stdout);
-    assert!(human_fx.stdout.contains("FX Sends"), "{}", human_fx.stdout);
+    for (line, expected) in [
+        ("status", &["Mic\n", "FX Rack\n"][..]),
+        ("mic status", &["USB Mic"]),
+        ("fx status", &["Tape Echo", "FX Sends"]),
+        ("midi ports", &["Inputs\n  Mixer\n"]),
+        (
+            "midi status",
+            &["- (missing), wanted: Lights\n", "40 bindings, 1 LED rule\n"],
+        ),
+        (
+            "midi learn status",
+            &["CC 19 to action:play:a\n", "9.5 s\n"],
+        ),
+        ("midi preset list", &["* Club (saved): 40 bindings"]),
+        ("midi preset save Club", &["Saved preset Club: 40 bindings"]),
+    ] {
+        let stdout = run(line, &[]).ok().stdout;
+        for text in expected {
+            assert!(stdout.contains(text), "{line}: {stdout}");
+        }
+    }
 }
 
 #[test]

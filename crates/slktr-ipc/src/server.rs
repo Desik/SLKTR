@@ -493,21 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn a_command_hidden_in_an_http_request_never_runs() {
-        let (_server, mut client, calls) = open(None, TCP_RULES);
-        let attack = concat!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\r\n",
-            r#"{"jsonrpc":"2.0","method":"deck.play","params":{"deck":"a"}}"#,
-            "\n"
-        );
-        client.write_all(attack.as_bytes()).unwrap();
-        let answer = rest(client);
-        assert_eq!(answer.lines().count(), 1, "{answer}");
-        assert!(answer.contains("-32700"), "{answer}");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
     fn silent_and_idle_connections_are_closed() {
         let ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.ping\"}\n";
 

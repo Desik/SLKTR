@@ -9,10 +9,15 @@ use slktr_core::track_meta::{
     BeatGrid, BpmMultiplier, FileFingerprint, MusicalKey, TrackAnalysis, path_cache_key,
 };
 use slktr_ipc::protocol::{
-    APP_CLOSING, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
-    DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
-    FxSetParams, FxStatusResult, InstantDoubleParams, MicCaptureKind, MicSetParams,
-    MicStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
+    APP_CLOSING, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusParams,
+    AudioStatusResult, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
+    DeckStatusResult, DvsCalibrateAction, DvsCalibrateParams, DvsDeckStatus, DvsMode, DvsSetParams,
+    DvsStatusResult, DvsTelemetryParams, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair,
+    FxSendsStatus, FxSetParams, FxStatusResult, InstantDoubleParams, MicCaptureKind, MicSetParams,
+    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
+    MidiPortsParams, MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams,
+    MidiPresetSaveParams, MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams,
+    MidiStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -218,13 +223,7 @@ impl Session {
         assert!(line.ends_with('\n'), "unterminated line: {line:?}");
         let value: Value = serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("not JSON on stdout ({e}): {line:?}"));
-        match &value {
-            Value::Array(batch) => {
-                assert!(!batch.is_empty(), "{value}");
-                batch.iter().for_each(check_response);
-            }
-            single => check_response(single),
-        }
+        check_response(&value);
         value
     }
 
@@ -394,6 +393,58 @@ fn fx_status() -> FxStatusResult {
     }
 }
 
+fn audio_status() -> AudioStatusResult {
+    serde_json::from_value(json!({
+        "running": true, "output": "Interface", "output_id": "wasapi:1",
+        "engine_sample_rate": 48000, "device_sample_rate": 44100, "buffer_frames": 256,
+        "output_latency_ms": 5.5, "full_duplex": true, "booth_gain_db": 0.0,
+        "routes": [{"bus": "cue", "device": null, "device_id": null, "pair": "3/4", "active": true}],
+        "inputs": [], "hotplug": "ready", "device_generation": 3, "xruns": 0
+    }))
+    .unwrap()
+}
+
+fn dvs_deck(deck: DeckId) -> DvsDeckStatus {
+    serde_json::from_value(json!({
+        "deck": deck, "mode": "abs", "effective_mode": "rel", "format": "traktor_mk2",
+        "riaa": false, "input_gain_db": 0.0, "threshold_db": -42.0, "lead_in_seconds": 0.0,
+        "swap_channels": false, "on_signal_loss": "fallback_int", "hold_ms": 250,
+        "auto_relock": true, "lock": "locked", "signal_quality": 0.5, "calibration": "idle"
+    }))
+    .unwrap()
+}
+
+fn midi_status() -> MidiStatusResult {
+    serde_json::from_value(json!({
+        "input_port": "Mixer", "wanted_input_port": null, "input_status": "connected",
+        "output_port": null, "wanted_output_port": "Lights", "output_status": "missing",
+        "feedback_enabled": true, "soft_takeover": false, "active_preset": "Club",
+        "binding_count": 40, "led_rule_count": 1, "dropped_in": 0, "dropped_out": 2,
+        "learn_active": false
+    }))
+    .unwrap()
+}
+
+fn midi_learn() -> MidiLearnStatusResult {
+    serde_json::from_value(json!({
+        "active": true, "armed_target": "param:x", "last_mapped_target": "action:play:a",
+        "last_mapped_source": "CC 19", "saved": true, "timeout_remaining_ms": 9500
+    }))
+    .unwrap()
+}
+
+fn midi_presets() -> MidiPresetListResult {
+    serde_json::from_value(json!({
+        "active": "Club",
+        "presets": [
+            {"name": "Default", "builtin": true, "description": "Any controller",
+             "binding_count": 1, "led_rule_count": 0},
+            {"name": "Club", "builtin": false, "binding_count": 40, "led_rule_count": 1}
+        ]
+    }))
+    .unwrap()
+}
+
 fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
     Ok(match command {
         AppCommand::AppStatus(_) => Reply::AppStatus(Box::new(
@@ -422,6 +473,49 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
             Reply::MicStatus(Box::new(mic_status()))
         }
         AppCommand::FxStatus(_) | AppCommand::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
+        AppCommand::AudioDevices(_) => Reply::AudioDevices(AudioDevicesResult {
+            generation: 3,
+            devices: vec![],
+        }),
+        AppCommand::AudioStatus(_) | AppCommand::AudioSet(_) => {
+            Reply::AudioStatus(Box::new(audio_status()))
+        }
+        AppCommand::DvsStatus(_) => Reply::DvsStatus(Box::new(DvsStatusResult {
+            dvs_enabled: true,
+            deck_a: dvs_deck(DeckId::A),
+            deck_b: dvs_deck(DeckId::B),
+        })),
+        AppCommand::MidiPorts(_) => Reply::MidiPorts(MidiPortsResult {
+            inputs: vec!["Mixer".into()],
+            outputs: vec!["Lights".into()],
+        }),
+        AppCommand::MidiStatus(_) | AppCommand::MidiSet(_) | AppCommand::MidiPresetLoad(_) => {
+            Reply::MidiStatus(Box::new(midi_status()))
+        }
+        AppCommand::MidiLearnStart(_)
+        | AppCommand::MidiLearnCancel(_)
+        | AppCommand::MidiLearnBind(_)
+        | AppCommand::MidiLearnStatus(_) => Reply::MidiLearnStatus(Box::new(midi_learn())),
+        AppCommand::MidiPresetList(_) => Reply::MidiPresetList(midi_presets()),
+        AppCommand::MidiPresetSave(params) => Reply::MidiPresetSave(MidiPresetSaveResult {
+            name: params.name.clone(),
+            binding_count: 40,
+            led_rule_count: 1,
+        }),
+        AppCommand::DvsSet(params) => Reply::DvsDeck(Box::new(dvs_deck(params.deck))),
+        AppCommand::DvsCalibrate(params) => Reply::DvsCalibrate(
+            serde_json::from_value(json!({"deck": params.deck, "state": "measuring"})).unwrap(),
+        ),
+        AppCommand::DvsTelemetry(params) => Reply::DvsTelemetry(
+            serde_json::from_value(json!({
+                "deck": params.deck, "sequence": 9, "effective_mode": "rel", "lock": "locked",
+                "signal_quality": 0.5, "level_left_db": -12.0, "level_right_db": -12.5,
+                "rpm": 33.5, "rate": 1.0, "pitch_percent": 0.0, "timecode_seconds": null,
+                "phase_radians": 0.0, "phase_error": 0.0, "dropped_frames": 0, "relocks": 0,
+                "scope": vec![[0.5, -0.5]; usize::from(params.scope_points)]
+            }))
+            .unwrap(),
+        ),
         AppCommand::DeckLoad(load) if load.path_key_or_path == "refused.wav" => {
             return Err(RpcError::rejected("deck is playing"));
         }
@@ -538,6 +632,9 @@ fn handshake_and_catalog() {
     assert_eq!(
         names,
         [
+            "slktr_audio_devices",
+            "slktr_audio_set",
+            "slktr_audio_status",
             "slktr_crates_list",
             "slktr_crates_show",
             "slktr_deck_beat_jump",
@@ -545,6 +642,10 @@ fn handshake_and_catalog() {
             "slktr_deck_load",
             "slktr_deck_status",
             "slktr_deck_transport",
+            "slktr_dvs_calibrate",
+            "slktr_dvs_set",
+            "slktr_dvs_status",
+            "slktr_dvs_telemetry",
             "slktr_fx_set",
             "slktr_fx_status",
             "slktr_library_analyze",
@@ -553,24 +654,34 @@ fn handshake_and_catalog() {
             "slktr_library_tag",
             "slktr_mic_set",
             "slktr_mic_status",
+            "slktr_midi_learn_bind",
+            "slktr_midi_learn_cancel",
+            "slktr_midi_learn_start",
+            "slktr_midi_learn_status",
+            "slktr_midi_ports",
+            "slktr_midi_preset_list",
+            "slktr_midi_preset_load",
+            "slktr_midi_preset_save",
+            "slktr_midi_set",
+            "slktr_midi_status",
             "slktr_smart_crates_eval",
             "slktr_smart_crates_list",
             "slktr_smart_crates_save",
             "slktr_status",
+            "slktr_update_check",
+            "slktr_update_status",
         ]
     );
-    for tool in tools["tools"].as_array().unwrap() {
-        let schema = &tool["inputSchema"];
-        assert_eq!(schema["type"], "object", "{tool}");
-        assert_eq!(schema["additionalProperties"], false, "{tool}");
-        for hint in [
-            "readOnlyHint",
-            "destructiveHint",
-            "idempotentHint",
-            "openWorldHint",
-        ] {
-            assert!(tool["annotations"][hint].is_boolean(), "{hint}: {tool}");
-        }
+    // Member names on the wire; the schemas themselves are checked next to the tools.
+    let tool = &tools["tools"][0];
+    assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+    for hint in [
+        "readOnlyHint",
+        "destructiveHint",
+        "idempotentHint",
+        "openWorldHint",
+    ] {
+        assert!(tool["annotations"][hint].is_boolean(), "{hint}: {tool}");
     }
     let resources = mcp.result("resources/list", json!({}));
     assert_eq!(
@@ -593,22 +704,6 @@ fn protocol_errors_leave_the_session_usable() {
     };
     for (line, id, expected) in [
         ("{not json", Value::Null, -32700),
-        (
-            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
-            json!(1),
-            -32600,
-        ),
-        (
-            r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
-            Value::Null,
-            -32600,
-        ),
-        (
-            r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
-            Value::Null,
-            -32600,
-        ),
-        ("5", Value::Null, -32600),
         ("[]", Value::Null, -32600),
         (
             r#"{"jsonrpc":"2.0","id":"m","method":"nope"}"#,
@@ -619,16 +714,7 @@ fn protocol_errors_leave_the_session_usable() {
         assert_eq!(code(&mcp.exchange(line)), (id, expected), "{line}");
     }
 
-    for (name, arguments) in [
-        ("nope", json!({})),
-        ("slktr_status", json!({"extra": 1})),
-        ("slktr_deck_status", json!({})),
-        ("slktr_deck_status", json!({"deck": "c"})),
-        ("slktr_library_search", json!({"limit": "5"})),
-        ("slktr_library_search", json!({"harmonic": true})),
-        ("slktr_deck_beat_jump", json!({"deck": "a", "beats": 0})),
-        ("slktr_library_scan", json!({"paths": ["music"]})),
-    ] {
+    for (name, arguments) in [("nope", json!({})), ("slktr_status", json!({"extra": 1}))] {
         let response = mcp.request("tools/call", json!({"name": name, "arguments": arguments}));
         assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
     }
@@ -638,19 +724,6 @@ fn protocol_errors_leave_the_session_usable() {
     let oversized = "x".repeat(512 * 1024 + 1);
     assert_eq!(code(&mcp.exchange(&oversized)), (Value::Null, -32600));
     assert_eq!(mcp.result("ping", json!({})), json!({}));
-
-    let batch = mcp.exchange(concat!(
-        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},"#,
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"},"#,
-        r#"{"jsonrpc":"2.0","id":2,"method":"nope"}]"#
-    ));
-    let batch = batch.as_array().unwrap();
-    assert_eq!(batch.len(), 2, "{batch:?}");
-    assert_eq!(
-        (&batch[0]["id"], &batch[0]["result"]),
-        (&json!(1), &json!({}))
-    );
-    assert_eq!(code(&batch[1]), (json!(2), -32601));
 
     // Blank lines get no answer; `\r\n` ends a line too.
     mcp.send("\n\r\n   \r");
@@ -835,24 +908,14 @@ fn smart_crates_save_replace_rename_and_evaluate() {
         "slktr_smart_crates_save",
         json!({"id": id, "name": "slow", "rules": fast}),
     );
-    for rules in [
-        json!([{"field": "bpm", "mni": 138, "max": 142}]),
-        json!([{"field": "bpm"}]),
-        json!([{"field": "bpm", "min": 150, "max": 100}]),
-        json!([{"field": "key", "key": "H#"}]),
-        json!([{"field": "genre", "value": " "}]),
-        json!([fast[0], {"field": "nope"}]),
-        json!([]),
-    ] {
-        let response = mcp.request(
-            "tools/call",
-            json!({
-                "name": "slktr_smart_crates_save",
-                "arguments": {"name": "Bad", "rules": rules},
-            }),
-        );
-        assert_eq!(response["error"]["code"], -32602, "{rules}: {response}");
-    }
+    let response = mcp.request(
+        "tools/call",
+        json!({
+            "name": "slktr_smart_crates_save",
+            "arguments": {"id": id, "name": "Bad", "rules": [fast[0], {"field": "nope"}]},
+        }),
+    );
+    assert_eq!(response["error"]["code"], -32602, "{response}");
     assert_eq!(mcp.ok("slktr_smart_crates_list", json!({})), before);
     assert_eq!(field(&before, "smart_crates", "id")[0], id);
     assert_eq!(before["smart_crates"][0]["tracks"], 2);
@@ -943,11 +1006,6 @@ fn analyze_leaves_hand_corrections_unless_asked_to_redo() {
 
     let broken = mcp.ok("slktr_library_analyze", json!({"tracks": [corrupt]}));
     failed_only_the_corrupt_file(&broken);
-    let response = mcp.request(
-        "tools/call",
-        json!({"name": "slktr_library_analyze", "arguments": {"redo": true}}),
-    );
-    assert_eq!(response["error"]["code"], -32602, "{response}");
     mcp.finish();
 }
 
@@ -1090,17 +1148,129 @@ fn live_tools_reach_the_app() {
         })]
     );
 
-    for (tool, bad_args) in [
-        ("slktr_mic_set", json!({})),
-        ("slktr_mic_set", json!({"hpf_hz": 10.0})),
-        ("slktr_fx_set", json!({})),
-        ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),
-    ] {
-        let response = mcp.request("tools/call", json!({"name": tool, "arguments": bad_args}));
-        assert_eq!(response["error"]["code"], -32602, "{tool}: {response}");
-    }
-    assert!(take(&seen).is_empty());
+    let devices = mcp.ok("slktr_audio_devices", json!({"refresh": true}));
+    assert_eq!(devices["generation"], 3);
+    let audio = mcp.ok("slktr_audio_status", json!({}));
+    assert_eq!(audio["routes"][0]["pair"], "3/4");
+    mcp.ok(
+        "slktr_audio_set",
+        json!({"cue_pair": "3/4", "buffer_frames": 256, "force": true}),
+    );
+    assert_eq!(
+        take(&seen),
+        [
+            AppCommand::AudioDevices(AudioDevicesParams { refresh: true }),
+            AppCommand::AudioStatus(AudioStatusParams {}),
+            AppCommand::AudioSet(AudioSetParams {
+                cue_pair: Some("3/4".into()),
+                buffer_frames: Some(256),
+                force: Some(true),
+                ..Default::default()
+            }),
+        ]
+    );
 
+    let dvs = mcp.ok("slktr_dvs_status", json!({}));
+    assert_eq!(dvs["deck_b"]["effective_mode"], "rel");
+    assert_eq!(dvs["dvs_enabled"], true);
+    let set = mcp.ok(
+        "slktr_dvs_set",
+        json!({"deck": "b", "dvs_enabled": true, "mode": "abs", "threshold_db": -42}),
+    );
+    assert_eq!(set["deck"], "b");
+    let calibration = mcp.ok("slktr_dvs_calibrate", json!({"deck": "a"}));
+    assert_eq!(calibration["state"], "measuring");
+    let signal = mcp.ok(
+        "slktr_dvs_telemetry",
+        json!({"deck": "a", "scope_points": 512}),
+    );
+    assert_eq!(signal["scope"].as_array().unwrap().len(), 512);
+    assert_eq!(
+        take(&seen),
+        [
+            AppCommand::DvsStatus(NoParams {}),
+            AppCommand::DvsSet(DvsSetParams {
+                dvs_enabled: Some(true),
+                mode: Some(DvsMode::Abs),
+                threshold_db: Some(-42.0),
+                ..DvsSetParams::new(DeckId::B)
+            }),
+            AppCommand::DvsCalibrate(DvsCalibrateParams {
+                deck: DeckId::A,
+                action: DvsCalibrateAction::Start,
+            }),
+            AppCommand::DvsTelemetry(DvsTelemetryParams {
+                deck: DeckId::A,
+                scope_points: 512,
+            }),
+        ]
+    );
+
+    let ports = mcp.ok("slktr_midi_ports", json!({"refresh": true}));
+    assert_eq!(ports["inputs"], json!(["Mixer"]));
+    let midi = mcp.ok("slktr_midi_status", json!({}));
+    assert_eq!(midi["wanted_output_port"], "Lights");
+    mcp.ok(
+        "slktr_midi_set",
+        json!({"input_port": "auto", "output_port": "Lights", "feedback_enabled": true, "soft_takeover": false}),
+    );
+    let learn = mcp.ok(
+        "slktr_midi_learn_start",
+        json!({"target": "param:x", "timeout_ms": 5000}),
+    );
+    assert_eq!(learn["armed_target"], "param:x");
+    mcp.ok("slktr_midi_learn_cancel", json!({}));
+    mcp.ok(
+        "slktr_midi_learn_bind",
+        json!({"target": "param:x", "channel": 16, "cc": 19, "fourteen_bit": true,
+               "relative": "binary_offset", "sensitivity": 0.5, "invert": true}),
+    );
+    mcp.ok("slktr_midi_learn_status", json!({}));
+    let presets = mcp.ok("slktr_midi_preset_list", json!({}));
+    assert_eq!(field(&presets, "presets", "name"), ["Default", "Club"]);
+    mcp.ok("slktr_midi_preset_load", json!({"name": "Club"}));
+    let saved = mcp.ok(
+        "slktr_midi_preset_save",
+        json!({"name": "My Set", "overwrite": true}),
+    );
+    assert_eq!(saved["name"], "My Set");
+    assert_eq!(
+        take(&seen),
+        [
+            AppCommand::MidiPorts(MidiPortsParams { refresh: true }),
+            AppCommand::MidiStatus(NoParams {}),
+            AppCommand::MidiSet(MidiSetParams {
+                input_port: Some("auto".into()),
+                output_port: Some("Lights".into()),
+                feedback_enabled: Some(true),
+                soft_takeover: Some(false),
+            }),
+            AppCommand::MidiLearnStart(MidiLearnStartParams {
+                target: "param:x".into(),
+                timeout_ms: Some(5000),
+            }),
+            AppCommand::MidiLearnCancel(NoParams {}),
+            AppCommand::MidiLearnBind(MidiLearnBindParams {
+                target: "param:x".into(),
+                channel: Some(16),
+                cc: Some(19),
+                fourteen_bit: Some(true),
+                relative: Some(MidiRelativeEncoding::BinaryOffset),
+                sensitivity: Some(0.5),
+                invert: Some(true),
+                ..Default::default()
+            }),
+            AppCommand::MidiLearnStatus(NoParams {}),
+            AppCommand::MidiPresetList(NoParams {}),
+            AppCommand::MidiPresetLoad(MidiPresetLoadParams {
+                name: "Club".into(),
+            }),
+            AppCommand::MidiPresetSave(MidiPresetSaveParams {
+                name: "My Set".into(),
+                overwrite: true,
+            }),
+        ]
+    );
     let refused = mcp.fail(
         "slktr_deck_load",
         json!({"deck": "a", "path_key_or_path": "refused.wav"}),

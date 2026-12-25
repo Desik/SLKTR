@@ -1,7 +1,11 @@
 //! The command line grammar.
 
+use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use slktr_ipc::protocol::{DeckId, EchoDivision, ReverbKind};
+use slktr_ipc::protocol::{
+    DeckId, DvsCalibrateAction, DvsMode, DvsSignalLossPolicy, DvsTimecodeFormat, EchoDivision,
+    MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind,
+};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -72,6 +76,12 @@ pub enum Command {
     Ping,
     /// Show the app and both decks
     Status,
+    /// Show whether a newer SLKTR release exists
+    Update {
+        /// Ask GitHub now instead of showing the last known result
+        #[arg(long)]
+        check: bool,
+    },
     /// Make the app re-read its library
     Reload,
     /// Control one deck of the running app
@@ -83,6 +93,15 @@ pub enum Command {
     /// Read or control the Sound System FX Rack of the running app
     #[command(subcommand)]
     Fx(FxCommand),
+    /// Read or change the audio devices and channel routing of the running app
+    #[command(subcommand)]
+    Audio(AudioCommand),
+    /// Read or control timecode vinyl (DVS) on the running app
+    #[command(subcommand)]
+    Dvs(DvsCommand),
+    /// Read or change MIDI ports, mappings and presets of the running app
+    #[command(subcommand)]
+    Midi(MidiCommand),
     /// Scan, analyze, search and tag the library; works without the app
     #[command(subcommand)]
     Library(LibraryCommand),
@@ -364,6 +383,400 @@ pub struct FxSetArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum AudioCommand {
+    /// List audio devices and what they support
+    Devices {
+        /// Scan the hardware again instead of using the app's list
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show the active streams, channel routing and connection state
+    Status,
+    /// Update one or more audio device and routing settings
+    ///
+    /// Devices are IDs or names from `audio devices`. Channel pairs are 1/2, 3/4 and so on.
+    Set(Box<AudioSetArgs>),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("audio_edit").required(true).multiple(true).args([
+    "output_device",
+    "sample_rate",
+    "buffer_frames",
+    "master_pair",
+    "cue_pair",
+    "cue_device",
+    "booth_pair",
+    "booth_device",
+    "booth_gain_db",
+    "deck_a_input_device",
+    "deck_a_input_pair",
+    "deck_b_input_device",
+    "deck_b_input_pair",
+    "mic_input_device",
+    "mic_input_pair",
+]))]
+pub struct AudioSetArgs {
+    /// Main output device, or `default` for the system default
+    #[arg(long = "output", value_name = "DEV")]
+    pub output_device: Option<String>,
+    /// Sample rate
+    #[arg(long = "rate", value_name = "HZ", value_parser = clap::value_parser!(u32).range(1..))]
+    pub sample_rate: Option<u32>,
+    /// Buffer size; smaller has less delay but may crackle
+    #[arg(long = "buffer", value_name = "FRAMES", value_parser = clap::value_parser!(u32).range(1..))]
+    pub buffer_frames: Option<u32>,
+    /// Output pair for the main mix
+    #[arg(long = "master", value_name = "PAIR")]
+    pub master_pair: Option<String>,
+    /// Output pair for the headphones, or `off`
+    #[arg(long = "cue", value_name = "PAIR")]
+    pub cue_pair: Option<String>,
+    /// Headphone device, or `default` to share the main output
+    #[arg(long = "cue-device", value_name = "DEV")]
+    pub cue_device: Option<String>,
+    /// Output pair for the booth, or `off`
+    #[arg(long = "booth", value_name = "PAIR")]
+    pub booth_pair: Option<String>,
+    /// Booth device, or `default` to share the main output
+    #[arg(long = "booth-device", value_name = "DEV")]
+    pub booth_device: Option<String>,
+    /// Booth level in dB (-60..=6)
+    #[arg(long, value_name = "DB", allow_negative_numbers = true)]
+    pub booth_gain_db: Option<f32>,
+    /// Deck A input device, or `default` for the system default
+    #[arg(long = "deck-a-in-device", value_name = "DEV")]
+    pub deck_a_input_device: Option<String>,
+    /// Deck A input pair
+    #[arg(long = "deck-a-in", value_name = "PAIR")]
+    pub deck_a_input_pair: Option<String>,
+    /// Deck B input device, or `default` for the system default
+    #[arg(long = "deck-b-in-device", value_name = "DEV")]
+    pub deck_b_input_device: Option<String>,
+    /// Deck B input pair
+    #[arg(long = "deck-b-in", value_name = "PAIR")]
+    pub deck_b_input_pair: Option<String>,
+    /// Mic input device, or `default` for the system default
+    #[arg(long = "mic-in-device", value_name = "DEV")]
+    pub mic_input_device: Option<String>,
+    /// Mic input pair
+    #[arg(long = "mic-in", value_name = "PAIR")]
+    pub mic_input_pair: Option<String>,
+    /// Apply the change even if it interrupts a playing deck
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum DvsModeArg {
+    Int,
+    Abs,
+    Rel,
+    Thru,
+}
+
+impl From<DvsModeArg> for DvsMode {
+    fn from(value: DvsModeArg) -> Self {
+        match value {
+            DvsModeArg::Int => Self::Int,
+            DvsModeArg::Abs => Self::Abs,
+            DvsModeArg::Rel => Self::Rel,
+            DvsModeArg::Thru => Self::Thru,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum DvsFormatArg {
+    SeratoVinylA,
+    SeratoVinylB,
+    SeratoCd,
+    TraktorVinylA,
+    TraktorVinylB,
+    TraktorMk2,
+    MixvibesVinyl,
+}
+
+impl From<DvsFormatArg> for DvsTimecodeFormat {
+    fn from(value: DvsFormatArg) -> Self {
+        match value {
+            DvsFormatArg::SeratoVinylA => Self::SeratoVinylA,
+            DvsFormatArg::SeratoVinylB => Self::SeratoVinylB,
+            DvsFormatArg::SeratoCd => Self::SeratoCd,
+            DvsFormatArg::TraktorVinylA => Self::TraktorVinylA,
+            DvsFormatArg::TraktorVinylB => Self::TraktorVinylB,
+            DvsFormatArg::TraktorMk2 => Self::TraktorMk2,
+            DvsFormatArg::MixvibesVinyl => Self::MixvibesVinyl,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum DvsSignalLossArg {
+    FallbackInt,
+    Hold,
+    Stop,
+}
+
+impl From<DvsSignalLossArg> for DvsSignalLossPolicy {
+    fn from(value: DvsSignalLossArg) -> Self {
+        match value {
+            DvsSignalLossArg::FallbackInt => Self::FallbackInt,
+            DvsSignalLossArg::Hold => Self::Hold,
+            DvsSignalLossArg::Stop => Self::Stop,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum DvsCalibrateArg {
+    Start,
+    Cancel,
+    Reset,
+}
+
+impl From<DvsCalibrateArg> for DvsCalibrateAction {
+    fn from(value: DvsCalibrateArg) -> Self {
+        match value {
+            DvsCalibrateArg::Start => Self::Start,
+            DvsCalibrateArg::Cancel => Self::Cancel,
+            DvsCalibrateArg::Reset => Self::Reset,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DvsCommand {
+    /// Show DVS settings and lock state of both decks
+    Status,
+    /// Switch a deck between internal playback, timecode and a normal record
+    Mode {
+        #[arg(ignore_case = true)]
+        deck: Deck,
+        /// int: internal; abs: needle position and speed; rel: speed only; thru: play the input
+        #[arg(ignore_case = true)]
+        mode: DvsModeArg,
+    },
+    /// Update one or more DVS settings of a deck
+    Set(Box<DvsSetArgs>),
+    /// Measure the input and recommend a gain and threshold; `dvs status` shows the progress
+    Calibrate {
+        #[arg(ignore_case = true)]
+        deck: Deck,
+        #[arg(ignore_case = true, default_value = "start")]
+        action: DvsCalibrateArg,
+    },
+    /// Show a deck's live timecode signal
+    Telemetry {
+        #[arg(ignore_case = true)]
+        deck: Deck,
+        /// Scope points to include (0..=512); only --json prints them
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            value_parser = clap::value_parser!(u16).range(0..=i64::from(MAX_DVS_SCOPE_POINTS))
+        )]
+        scope: u16,
+        /// Print a line about ten times a second until interrupted
+        #[arg(long)]
+        watch: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("dvs_edit").required(true).multiple(true).args([
+    "dvs_enabled",
+    "mode",
+    "format",
+    "riaa",
+    "input_gain_db",
+    "threshold_db",
+    "lead_in_seconds",
+    "swap_channels",
+    "on_signal_loss",
+    "hold_ms",
+    "auto_relock",
+]))]
+pub struct DvsSetArgs {
+    #[arg(ignore_case = true)]
+    pub deck: Deck,
+    /// Enable or disable DVS timecode vinyl across the app (`true` or `false`)
+    #[arg(long = "dvs-enabled", value_name = "BOOL")]
+    pub dvs_enabled: Option<bool>,
+    /// Internal playback, absolute or relative timecode, or the input itself
+    #[arg(long, ignore_case = true)]
+    pub mode: Option<DvsModeArg>,
+    /// Timecode record or CD in use
+    #[arg(long, ignore_case = true)]
+    pub format: Option<DvsFormatArg>,
+    /// Phono equalization in software, for a turntable on a line input (`true` or `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub riaa: Option<bool>,
+    /// Input gain in dB (-24..=48)
+    #[arg(long, value_name = "DB", allow_negative_numbers = true)]
+    pub input_gain_db: Option<f32>,
+    /// Quieter input counts as no signal, in dB (-72..=-12)
+    #[arg(long, value_name = "DB", allow_negative_numbers = true)]
+    pub threshold_db: Option<f32>,
+    /// Timecode position that plays the start of the track (0..=120)
+    #[arg(long, value_name = "SECONDS")]
+    pub lead_in_seconds: Option<f32>,
+    /// Swap the left and right input (`true` or `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub swap_channels: Option<bool>,
+    /// When the signal is lost: play on at the pitch fader speed, wait for it, or pause
+    #[arg(long, ignore_case = true)]
+    pub on_signal_loss: Option<DvsSignalLossArg>,
+    /// How long a lost signal is bridged first, in ms (0..=2000)
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u16).range(0..=2000))]
+    pub hold_ms: Option<u16>,
+    /// Lock again when the signal returns (`true` or `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub auto_relock: Option<bool>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MidiCommand {
+    /// List MIDI input and output ports
+    Ports {
+        /// Scan again instead of using the app's list
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show the connected ports, settings and active preset
+    Status,
+    /// Update one or more MIDI settings
+    Set(MidiSetArgs),
+    /// Map a controller's knobs, faders and buttons
+    #[command(subcommand)]
+    Learn(MidiLearnCommand),
+    /// List, load and save mapping presets
+    #[command(subcommand)]
+    Preset(MidiPresetCommand),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("midi_edit").required(true).multiple(true).args([
+    "input_port",
+    "output_port",
+    "feedback_enabled",
+    "soft_takeover",
+]))]
+pub struct MidiSetArgs {
+    /// Input port from `midi ports`, or `auto` to detect it
+    #[arg(long = "input", value_name = "PORT")]
+    pub input_port: Option<String>,
+    /// Output port from `midi ports`, or `auto` to detect it
+    #[arg(long = "output", value_name = "PORT")]
+    pub output_port: Option<String>,
+    /// Light the controller's LEDs from the app's state
+    #[arg(long = "feedback", value_name = "on|off", value_parser = BoolishValueParser::new())]
+    pub feedback_enabled: Option<bool>,
+    /// Ignore a fader or knob until it reaches the value it controls
+    #[arg(long, value_name = "on|off", value_parser = BoolishValueParser::new())]
+    pub soft_takeover: Option<bool>,
+}
+
+/// Targets are `param:<key>` or `action:<name>[:deck[:slot]]`, such as `action:dvs_mode:a:rel`.
+#[derive(Debug, Subcommand)]
+pub enum MidiLearnCommand {
+    /// Map the next control you move; `midi learn status` shows the result
+    Start {
+        /// `param:<key>` or `action:<name>[:deck[:slot]]`
+        target: String,
+        /// Give up after this many ms (1..=600000)
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..=600_000))]
+        timeout: Option<u64>,
+    },
+    /// Stop waiting for a control
+    Cancel,
+    /// Map a control by its number, without moving it
+    Bind(MidiBindArgs),
+    /// Show whether the app is waiting for a control, and the last mapping
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum MidiRelativeArg {
+    TwosComplement,
+    BinaryOffset,
+    SignMagnitude,
+}
+
+impl From<MidiRelativeArg> for MidiRelativeEncoding {
+    fn from(value: MidiRelativeArg) -> Self {
+        match value {
+            MidiRelativeArg::TwosComplement => Self::TwosComplement,
+            MidiRelativeArg::BinaryOffset => Self::BinaryOffset,
+            MidiRelativeArg::SignMagnitude => Self::SignMagnitude,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("midi_source").required(true)
+    .args(["cc", "note", "pitch_bend"]))]
+pub struct MidiBindArgs {
+    /// `param:<key>` or `action:<name>[:deck[:slot]]`
+    pub target: String,
+    /// Control change number (0..=127)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=127))]
+    pub cc: Option<u8>,
+    /// Note number (0..=127)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=127))]
+    pub note: Option<u8>,
+    /// Use the pitch bend control
+    #[arg(long)]
+    pub pitch_bend: bool,
+    /// MIDI channel (1..=16) [default: any]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=16))]
+    pub channel: Option<u8>,
+    /// High resolution: --cc is the coarse half, and the fine half is that number plus 32
+    #[arg(long = "14bit", conflicts_with_all = ["note", "pitch_bend"])]
+    pub fourteen_bit: bool,
+    /// Endless encoder, and how it reports a turn
+    #[arg(long, value_name = "ENCODING", ignore_case = true, conflicts_with_all = ["note", "pitch_bend"])]
+    pub relative: Option<MidiRelativeArg>,
+    /// Scale each movement (0.01..=10)
+    #[arg(long, value_name = "FACTOR", value_parser = sensitivity)]
+    pub sensitivity: Option<f32>,
+    /// Reverse the direction
+    #[arg(long)]
+    pub invert: bool,
+}
+
+/// NaN would reach the app as an absent value, so the range is checked here.
+fn sensitivity(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(factor) if (0.01..=10.0).contains(&factor) => Ok(factor),
+        Ok(_) => Err("sensitivity must be between 0.01 and 10".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MidiPresetCommand {
+    /// List built-in and saved presets
+    List,
+    /// Replace the active mapping with a preset
+    Load { name: String },
+    /// Save the active mapping as a preset
+    Save {
+        /// At most 64 letters, digits, spaces, `_` and `-`
+        name: String,
+        /// Replace an existing preset
+        #[arg(long)]
+        overwrite: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum LibraryCommand {
     /// Add folders and audio files to the library
     Scan {
@@ -465,9 +878,30 @@ pub enum SmartCratesCommand {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn grammar_is_valid() {
         use clap::CommandFactory;
-        super::Cli::command().debug_assert();
+        Cli::command().debug_assert();
+    }
+
+    /// The command line and the protocol must spell every value alike.
+    #[test]
+    fn values_match_the_protocol() {
+        fn same<A: ValueEnum + Into<W>, W: serde::Serialize>() {
+            for value in A::value_variants() {
+                let name = value.to_possible_value().unwrap().get_name().to_owned();
+                let wire: W = value.clone().into();
+                assert_eq!(serde_json::to_value(wire).unwrap(), name);
+            }
+        }
+        same::<EchoDivisionArg, EchoDivision>();
+        same::<ReverbKindArg, ReverbKind>();
+        same::<DvsModeArg, DvsMode>();
+        same::<DvsFormatArg, DvsTimecodeFormat>();
+        same::<DvsSignalLossArg, DvsSignalLossPolicy>();
+        same::<DvsCalibrateArg, DvsCalibrateAction>();
+        same::<MidiRelativeArg, MidiRelativeEncoding>();
     }
 }

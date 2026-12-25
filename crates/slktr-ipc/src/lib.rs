@@ -1,4 +1,4 @@
-//! Local IPC bus between the SLKTR desktop app and its companion tools (`slktr`, `slktr-mcp`).
+//! Local IPC bus between the SLKTR desktop app and its companion tools (`slktr-cli`, `slktr-mcp`).
 //!
 //! JSON-RPC 2.0, one UTF-8 JSON object per `\n`-terminated line, over a user-local named pipe
 //! (Windows) or Unix domain socket. Blocking threads only; there is no async runtime.

@@ -10,15 +10,17 @@ fn nowhere() -> Context {
     }
 }
 
-fn sample(name: &str, schema: &Value) -> Value {
+/// Values the schema allows: every enum member, or one of its type.
+fn samples(name: &str, schema: &Value) -> Vec<Value> {
+    if let Some(members) = schema["enum"].as_array() {
+        return members.clone();
+    }
     let absolute = std::env::temp_dir().join("slktr-mcp-no-such-dir/x.wav");
-    match (name, schema["type"].as_str()) {
-        ("to_deck", _) => json!("b"),
+    vec![match (name, schema["type"].as_str()) {
         ("key", _) => json!("8A"),
         ("paths", _) => json!([absolute]),
         ("rules", _) => json!([{ "field": "bpm", "min": 90 }]),
         ("hpf_hz", _) => json!(90.0),
-        _ if schema["enum"].is_array() => schema["enum"][0].clone(),
         (_, Some("integer")) => {
             let min = schema["minimum"].as_i64().unwrap_or(1);
             let max = schema["maximum"].as_i64().unwrap_or(100);
@@ -32,9 +34,10 @@ fn sample(name: &str, schema: &Value) -> Value {
         (_, Some("boolean")) => json!(true),
         (_, Some("array")) => json!(["x"]),
         _ => json!("x"),
-    }
+    }]
 }
 
+/// A handler that accepts its arguments goes on to `Failed`, as there is nothing to work on.
 #[test]
 fn schemas_and_handlers_agree() {
     let ctx = nowhere();
@@ -58,7 +61,7 @@ fn schemas_and_handlers_agree() {
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
-            .map(|name| (name.to_owned(), sample(name, &properties[name])))
+            .map(|name| (name.to_owned(), samples(name, &properties[name]).remove(0)))
             .collect();
         for name in base.keys() {
             let mut missing = base.clone();
@@ -73,16 +76,79 @@ fn schemas_and_handlers_agree() {
         }
         for (name, property) in properties {
             assert!(property["description"].is_string(), "{} {name}", tool.name);
-            let mut args = base.clone();
-            args.insert(name.clone(), sample(name, property));
-            // Fields that only apply together.
-            match (tool.name, name.as_str()) {
-                ("slktr_library_search", "harmonic") => args.insert("key".into(), json!("8A")),
-                ("slktr_library_analyze", "redo") => args.insert("tracks".into(), json!(["x"])),
-                _ => None,
-            };
-            assert!(!invalid(tool.name, args), "{} with {name}", tool.name);
+            // `args::check` does not look inside nested objects.
+            assert_ne!(property["type"], "object", "{} {name}", tool.name);
+            for value in samples(name, property) {
+                let mut args = base.clone();
+                args.insert(name.clone(), value.clone());
+                // Fields that only apply together.
+                match (tool.name, name.as_str()) {
+                    ("slktr_audio_set", "force") => args.insert("cue_pair".into(), json!("3/4")),
+                    ("slktr_dvs_set", "deck") => args.insert("mode".into(), json!("rel")),
+                    ("slktr_deck_instant_double", "to_deck") => {
+                        let other = if value == "a" { "b" } else { "a" };
+                        args.insert("from_deck".into(), json!(other))
+                    }
+                    ("slktr_library_search", "harmonic") => args.insert("key".into(), json!("8A")),
+                    ("slktr_library_analyze", "redo") => args.insert("tracks".into(), json!(["x"])),
+                    _ => None,
+                };
+                let result = call(&ctx, tool.name, Value::Object(args));
+                assert!(
+                    matches!(result, Err(ToolError::Failed(_))),
+                    "{} {name}={value}: {result:?}",
+                    tool.name
+                );
+            }
         }
+    }
+}
+
+/// Refused before the library or the app is reached, which would be `Failed` here.
+#[test]
+fn bad_arguments_are_refused_before_anything_happens() {
+    let ctx = nowhere();
+    let bind = |mut extra: Value| {
+        extra["target"] = json!("param:x");
+        ("slktr_midi_learn_bind", extra)
+    };
+    for (tool, arguments) in [
+        ("slktr_deck_status", json!({"deck": "c"})),
+        ("slktr_deck_beat_jump", json!({"deck": "a", "beats": 0})),
+        ("slktr_mic_set", json!({})),
+        ("slktr_mic_set", json!({"hpf_hz": 10.0})),
+        ("slktr_fx_set", json!({})),
+        ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),
+        ("slktr_audio_set", json!({"force": true})),
+        ("slktr_audio_set", json!({"booth_gain_db": 7})),
+        ("slktr_dvs_set", json!({"deck": "a"})),
+        ("slktr_dvs_set", json!({"deck": "a", "hold_ms": 2001})),
+        (
+            "slktr_dvs_telemetry",
+            json!({"deck": "a", "scope_points": 513}),
+        ),
+        ("slktr_midi_set", json!({})),
+        ("slktr_midi_learn_start", json!({"target": " "})),
+        (
+            "slktr_midi_learn_start",
+            json!({"target": "param:x", "timeout_ms": 0}),
+        ),
+        bind(json!({"cc": 128})),
+        bind(json!({"cc": 1, "channel": 17})),
+        bind(json!({"cc": 1, "note": 1})),
+        bind(json!({"note": 1, "fourteen_bit": true})),
+        ("slktr_midi_preset_load", json!({"name": ""})),
+        ("slktr_library_search", json!({"limit": "5"})),
+        ("slktr_library_search", json!({"harmonic": true})),
+        ("slktr_library_scan", json!({"paths": ["music"]})),
+        ("slktr_library_analyze", json!({"redo": true})),
+        ("slktr_smart_crates_save", json!({"name": "x", "rules": []})),
+    ] {
+        let result = call(&ctx, tool, arguments.clone());
+        assert!(
+            matches!(result, Err(ToolError::InvalidParams(_))),
+            "{tool} {arguments}: {result:?}"
+        );
     }
 }
 

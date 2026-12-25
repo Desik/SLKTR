@@ -7,10 +7,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slktr_core::ops::catalog::absolute;
 use slktr_ipc::protocol::{
-    AppStatus, AppStatusResult, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble,
-    DeckLoad, DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus, DeckTogglePlay, FxSet,
-    FxSetParams, FxStatus, InstantDoubleParams, LibraryReload, Method, MicSet, MicSetParams,
-    MicStatus, NoParams,
+    AppStatus, AppStatusResult, AudioDevices, AudioDevicesParams, AudioSet, AudioSetParams,
+    AudioStatus, AudioStatusParams, BeatJumpParams, DeckBeatJump, DeckCue, DeckId,
+    DeckInstantDouble, DeckLoad, DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus,
+    DeckTogglePlay, DvsCalibrate, DvsCalibrateParams, DvsSet, DvsSetParams, DvsStatus,
+    DvsTelemetry, DvsTelemetryParams, FxSet, FxSetParams, FxStatus, InstantDoubleParams,
+    LibraryReload, MAX_DVS_SCOPE_POINTS, Method, MicSet, MicSetParams, MicStatus, MidiLearnBind,
+    MidiLearnBindParams, MidiLearnCancel, MidiLearnStart, MidiLearnStartParams, MidiLearnStatus,
+    MidiPorts, MidiPortsParams, MidiPresetList, MidiPresetLoad, MidiPresetLoadParams,
+    MidiPresetSave, MidiPresetSaveParams, MidiSet, MidiSetParams, MidiStatus, NoParams,
+    UpdateCheck, UpdateStatus,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -155,6 +161,35 @@ fn track_argument(track: String) -> Result<String, ToolError> {
         .map_err(|_| ToolError::failed("the track's absolute path is not valid Unicode"))
 }
 
+fn not_blank(name: &str, value: &str) -> Result<(), ToolError> {
+    if value.trim().is_empty() {
+        return Err(ToolError::InvalidParams(format!(
+            "`{name}` must not be blank"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects contradictions. The app reports a missing control or an unknown target.
+fn check_midi_bind(params: &MidiLearnBindParams) -> Result<(), ToolError> {
+    not_blank("target", &params.target)?;
+    let pitch_bend = params.pitch_bend == Some(true);
+    let controls = [params.cc.is_some(), params.note.is_some(), pitch_bend];
+    if controls.into_iter().filter(|given| *given).count() > 1 {
+        return Err(ToolError::InvalidParams(
+            "give only one of `cc`, `note` and `pitch_bend`".into(),
+        ));
+    }
+    if (params.note.is_some() || pitch_bend)
+        && (params.fourteen_bit == Some(true) || params.relative.is_some())
+    {
+        return Err(ToolError::InvalidParams(
+            "`fourteen_bit` and `relative` only apply to `cc`".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The app only promises to apply the command soon, so no resulting state is reported.
 fn accepted(deck: DeckId, extra: Value) -> Value {
     let mut result = json!({ "accepted": true, "deck": deck });
@@ -260,16 +295,133 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
             }
             to_value(&request::<FxSet>(ctx, &params)?)
         }
+        "slktr_audio_devices" => {
+            let params: AudioDevicesParams = args::decode(arguments)?;
+            to_value(&request::<AudioDevices>(ctx, &params)?)
+        }
+        "slktr_audio_status" => {
+            let params: AudioStatusParams = args::decode(arguments)?;
+            to_value(&request::<AudioStatus>(ctx, &params)?)
+        }
+        "slktr_audio_set" => {
+            let params: AudioSetParams = args::decode(arguments)?;
+            if params.is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "at least one audio setting besides `force` must be provided".into(),
+                ));
+            }
+            to_value(&request::<AudioSet>(ctx, &params)?)
+        }
+        "slktr_dvs_status" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<DvsStatus>(ctx, &NoParams {})?)
+        }
+        "slktr_dvs_set" => {
+            let params: DvsSetParams = args::decode(arguments)?;
+            if params.is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "at least one DVS setting besides `deck` must be provided".into(),
+                ));
+            }
+            to_value(&request::<DvsSet>(ctx, &params)?)
+        }
+        "slktr_dvs_calibrate" => {
+            let params: DvsCalibrateParams = args::decode(arguments)?;
+            to_value(&request::<DvsCalibrate>(ctx, &params)?)
+        }
+        "slktr_dvs_telemetry" => {
+            let params: DvsTelemetryParams = args::decode(arguments)?;
+            to_value(&request::<DvsTelemetry>(ctx, &params)?)
+        }
+        "slktr_midi_ports" => {
+            let params: MidiPortsParams = args::decode(arguments)?;
+            to_value(&request::<MidiPorts>(ctx, &params)?)
+        }
+        "slktr_update_status" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<UpdateStatus>(ctx, &NoParams {})?)
+        }
+        "slktr_update_check" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<UpdateCheck>(ctx, &NoParams {})?)
+        }
+        "slktr_midi_status" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<MidiStatus>(ctx, &NoParams {})?)
+        }
+        "slktr_midi_set" => {
+            let params: MidiSetParams = args::decode(arguments)?;
+            if params.is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "at least one MIDI setting must be provided".into(),
+                ));
+            }
+            to_value(&request::<MidiSet>(ctx, &params)?)
+        }
+        "slktr_midi_learn_start" => {
+            let params: MidiLearnStartParams = args::decode(arguments)?;
+            not_blank("target", &params.target)?;
+            to_value(&request::<MidiLearnStart>(ctx, &params)?)
+        }
+        "slktr_midi_learn_cancel" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<MidiLearnCancel>(ctx, &NoParams {})?)
+        }
+        "slktr_midi_learn_bind" => {
+            let params: MidiLearnBindParams = args::decode(arguments)?;
+            check_midi_bind(&params)?;
+            to_value(&request::<MidiLearnBind>(ctx, &params)?)
+        }
+        "slktr_midi_learn_status" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<MidiLearnStatus>(ctx, &NoParams {})?)
+        }
+        "slktr_midi_preset_list" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<MidiPresetList>(ctx, &NoParams {})?)
+        }
+        "slktr_midi_preset_load" => {
+            let params: MidiPresetLoadParams = args::decode(arguments)?;
+            not_blank("name", &params.name)?;
+            to_value(&request::<MidiPresetLoad>(ctx, &params)?)
+        }
+        "slktr_midi_preset_save" => {
+            let params: MidiPresetSaveParams = args::decode(arguments)?;
+            not_blank("name", &params.name)?;
+            to_value(&request::<MidiPresetSave>(ctx, &params)?)
+        }
         _ => Err(ToolError::UnknownTool),
     }
 }
+
+const MIDI_TARGET: &str = "What the control does: `param:<key>` or `action:<name>[:deck[:slot]]`, \
+                           such as `action:dvs_mode:a:rel`.";
 
 pub(super) fn definitions() -> Vec<ToolDefinition> {
     let deck = |description: &str| json!({"type": "string", "enum": ["a", "b"], "description": description});
     let which = || deck("Deck A or B.");
     let num = |min: f64, max: f64, description: &str| json!({"type": "number", "minimum": min, "maximum": max, "description": description});
     let flag = |description: &str| json!({"type": "boolean", "description": description});
+    let text = |description: &str| json!({"type": "string", "description": description});
+    let count = |min: u32, max: u32, description: &str| json!({"type": "integer", "minimum": min, "maximum": max, "description": description});
     vec![
+        tool(
+            "slktr_update_status",
+            "Update status",
+            Effect::Read,
+            true,
+            "Shows the last known result of SLKTR's update check.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_update_check",
+            "Check for updates",
+            Effect::Change,
+            true,
+            "Asks the running app to look for a newer release and returns at once. Call \
+             slktr_update_status until `checking` is false to read the result.",
+            object(json!({}), &[]),
+        ),
         tool(
             "slktr_status",
             "SLKTR status",
@@ -440,6 +592,265 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "siren_reverb_send": num(0.0, 1.0, "Dub Siren send to Reverb (0 to 1)."),
                 }),
                 &[],
+            ),
+        ),
+        tool(
+            "slktr_audio_devices",
+            "List audio devices",
+            Effect::Read,
+            true,
+            "Lists the audio devices of the computer SLKTR runs on: id, name, host, input and output \
+             channel counts, defaults, sample rates and buffer sizes. Use the id with \
+             slktr_audio_set, since two devices can share a name.",
+            object(
+                json!({
+                    "refresh": flag("Scan the hardware again instead of using the app's list."),
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "slktr_audio_status",
+            "Audio status",
+            Effect::Read,
+            true,
+            "Reads the running app's audio state: output device, sample rates, buffer size, latency, \
+             dropouts (xruns), device connection state (hotplug), the channel pair of the master, cue \
+             and booth outputs, and the inputs of both decks and the mic.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_audio_set",
+            "Update audio devices and routing",
+            Effect::Change,
+            true,
+            "Updates one or more audio device and channel routing settings on the running app and \
+             returns the resulting audio status. Can interrupt the sound the audience hears for a \
+             moment; the app may refuse while a deck is playing unless `force` is true. Set `force` \
+             only when the user agrees.",
+            object(
+                json!({
+                    "output_device": text("Main output device ID or name; empty string or `default` for the system default."),
+                    "sample_rate": count(1, u32::MAX, "Sample rate in Hz; it must be one the device supports."),
+                    "buffer_frames": count(1, u32::MAX, "Buffer size in frames. Smaller has less delay but may crackle."),
+                    "master_pair": text("Output channel pair of the main mix, such as `1/2`."),
+                    "cue_pair": text("Output channel pair of the headphones, such as `3/4`, or `off`."),
+                    "cue_device": text("Headphone device ID or name; empty string or `default` to share the main output device."),
+                    "booth_pair": text("Output channel pair of the booth, such as `5/6`, or `off`."),
+                    "booth_device": text("Booth device ID or name; empty string or `default` to share the main output device."),
+                    "booth_gain_db": num(-60.0, 6.0, "Booth level in dB (-60 to 6); -60 is silent."),
+                    "deck_a_input_device": text("Deck A input device ID or name; empty string or `default` for the system default."),
+                    "deck_a_input_pair": text("Deck A input channel pair, such as `1/2`."),
+                    "deck_b_input_device": text("Deck B input device ID or name; empty string or `default` for the system default."),
+                    "deck_b_input_pair": text("Deck B input channel pair, such as `3/4`."),
+                    "mic_input_device": text("Mic input device ID or name; empty string or `default` for the system default."),
+                    "mic_input_pair": text("Mic input channel pair, such as `1/2`."),
+                    "force": flag("Apply the change even if it interrupts a playing deck. Not a setting by itself."),
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "slktr_dvs_status",
+            "DVS status",
+            Effect::Read,
+            true,
+            "Reads whether DVS (timecode vinyl) is on, and the state of both decks: chosen and effective mode, timecode \
+             format, input settings, signal-loss behavior, lock state, signal quality (0 to 1) and \
+             calibration state.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_dvs_set",
+            "Update DVS settings",
+            Effect::Change,
+            true,
+            "Updates one or more DVS (timecode vinyl) settings of a deck on the running app and \
+             returns the deck's DVS status. DVS is off by default: a mode other than int is \
+             rejected until dvs_enabled is true, which can be sent in the same call. Changing the mode of a playing deck can change what the \
+             audience hears, immediately.",
+            object(
+                json!({
+                    "deck": which(),
+                    "dvs_enabled": flag("Turn DVS on or off for the whole app, not only this deck. Applied before the other settings; false returns both decks to int."),
+                    "mode": {"type": "string", "enum": ["int", "abs", "rel", "thru"], "description": "int: internal playback; abs: follow needle position and speed; rel: follow speed only; thru: play the input itself."},
+                    "format": {"type": "string", "enum": ["serato_vinyl_a", "serato_vinyl_b", "serato_cd", "traktor_vinyl_a", "traktor_vinyl_b", "traktor_mk2", "mixvibes_vinyl"], "description": "Timecode record or CD in use."},
+                    "riaa": flag("Apply phono equalization in software, for a turntable on a line input."),
+                    "input_gain_db": num(-24.0, 48.0, "Input gain in dB (-24 to 48)."),
+                    "threshold_db": num(-72.0, -12.0, "Quieter input counts as no signal, in dB (-72 to -12)."),
+                    "lead_in_seconds": num(0.0, 120.0, "Timecode position that plays the start of the track, in seconds (0 to 120)."),
+                    "swap_channels": flag("Swap the left and right input."),
+                    "on_signal_loss": {"type": "string", "enum": ["fallback_int", "hold", "stop"], "description": "What a moving deck does when the signal is lost for longer than hold_ms. fallback_int: keep playing at the pitch fader speed; hold: stop until the signal returns; stop: pause the deck."},
+                    "hold_ms": count(0, 2000, "How long a lost signal is bridged first, in ms (0 to 2000)."),
+                    "auto_relock": flag("Lock again when the signal returns."),
+                }),
+                &["deck"],
+            ),
+        ),
+        tool(
+            "slktr_dvs_calibrate",
+            "Calibrate DVS input",
+            Effect::Change,
+            false,
+            "Starts, cancels or resets DVS calibration of a deck, which measures the timecode signal \
+             and recommends an input gain and threshold. The record must be playing. Returns at once; \
+             follow the progress with slktr_dvs_status.",
+            object(
+                json!({
+                    "deck": which(),
+                    "action": {"type": "string", "enum": ["start", "cancel", "reset"], "description": "What to do; defaults to start. `reset` discards the last result."},
+                }),
+                &["deck"],
+            ),
+        ),
+        tool(
+            "slktr_dvs_telemetry",
+            "DVS telemetry",
+            Effect::Read,
+            true,
+            "Reads one snapshot of a deck's live timecode signal: lock, quality, input levels, RPM, \
+             rate, pitch, timecode position, phase, dropped frames and relocks, and optionally scope \
+             points as [left, right] pairs.",
+            object(
+                json!({
+                    "deck": which(),
+                    "scope_points": count(0, u32::from(MAX_DVS_SCOPE_POINTS), "Scope points to include (0 to 512); defaults to 0."),
+                }),
+                &["deck"],
+            ),
+        ),
+        tool(
+            "slktr_midi_ports",
+            "List MIDI ports",
+            Effect::Read,
+            true,
+            "Lists the names of the MIDI input and output ports of the computer SLKTR runs on, for \
+             use with slktr_midi_set.",
+            object(
+                json!({
+                    "refresh": flag("Scan again instead of using the app's list."),
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "slktr_midi_status",
+            "MIDI status",
+            Effect::Read,
+            true,
+            "Reads the running app's MIDI state: input and output port in use and chosen (null means \
+             automatic), connection status, LED feedback, soft takeover, active mapping preset, \
+             number of bindings and LED rules, dropped messages, and whether MIDI learn is waiting.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_midi_set",
+            "Update MIDI settings",
+            Effect::Change,
+            true,
+            "Updates one or more MIDI settings on the running app and returns the resulting MIDI \
+             status. Changing the input port disconnects the controller in use.",
+            object(
+                json!({
+                    "input_port": text("Input port name from slktr_midi_ports; empty string or `auto` to detect it."),
+                    "output_port": text("Output port name from slktr_midi_ports; empty string or `auto` to detect it."),
+                    "feedback_enabled": flag("Light the controller's LEDs from the app's state."),
+                    "soft_takeover": flag("Ignore a fader or knob until it reaches the value it controls, which prevents jumps."),
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "slktr_midi_learn_start",
+            "Start MIDI learn",
+            Effect::Change,
+            false,
+            "Maps the next control the user moves on their MIDI controller to a target. Returns at \
+             once; ask the user to move the control, then follow the progress with \
+             slktr_midi_learn_status.",
+            object(
+                json!({
+                    "target": text(MIDI_TARGET),
+                    "timeout_ms": count(1, 600_000, "Give up after this many ms (1 to 600000); the app picks a default when absent."),
+                }),
+                &["target"],
+            ),
+        ),
+        tool(
+            "slktr_midi_learn_cancel",
+            "Cancel MIDI learn",
+            Effect::Change,
+            true,
+            "Stops waiting for a control and returns the MIDI learn status. Existing mappings stay.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_midi_learn_bind",
+            "Map a MIDI control",
+            Effect::Change,
+            true,
+            "Maps a MIDI control to a target without the user moving it, and returns the MIDI learn \
+             status. Give exactly one of `cc`, `note` and `pitch_bend`.",
+            object(
+                json!({
+                    "target": text(MIDI_TARGET),
+                    "channel": count(1, 16, "MIDI channel (1 to 16); any channel when absent."),
+                    "cc": count(0, 127, "Control change number (0 to 127)."),
+                    "note": count(0, 127, "Note number (0 to 127)."),
+                    "pitch_bend": flag("Use the pitch bend control."),
+                    "fourteen_bit": flag("High resolution, only with `cc`: `cc` is the coarse half, and the fine half is that number plus 32."),
+                    "relative": {"type": "string", "enum": ["twos_complement", "binary_offset", "sign_magnitude"], "description": "Only with `cc`, for an endless encoder: how it reports a turn. Absolute values when absent."},
+                    "sensitivity": num(0.01, 10.0, "Scale each movement (0.01 to 10)."),
+                    "invert": flag("Reverse the direction."),
+                }),
+                &["target"],
+            ),
+        ),
+        tool(
+            "slktr_midi_learn_status",
+            "MIDI learn status",
+            Effect::Read,
+            true,
+            "Reads whether MIDI learn is waiting for a control, for which target and how much longer, \
+             and the last mapping and whether it was saved.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_midi_preset_list",
+            "List MIDI presets",
+            Effect::Read,
+            true,
+            "Lists the built-in and saved MIDI mapping presets with their number of bindings and LED \
+             rules, and names the active one.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_midi_preset_load",
+            "Load a MIDI preset",
+            Effect::Overwrite,
+            true,
+            "Replaces the active MIDI mapping with a preset and returns the MIDI status. Save the \
+             user's own mapping first with slktr_midi_preset_save if they want to keep it.",
+            object(
+                json!({
+                    "name": text("Preset name from slktr_midi_preset_list."),
+                }),
+                &["name"],
+            ),
+        ),
+        tool(
+            "slktr_midi_preset_save",
+            "Save a MIDI preset",
+            Effect::Overwrite,
+            true,
+            "Saves the active MIDI mapping as a preset. Set `overwrite` only when the user agrees to \
+             replace an existing preset.",
+            object(
+                json!({
+                    "name": text("Preset name: at most 64 letters, digits, spaces, `_` and `-`."),
+                    "overwrite": flag("Replace an existing preset of that name; defaults to false."),
+                }),
+                &["name"],
             ),
         ),
     ]

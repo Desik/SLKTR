@@ -370,34 +370,58 @@ mod tests {
         assert!(line.capacity() <= 2 * (MAX_FRAME_BYTES + 1));
     }
 
+    /// The id and error code of each answer to `line`; the code is null for a result.
+    fn answers(line: &str) -> Value {
+        fn summary(reply: &Value) -> Value {
+            if let Value::Array(batch) = reply {
+                return batch.iter().map(summary).collect();
+            }
+            assert_ne!(reply.get("result").is_some(), reply.get("error").is_some());
+            json!([reply["id"], reply["error"]["code"]])
+        }
+        replies(line.as_bytes()).iter().map(summary).collect()
+    }
+
     #[test]
-    fn batches_notifications_and_invalid_ids() {
+    fn requests_batches_and_invalid_messages_are_answered_but_notifications_are_not() {
         let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let init = r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}"#;
-        let input = format!(
-            "[{note},{note}]\n{note}\n[]\n[{},{note},{init},5]\n{}\n{}\n{}\n",
-            ping(1),
-            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
-            r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
-            r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
-        );
-        let replies = replies(input.as_bytes());
-        assert_eq!(replies.len(), 4);
-        let invalid = json!(INVALID_REQUEST);
-        assert_eq!(replies[0]["error"]["code"], invalid);
-        let batch = replies[1].as_array().unwrap();
-        assert_eq!(batch.len(), 3);
-        assert_eq!(batch[0]["result"], json!({}));
-        assert_eq!(
-            (&batch[1]["id"], &batch[1]["error"]["code"]),
-            (&json!(9), &invalid)
-        );
-        assert_eq!(batch[2]["error"]["code"], invalid);
-        for reply in &replies[2..] {
-            assert_eq!(
-                (&reply["id"], &reply["error"]["code"]),
-                (&Value::Null, &invalid)
-            );
+        let nope = r#"{"jsonrpc":"2.0","id":"m","method":"nope"}"#;
+        let ping = ping(1);
+        let bad = INVALID_REQUEST;
+        for (line, expected) in [
+            (ping.as_str(), json!([[1, null]])),
+            (nope, json!([["m", METHOD_NOT_FOUND]])),
+            ("{not json", json!([[null, PARSE_ERROR]])),
+            ("5", json!([[null, bad]])),
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                json!([[1, bad]]),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                json!([[null, bad]]),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+                json!([[null, bad]]),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+                json!([[null, bad]]),
+            ),
+            // Nothing to answer: a notification, a response, a blank line.
+            (note, json!([])),
+            (r#"{"jsonrpc":"2.0","id":3,"result":{}}"#, json!([])),
+            ("   \r", json!([])),
+            ("[]", json!([[null, bad]])),
+            (&format!("[{note},{note}]"), json!([])),
+            (
+                &format!("[{ping},{note},{nope},{init},5]"),
+                json!([[[1, null], ["m", METHOD_NOT_FOUND], [9, bad], [null, bad]]]),
+            ),
+        ] {
+            assert_eq!(answers(line), expected, "{line}");
         }
     }
 }

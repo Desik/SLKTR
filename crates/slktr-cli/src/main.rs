@@ -2,6 +2,7 @@
 //!
 //! Output contract:
 //! - Success: the result on stdout, exit code 0. With `--json` it is exactly one JSON document.
+//!   Only `dvs telemetry --watch` prints more: one document per line, until it is stopped or fails.
 //! - Failure: nothing on stdout, a message on stderr, and an exit code from [`error`]. With
 //!   `--json` stderr is exactly one JSON object: `{"error":{"kind","message","exit_code"}}` plus
 //!   `rpc_code` when the app answered with one. This includes usage errors.
@@ -19,7 +20,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use cli::{Cli, Command};
-use commands::{Context, library, live};
+use commands::{Context, audio, dvs, library, live, midi};
 use error::{CliError, CliResult, EXIT_ERROR, EXIT_USAGE};
 use output::Output;
 use slktr_ipc::{ENDPOINT_ENV, Redactor, TCP_ENV, TOKEN_ENV, TargetError, TargetSettings};
@@ -53,10 +54,14 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
         command,
         Command::Ping
             | Command::Status
+            | Command::Update { .. }
             | Command::Reload
             | Command::Deck(_)
             | Command::Mic(_)
             | Command::Fx(_)
+            | Command::Audio(_)
+            | Command::Dvs(_)
+            | Command::Midi(_)
     );
     let flag = |name: &str, value: &Option<String>| {
         value
@@ -84,10 +89,14 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
     match &command {
         Command::Ping => live::ping(&ctx),
         Command::Status => live::status(&ctx),
+        Command::Update { check } => live::update(&ctx, *check),
         Command::Reload => live::reload(&ctx),
         Command::Deck(command) => live::deck(&ctx, command),
         Command::Mic(command) => live::mic(&ctx, command),
         Command::Fx(command) => live::fx(&ctx, command),
+        Command::Audio(command) => audio::audio(&ctx, command),
+        Command::Dvs(command) => dvs::dvs(&ctx, command),
+        Command::Midi(command) => midi::midi(&ctx, command),
         Command::Library(command) => library::library(&ctx, command),
         Command::Crates(command) => library::crates(&ctx, command),
         Command::SmartCrates(command) => library::smart_crates(&ctx, command),

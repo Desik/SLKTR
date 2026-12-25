@@ -1,5 +1,6 @@
 //! The bus over real named pipes (Windows) and Unix sockets.
 
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use slktr_ipc::protocol::*;
 use slktr_ipc::{
@@ -140,6 +141,12 @@ fn status(deck: DeckId) -> DeckStatusResult {
         master: !a,
         quantize: a,
         load_error: None,
+        dvs: a.then_some(DvsDeckSummary {
+            mode: DvsMode::Abs,
+            effective_mode: DvsMode::Rel,
+            lock: DvsLockState::Locked,
+            riaa: true,
+        }),
     }
 }
 
@@ -218,6 +225,161 @@ fn fx_status() -> FxStatusResult {
     }
 }
 
+fn audio_devices() -> AudioDevicesResult {
+    AudioDevicesResult {
+        generation: 3,
+        devices: vec![AudioDevice {
+            id: "wasapi:1".into(),
+            name: "Interface".into(),
+            host: "WASAPI".into(),
+            input_channels: 4,
+            output_channels: 6,
+            default_input: false,
+            default_output: true,
+            sample_rates: vec![44_100, 48_000],
+            buffer_frames_min: Some(64),
+            buffer_frames_max: None,
+        }],
+    }
+}
+
+fn audio_status() -> AudioStatusResult {
+    AudioStatusResult {
+        running: true,
+        output: Some("Interface".into()),
+        output_id: Some("wasapi:1".into()),
+        engine_sample_rate: 48_000,
+        device_sample_rate: 44_100,
+        buffer_frames: Some(256),
+        output_latency_ms: Some(5.5),
+        full_duplex: true,
+        booth_gain_db: -3.5,
+        routes: vec![OutputRoute {
+            bus: "cue".into(),
+            device: None,
+            device_id: None,
+            pair: "3/4".into(),
+            active: true,
+        }],
+        inputs: vec![InputRoute {
+            slot: "deck_a".into(),
+            device: Some("Interface".into()),
+            device_id: Some("wasapi:1".into()),
+            pair: "1/2".into(),
+            mode: "live".into(),
+            sample_rate: Some(44_100),
+            active: true,
+        }],
+        hotplug: HotplugState::Fallback,
+        device_generation: 3,
+        xruns: 2,
+        last_error: Some("device lost".into()),
+    }
+}
+
+fn dvs_deck(deck: DeckId) -> DvsDeckStatus {
+    DvsDeckStatus {
+        deck,
+        mode: DvsMode::Abs,
+        effective_mode: DvsMode::Int,
+        format: DvsTimecodeFormat::TraktorMk2,
+        riaa: true,
+        input_gain_db: 12.5,
+        threshold_db: -48.0,
+        lead_in_seconds: 2.5,
+        swap_channels: true,
+        on_signal_loss: DvsSignalLossPolicy::FallbackInt,
+        hold_ms: 250,
+        auto_relock: true,
+        lock: DvsLockState::Acquiring,
+        signal_quality: 0.75,
+        calibration: DvsCalibrationState::Measuring,
+    }
+}
+
+fn dvs_status() -> DvsStatusResult {
+    DvsStatusResult {
+        dvs_enabled: true,
+        deck_a: dvs_deck(DeckId::A),
+        deck_b: dvs_deck(DeckId::B),
+    }
+}
+
+fn dvs_calibration(deck: DeckId) -> DvsCalibrateResult {
+    DvsCalibrateResult {
+        deck,
+        state: DvsCalibrationState::Complete,
+        recommended_gain_db: Some(6.5),
+        recommended_threshold_db: Some(-42.0),
+        phase_error_deg: None,
+        signal_quality: Some(0.9),
+    }
+}
+
+fn dvs_telemetry(params: DvsTelemetryParams) -> DvsTelemetryResult {
+    DvsTelemetryResult {
+        deck: params.deck,
+        sequence: 42,
+        effective_mode: DvsMode::Rel,
+        lock: DvsLockState::Locked,
+        signal_quality: 0.98,
+        level_left_db: -12.25,
+        level_right_db: -12.5,
+        rpm: -33.5,
+        rate: -1.005,
+        pitch_percent: 0.5,
+        timecode_seconds: Some(61.125),
+        phase_radians: 1.5,
+        phase_error: -0.01,
+        dropped_frames: 3,
+        relocks: 2,
+        scope: vec![[-0.123_456_79, 0.987_654_3]; usize::from(params.scope_points)],
+    }
+}
+
+fn midi_status() -> MidiStatusResult {
+    serde_json::from_value(json!({
+        "input_port": "Mixer", "wanted_input_port": null, "input_status": "connected",
+        "output_port": null, "wanted_output_port": "Lights", "output_status": "missing",
+        "feedback_enabled": true, "soft_takeover": false, "active_preset": "Club",
+        "binding_count": 40, "led_rule_count": 1, "dropped_in": 0, "dropped_out": 2,
+        "learn_active": false
+    }))
+    .unwrap()
+}
+
+fn midi_learn() -> MidiLearnStatusResult {
+    serde_json::from_value(json!({
+        "active": true, "armed_target": "param:x", "last_mapped_target": "action:play:a",
+        "last_mapped_source": "CC 19", "saved": true, "timeout_remaining_ms": 9500
+    }))
+    .unwrap()
+}
+
+fn midi_presets() -> MidiPresetListResult {
+    serde_json::from_value(json!({
+        "active": "Club",
+        "presets": [
+            {"name": "Default", "builtin": true, "description": "Any controller",
+             "binding_count": 1, "led_rule_count": 0},
+            {"name": "Club", "builtin": false, "binding_count": 40, "led_rule_count": 1}
+        ]
+    }))
+    .unwrap()
+}
+
+fn update_status() -> UpdateStatusResult {
+    UpdateStatusResult {
+        current_version: "0.2.0".into(),
+        latest_version: Some("v0.3.0".into()),
+        release_url: Some("https://github.com/desik/slktr/releases/tag/v0.3.0".into()),
+        update_available: true,
+        checking: false,
+        last_checked_unix: Some(1),
+        check_for_updates: true,
+    }
+}
+
 fn app_status() -> AppStatusResult {
     AppStatusResult {
         pid: 4242,
@@ -252,6 +414,8 @@ fn app_status() -> AppStatusResult {
             return_hpf_hz: 100.0,
             return_kill: false,
         }),
+        audio: Some(audio_status()),
+        update: Some(update_status()),
     }
 }
 
@@ -263,10 +427,36 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         log.lock().unwrap().push(command.clone());
         Ok(match command {
             Command::AppPing(_) => pong("9.9.9"),
+            Command::UpdateStatus(_) | Command::UpdateCheck(_) => Reply::Update(update_status()),
             Command::AppStatus(_) => Reply::AppStatus(Box::new(app_status())),
             Command::DeckStatus(p) => Reply::DeckStatus(Box::new(status(p.deck))),
             Command::MicStatus(_) | Command::MicSet(_) => Reply::MicStatus(Box::new(mic_status())),
             Command::FxStatus(_) | Command::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
+            Command::AudioDevices(_) => Reply::AudioDevices(audio_devices()),
+            Command::AudioStatus(_) | Command::AudioSet(_) => {
+                Reply::AudioStatus(Box::new(audio_status()))
+            }
+            Command::DvsStatus(_) => Reply::DvsStatus(Box::new(dvs_status())),
+            Command::MidiPorts(_) => Reply::MidiPorts(MidiPortsResult {
+                inputs: vec!["Mixer".into()],
+                outputs: vec!["Lights".into()],
+            }),
+            Command::MidiStatus(_) | Command::MidiSet(_) | Command::MidiPresetLoad(_) => {
+                Reply::MidiStatus(Box::new(midi_status()))
+            }
+            Command::MidiLearnStart(_)
+            | Command::MidiLearnCancel(_)
+            | Command::MidiLearnBind(_)
+            | Command::MidiLearnStatus(_) => Reply::MidiLearnStatus(Box::new(midi_learn())),
+            Command::MidiPresetList(_) => Reply::MidiPresetList(midi_presets()),
+            Command::MidiPresetSave(p) => Reply::MidiPresetSave(MidiPresetSaveResult {
+                name: p.name.clone(),
+                binding_count: 40,
+                led_rule_count: 1,
+            }),
+            Command::DvsSet(p) => Reply::DvsDeck(Box::new(dvs_deck(p.deck))),
+            Command::DvsCalibrate(p) => Reply::DvsCalibrate(dvs_calibration(p.deck)),
+            Command::DvsTelemetry(p) => Reply::DvsTelemetry(Box::new(dvs_telemetry(p))),
             Command::DeckCue(p) if p.deck == DeckId::B => {
                 return Err(RpcError::rejected("Deck B says no"));
             }
@@ -314,12 +504,139 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         fx_status()
     );
 
+    assert_eq!(
+        client
+            .call::<AudioDevices>(&AudioDevicesParams { refresh: true })
+            .unwrap(),
+        audio_devices()
+    );
+    assert_eq!(
+        client.call::<AudioStatus>(&AudioStatusParams {}).unwrap(),
+        audio_status()
+    );
+    assert_eq!(
+        client
+            .call::<AudioSet>(&AudioSetParams {
+                booth_gain_db: Some(-3.5),
+                ..Default::default()
+            })
+            .unwrap(),
+        audio_status()
+    );
+
+    assert_eq!(
+        client.call::<DvsStatus>(&NoParams {}).unwrap(),
+        dvs_status()
+    );
+    assert_eq!(
+        client
+            .call::<DvsSet>(&DvsSetParams {
+                riaa: Some(true),
+                ..DvsSetParams::new(DeckId::B)
+            })
+            .unwrap(),
+        dvs_deck(DeckId::B)
+    );
+    assert_eq!(
+        client
+            .call::<DvsCalibrate>(&DvsCalibrateParams {
+                deck: DeckId::A,
+                action: DvsCalibrateAction::Start,
+            })
+            .unwrap(),
+        dvs_calibration(DeckId::A)
+    );
+    // The largest scope has to fit in one frame.
+    for scope_points in [0, MAX_DVS_SCOPE_POINTS] {
+        let params = DvsTelemetryParams {
+            deck: DeckId::A,
+            scope_points,
+        };
+        assert_eq!(
+            client.call::<DvsTelemetry>(&params).unwrap(),
+            dvs_telemetry(params)
+        );
+    }
+
+    assert_eq!(
+        client
+            .call::<MidiPorts>(&MidiPortsParams { refresh: true })
+            .unwrap()
+            .outputs,
+        ["Lights"]
+    );
+    assert_eq!(
+        client.call::<MidiStatus>(&NoParams {}).unwrap(),
+        midi_status()
+    );
+    let params = MidiSetParams {
+        soft_takeover: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(client.call::<MidiSet>(&params).unwrap(), midi_status());
+    let params = MidiLearnStartParams {
+        target: "param:x".into(),
+        timeout_ms: Some(5000),
+    };
+    assert_eq!(
+        client.call::<MidiLearnStart>(&params).unwrap(),
+        midi_learn()
+    );
+    assert_eq!(
+        client.call::<MidiLearnCancel>(&NoParams {}).unwrap(),
+        midi_learn()
+    );
+    let params = MidiLearnBindParams {
+        target: "param:x".into(),
+        note: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(client.call::<MidiLearnBind>(&params).unwrap(), midi_learn());
+    assert_eq!(
+        client.call::<MidiLearnStatus>(&NoParams {}).unwrap(),
+        midi_learn()
+    );
+    assert_eq!(
+        client.call::<UpdateStatus>(&NoParams {}).unwrap(),
+        update_status()
+    );
+    assert_eq!(
+        client.call::<UpdateCheck>(&NoParams {}).unwrap(),
+        update_status()
+    );
+    assert_eq!(
+        client.call::<MidiPresetList>(&NoParams {}).unwrap(),
+        midi_presets()
+    );
+    let params = MidiPresetLoadParams {
+        name: "Club".into(),
+    };
+    assert_eq!(
+        client.call::<MidiPresetLoad>(&params).unwrap(),
+        midi_status()
+    );
+    let params = MidiPresetSaveParams {
+        name: "Club".into(),
+        overwrite: true,
+    };
+    assert_eq!(client.call::<MidiPresetSave>(&params).unwrap().name, "Club");
+
     let a = DeckParams { deck: DeckId::A };
     let deck = json!({"deck": "a"});
     let double = Command::DeckInstantDouble(InstantDoubleParams::onto(DeckId::B));
     let calls = [
         ("app.ping", json!({}), Command::AppPing(NoParams {})),
         ("app.status", Value::Null, Command::AppStatus(NoParams {})),
+        (
+            "update.status",
+            Value::Null,
+            Command::UpdateStatus(NoParams {}),
+        ),
+        (
+            "update.check",
+            Value::Null,
+            Command::UpdateCheck(NoParams {}),
+        ),
         ("deck.status", deck.clone(), Command::DeckStatus(a)),
         (
             "deck.load",
@@ -374,7 +691,134 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
                 ..Default::default()
             }),
         ),
+        (
+            "audio.devices",
+            Value::Null,
+            Command::AudioDevices(AudioDevicesParams { refresh: false }),
+        ),
+        (
+            "audio.status",
+            Value::Null,
+            Command::AudioStatus(AudioStatusParams {}),
+        ),
+        (
+            "audio.set",
+            json!({"output_device": "Interface", "cue_pair": "3/4", "booth_pair": "off", "force": true}),
+            Command::AudioSet(AudioSetParams {
+                output_device: Some("Interface".into()),
+                cue_pair: Some("3/4".into()),
+                booth_pair: Some("off".into()),
+                force: Some(true),
+                ..Default::default()
+            }),
+        ),
+        ("dvs.status", Value::Null, Command::DvsStatus(NoParams {})),
+        (
+            "dvs.set",
+            json!({
+                "deck": "b", "dvs_enabled": true, "mode": "thru", "format": "serato_cd",
+                "on_signal_loss": "stop",
+            }),
+            Command::DvsSet(DvsSetParams {
+                dvs_enabled: Some(true),
+                mode: Some(DvsMode::Thru),
+                format: Some(DvsTimecodeFormat::SeratoCd),
+                on_signal_loss: Some(DvsSignalLossPolicy::Stop),
+                ..DvsSetParams::new(DeckId::B)
+            }),
+        ),
+        (
+            "dvs.calibrate",
+            json!({"deck": "a"}),
+            Command::DvsCalibrate(DvsCalibrateParams {
+                deck: DeckId::A,
+                action: DvsCalibrateAction::Start,
+            }),
+        ),
+        (
+            "dvs.calibrate",
+            json!({"deck": "b", "action": "reset"}),
+            Command::DvsCalibrate(DvsCalibrateParams {
+                deck: DeckId::B,
+                action: DvsCalibrateAction::Reset,
+            }),
+        ),
+        (
+            "dvs.telemetry",
+            json!({"deck": "a"}),
+            Command::DvsTelemetry(DvsTelemetryParams {
+                deck: DeckId::A,
+                scope_points: 0,
+            }),
+        ),
+        (
+            "midi.ports",
+            Value::Null,
+            Command::MidiPorts(MidiPortsParams { refresh: false }),
+        ),
+        ("midi.status", Value::Null, Command::MidiStatus(NoParams {})),
+        (
+            "midi.set",
+            json!({"input_port": "", "feedback_enabled": false}),
+            Command::MidiSet(MidiSetParams {
+                input_port: Some(String::new()),
+                feedback_enabled: Some(false),
+                ..Default::default()
+            }),
+        ),
+        (
+            "midi.learn_start",
+            json!({"target": "param:x"}),
+            Command::MidiLearnStart(MidiLearnStartParams {
+                target: "param:x".into(),
+                timeout_ms: None,
+            }),
+        ),
+        (
+            "midi.learn_cancel",
+            Value::Null,
+            Command::MidiLearnCancel(NoParams {}),
+        ),
+        (
+            "midi.learn_bind",
+            json!({"target": "param:x", "channel": 1, "cc": 19, "fourteen_bit": true, "relative": "twos_complement", "sensitivity": 0.5}),
+            Command::MidiLearnBind(MidiLearnBindParams {
+                target: "param:x".into(),
+                channel: Some(1),
+                cc: Some(19),
+                fourteen_bit: Some(true),
+                relative: Some(MidiRelativeEncoding::TwosComplement),
+                sensitivity: Some(0.5),
+                ..Default::default()
+            }),
+        ),
+        (
+            "midi.learn_status",
+            Value::Null,
+            Command::MidiLearnStatus(NoParams {}),
+        ),
+        (
+            "midi.preset_list",
+            Value::Null,
+            Command::MidiPresetList(NoParams {}),
+        ),
+        (
+            "midi.preset_load",
+            json!({"name": "Club"}),
+            Command::MidiPresetLoad(MidiPresetLoadParams {
+                name: "Club".into(),
+            }),
+        ),
+        (
+            "midi.preset_save",
+            json!({"name": "Club"}),
+            Command::MidiPresetSave(MidiPresetSaveParams {
+                name: "Club".into(),
+                overwrite: false,
+            }),
+        ),
     ];
+    assert_eq!(Command::METHODS.len(), 34);
     for method in Command::METHODS {
         assert!(
             calls.iter().any(|call| call.0 == *method),
@@ -397,6 +841,114 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         other => panic!("{other:?}"),
     }
     client.call::<DeckPlay>(&a).unwrap();
+}
+
+/// Each setting on its own counts as a change and crosses the wire without the others.
+#[test]
+fn partial_updates_carry_each_setting_alone() {
+    fn check<T: Serialize + DeserializeOwned>(
+        is_empty: fn(&T) -> bool,
+        nothing: Value,
+        settings: Value,
+    ) {
+        let parse = |params: &Value| serde_json::from_value::<T>(params.clone()).unwrap();
+        assert!(is_empty(&parse(&nothing)), "{nothing}");
+        for (field, value) in settings.as_object().unwrap() {
+            let mut params = nothing.clone();
+            params[field] = value.clone();
+            let parsed = parse(&params);
+            assert!(!is_empty(&parsed), "{field}");
+            assert_eq!(serde_json::to_value(parsed).unwrap(), params);
+        }
+    }
+    check(
+        MicSetParams::is_empty,
+        json!({}),
+        json!({
+            "enabled": false, "device": "", "gain_db": 0.0, "hpf_hz": 0.0, "eq_low_db": 0.0,
+            "eq_high_db": 0.0, "mute": false, "talkover_enabled": false,
+            "talkover_depth_db": 0.0, "talkover_threshold_db": -6.0, "echo_send": 0.0,
+            "reverb_send": 0.0,
+        }),
+    );
+    check(
+        FxSetParams::is_empty,
+        json!({}),
+        json!({
+            "echo_enabled": false, "echo_time_ms": 375.0, "echo_sync": false,
+            "echo_division": "1/4", "echo_feedback": 0.0, "echo_tone": 0.0,
+            "echo_filter_hz": 2500.0, "echo_saturation": 0.0, "echo_ping_pong": false,
+            "echo_to_reverb_send": 0.0, "echo_return_level": 0.0, "reverb_enabled": false,
+            "reverb_kind": "spring", "reverb_decay": 0.0, "reverb_damping": 0.0,
+            "reverb_tone": 0.0, "reverb_pre_delay_ms": 0.0, "reverb_return_level": 0.0,
+            "return_level": 0.0, "return_hpf_hz": 20.0, "return_kill": false,
+            "deck_a_echo_send": 0.0, "deck_a_reverb_send": 0.0, "deck_b_echo_send": 0.0,
+            "deck_b_reverb_send": 0.0, "mic_echo_send": 0.0, "mic_reverb_send": 0.0,
+            "siren_echo_send": 0.0, "siren_reverb_send": 0.0,
+        }),
+    );
+    // `force` and `deck` are not settings.
+    check(
+        AudioSetParams::is_empty,
+        json!({"force": true}),
+        json!({
+            "output_device": "", "sample_rate": 48_000, "buffer_frames": 256,
+            "master_pair": "1/2", "cue_pair": "off", "cue_device": "x", "booth_pair": "5/6",
+            "booth_device": "x", "booth_gain_db": -6.0, "deck_a_input_device": "x",
+            "deck_a_input_pair": "1/2", "deck_b_input_device": "x", "deck_b_input_pair": "3/4",
+            "mic_input_device": "x", "mic_input_pair": "1/2",
+        }),
+    );
+    check(
+        DvsSetParams::is_empty,
+        json!({"deck": "b"}),
+        json!({
+            "dvs_enabled": false, "mode": "int", "format": "mixvibes_vinyl", "riaa": false, "input_gain_db": 0.0,
+            "threshold_db": -48.0, "lead_in_seconds": 0.0, "swap_channels": false,
+            "on_signal_loss": "fallback_int", "hold_ms": 0, "auto_relock": false,
+        }),
+    );
+}
+
+/// Scripts, saved settings and saved mappings depend on these spellings.
+#[test]
+fn names_on_the_wire() {
+    use DvsTimecodeFormat::*;
+    for (value, name) in [
+        (json!(SeratoVinylA), "serato_vinyl_a"),
+        (json!(SeratoVinylB), "serato_vinyl_b"),
+        (json!(SeratoCd), "serato_cd"),
+        (json!(TraktorVinylA), "traktor_vinyl_a"),
+        (json!(TraktorVinylB), "traktor_vinyl_b"),
+        (json!(TraktorMk2), "traktor_mk2"),
+        (json!(MixvibesVinyl), "mixvibes_vinyl"),
+        (json!(DvsMode::Int), "int"),
+        (json!(DvsMode::Abs), "abs"),
+        (json!(DvsMode::Rel), "rel"),
+        (json!(DvsMode::Thru), "thru"),
+        (
+            json!(MidiRelativeEncoding::TwosComplement),
+            "twos_complement",
+        ),
+        (json!(MidiRelativeEncoding::BinaryOffset), "binary_offset"),
+        (json!(MidiRelativeEncoding::SignMagnitude), "sign_magnitude"),
+    ] {
+        assert_eq!(value, name);
+    }
+}
+
+/// An app from before a field existed leaves it out.
+#[test]
+fn replies_from_an_older_app_still_load() {
+    fn check<T: Serialize + DeserializeOwned>(reply: &T, newer: &str) {
+        let mut old = serde_json::to_value(reply).unwrap();
+        let removed = old.as_object_mut().unwrap().remove(newer);
+        assert!(removed.is_some(), "{newer}");
+        let parsed: T = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), old, "{newer}");
+    }
+    check(&status(DeckId::A), "dvs");
+    check(&app_status(), "audio");
 }
 
 #[test]
@@ -502,6 +1054,30 @@ fn protocol_errors_leave_the_same_connection_usable() {
             ("deck.play", r#"{"deck":"c"}"#),
             ("deck.play", "{}"),
             ("deck.instant_double", r#"{"from_deck":"a","to_deck":"a"}"#),
+            ("audio.devices", r#"{"rescan":true}"#),
+            ("audio.status", r#"{"extra":1}"#),
+            ("audio.set", r#"{"cue_pairs":"3/4"}"#),
+            ("dvs.status", r#"{"deck":"a"}"#),
+            ("dvs.set", r#"{"mode":"abs"}"#),
+            ("dvs.set", r#"{"deck":"a","mode":"absolute"}"#),
+            ("dvs.set", r#"{"deck":"a","gain_db":3}"#),
+            ("dvs.set", r#"{"deck":"a","hold_ms":-1}"#),
+            ("dvs.calibrate", r#"{"deck":"a","action":"stop"}"#),
+            ("dvs.calibrate", r#"{"deck":"a","extra":1}"#),
+            ("dvs.telemetry", r#"{"deck":"a","scope":1}"#),
+            ("dvs.telemetry", r#"{"deck":"a","scope_points":513}"#),
+            ("midi.ports", r#"{"rescan":true}"#),
+            ("midi.set", r#"{"input":"x"}"#),
+            ("midi.learn_start", "{}"),
+            ("midi.learn_start", r#"{"target":"param:x","timeout":1}"#),
+            ("midi.learn_bind", r#"{"cc":1}"#),
+            ("midi.learn_bind", r#"{"target":"param:x","cc":256}"#),
+            (
+                "midi.learn_bind",
+                r#"{"target":"param:x","cc":1,"relative":"offset"}"#,
+            ),
+            ("midi.preset_load", "{}"),
+            ("midi.preset_save", r#"{"name":"x","path":"y"}"#),
         ] {
             expect(&request(4, method, params), json!(4), INVALID_PARAMS);
         }

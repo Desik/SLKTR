@@ -10,9 +10,11 @@ use slktr_core::smart_crate::{MatchMode, SmartCrateRule, TextMatchOp};
 use slktr_core::track_meta::MusicalKey;
 use slktr_ipc::Redactor;
 use slktr_ipc::protocol::{
-    AppStatusResult, ConsoleKind, DeckId, DeckSource, DeckStatusResult, EchoDivision,
-    FxStatusResult, LayoutKind, MicCaptureKind, MicStatusResult, PingResult, ReloadResult,
-    ReverbKind,
+    AppStatusResult, AudioDevicesResult, AudioStatusResult, ConsoleKind, DeckId, DeckSource,
+    DeckStatusResult, DvsCalibrateResult, DvsCalibrationState, DvsDeckStatus, DvsLockState,
+    DvsMode, DvsSignalLossPolicy, DvsStatusResult, DvsTelemetryResult, DvsTimecodeFormat,
+    EchoDivision, FxStatusResult, HotplugState, LayoutKind, MicCaptureKind, MicStatusResult,
+    PingResult, ReloadResult, ReverbKind, UpdateStatusResult,
 };
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -73,6 +75,11 @@ pub struct Output {
 impl Output {
     /// Prints a command's result to stdout. A closed pipe (`| head`) is not an error.
     pub fn emit<T: Serialize + Render>(&self, result: &T) -> CliResult {
+        self.stream(result).map(drop)
+    }
+
+    /// Like [`Self::emit`], for one of many results. False once nobody reads stdout any more.
+    pub fn stream<T: Serialize + Render>(&self, result: &T) -> CliResult<bool> {
         let mut bytes = Vec::new();
         let rendered = if self.json {
             serde_json::to_string(result)
@@ -130,7 +137,7 @@ impl Output {
 
 /// `--help` and `--version` text.
 pub fn help(text: &str) -> io::Result<()> {
-    write_stdout(printable(&redact(text)).as_bytes())
+    write_stdout(printable(&redact(text)).as_bytes()).map(drop)
 }
 
 /// Text that already says what it is, such as clap's usage errors.
@@ -138,11 +145,12 @@ pub fn diagnostic(text: &str) {
     write_stderr(printable(&redact(text)).trim_end());
 }
 
-fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+/// False when the reader has closed the pipe.
+fn write_stdout(bytes: &[u8]) -> io::Result<bool> {
     let mut stdout = io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        outcome => outcome,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        outcome => outcome.map(|()| true),
     }
 }
 
@@ -714,7 +722,7 @@ fn deck_fields(deck: &DeckStatusResult) -> Vec<(&'static str, String)> {
         (true, None) => "on".into(),
     };
     let title = truncate(clean(&or_dash(deck.title.as_deref())), 100);
-    vec![
+    let mut fields = vec![
         ("state", state.into()),
         ("title", title),
         ("artist", or_dash(deck.artist.as_deref())),
@@ -727,13 +735,47 @@ fn deck_fields(deck: &DeckStatusResult) -> Vec<(&'static str, String)> {
         ("master", on_off(deck.master)),
         ("quantize", on_off(deck.quantize)),
         ("path key", or_dash(deck.path_key.as_deref())),
-    ]
+    ];
+    if let Some(dvs) = &deck.dvs {
+        let mode = dvs_mode(dvs.mode, dvs.effective_mode);
+        fields.push(("dvs", format!("{mode}, {}", dvs_lock_label(dvs.lock))));
+    }
+    fields
 }
 
 impl Render for DeckStatusResult {
     fn render(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "Deck {}", deck_name(self.deck))?;
         record(out, "  ", &deck_fields(self))
+    }
+}
+
+impl Render for UpdateStatusResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let update = if self.checking {
+            "checking"
+        } else if self.update_available {
+            "available"
+        } else if self.latest_version.is_some() {
+            "up to date"
+        } else {
+            "unknown"
+        };
+        let text = |value: &Option<String>| value.clone().unwrap_or_else(|| "-".into());
+        record(
+            out,
+            "",
+            &[
+                ("update", update.into()),
+                ("current", self.current_version.clone()),
+                ("latest", text(&self.latest_version)),
+                ("release page", text(&self.release_url)),
+                (
+                    "daily check",
+                    if self.check_for_updates { "on" } else { "off" }.into(),
+                ),
+            ],
+        )
     }
 }
 
@@ -844,6 +886,23 @@ impl Render for AppStatusResult {
                         ),
                     ),
                 ],
+            )?;
+        }
+        if let Some(update) = &self.update
+            && update.update_available
+            && let Some(latest) = &update.latest_version
+        {
+            writeln!(out)?;
+            record(
+                out,
+                "",
+                &[(
+                    "update",
+                    match &update.release_url {
+                        Some(url) => format!("{latest} available ({url})"),
+                        None => format!("{latest} available"),
+                    },
+                )],
             )?;
         }
         Ok(())
@@ -1022,9 +1081,387 @@ impl Render for FxStatusResult {
     }
 }
 
+fn hotplug_label(state: HotplugState) -> &'static str {
+    match state {
+        HotplugState::Ready => "ready",
+        HotplugState::Fallback => "fallback (a chosen device is missing)",
+        HotplugState::Lost => "lost",
+        HotplugState::Recovering => "recovering",
+    }
+}
+
+impl Render for AudioDevicesResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let rows = self
+            .devices
+            .iter()
+            .map(|d| {
+                let rates: Vec<String> = d.sample_rates.iter().map(u32::to_string).collect();
+                let limit = |frames: Option<u32>| frames.map_or("?".into(), |n| n.to_string());
+                let buffer = match (d.buffer_frames_min, d.buffer_frames_max) {
+                    (None, None) => "-".into(),
+                    (min, max) => format!("{}-{}", limit(min), limit(max)),
+                };
+                let default = match (d.default_input, d.default_output) {
+                    (true, true) => "in+out",
+                    (true, false) => "in",
+                    (false, true) => "out",
+                    (false, false) => "-",
+                };
+                vec![
+                    d.name.clone(),
+                    d.host.clone(),
+                    d.input_channels.to_string(),
+                    d.output_channels.to_string(),
+                    default.into(),
+                    or_dash(Some(&rates.join(","))),
+                    buffer,
+                    d.id.clone(),
+                ]
+            })
+            .collect();
+        table(
+            out,
+            &[
+                left("NAME", TITLE_WIDTH),
+                left("HOST", TAG_WIDTH),
+                right("IN"),
+                right("OUT"),
+                whole("DEFAULT"),
+                left("RATES", TITLE_WIDTH),
+                whole("BUFFER"),
+                whole("ID"),
+            ],
+            rows,
+        )?;
+        writeln!(out, "{}", count(self.devices.len(), "device"))
+    }
+}
+
+impl Render for AudioStatusResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let yes_no = |on: bool| if on { "yes" } else { "no" }.to_owned();
+        let mut fields = vec![
+            (
+                "audio",
+                if self.running { "running" } else { "stopped" }.into(),
+            ),
+            ("output", or_dash(self.output.as_deref())),
+            (
+                "sample rate",
+                format!(
+                    "{} Hz (engine {} Hz)",
+                    self.device_sample_rate, self.engine_sample_rate
+                ),
+            ),
+            (
+                "buffer",
+                self.buffer_frames
+                    .map_or("-".into(), |n| format!("{n} frames")),
+            ),
+            (
+                "latency",
+                self.output_latency_ms
+                    .map_or("-".into(), |ms| format!("{ms:.1} ms")),
+            ),
+            ("full duplex", yes_no(self.full_duplex)),
+            ("booth level", format!("{:+.1} dB", self.booth_gain_db)),
+            ("devices", hotplug_label(self.hotplug).into()),
+            ("dropouts", self.xruns.to_string()),
+        ];
+        if let Some(error) = &self.last_error {
+            fields.push(("error", error.clone()));
+        }
+        record(out, "", &fields)?;
+        if !self.routes.is_empty() {
+            writeln!(out)?;
+            let rows = self
+                .routes
+                .iter()
+                .map(|r| {
+                    vec![
+                        r.bus.clone(),
+                        r.pair.clone(),
+                        yes_no(r.active),
+                        or_dash(r.device.as_deref()),
+                    ]
+                })
+                .collect();
+            let columns = [
+                whole("OUTPUT"),
+                whole("PAIR"),
+                whole("ACTIVE"),
+                whole("DEVICE"),
+            ];
+            table(out, &columns, rows)?;
+        }
+        if !self.inputs.is_empty() {
+            writeln!(out)?;
+            let rows = self
+                .inputs
+                .iter()
+                .map(|i| {
+                    vec![
+                        i.slot.clone(),
+                        i.pair.clone(),
+                        yes_no(i.active),
+                        i.mode.clone(),
+                        i.sample_rate.map_or("-".into(), |hz| hz.to_string()),
+                        or_dash(i.device.as_deref()),
+                    ]
+                })
+                .collect();
+            let columns = [
+                whole("INPUT"),
+                whole("PAIR"),
+                whole("ACTIVE"),
+                whole("MODE"),
+                right("RATE"),
+                whole("DEVICE"),
+            ];
+            table(out, &columns, rows)?;
+        }
+        Ok(())
+    }
+}
+
+fn dvs_mode_label(mode: DvsMode) -> &'static str {
+    match mode {
+        DvsMode::Int => "INT",
+        DvsMode::Abs => "ABS",
+        DvsMode::Rel => "REL",
+        DvsMode::Thru => "THRU",
+    }
+}
+
+/// The chosen mode, and the one in force when that is another.
+fn dvs_mode(mode: DvsMode, effective: DvsMode) -> String {
+    if mode == effective {
+        dvs_mode_label(mode).into()
+    } else {
+        format!(
+            "{} (now {})",
+            dvs_mode_label(mode),
+            dvs_mode_label(effective)
+        )
+    }
+}
+
+fn dvs_lock_label(lock: DvsLockState) -> &'static str {
+    match lock {
+        DvsLockState::Unlocked => "unlocked",
+        DvsLockState::Acquiring => "acquiring",
+        DvsLockState::Locked => "locked",
+    }
+}
+
+fn dvs_format_label(format: DvsTimecodeFormat) -> &'static str {
+    match format {
+        DvsTimecodeFormat::SeratoVinylA => "Serato vinyl side A",
+        DvsTimecodeFormat::SeratoVinylB => "Serato vinyl side B",
+        DvsTimecodeFormat::SeratoCd => "Serato CD",
+        DvsTimecodeFormat::TraktorVinylA => "Traktor vinyl side A",
+        DvsTimecodeFormat::TraktorVinylB => "Traktor vinyl side B",
+        DvsTimecodeFormat::TraktorMk2 => "Traktor MK2",
+        DvsTimecodeFormat::MixvibesVinyl => "MixVibes vinyl",
+    }
+}
+
+fn dvs_loss_label(policy: DvsSignalLossPolicy) -> &'static str {
+    match policy {
+        DvsSignalLossPolicy::FallbackInt => "fall back to INT",
+        DvsSignalLossPolicy::Hold => "hold",
+        DvsSignalLossPolicy::Stop => "stop",
+    }
+}
+
+fn dvs_calibration_label(state: DvsCalibrationState) -> &'static str {
+    match state {
+        DvsCalibrationState::Idle => "idle",
+        DvsCalibrationState::Measuring => "measuring",
+        DvsCalibrationState::Complete => "complete",
+        DvsCalibrationState::Failed => "failed",
+    }
+}
+
+fn percent(ratio: f32) -> String {
+    format!("{:.0}%", ratio * 100.0)
+}
+
+impl Render for DvsDeckStatus {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "Deck {}", deck_name(self.deck))?;
+        record(
+            out,
+            "  ",
+            &[
+                ("mode", dvs_mode(self.mode, self.effective_mode)),
+                ("lock", dvs_lock_label(self.lock).into()),
+                ("signal", percent(self.signal_quality)),
+                ("format", dvs_format_label(self.format).into()),
+                ("riaa", on_off(self.riaa)),
+                ("input gain", format!("{:+.1} dB", self.input_gain_db)),
+                ("threshold", format!("{:.1} dB", self.threshold_db)),
+                ("lead-in", format!("{:.1} s", self.lead_in_seconds)),
+                ("swap channels", on_off(self.swap_channels)),
+                (
+                    "signal loss",
+                    format!(
+                        "{} after {} ms",
+                        dvs_loss_label(self.on_signal_loss),
+                        self.hold_ms
+                    ),
+                ),
+                ("auto relock", on_off(self.auto_relock)),
+                (
+                    "calibration",
+                    dvs_calibration_label(self.calibration).into(),
+                ),
+            ],
+        )
+    }
+}
+
+impl Render for DvsStatusResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        self.deck_a.render(out)?;
+        writeln!(out)?;
+        self.deck_b.render(out)
+    }
+}
+
+impl Render for DvsCalibrateResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "Deck {}", deck_name(self.deck))?;
+        let mut fields = vec![("calibration", dvs_calibration_label(self.state).into())];
+        if let Some(gain) = self.recommended_gain_db {
+            fields.push(("recommended gain", format!("{gain:+.1} dB")));
+        }
+        if let Some(threshold) = self.recommended_threshold_db {
+            fields.push(("recommended threshold", format!("{threshold:.1} dB")));
+        }
+        if let Some(error) = self.phase_error_deg {
+            fields.push(("phase error", format!("{error:+.1} degrees")));
+        }
+        if let Some(quality) = self.signal_quality {
+            fields.push(("signal", percent(quality)));
+        }
+        record(out, "  ", &fields)
+    }
+}
+
+fn timecode(seconds: Option<f64>) -> String {
+    seconds.map_or_else(|| "-".into(), |seconds| time(seconds, true))
+}
+
+impl Render for DvsTelemetryResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "Deck {}", deck_name(self.deck))?;
+        let mut fields = vec![
+            ("mode", dvs_mode_label(self.effective_mode).into()),
+            ("lock", dvs_lock_label(self.lock).into()),
+            ("signal", percent(self.signal_quality)),
+            (
+                "level",
+                format!(
+                    "left {:.1} dB, right {:.1} dB",
+                    self.level_left_db, self.level_right_db
+                ),
+            ),
+            (
+                "speed",
+                format!(
+                    "{:+.2} rpm (rate {:+.3}, pitch {:+.2}%)",
+                    self.rpm, self.rate, self.pitch_percent
+                ),
+            ),
+            ("timecode", timecode(self.timecode_seconds)),
+            (
+                "phase",
+                format!(
+                    "{:+.2} rad (error {:+.3})",
+                    self.phase_radians, self.phase_error
+                ),
+            ),
+            ("dropped", format!("{} frames", self.dropped_frames)),
+            ("relocks", self.relocks.to_string()),
+        ];
+        if !self.scope.is_empty() {
+            fields.push((
+                "scope",
+                format!("{} (values with --json)", count(self.scope.len(), "point")),
+            ));
+        }
+        record(out, "  ", &fields)
+    }
+}
+
+/// Telemetry as one line of `--watch`; the same JSON as [`DvsTelemetryResult`].
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct TelemetryLine(pub DvsTelemetryResult);
+
+impl Render for TelemetryLine {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let t = &self.0;
+        writeln!(
+            out,
+            "Deck {}  {:4}  {:9}  signal {:>4}  {:>+7.2} rpm  {:>+7.2}%  L {:>6.1} R {:>6.1} dB  {}",
+            deck_name(t.deck),
+            dvs_mode_label(t.effective_mode),
+            dvs_lock_label(t.lock),
+            percent(t.signal_quality),
+            t.rpm,
+            t.pitch_percent,
+            t.level_left_db,
+            t.level_right_db,
+            timecode(t.timecode_seconds),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn telemetry() -> DvsTelemetryResult {
+        DvsTelemetryResult {
+            deck: DeckId::A,
+            sequence: 7,
+            effective_mode: DvsMode::Rel,
+            lock: DvsLockState::Locked,
+            signal_quality: 0.98,
+            level_left_db: -12.0,
+            level_right_db: -12.5,
+            rpm: -33.5,
+            rate: -1.005,
+            pitch_percent: 0.5,
+            timecode_seconds: None,
+            phase_radians: 1.5,
+            phase_error: 0.0,
+            dropped_frames: 0,
+            relocks: 1,
+            scope: vec![[0.5, -0.5]],
+        }
+    }
+
+    /// Scripts read `--watch` line by line, in both forms.
+    #[test]
+    fn a_watched_snapshot_is_one_line_and_the_same_json() {
+        let line = TelemetryLine(telemetry());
+        let mut text = Vec::new();
+        line.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.contains("REL") && text.contains("-33.50 rpm"),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::to_string(&line).unwrap(),
+            serde_json::to_string(&telemetry()).unwrap()
+        );
+    }
 
     #[test]
     fn control_characters_are_removed() {

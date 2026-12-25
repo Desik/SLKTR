@@ -4,7 +4,7 @@
 //! result fields. Params reject unknown fields so typos surface as `-32602`.
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -149,6 +149,10 @@ methods! {
     /// Answered without involving the UI thread, so it works while the app is busy.
     AppPing = "app.ping" (NoParams) -> PingResult;
     AppStatus = "app.status" (NoParams) -> AppStatusResult;
+    /// Reads the last known result of the update check.
+    UpdateStatus = "update.status" (NoParams) -> UpdateStatusResult;
+    /// Starts an update check and returns at once; follow it with `update.status`.
+    UpdateCheck = "update.check" (NoParams) -> UpdateStatusResult;
     DeckStatus = "deck.status" (DeckParams) -> DeckStatusResult;
     /// Loads a track paused and waits for decoding to finish. Returns once the track is on the
     /// deck, or rejects with the decode error if decoding fails. Rejected while the deck is
@@ -172,6 +176,39 @@ methods! {
     FxStatus = "fx.status" (NoParams) -> FxStatusResult;
     /// Updates one or more Sound System FX Rack settings and returns the resulting FX state.
     FxSet = "fx.set" (FxSetParams) -> FxStatusResult;
+    /// Lists the host's audio devices and what they support.
+    AudioDevices = "audio.devices" (AudioDevicesParams) -> AudioDevicesResult,
+        timeout Duration::from_secs(10);
+    /// Reads the active audio streams, channel routing and hot-plug state.
+    AudioStatus = "audio.status" (AudioStatusParams) -> AudioStatusResult;
+    /// Updates one or more audio routing settings and returns the resulting state.
+    AudioSet = "audio.set" (AudioSetParams) -> AudioStatusResult, timeout Duration::from_secs(15);
+    /// Reads the DVS (timecode vinyl) settings and lock state of both decks.
+    DvsStatus = "dvs.status" (NoParams) -> DvsStatusResult;
+    /// Updates one or more DVS settings of a deck and returns the deck's resulting state.
+    DvsSet = "dvs.set" (DvsSetParams) -> DvsDeckStatus;
+    /// Starts, cancels or resets calibration and returns at once.
+    DvsCalibrate = "dvs.calibrate" (DvsCalibrateParams) -> DvsCalibrateResult;
+    /// Reads a deck's live timecode signal, optionally with scope points.
+    DvsTelemetry = "dvs.telemetry" (DvsTelemetryParams) -> DvsTelemetryResult;
+    /// Lists the MIDI input and output ports of the host.
+    MidiPorts = "midi.ports" (MidiPortsParams) -> MidiPortsResult;
+    /// Reads the MIDI connection, feedback and mapping state.
+    MidiStatus = "midi.status" (NoParams) -> MidiStatusResult;
+    /// Updates one or more MIDI settings and returns the resulting state.
+    MidiSet = "midi.set" (MidiSetParams) -> MidiStatusResult;
+    /// Waits for the next control the user moves and maps it to the target. Returns at once;
+    /// follow the progress with `midi.learn_status`.
+    MidiLearnStart = "midi.learn_start" (MidiLearnStartParams) -> MidiLearnStatusResult;
+    MidiLearnCancel = "midi.learn_cancel" (NoParams) -> MidiLearnStatusResult;
+    /// Maps a control to a target without waiting for it to move.
+    MidiLearnBind = "midi.learn_bind" (MidiLearnBindParams) -> MidiLearnStatusResult;
+    MidiLearnStatus = "midi.learn_status" (NoParams) -> MidiLearnStatusResult;
+    MidiPresetList = "midi.preset_list" (NoParams) -> MidiPresetListResult;
+    /// Replaces the active mapping with a preset.
+    MidiPresetLoad = "midi.preset_load" (MidiPresetLoadParams) -> MidiStatusResult;
+    /// Saves the active mapping as a preset.
+    MidiPresetSave = "midi.preset_save" (MidiPresetSaveParams) -> MidiPresetSaveResult;
 }
 
 /// Authenticates one TCP connection. The server answers it itself, so it is not a [`Command`]
@@ -461,6 +498,342 @@ impl FxSetParams {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioDevicesParams {
+    /// Scan the hardware again instead of returning the cached list.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioStatusParams {}
+
+/// Partial update for `audio.set`. At least one field besides `force` must be set.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSetParams {
+    /// Device ID or name, or `""` / `"default"` for the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_device: Option<String>,
+    /// Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_frames: Option<u32>,
+    /// Channel pairs are `"1/2"`, `"3/4"`, and so on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_pair: Option<String>,
+    /// A channel pair, or `"off"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_pair: Option<String>,
+    /// Device ID or name, or `""` / `"default"` to share the main output device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_device: Option<String>,
+    /// A channel pair, or `"off"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booth_pair: Option<String>,
+    /// Device ID or name, or `""` / `"default"` to share the main output device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booth_device: Option<String>,
+    /// `-60.0..=6.0`; `-60.0` is silent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booth_gain_db: Option<f32>,
+    /// Device ID or name, or `""` / `"default"` for the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_a_input_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_a_input_pair: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_b_input_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_b_input_pair: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_input_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_input_pair: Option<String>,
+    /// Allows changes that interrupt a playing deck. Not a setting, so it does not count towards
+    /// [`Self::is_empty`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+}
+
+impl AudioSetParams {
+    /// True when no setting would change. `force` alone changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.output_device.is_none()
+            && self.sample_rate.is_none()
+            && self.buffer_frames.is_none()
+            && self.master_pair.is_none()
+            && self.cue_pair.is_none()
+            && self.cue_device.is_none()
+            && self.booth_pair.is_none()
+            && self.booth_device.is_none()
+            && self.booth_gain_db.is_none()
+            && self.deck_a_input_device.is_none()
+            && self.deck_a_input_pair.is_none()
+            && self.deck_b_input_device.is_none()
+            && self.deck_b_input_pair.is_none()
+            && self.mic_input_device.is_none()
+            && self.mic_input_pair.is_none()
+    }
+}
+
+/// What drives a deck: the app, or a timecode record or CD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DvsMode {
+    /// Internal playback; timecode is ignored.
+    Int,
+    /// Follows the needle's position and speed.
+    Abs,
+    /// Follows the needle's speed only.
+    Rel,
+    /// Plays the input itself, like a normal record.
+    Thru,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DvsTimecodeFormat {
+    SeratoVinylA,
+    SeratoVinylB,
+    SeratoCd,
+    TraktorVinylA,
+    TraktorVinylB,
+    TraktorMk2,
+    MixvibesVinyl,
+}
+
+/// What a moving deck does once the timecode signal has been gone for `hold_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DvsSignalLossPolicy {
+    /// Keep playing at the pitch fader's speed.
+    FallbackInt,
+    /// Stop the playhead until the signal returns.
+    Hold,
+    /// Pause the deck.
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DvsLockState {
+    Unlocked,
+    Acquiring,
+    Locked,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DvsCalibrateAction {
+    #[default]
+    Start,
+    Cancel,
+    /// Discard the last result.
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DvsCalibrationState {
+    Idle,
+    Measuring,
+    Complete,
+    Failed,
+}
+
+/// Partial update of one deck for `dvs.set`. At least one field besides `deck` must be set.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DvsSetParams {
+    pub deck: DeckId,
+    /// Turns DVS on or off for the whole app, not only `deck`. Applied before the other fields.
+    /// `false` returns both decks to `int`. While DVS is off, any other `mode` is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvs_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DvsMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<DvsTimecodeFormat>,
+    /// Phono equalization in software, for a turntable on a line input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub riaa: Option<bool>,
+    /// `-24.0..=48.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_gain_db: Option<f32>,
+    /// Quieter input counts as no signal; `-72.0..=-12.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_db: Option<f32>,
+    /// Timecode position that plays the start of the track; `0.0..=120.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in_seconds: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_channels: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_signal_loss: Option<DvsSignalLossPolicy>,
+    /// `0..=2000`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_relock: Option<bool>,
+}
+
+impl DvsSetParams {
+    /// An update that changes nothing yet.
+    pub fn new(deck: DeckId) -> Self {
+        Self {
+            deck,
+            dvs_enabled: None,
+            mode: None,
+            format: None,
+            riaa: None,
+            input_gain_db: None,
+            threshold_db: None,
+            lead_in_seconds: None,
+            swap_channels: None,
+            on_signal_loss: None,
+            hold_ms: None,
+            auto_relock: None,
+        }
+    }
+
+    /// True when no setting would change. `deck` is not a setting.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::new(self.deck)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DvsCalibrateParams {
+    pub deck: DeckId,
+    #[serde(default)]
+    pub action: DvsCalibrateAction,
+}
+
+/// Most points one `dvs.telemetry` call can return.
+pub const MAX_DVS_SCOPE_POINTS: u16 = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DvsTelemetryParams {
+    pub deck: DeckId,
+    /// `0..=`[`MAX_DVS_SCOPE_POINTS`], checked while decoding; 0 leaves the scope out.
+    #[serde(default, deserialize_with = "scope_points")]
+    pub scope_points: u16,
+}
+
+fn scope_points<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let points = u16::deserialize(deserializer)?;
+    if points > MAX_DVS_SCOPE_POINTS {
+        return Err(serde::de::Error::custom(format_args!(
+            "scope_points must be between 0 and {MAX_DVS_SCOPE_POINTS}"
+        )));
+    }
+    Ok(points)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiPortsParams {
+    /// Scan again instead of using the app's list.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Partial update for `midi.set`. At least one field must be set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiSetParams {
+    /// Port name, or `""` / `"auto"` to detect it automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_port: Option<String>,
+    /// Port name, or `""` / `"auto"` to detect it automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_port: Option<String>,
+    /// Sends the app's state to the controller's LEDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_enabled: Option<bool>,
+    /// Ignores a fader or knob until it reaches the value it controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_takeover: Option<bool>,
+}
+
+impl MidiSetParams {
+    /// True when no setting would change.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Targets are `param:<key>` or `action:<name>[:deck[:slot]]`, e.g. `action:dvs_mode:a:rel`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiLearnStartParams {
+    pub target: String,
+    /// The app picks a default when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// How an endless encoder reports the direction and size of a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidiRelativeEncoding {
+    TwosComplement,
+    BinaryOffset,
+    SignMagnitude,
+}
+
+/// The control is exactly one of `cc`, `note` and `pitch_bend: true`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiLearnBindParams {
+    /// See [`MidiLearnStartParams`].
+    pub target: String,
+    /// `1..=16`; absent matches every channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    /// `0..=127`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<u8>,
+    /// `0..=127`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_bend: Option<bool>,
+    /// `cc` is the coarse half of a 14-bit pair whose fine half is `cc + 32`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourteen_bit: Option<bool>,
+    /// Set for an endless encoder; absent means absolute values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative: Option<MidiRelativeEncoding>,
+    /// Finite and above 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invert: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiPresetLoadParams {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiPresetSaveParams {
+    /// At most 64 letters, digits, spaces, `_` and `-`. Never a path.
+    pub name: String,
+    /// Allows replacing an existing preset.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
 // ── Results ───────────────────────────────────────────────────────────────────────────────
 
 /// The command was accepted. The audio engine applies it at its next block, so an immediate
@@ -500,6 +873,12 @@ pub struct AppStatusResult {
     /// Sound System FX Rack summary, when reported by the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSummary>,
+    /// Audio device and routing state, when reported by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioStatusResult>,
+    /// Cached update availability, when reported by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateStatusResult>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,6 +1000,232 @@ pub struct FxStatusResult {
     pub sends: FxSendsStatus,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevicesResult {
+    /// Changes whenever the device list changes.
+    pub generation: u64,
+    pub devices: Vec<AudioDevice>,
+}
+
+/// One host audio device. A channel count of 0 means it has no input or no output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    /// Stable ID. Prefer it over `name`, which two identical interfaces can share.
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub input_channels: u16,
+    pub output_channels: u16,
+    pub default_input: bool,
+    pub default_output: bool,
+    pub sample_rates: Vec<u32>,
+    pub buffer_frames_min: Option<u32>,
+    pub buffer_frames_max: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotplugState {
+    Ready,
+    /// Playing through a substitute because the wanted device is missing.
+    Fallback,
+    Lost,
+    Recovering,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputRoute {
+    /// `master`, `cue` or `booth`.
+    pub bus: String,
+    pub device: Option<String>,
+    pub device_id: Option<String>,
+    /// `"1/2"`, `"3/4"`, and so on, or `"off"`.
+    pub pair: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputRoute {
+    /// `deck_a`, `deck_b` or `mic`.
+    pub slot: String,
+    pub device: Option<String>,
+    pub device_id: Option<String>,
+    pub pair: String,
+    /// `live`, `thru` or `dvs`.
+    pub mode: String,
+    /// Native capture rate while the stream is open.
+    pub sample_rate: Option<u32>,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioStatusResult {
+    pub running: bool,
+    /// Main output device name.
+    pub output: Option<String>,
+    pub output_id: Option<String>,
+    pub engine_sample_rate: u32,
+    pub device_sample_rate: u32,
+    pub buffer_frames: Option<u32>,
+    pub output_latency_ms: Option<f32>,
+    pub full_duplex: bool,
+    pub booth_gain_db: f32,
+    pub routes: Vec<OutputRoute>,
+    pub inputs: Vec<InputRoute>,
+    pub hotplug: HotplugState,
+    /// Matches [`AudioDevicesResult::generation`]. A new value means the list is out of date.
+    pub device_generation: u64,
+    pub xruns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// DVS settings and live state of one deck.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DvsDeckStatus {
+    pub deck: DeckId,
+    /// The mode the user chose.
+    pub mode: DvsMode,
+    /// The mode in force. It differs from `mode` while waiting for a lock, after a cue or jump
+    /// in ABS, and after signal loss.
+    pub effective_mode: DvsMode,
+    pub format: DvsTimecodeFormat,
+    pub riaa: bool,
+    pub input_gain_db: f32,
+    pub threshold_db: f32,
+    pub lead_in_seconds: f32,
+    pub swap_channels: bool,
+    pub on_signal_loss: DvsSignalLossPolicy,
+    pub hold_ms: u16,
+    pub auto_relock: bool,
+    pub lock: DvsLockState,
+    /// `0.0..=1.0`.
+    pub signal_quality: f32,
+    pub calibration: DvsCalibrationState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DvsStatusResult {
+    /// Whether DVS is turned on in the app. While it is off, both decks stay in `int`.
+    pub dvs_enabled: bool,
+    pub deck_a: DvsDeckStatus,
+    pub deck_b: DvsDeckStatus,
+}
+
+/// The answer comes at once; follow a running calibration with `dvs.status`. Measurements are
+/// `None` until there are any.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DvsCalibrateResult {
+    pub deck: DeckId,
+    pub state: DvsCalibrationState,
+    pub recommended_gain_db: Option<f32>,
+    pub recommended_threshold_db: Option<f32>,
+    pub phase_error_deg: Option<f32>,
+    pub signal_quality: Option<f32>,
+}
+
+/// One consistent snapshot of a deck's decoder. All numbers must be finite.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DvsTelemetryResult {
+    pub deck: DeckId,
+    /// Changes with every new snapshot.
+    pub sequence: u64,
+    pub effective_mode: DvsMode,
+    pub lock: DvsLockState,
+    /// `0.0..=1.0`.
+    pub signal_quality: f32,
+    pub level_left_db: f32,
+    pub level_right_db: f32,
+    /// Negative while the record turns backwards.
+    pub rpm: f64,
+    /// Signed; `1.0` is nominal speed forwards.
+    pub rate: f64,
+    pub pitch_percent: f64,
+    /// `None` without an absolute position.
+    pub timecode_seconds: Option<f64>,
+    pub phase_radians: f32,
+    pub phase_error: f32,
+    pub dropped_frames: u64,
+    pub relocks: u64,
+    /// `[left, right]` samples, at most as many as were asked for.
+    pub scope: Vec<[f32; 2]>,
+}
+
+/// Short form of [`DvsDeckStatus`] for [`DeckStatusResult`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DvsDeckSummary {
+    pub mode: DvsMode,
+    pub effective_mode: DvsMode,
+    pub lock: DvsLockState,
+    pub riaa: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiPortsResult {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiStatusResult {
+    /// The port in use, if any.
+    pub input_port: Option<String>,
+    /// The port the user chose; `None` means automatic.
+    pub wanted_input_port: Option<String>,
+    pub input_status: String,
+    /// The port in use, if any.
+    pub output_port: Option<String>,
+    /// The port the user chose; `None` means automatic.
+    pub wanted_output_port: Option<String>,
+    pub output_status: String,
+    pub feedback_enabled: bool,
+    pub soft_takeover: bool,
+    pub active_preset: String,
+    pub binding_count: usize,
+    pub led_rule_count: usize,
+    /// Messages lost because a queue was full.
+    pub dropped_in: u64,
+    pub dropped_out: u64,
+    pub learn_active: bool,
+}
+
+/// Answers every `midi.learn_*` method.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiLearnStatusResult {
+    /// Waiting for the user to move a control.
+    pub active: bool,
+    pub armed_target: Option<String>,
+    pub last_mapped_target: Option<String>,
+    pub last_mapped_source: Option<String>,
+    /// Whether the last mapping was written to disk; `None` before there is one.
+    pub saved: Option<bool>,
+    pub timeout_remaining_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiPresetInfo {
+    pub name: String,
+    /// Ships with the app.
+    pub builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub binding_count: usize,
+    pub led_rule_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiPresetListResult {
+    pub active: String,
+    pub presets: Vec<MidiPresetInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiPresetSaveResult {
+    pub name: String,
+    pub binding_count: usize,
+    pub led_rule_count: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppMode {
     pub console: ConsoleKind,
@@ -684,6 +1289,9 @@ pub struct DeckStatusResult {
     /// Error from the most recent failed load on this deck, cleared when a later load succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_error: Option<String>,
+    /// DVS summary, when reported by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvs: Option<DvsDeckSummary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -693,6 +1301,19 @@ pub struct ReloadResult {
     pub smart_crates: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub update_available: bool,
+    pub checking: bool,
+    /// Unix time of the last successful check.
+    pub last_checked_unix: Option<u64>,
+    /// Whether SLKTR checks once a day by itself.
+    pub check_for_updates: bool,
+}
+
 /// A successful [`Command`] result. Each command must be answered with its own variant.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -700,9 +1321,25 @@ pub enum Reply {
     Ack(Ack),
     Ping(PingResult),
     AppStatus(Box<AppStatusResult>),
+    /// Answers `update.status` and `update.check`.
+    Update(UpdateStatusResult),
     DeckStatus(Box<DeckStatusResult>),
     MicStatus(Box<MicStatusResult>),
     FxStatus(Box<FxStatusResult>),
+    AudioDevices(AudioDevicesResult),
+    AudioStatus(Box<AudioStatusResult>),
+    DvsStatus(Box<DvsStatusResult>),
+    /// Answers `dvs.set`.
+    DvsDeck(Box<DvsDeckStatus>),
+    DvsCalibrate(DvsCalibrateResult),
+    DvsTelemetry(Box<DvsTelemetryResult>),
+    MidiPorts(MidiPortsResult),
+    /// Answers `midi.status`, `midi.set` and `midi.preset_load`.
+    MidiStatus(Box<MidiStatusResult>),
+    /// Answers every `midi.learn_*` method.
+    MidiLearnStatus(Box<MidiLearnStatusResult>),
+    MidiPresetList(MidiPresetListResult),
+    MidiPresetSave(MidiPresetSaveResult),
     Reload(ReloadResult),
 }
 
