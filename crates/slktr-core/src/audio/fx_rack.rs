@@ -317,95 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_stability_at_max_feedback_saturation_and_cross_feed() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 25.0);
-        params.set(ParamId::ECHO_FEEDBACK, 1.05);
-        params.set(ParamId::ECHO_SATURATION, 1.0);
-        params.set(ParamId::ECHO_TONE, 1.0);
-        params.set(ParamId::ECHO_MODULATION, 1.0);
-        params.set(ParamId::ECHO_PING_PONG, 1.0);
-        params.set(ParamId::ECHO_RETURN, 1.5);
-        params.set(ParamId::ECHO_TO_REVERB_SEND, 1.0);
-        params.set(ParamId::REVERB_DECAY, 1.0);
-        params.set(ParamId::REVERB_DAMPING, 0.0);
-        params.set(ParamId::REVERB_TONE, 1.0);
-        params.set(ParamId::REVERB_PRE_DELAY_MS, 120.0);
-        params.set(ParamId::REVERB_RETURN, 1.5);
-        params.set(ParamId::FX_RETURN_LEVEL, 1.0);
-        params.set_bool(ParamId::FX_RETURN_KILL, false);
-
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.025);
-
-        let mut peak = 0.0f32;
-        for index in 0..(SR as usize * 5) {
-            let tone = if index < 12_000 {
-                (TAU * 220.0 * index as f32 / SR).sin() * 0.8
-            } else {
-                0.0
-            };
-            let out = rack.process([tone, tone], [tone * 0.5, tone * 0.5]);
-            assert!(
-                out.wet[0].is_finite() && out.wet[1].is_finite(),
-                "non-finite wet sample at frame {index}: {:?}",
-                out.wet
-            );
-            assert!(out.echo_peak.is_finite() && out.reverb_peak.is_finite());
-            peak = peak.max(out.wet[0].abs().max(out.wet[1].abs()));
-        }
-        assert!(peak > 0.1, "rack should produce audible wet signal");
-        assert!(
-            peak < 8.0,
-            "max feedback + saturation + cross-feed ran away to {peak}"
-        );
-    }
-
-    #[test]
-    fn tail_decays_and_global_stop_clear_flushes_all_tails() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 40.0);
-        params.set(ParamId::ECHO_FEEDBACK, 0.7);
-        params.set(ParamId::ECHO_RETURN, 1.0);
-        params.set(ParamId::REVERB_DECAY, 0.85);
-        params.set(ParamId::REVERB_RETURN, 1.0);
-        params.set(ParamId::REVERB_PRE_DELAY_MS, 20.0);
-
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.04);
-        settle(&mut rack, 2_400);
-
-        // Drive an energetic burst into both sends.
-        for index in 0..1_200 {
-            let x = (TAU * 440.0 * index as f32 / SR).sin() * 0.6;
-            rack.process([x, x], [x, x]);
-        }
-
-        // Verify wet tail is active after input stops.
-        let mut early_peak = 0.0f32;
-        for _ in 0..9_600 {
-            let out = rack.process([0.0, 0.0], [0.0, 0.0]);
-            early_peak = early_peak.max(out.wet[0].abs().max(out.wet[1].abs()));
-        }
-        assert!(
-            early_peak > 0.05,
-            "expected audible echo/reverb tail before clear, got {early_peak}"
-        );
-
-        // Global Stop flush must immediately silence all tails.
-        rack.clear();
-        let mut after_clear_peak = 0.0f32;
-        for _ in 0..4_800 {
-            let out = rack.process([0.0, 0.0], [0.0, 0.0]);
-            after_clear_peak = after_clear_peak.max(out.wet[0].abs().max(out.wet[1].abs()));
-        }
-        assert!(
-            after_clear_peak < 1.0e-6,
-            "Global Stop clear() left residual tail energy: {after_clear_peak}"
-        );
-    }
-
-    #[test]
     fn fx_return_kill_and_level_control_wet_output() {
         let params = ParamStore::new();
         params.set(ParamId::ECHO_TIME_MS, 30.0);
@@ -755,7 +666,9 @@ mod tests {
             let mut rack = SoundSystemFxRack::new(rate);
             rack.set_targets(&params, 0.025);
 
-            let total_frames = (rate * 2.0) as usize;
+            // A long run at the engine rate catches slow growth in the feedback loops.
+            let seconds = if rate == SR { 5.0 } else { 2.0 };
+            let total_frames = (rate * seconds) as usize;
             let burst_frames = (rate * 0.25) as usize;
             let mut peak = 0.0f32;
 
@@ -782,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_fx_return_kill_toggles_and_mid_signal_clear_across_sample_rates() {
+    fn kill_toggles_stay_clean_and_global_stop_flushes_ringing_tails_across_sample_rates() {
         const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
 
         for rate in RATES {
@@ -811,15 +724,27 @@ mod tests {
                 }
             }
 
-            // Un-kill, drive signal, then trigger mid-signal clear() (Global Stop).
+            // Un-kill and drive signal. The tail must keep ringing once the input stops.
             params.set_bool(ParamId::FX_RETURN_KILL, false);
             rack.set_targets(&params, 0.035);
-            for index in 0..2_048 {
-                let x = (TAU * 440.0 * index as f32 / rate).sin() * 0.7;
-                let out = rack.process([x, x], [x, x]);
-                assert_clean_fx_output(out, "pre_mid_signal_clear");
+            let drive = |rack: &mut SoundSystemFxRack| {
+                for index in 0..2_048 {
+                    let x = (TAU * 440.0 * index as f32 / rate).sin() * 0.7;
+                    let out = rack.process([x, x], [x, x]);
+                    assert_clean_fx_output(out, "pre_mid_signal_clear");
+                }
+            };
+            drive(&mut rack);
+            let mut tail = 0.0f32;
+            for _ in 0..9_600 {
+                let out = rack.process([0.0, 0.0], [0.0, 0.0]);
+                assert_clean_fx_output(out, "ringing_tail");
+                tail = tail.max(out.wet[0].abs().max(out.wet[1].abs()));
             }
+            assert!(tail > 0.05, "rate={rate}: no audible tail, got {tail}");
 
+            // Global Stop clears the rack in the middle of a signal.
+            drive(&mut rack);
             rack.clear();
 
             // Immediately after mid-signal clear with zero input, wet output must be exact zero.

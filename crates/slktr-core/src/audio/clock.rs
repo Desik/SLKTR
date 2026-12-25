@@ -29,6 +29,13 @@ const PHASE_TRIM_GAIN: f32 = 0.25;
 const PHASE_SEEK_THRESHOLD: f32 = 0.125;
 /// Phase error considered locked.
 const PHASE_LOCK_THRESHOLD: f32 = 0.02;
+/// Slowest forward speed that counts as movement. Below it, and in reverse, the tempo is held.
+const MOVING_RATE_MIN: f32 = 0.05;
+/// Speeds at which a timecode record can set the tempo.
+const TIMECODE_TEMPO_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+/// A record's speed must stay within this distance for this many blocks to set the tempo.
+const TIMECODE_STEADY_RATE: f32 = 0.02;
+const TIMECODE_STEADY_BLOCKS: u8 = 16;
 /// Tolerance used to find the index of a beat the grid just returned.
 const BEAT_MATCH_EPSILON: f64 = 1.0e-9;
 
@@ -232,17 +239,67 @@ pub struct ClockOutput {
     pub deck: [DeckClockCorrection; 2],
 }
 
+/// Turns a deck's speed into a tempo multiplier that other decks can safely follow.
+///
+/// A record passes through every speed on its way to a stop. Following it down would leave the
+/// synced deck at whatever speed was seen last, so a timecode deck changes the tempo only once
+/// its speed is steady. Stopping, reversing and scratching keep the last steady tempo.
+#[derive(Clone, Copy)]
+struct DeckTempo {
+    rate: f32,
+    anchor: f32,
+    steady_blocks: u8,
+}
+
+impl DeckTempo {
+    const NORMAL: Self = Self {
+        rate: 1.0,
+        anchor: 1.0,
+        steady_blocks: 0,
+    };
+
+    /// Takes one block's speed. Returns true while the tempo is held rather than followed.
+    fn update(&mut self, rate: f32, timecode: bool) -> bool {
+        if !rate.is_finite()
+            || rate < MOVING_RATE_MIN
+            || (timecode && !TIMECODE_TEMPO_RANGE.contains(&rate))
+        {
+            self.steady_blocks = 0;
+            return true;
+        }
+        if !timecode {
+            self.rate = rate.clamp(0.25, 4.0);
+            self.anchor = self.rate;
+            self.steady_blocks = TIMECODE_STEADY_BLOCKS;
+            return false;
+        }
+        if (rate - self.anchor).abs() <= TIMECODE_STEADY_RATE {
+            self.steady_blocks = (self.steady_blocks + 1).min(TIMECODE_STEADY_BLOCKS);
+        } else {
+            self.anchor = rate;
+            self.steady_blocks = 0;
+        }
+        if self.steady_blocks < TIMECODE_STEADY_BLOCKS {
+            return true;
+        }
+        self.rate = rate;
+        false
+    }
+}
+
 // ── Master clock ────────────────────────────────────────────────────────────────────────────
 
 /// Master election, tempo sync and phase sync for both decks.
 ///
-/// The clock owns no heap state. Election is stateless and recalculated every block; the only
-/// carried state is the previous tempo-sync state, used to detect the sync enable edge, plus the
-/// cached values exposed by the getters.
+/// The clock owns no heap state. Election is stateless and recalculated every block. The carried
+/// state is the previous tempo-sync state, used to detect the sync enable edge, each deck's last
+/// usable tempo, and the cached values exposed by the getters.
 pub struct MasterClock {
     active_master: u8,
     /// Previous block's applied tempo sync, i.e. the seek edge detector.
     sync_was_on: [bool; 2],
+    timecode_driven: [bool; 2],
+    tempo: [DeckTempo; 2],
     master_bpm: f32,
     echo_bpm: f32,
 }
@@ -252,9 +309,19 @@ impl MasterClock {
         Self {
             active_master: MASTER_NONE,
             sync_was_on: [false; 2],
+            timecode_driven: [false; 2],
+            tempo: [DeckTempo::NORMAL; 2],
             master_bpm: 0.0,
             echo_bpm: 0.0,
         }
+    }
+
+    /// Marks which decks a timecode record is moving. Call before [`Self::update`].
+    ///
+    /// A timecode deck can be the sync master but never follows another deck, whatever its
+    /// `sync` input says.
+    pub fn set_timecode_driven(&mut self, timecode_driven: [bool; 2]) {
+        self.timecode_driven = timecode_driven;
     }
 
     /// Resolves the master, tempo sync and phase sync for one audio block.
@@ -270,11 +337,17 @@ impl MasterClock {
     ) -> ClockOutput {
         let deck_bpm: [Option<f32>; 2] =
             std::array::from_fn(|index| analysis_bpm(inputs[index].analysis));
+        let tempo_held: [bool; 2] = std::array::from_fn(|index| {
+            self.tempo[index].update(inputs[index].playback_rate, self.timecode_driven[index])
+        });
         let active_master = elect_master(&inputs, &deck_bpm);
+        let master_held = tempo_held
+            .get(usize::from(active_master))
+            .is_some_and(|held| *held);
         let master_bpm = match active_master {
             MASTER_NONE => 0.0,
             index => match deck_bpm[index as usize] {
-                Some(bpm) => bpm * playback_rate(inputs[index as usize].playback_rate),
+                Some(bpm) => bpm * self.tempo[index as usize].rate,
                 None => sanitize_fallback_bpm(fallback_bpm),
             },
         };
@@ -295,13 +368,14 @@ impl MasterClock {
             // An unsynced deck reports its own varispeed output; the master and every synced
             // deck report the tempo the clock matches them to.
             let mut correction = DeckClockCorrection {
-                effective_bpm: base_bpm.map_or(0.0, |bpm| bpm * playback_rate(input.playback_rate)),
+                effective_bpm: base_bpm.map_or(0.0, |bpm| bpm * self.tempo[index].rate),
                 ..DeckClockCorrection::default()
             };
 
             let mut synced = false;
             if !is_master
                 && input.sync
+                && !self.timecode_driven[index]
                 && master_bpm > 0.0
                 && let Some(base_bpm) = base_bpm.filter(|bpm| *bpm > 0.0)
             {
@@ -312,7 +386,9 @@ impl MasterClock {
             }
             correction.synced = synced;
 
+            // A stopped or scratching master has no usable phase: keep the tempo and wait.
             if synced
+                && !master_held
                 && let (Some(base_bpm), Some(master_phase), Some(deck_phase)) = (
                     base_bpm,
                     master_phase,
@@ -344,7 +420,8 @@ impl MasterClock {
                 }
             }
 
-            self.sync_was_on[index] = synced;
+            // Sync switched on during a hold keeps its alignment seek for when the hold ends.
+            self.sync_was_on[index] = synced && (self.sync_was_on[index] || !master_held);
             deck[index] = correction;
         }
 
@@ -388,6 +465,8 @@ impl MasterClock {
     pub fn reset(&mut self) {
         self.active_master = MASTER_NONE;
         self.sync_was_on = [false; 2];
+        self.timecode_driven = [false; 2];
+        self.tempo = [DeckTempo::NORMAL; 2];
         self.master_bpm = 0.0;
         self.echo_bpm = 0.0;
     }
@@ -584,15 +663,6 @@ fn analysis_bpm(analysis: Option<&TrackAnalysis>) -> Option<f32> {
         Some(bpm as f32)
     } else {
         None
-    }
-}
-
-/// Varispeed of a deck, clamped to the range the deck can reach. A missing rate is normal speed.
-fn playback_rate(rate: f32) -> f32 {
-    if rate.is_finite() && rate > 0.0 {
-        rate.clamp(0.25, 4.0)
-    } else {
-        1.0
     }
 }
 
@@ -1285,6 +1355,67 @@ mod tests {
     }
 
     #[test]
+    fn stopping_or_scratching_the_master_record_holds_the_synced_tempo() {
+        let slave = analyzed(120.0, 0.0);
+        let master = analyzed(120.0, 0.0);
+        let mut clock = MasterClock::new();
+        clock.set_timecode_driven([false, true]);
+        let mut step = |rate: f32| {
+            let mut inputs = sync_pair(&slave, 2.05, &master, 2.0, true);
+            inputs[1].playback_rate = rate;
+            clock.update(inputs, 90.0, false)
+        };
+        for _ in 0..40 {
+            step(1.05);
+        }
+        let output = step(1.05);
+        assert!((output.deck[0].sync_rate - 1.05).abs() < 1.0e-5);
+        assert!(output.deck[0].phase_trim < 0.0);
+
+        // Brake over 20 blocks, rest, pull back, then scratch.
+        let brake = (0..20).map(|block| 1.05 * (1.0 - block as f32 / 20.0));
+        for rate in brake.chain([0.0, 0.04, -0.04, -1.0, -8.0, 6.0, 0.6, f32::NAN]) {
+            let output = step(rate);
+            assert!(
+                (output.frame.master_bpm - 126.0).abs() < 0.01,
+                "rate {rate}"
+            );
+            assert!(
+                (output.deck[0].sync_rate - 1.05).abs() < 1.0e-4,
+                "rate {rate}"
+            );
+            assert_eq!(output.deck[0].seek_seconds, None, "rate {rate}");
+        }
+        assert_eq!(step(0.0).deck[0].phase_trim, 0.0);
+
+        for _ in 0..40 {
+            step(0.98);
+        }
+        assert!((step(0.98).deck[0].sync_rate - 0.98).abs() < 1.0e-5);
+
+        // A stopped internal deck also keeps its tempo instead of jumping to normal speed.
+        clock.reset();
+        let mut inputs = sync_pair(&slave, 2.0, &master, 2.0, true);
+        inputs[1].playback_rate = 1.1;
+        clock.update(inputs, 90.0, false);
+        inputs[1].playback_rate = 0.0;
+        let stopped = clock.update(inputs, 90.0, false);
+        assert!((stopped.frame.master_bpm - 132.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn timecode_deck_is_never_a_sync_slave() {
+        let deck = analyzed(100.0, 0.0);
+        let master = analyzed(120.0, 0.0);
+        let mut clock = MasterClock::new();
+        clock.set_timecode_driven([true, false]);
+        let output = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
+        assert!(!output.deck[0].synced);
+        assert_eq!(output.deck[0].seek_seconds, None);
+        assert!((output.deck[0].effective_bpm - 100.0).abs() < 1.0e-4);
+    }
+
+    #[test]
     fn phase_lock_needs_alignment_a_grid_and_no_nudge() {
         let deck = analyzed(120.0, 0.0);
         let master = analyzed(120.0, 0.0);
@@ -1328,30 +1459,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_frame_snapshot_matches_the_clock_output() {
-        let deck = analyzed(70.0, 0.0);
-        let master = analyzed(140.0, 0.0);
-        let mut clock = MasterClock::new();
-        let output = clock.update(sync_pair(&deck, 3.0, &master, 3.0, true), 120.0, true);
-
-        let bus = ClockBus::new();
-        bus.publish(output.frame);
-        assert_eq!(bus.snapshot(), output.frame);
-        assert_eq!(
-            output.frame.deck_bpm,
-            [output.deck[0].effective_bpm, output.deck[1].effective_bpm]
-        );
-        assert_eq!(
-            output.frame.phase_locked,
-            [output.deck[0].phase_locked, output.deck[1].phase_locked]
-        );
-        assert!(output.frame.echo_clock_sync);
-        assert!(output.frame.sync[0]);
-        assert!(!output.frame.sync[1]);
-        assert!(output.frame.available);
-    }
-
-    #[test]
     fn phase_sync_requires_finite_tempo_and_positions() {
         let deck = analyzed(120.0, 0.0);
         let mut broken = analyzed(120.0, 0.0);
@@ -1387,28 +1494,42 @@ mod tests {
     }
 
     #[test]
-    fn clock_publishes_independent_per_deck_beat_phases_through_bus() {
-        let deck_a = analyzed(120.0, 0.0);
-        let deck_b = analyzed(60.0, 0.0);
-        let mut clock = MasterClock::new();
+    fn clock_bus_publishes_the_whole_frame_with_independent_deck_phases() {
         let bus = ClockBus::new();
+        let mut clock = MasterClock::new();
+        let (deck_a, deck_b) = (analyzed(120.0, 0.0), analyzed(60.0, 0.0));
 
-        // 120 BPM @ 0.25s = 0.50 beats (beat 0.50, bar 0.125); 60 BPM @ 1.75s = 1.75 beats (beat 0.75, bar 0.4375).
+        // 120 BPM at 0.25 s is 0.5 beats; 60 BPM at 1.75 s is 1.75 beats.
         let output = clock.update(
             [
                 input(Some(&deck_a), 0.25, true, false),
-                input(Some(&deck_b), 1.75, false, false),
+                input(Some(&deck_b), 1.75, false, true),
             ],
             120.0,
-            false,
+            true,
         );
         bus.publish(output.frame);
-        let snapshot = bus.snapshot();
-        assert_eq!(snapshot.deck_phase_available, [true, true]);
-        assert!((snapshot.deck_beat_phase[0] - 0.5).abs() < 1.0e-5);
-        assert!((snapshot.deck_beat_phase[1] - 0.75).abs() < 1.0e-5);
-        assert!((snapshot.deck_bar_phase[0] - 0.125).abs() < 1.0e-5);
-        assert!((snapshot.deck_bar_phase[1] - 0.4375).abs() < 1.0e-5);
+        let frame = bus.snapshot();
+        assert_eq!(frame, output.frame);
+        assert_eq!(
+            frame.deck_bpm,
+            [output.deck[0].effective_bpm, output.deck[1].effective_bpm]
+        );
+        assert_eq!(
+            frame.phase_locked,
+            [output.deck[0].phase_locked, output.deck[1].phase_locked]
+        );
+        assert_eq!(frame.sync, [false, true]);
+        assert!(frame.echo_clock_sync && frame.available);
+        assert_eq!(frame.deck_phase_available, [true, true]);
+        for (phase, expected) in [
+            (frame.deck_beat_phase[0], 0.5),
+            (frame.deck_beat_phase[1], 0.75),
+            (frame.deck_bar_phase[0], 0.125),
+            (frame.deck_bar_phase[1], 0.4375),
+        ] {
+            assert!((phase - expected).abs() < 1.0e-5, "{phase} != {expected}");
+        }
 
         let missing = clock.update(
             [

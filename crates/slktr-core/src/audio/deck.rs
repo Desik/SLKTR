@@ -24,9 +24,28 @@ const FADE_SAMPLES: u32 = ENGINE_RATE / 100; // 10 ms click-free tail
 const CANCEL_SAMPLES: u32 = ENGINE_RATE / 100; // 10 ms resume ramp
 /// Half of the anti-click seek crossfade. A clock/sync seek fades out for this long, jumps,
 /// then fades back in for the same duration (10 ms total).
-const SEEK_RAMP_SAMPLES: u32 = ENGINE_RATE / 200;
+pub(crate) const SEEK_RAMP_SAMPLES: u32 = ENGINE_RATE / 200;
 /// 4 ms click-free fade-in applied when a deck starts from silence (e.g. Instant Doubles).
 const MICRO_FADE_IN_SAMPLES: u32 = ENGINE_RATE / 250; // 4 ms at 48 kHz
+
+/// Fastest timecode rate the deck follows in either direction.
+const TIMECODE_RATE_LIMIT: f64 = 16.0;
+/// One-pole step (about 1.3 ms) that hides the speed steps between blocks of timecode.
+const TIMECODE_RATE_COEFF: f64 = 1.0 / 64.0;
+/// Below this speed the output fades out, so a stopped record is silent instead of holding one
+/// sample value as DC.
+const TIMECODE_FADE_RATE: f64 = 0.02;
+
+/// What moves the playhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DeckDrive {
+    /// Pitch fader or tempo sync, plus nudge.
+    #[default]
+    Internal,
+    /// A timecode record. Pitch fader, sync, nudge and their speed limits do not apply. `0.0` is
+    /// stopped and negative is reverse.
+    Timecode { rate: f64 },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackspinEnd {
@@ -60,6 +79,10 @@ pub struct Deck {
     nudge: Smoothed,
     sync_rate: Smoothed,
     sync_active: bool,
+    drive: DeckDrive,
+    /// Smoothed timecode rate that moves the playhead, and the gain that fades a stopped record.
+    timecode_rate: f64,
+    timecode_gain: f64,
     backspin: Option<BackspinState>,
     seek_ramp: Option<SeekRamp>,
     micro_fade_in_elapsed: Option<u32>,
@@ -73,6 +96,9 @@ impl Deck {
             nudge: Smoothed::with_coeff(0.0, 0.002),
             sync_rate: Smoothed::with_coeff(1.0, 0.002),
             sync_active: false,
+            drive: DeckDrive::Internal,
+            timecode_rate: 0.0,
+            timecode_gain: 1.0,
             backspin: None,
             seek_ramp: None,
             micro_fade_in_elapsed: None,
@@ -101,6 +127,30 @@ impl Deck {
 
     pub fn position(&self) -> f64 {
         self.position
+    }
+
+    /// Selects what moves the playhead. Call once per audio block.
+    ///
+    /// A timecode rate is limited to `-16.0..=16.0`, and a non-finite rate counts as stopped.
+    /// Timecode takes over from the current speed, so the change does not click.
+    pub fn set_drive(&mut self, drive: DeckDrive) {
+        self.drive = match drive {
+            DeckDrive::Internal => DeckDrive::Internal,
+            DeckDrive::Timecode { rate } => {
+                if self.drive == DeckDrive::Internal {
+                    self.timecode_rate = f64::from(self.playback_rate());
+                    self.timecode_gain = 1.0;
+                }
+                let rate = if rate.is_finite() { rate } else { 0.0 };
+                DeckDrive::Timecode {
+                    rate: rate.clamp(-TIMECODE_RATE_LIMIT, TIMECODE_RATE_LIMIT),
+                }
+            }
+        };
+    }
+
+    pub fn drive(&self) -> DeckDrive {
+        self.drive
     }
 
     /// Sets the varispeed pitch in percent. The playhead ratio is `1 + percent / 100`.
@@ -135,14 +185,19 @@ impl Deck {
     }
 
     /// Transport direction shared with snapshots: reverse while backspinning or running a
-    /// negative rate, forward while playing, otherwise stopped/parked.
+    /// negative rate, forward while playing, otherwise stopped/parked. A timecode record at rest
+    /// is stopped even while the deck is playing.
     pub fn transport_direction(&self, is_playing: bool) -> i8 {
-        if self.backspin.is_some() || self.playback_rate() < 0.0 {
-            -1
-        } else if is_playing {
-            1
-        } else {
+        if self.backspin.is_some() {
+            return -1;
+        }
+        let rate = self.playback_rate();
+        if !is_playing || rate.abs() < 1.0e-4 {
             0
+        } else if rate < 0.0 {
+            -1
+        } else {
+            1
         }
     }
 
@@ -166,8 +221,11 @@ impl Deck {
     }
 
     /// The smoothed playback ratio the clock should see. Sync replaces the pitch fader when
-    /// active; nudge is always additive.
+    /// active; nudge is always additive. A timecode drive reports its signed rate instead.
     pub fn playback_rate(&self) -> f32 {
+        if let DeckDrive::Timecode { rate } = self.drive {
+            return rate as f32;
+        }
         let base = if self.sync_active {
             self.sync_rate.current()
         } else {
@@ -178,13 +236,47 @@ impl Deck {
 
     /// Advances the smoothed speed for one output frame.
     #[inline]
-    fn next_speed(&mut self) -> f32 {
+    fn next_speed(&mut self) -> f64 {
+        if let DeckDrive::Timecode { rate } = self.drive {
+            self.timecode_rate += (rate - self.timecode_rate) * TIMECODE_RATE_COEFF;
+            if (rate - self.timecode_rate).abs() < 1.0e-6 {
+                self.timecode_rate = rate;
+            }
+            // Smoothing the gain keeps it up while a scratch passes through zero speed.
+            let gain = (self.timecode_rate.abs() / TIMECODE_FADE_RATE).min(1.0);
+            self.timecode_gain += (gain - self.timecode_gain) * TIMECODE_RATE_COEFF;
+            if (gain - self.timecode_gain).abs() < 1.0e-6 {
+                self.timecode_gain = gain;
+            }
+            return self.timecode_rate;
+        }
         let base = if self.sync_active {
             self.sync_rate.next()
         } else {
             self.pitch.next()
         };
-        base + self.nudge.next()
+        f64::from(base + self.nudge.next())
+    }
+
+    /// Moves the playhead. Reverse stops at frame zero, and a record running past the end of the
+    /// track waits there, so turning it back is heard at once.
+    #[inline]
+    fn advance(&mut self, speed: f64, track: &Track) {
+        self.position = (self.position + speed).max(0.0);
+        if self.drive != DeckDrive::Internal {
+            self.position = self.position.min(track.frames() as f64);
+        }
+    }
+
+    /// Track audio under the playhead, faded out as a timecode record comes to rest.
+    #[inline]
+    fn source_frame(&self, track: &Track) -> [f32; 2] {
+        let sample = track.interpolated_frame(self.position);
+        if self.drive == DeckDrive::Internal {
+            return sample;
+        }
+        let gain = self.timecode_gain as f32;
+        [sample[0] * gain, sample[1] * gain]
     }
 
     /// Advances the playhead at the current smoothed pitch plus nudge, or performs the seek
@@ -196,13 +288,14 @@ impl Deck {
             if ramp.elapsed == SEEK_RAMP_SAMPLES {
                 self.position = ramp.target;
             }
-            let sample = track.interpolated_frame(self.position);
+            let sample = self.source_frame(track);
             let gain = if ramp.elapsed < SEEK_RAMP_SAMPLES {
                 1.0 - ramp.elapsed as f32 / SEEK_RAMP_SAMPLES as f32
             } else {
                 (ramp.elapsed - SEEK_RAMP_SAMPLES) as f32 / SEEK_RAMP_SAMPLES as f32
             };
-            self.position += f64::from(self.next_speed());
+            let speed = self.next_speed();
+            self.advance(speed, track);
             let next_elapsed = ramp.elapsed + 1;
             if next_elapsed >= SEEK_RAMP_SAMPLES * 2 {
                 self.seek_ramp = None;
@@ -214,8 +307,9 @@ impl Deck {
             }
             return self.apply_micro_fade_in([sample[0] * gain, sample[1] * gain]);
         }
-        let sample = track.interpolated_frame(self.position);
-        self.position += f64::from(self.next_speed());
+        let sample = self.source_frame(track);
+        let speed = self.next_speed();
+        self.advance(speed, track);
         self.apply_micro_fade_in(sample)
     }
 
@@ -242,12 +336,15 @@ impl Deck {
         if self.seek_ramp.is_some() {
             return self.next_sample(track);
         }
-        let normal = track.interpolated_frame(self.position);
+        let normal = self.source_frame(track);
         let output = adapter.next_frame(normal);
+        // The speed keeps smoothing while key-lock owns the playhead. The engine passes it to the
+        // adapter, so freezing it here would freeze pitch, sync and timecode changes.
+        let speed = self.next_speed();
         if adapter.mix() > 0.0 {
             self.position = adapter.position_frame() as f64;
         } else {
-            self.position += f64::from(self.next_speed());
+            self.advance(speed, track);
         }
         self.apply_micro_fade_in(output)
     }
@@ -342,8 +439,14 @@ impl Deck {
         self.playback_rate()
     }
 
+    /// True when playback has run off the end. A timecode record that is stopped or reversing
+    /// there has not ended.
     pub fn at_or_past_end(&self, track: &Track) -> bool {
-        self.position >= track.frames() as f64
+        let forward = match self.drive {
+            DeckDrive::Internal => true,
+            DeckDrive::Timecode { rate } => rate > 0.0,
+        };
+        forward && self.position >= track.frames() as f64
     }
 }
 
@@ -450,6 +553,96 @@ mod tests {
             "disabling sync should restore the pitch fader plus nudge: {}",
             deck.speed()
         );
+    }
+
+    #[test]
+    fn timecode_drive_scratches_within_the_track_and_ignores_the_fader() {
+        let track = Track::from_pcm("dc", ENGINE_RATE, 2, &[0.5; 96_000]).unwrap();
+        let mut deck = Deck::new();
+        let mut last = 0.5;
+        let mut run = |deck: &mut Deck, rate: f64, frames: usize| {
+            deck.set_drive(DeckDrive::Timecode { rate });
+            for _ in 0..frames {
+                let sample = deck.next_sample(&track)[0];
+                assert!((sample - last).abs() < 0.02, "click at rate {rate}");
+                last = sample;
+            }
+            last
+        };
+        deck.set_position(24_000);
+        deck.set_pitch_percent(50.0);
+        deck.set_nudge_percent(10.0);
+        deck.set_sync(true, 1.5);
+
+        run(&mut deck, 1.0, 1_000);
+        assert!((deck.position() - 25_000.0).abs() < 1.0);
+        run(&mut deck, -4.0, 2_000);
+        assert!((17_000.0..17_500.0).contains(&deck.position()));
+        assert_eq!(deck.playback_rate(), -4.0);
+        assert_eq!(deck.transport_direction(true), -1);
+        assert_eq!(deck.transport_direction(false), 0);
+
+        // A stopped record parks the playhead and goes silent rather than holding DC.
+        assert_eq!(run(&mut deck, 0.0, 4_000), 0.0);
+        let parked = deck.position();
+        run(&mut deck, 0.0, 1_000);
+        assert_eq!(deck.position(), parked);
+        assert_eq!(deck.transport_direction(true), 0);
+
+        // Reverse stops at zero, forward stops at the end, and only forward counts as ended.
+        run(&mut deck, -16.0, 4_000);
+        assert_eq!(deck.position(), 0.0);
+        deck.set_position(track.frames() - 10);
+        deck.set_drive(DeckDrive::Timecode { rate: 8.0 });
+        for _ in 0..500 {
+            let _ = deck.next_sample(&track);
+        }
+        assert_eq!(deck.position_frames(), track.frames());
+        assert!(deck.at_or_past_end(&track));
+        for rate in [0.0, -1.0] {
+            deck.set_drive(DeckDrive::Timecode { rate });
+            assert!(!deck.at_or_past_end(&track));
+        }
+
+        for (rate, expected) in [
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (100.0, 16.0),
+            (-100.0, -16.0),
+        ] {
+            deck.set_drive(DeckDrive::Timecode { rate });
+            assert_eq!(deck.drive(), DeckDrive::Timecode { rate: expected });
+        }
+        deck.set_drive(DeckDrive::Internal);
+        assert!(deck.playback_rate() > 0.0);
+    }
+
+    #[test]
+    fn pitch_changes_reach_the_deck_while_key_lock_is_audible() {
+        use crate::audio::keylock::KeylockConfig;
+        use std::sync::Arc;
+
+        let track = Arc::new(Track::from_pcm("dc", ENGINE_RATE, 2, &[0.1; 96_000]).unwrap());
+        let mut adapter = KeylockAdapter::new(
+            Arc::clone(&track),
+            KeylockConfig {
+                source_frames: track.frames(),
+                initial_position: 0,
+                initial_rate: 1.0,
+                initially_enabled: true,
+            },
+        )
+        .unwrap();
+        let mut deck = Deck::new();
+        for _ in 0..1_000 {
+            let _ = deck.next_sample_keylocked(&track, &mut adapter);
+        }
+        assert!(adapter.mix() > 0.999);
+        deck.set_pitch_percent(8.0);
+        for _ in 0..8_000 {
+            let _ = deck.next_sample_keylocked(&track, &mut adapter);
+        }
+        assert!((deck.playback_rate() - 1.08).abs() < 0.001);
     }
 
     #[test]

@@ -217,29 +217,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delay_line_wraps_reads() {
+    fn delay_line_reads_stay_exact_across_the_wrap() {
         let mut line = DelayLine::new(0.01, 48_000.0);
-        for i in 0..64 {
+        // Nearly twice the 512-sample buffer, so the write head has wrapped.
+        for i in 0..1_000 {
             line.write(i as f32);
         }
-        let value = line.read(10.0);
-        assert!(value.is_finite());
-    }
-
-    #[test]
-    fn echo_produces_a_tail() {
-        let mut echo = TapeEcho::new(48_000.0);
-        echo.set_time(0.05);
-        echo.set_feedback(0.6);
-        let mut energy_after = 0.0;
-        for i in 0..48_000 {
-            let input = if i == 0 { 1.0 } else { 0.0 };
-            let out = echo.process([input, input]);
-            if i > 3_000 {
-                energy_after += out[0].abs();
-            }
+        for delay in [1.0, 10.0, 10.5, 500.0, 500.5] {
+            assert_eq!(line.read(delay), 1_000.0 - delay, "delay {delay}");
         }
-        assert!(energy_after > 0.01, "echo should produce a tail");
     }
 
     #[test]
@@ -250,6 +236,7 @@ mod tests {
         echo.set_tone(1.0);
         echo.set_modulation(1.0);
         let mut peak = 0.0f32;
+        let mut late_peak = 0.0f32;
         for index in 0..48_000 * 6 {
             let input = if index < 2_400 {
                 (TAU * 220.0 * index as f32 / 48_000.0).sin() * 0.4
@@ -258,8 +245,13 @@ mod tests {
             };
             let output = echo.process([input, input]);
             assert!(output[0].is_finite() && output[1].is_finite());
-            peak = peak.max(output[0].abs().max(output[1].abs()));
+            let level = output[0].abs().max(output[1].abs());
+            peak = peak.max(level);
+            if index >= 48_000 * 5 {
+                late_peak = late_peak.max(level);
+            }
         }
         assert!(peak < 2.0, "maximum feedback ran away to {peak}");
+        assert!(late_peak > 0.05, "the echo died away to {late_peak}");
     }
 }

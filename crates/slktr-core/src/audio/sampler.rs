@@ -748,20 +748,25 @@ mod tests {
     }
 
     #[test]
-    fn start_frame_is_exact_and_clamps_hostile_ratios() {
-        assert_eq!(start_frame_for(1_000, 0.0), 0);
-        assert_eq!(start_frame_for(1_000, 0.25), 250);
-        assert_eq!(start_frame_for(1_000, 0.5), 500);
-        assert_eq!(start_frame_for(1_000, 1.0), 999);
-        assert_eq!(start_frame_for(0, 0.5), 0);
-        assert_eq!(start_frame_for(1_000, f32::NAN), 0);
-        assert_eq!(start_frame_for(1_000, -3.0), 0);
-        assert_eq!(start_frame_for(1_000, 4.0), 999);
-        assert_eq!(start_frame_for(1_000, f32::INFINITY), 999);
-    }
+    fn oneshot_starts_at_the_exact_clamped_offset() {
+        for (frames, ratio, expected) in [
+            (1_000, 0.0, 0),
+            (1_000, 0.25, 250),
+            (1_000, 0.5, 500),
+            (1_000, 1.0, 999),
+            (0, 0.5, 0),
+            (1_000, f32::NAN, 0),
+            (1_000, -3.0, 0),
+            (1_000, 4.0, 999),
+            (1_000, f32::INFINITY, 999),
+        ] {
+            assert_eq!(
+                start_frame_for(frames, ratio),
+                expected,
+                "{frames} x {ratio}"
+            );
+        }
 
-    #[test]
-    fn oneshot_starts_at_the_normalized_offset() {
         let frames = 20_000;
         let mut samples = vec![0.0f32; frames * 2];
         for frame in 10_000..frames {

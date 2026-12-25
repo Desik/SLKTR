@@ -5,6 +5,7 @@
 //! receiver is a linear resampler with a small fill-level target, so two independent hardware
 //! clocks can drift without ever blocking or allocating on either audio thread.
 
+use super::routing::ChannelPair;
 use super::track::ENGINE_RATE;
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -46,10 +47,22 @@ pub struct CueReceiver {
     next: [f32; 2],
     primed: bool,
     target_frames: usize,
+    pair: ChannelPair,
 }
 
 impl CueReceiver {
+    /// Creates a receiver that plays on device channels 1/2.
     pub fn new(consumer: Consumer<f32>, source_rate: u32, output_rate: u32) -> Self {
+        Self::with_pair(consumer, source_rate, output_rate, ChannelPair::CH_1_2)
+    }
+
+    /// Creates a receiver that plays on `pair` of the secondary device.
+    pub fn with_pair(
+        consumer: Consumer<f32>,
+        source_rate: u32,
+        output_rate: u32,
+        pair: ChannelPair,
+    ) -> Self {
         let source_rate = source_rate.max(1);
         let output_rate = output_rate.max(1);
         let target_frames = (source_rate as f32 * CUE_TARGET_SECONDS) as usize;
@@ -62,14 +75,25 @@ impl CueReceiver {
             next: [0.0, 0.0],
             primed: false,
             target_frames: target_frames.max(2),
+            pair,
         }
     }
 
+    /// Moves playback to another channel pair of the same device.
+    pub fn set_pair(&mut self, pair: ChannelPair) {
+        self.pair = pair;
+    }
+
     /// Renders one device callback. `output` is interleaved and `channels` is at least one.
+    ///
+    /// Only the target pair carries audio; every other channel is silent. A pair the device does
+    /// not have stays silent rather than moving to channels the user did not choose. A mono
+    /// device receives a centred mix of the default pair.
     pub fn render(&mut self, output: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let frames = output.len() / channels;
         if frames == 0 {
+            output.fill(0.0);
             return;
         }
 
@@ -90,7 +114,8 @@ impl CueReceiver {
         self.drift += (wanted - self.drift) * 0.25;
         let step = self.step * self.drift;
 
-        for frame in 0..frames {
+        let mut device_frames = output.chunks_exact_mut(channels);
+        for frame in device_frames.by_ref() {
             while self.phase >= 1.0 {
                 match self.pop_frame() {
                     Some(next) => {
@@ -106,16 +131,17 @@ impl CueReceiver {
                 }
             }
             if !self.primed {
-                output[frame * channels..(frame + 1) * channels].fill(0.0);
+                frame.fill(0.0);
                 continue;
             }
 
             let position = self.phase.clamp(0.0, 1.0);
             let left = self.previous[0] + (self.next[0] - self.previous[0]) * position;
             let right = self.previous[1] + (self.next[1] - self.previous[1]) * position;
-            write_frame(output, frame * channels, channels, left, right);
+            write_frame(frame, self.pair, left, right);
             self.phase += step;
         }
+        device_frames.into_remainder().fill(0.0);
     }
 
     fn resync_backlog(&mut self) {
@@ -158,16 +184,18 @@ impl CueReceiver {
 }
 
 #[inline]
-fn write_frame(output: &mut [f32], offset: usize, channels: usize, left: f32, right: f32) {
-    match channels {
-        1 => output[offset] = (left + right) * 0.5,
-        _ => {
-            output[offset] = left;
-            output[offset + 1] = right;
-            for channel in 2..channels {
-                output[offset + channel] = 0.0;
-            }
+fn write_frame(frame: &mut [f32], pair: ChannelPair, left: f32, right: f32) {
+    frame.fill(0.0);
+    if let [mono] = frame {
+        if pair == ChannelPair::CH_1_2 {
+            *mono = (left + right) * 0.5;
         }
+        return;
+    }
+    let first = usize::from(pair.first);
+    if let Some([out_left, out_right]) = frame.get_mut(first..first + 2) {
+        *out_left = left;
+        *out_right = right;
     }
 }
 
@@ -178,69 +206,58 @@ mod tests {
     fn fill(producer: &mut Producer<f32>, frames: usize) {
         for frame in 0..frames {
             let value = (frame as f32 * 0.01).sin() * 0.5;
+            // The right channel is quieter, so swapped channels are visible.
             producer.push(value).unwrap();
-            producer.push(-value).unwrap();
+            producer.push(value * 0.5).unwrap();
         }
     }
 
     #[test]
-    fn empty_ring_renders_clean_silence_without_panicking() {
-        let (_producer, consumer) = cue_ring();
-        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
-        let mut output = [0.5f32; 256 * 2];
-        receiver.render(&mut output, 2);
-        assert!(output.iter().all(|sample| *sample == 0.0));
-    }
+    fn cue_reaches_only_the_chosen_channels_at_every_rate_and_layout() {
+        let (full, cd) = (ENGINE_RATE, 44_100);
+        let buffered = ENGINE_RATE as usize / 10;
+        let pair = ChannelPair::new;
+        for (rate, channels, pair, buffered, audible) in [
+            (full, 2, pair(0), buffered, 0..2),
+            (cd, 2, pair(0), buffered, 0..2),
+            (full, 6, pair(0), buffered, 0..2),
+            (full, 4, pair(2), buffered, 2..4),
+            // A mono device gets a centred mix.
+            (full, 1, pair(0), buffered, 0..1),
+            // Channels 5/6 and the half-present 4/5 do not exist here: silence, never a panic.
+            (full, 4, pair(4), buffered, 0..0),
+            (full, 4, pair(3), buffered, 0..0),
+            // An empty ring overwrites stale device data with silence.
+            (full, 2, pair(0), 0, 0..0),
+        ] {
+            let context = format!("{rate} Hz, {channels} channels, {pair:?}, {buffered} frames");
+            let (mut producer, consumer) = cue_ring();
+            fill(&mut producer, buffered);
+            let mut receiver =
+                CueReceiver::with_pair(consumer, ENGINE_RATE, rate, ChannelPair::CH_1_2);
+            receiver.set_pair(pair);
+            let mut output = vec![0.5f32; 256 * channels];
+            receiver.render(&mut output, channels);
 
-    #[test]
-    fn stereo_cue_resamples_to_a_secondary_rate() {
-        let (mut producer, consumer) = cue_ring();
-        fill(&mut producer, ENGINE_RATE as usize / 5);
-        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, 44_100);
-        let mut output = vec![0.0f32; 441 * 2];
-        receiver.render(&mut output, 2);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(output.iter().any(|sample| sample.abs() > 0.0001));
-    }
-
-    #[test]
-    fn cue_receiver_channel_layout_handles_mono_and_extra_channels() {
-        let (mut producer, consumer) = cue_ring();
-        fill(&mut producer, ENGINE_RATE as usize / 10);
-        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
-        let mut output = vec![0.0f32; 256 * 6];
-        receiver.render(&mut output, 6);
-        for frame in 0..256 {
-            for channel in 2..6 {
-                assert_eq!(
-                    output[frame * 6 + channel],
-                    0.0,
-                    "extra device channel {channel} must stay silent"
-                );
+            assert!(output.iter().all(|sample| sample.is_finite()), "{context}");
+            let mut peaks = vec![0.0f32; channels];
+            for frame in output.chunks_exact(channels) {
+                for (peak, sample) in peaks.iter_mut().zip(frame) {
+                    *peak = peak.max(sample.abs());
+                }
+            }
+            for (channel, peak) in peaks.iter().enumerate() {
+                if audible.contains(&channel) {
+                    assert!(*peak > 0.001, "{context}: {peaks:?}");
+                } else {
+                    assert_eq!(*peak, 0.0, "{context}: {peaks:?}");
+                }
+            }
+            if audible.len() == 2 {
+                let (left, right) = (peaks[audible.start], peaks[audible.start + 1]);
+                assert!((right / left - 0.5).abs() < 0.01, "{context}: {peaks:?}");
             }
         }
-        assert!(
-            output.iter().any(|sample| sample.abs() > 0.0001),
-            "extra-channel render should still carry cue audio"
-        );
-
-        let (mut producer, consumer) = cue_ring();
-        for frame in 0..ENGINE_RATE as usize / 10 {
-            let value = (frame as f32 * 0.01).sin() * 0.5;
-            producer.push(value).unwrap();
-            producer.push(value).unwrap();
-        }
-        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
-        let mut output = vec![0.0f32; 256];
-        receiver.render(&mut output, 1);
-        assert!(
-            output.iter().all(|sample| sample.is_finite()),
-            "mono cue render must stay finite"
-        );
-        assert!(
-            output.iter().any(|sample| sample.abs() > 0.0001),
-            "mono device should receive a centred cue mix"
-        );
     }
 
     #[test]

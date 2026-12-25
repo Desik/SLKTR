@@ -16,6 +16,12 @@ pub struct MeterFrame {
     pub siren: f32,
     pub peak_l: f32,
     pub peak_r: f32,
+    /// Cue bus peaks, after CUE MIX and PHONES.
+    pub cue_peak_l: f32,
+    pub cue_peak_r: f32,
+    /// Booth bus peaks, after the booth trim.
+    pub booth_peak_l: f32,
+    pub booth_peak_r: f32,
     pub rms_l: f32,
     pub rms_r: f32,
     pub echo_return: f32,
@@ -44,6 +50,10 @@ pub struct MeterBus {
     siren: AtomicU32,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
+    cue_peak_l: AtomicU32,
+    cue_peak_r: AtomicU32,
+    booth_peak_l: AtomicU32,
+    booth_peak_r: AtomicU32,
     rms_l: AtomicU32,
     rms_r: AtomicU32,
     echo_return: AtomicU32,
@@ -67,6 +77,10 @@ impl MeterBus {
             siren: AtomicU32::new(0),
             peak_l: AtomicU32::new(0),
             peak_r: AtomicU32::new(0),
+            cue_peak_l: AtomicU32::new(0),
+            cue_peak_r: AtomicU32::new(0),
+            booth_peak_l: AtomicU32::new(0),
+            booth_peak_r: AtomicU32::new(0),
             rms_l: AtomicU32::new(0),
             rms_r: AtomicU32::new(0),
             echo_return: AtomicU32::new(0),
@@ -97,6 +111,10 @@ impl MeterBus {
             .fetch_max(frame.peak_l.max(0.0).to_bits(), ORDER);
         self.peak_r
             .fetch_max(frame.peak_r.max(0.0).to_bits(), ORDER);
+        self.publish_output_peaks(
+            [frame.cue_peak_l, frame.cue_peak_r],
+            [frame.booth_peak_l, frame.booth_peak_r],
+        );
         self.rms_l.store(frame.rms_l.max(0.0).to_bits(), ORDER);
         self.rms_r.store(frame.rms_r.max(0.0).to_bits(), ORDER);
         self.echo_return
@@ -124,6 +142,18 @@ impl MeterBus {
         }
     }
 
+    /// Publishes only the cue and booth peaks, for the output stage that runs after the mixer.
+    pub fn publish_output_peaks(&self, cue: [f32; 2], booth: [f32; 2]) {
+        for (meter, peak) in [
+            (&self.cue_peak_l, cue[0]),
+            (&self.cue_peak_r, cue[1]),
+            (&self.booth_peak_l, booth[0]),
+            (&self.booth_peak_r, booth[1]),
+        ] {
+            meter.fetch_max(peak.max(0.0).to_bits(), ORDER);
+        }
+    }
+
     /// Takes the accumulated peak/hold frame and clears the per-read hold values.
     pub fn take(&self) -> MeterFrame {
         let clipped_l = self.clipped_l.swap(false, ORDER);
@@ -137,6 +167,10 @@ impl MeterBus {
             siren: f32::from_bits(self.siren.swap(0, ORDER)),
             peak_l: f32::from_bits(self.peak_l.swap(0, ORDER)),
             peak_r: f32::from_bits(self.peak_r.swap(0, ORDER)),
+            cue_peak_l: f32::from_bits(self.cue_peak_l.swap(0, ORDER)),
+            cue_peak_r: f32::from_bits(self.cue_peak_r.swap(0, ORDER)),
+            booth_peak_l: f32::from_bits(self.booth_peak_l.swap(0, ORDER)),
+            booth_peak_r: f32::from_bits(self.booth_peak_r.swap(0, ORDER)),
             rms_l: f32::from_bits(self.rms_l.load(ORDER)),
             rms_r: f32::from_bits(self.rms_r.load(ORDER)),
             echo_return: f32::from_bits(self.echo_return.swap(0, ORDER)),
@@ -204,11 +238,15 @@ mod tests {
         };
         bus.publish(first);
         bus.publish(second);
+        bus.publish_output_peaks([0.3, 0.2], [0.1, 0.6]);
+        bus.publish_output_peaks([0.1, 0.4], [0.5, 0.2]);
 
         let taken = bus.take();
         assert_eq!(taken.bands, [0.6, 0.8, 0.5, 0.3]);
         assert_eq!(taken.peak_l, 0.7);
         assert_eq!(taken.peak_r, 0.9);
+        assert_eq!([taken.cue_peak_l, taken.cue_peak_r], [0.3, 0.4]);
+        assert_eq!([taken.booth_peak_l, taken.booth_peak_r], [0.5, 0.6]);
         assert_eq!(taken.rms_l, 0.1);
         assert_eq!(taken.rms_r, 0.15);
         assert_eq!(taken.gain_reduction_db, 3.5);
@@ -229,6 +267,7 @@ mod tests {
         let cleared = bus.take();
         assert_eq!(cleared.peak_l, 0.0);
         assert_eq!(cleared.peak_r, 0.0);
+        assert_eq!([cleared.cue_peak_l, cleared.booth_peak_r], [0.0, 0.0]);
         assert!(!cleared.clipped);
         assert!(!cleared.clipped_l);
         assert!(!cleared.clipped_r);

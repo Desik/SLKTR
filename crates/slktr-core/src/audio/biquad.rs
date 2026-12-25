@@ -408,13 +408,26 @@ mod tests {
     }
 
     #[test]
-    fn linkwitz_riley_is_stable() {
-        let mut lp = LinkwitzRiley::lowpass(48_000.0, 120.0);
-        let mut hp = LinkwitzRiley::highpass(48_000.0, 120.0);
-        for i in 0..48_000 {
-            let x = (TAU * 55.0 * i as f32 / 48_000.0).sin();
-            assert!(lp.process(x).is_finite());
-            assert!(hp.process(x).is_finite());
+    fn linkwitz_riley_bands_sum_flat_and_cross_at_minus_6_db() {
+        let sr = 48_000.0;
+        for (freq, lowpass_gain) in [(30.0, 1.0), (120.0, 0.5), (1_000.0, 0.0)] {
+            let mut lp = LinkwitzRiley::lowpass(sr, 120.0);
+            let mut hp = LinkwitzRiley::highpass(sr, 120.0);
+            let (mut low_peak, mut sum_peak) = (0.0f32, 0.0f32);
+            for i in 0..48_000 {
+                let x = (TAU * freq * i as f32 / sr).sin();
+                let (low, high) = (lp.process(x), hp.process(x));
+                assert!(low.is_finite() && high.is_finite());
+                if i >= 24_000 {
+                    low_peak = low_peak.max(low.abs());
+                    sum_peak = sum_peak.max((low + high).abs());
+                }
+            }
+            assert!(
+                (low_peak - lowpass_gain).abs() < 0.02,
+                "{freq} Hz low band: {low_peak}"
+            );
+            assert!((sum_peak - 1.0).abs() < 0.02, "{freq} Hz sum: {sum_peak}");
         }
     }
 }

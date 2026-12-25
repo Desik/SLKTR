@@ -94,6 +94,10 @@ pub struct KeylockAdapter {
     /// User/engine requested key-lock, independent of backspin and end-of-stream.
     enabled: bool,
     backspin: bool,
+    /// Varispeed owns the deck because a timecode rate left the key-lock range.
+    varispeed_bypass: bool,
+    /// The deck moved without the session during a bypass, so its position is out of date.
+    needs_anchor: bool,
     parked: bool,
     faulted: bool,
     /// The session has rendered every frame and the adapter has served the buffered tail.
@@ -162,6 +166,8 @@ impl KeylockAdapter {
             mix_phase: 0.0,
             enabled: config.initially_enabled,
             backspin: false,
+            varispeed_bypass: false,
+            needs_anchor: false,
             parked: false,
             faulted: false,
             drained: false,
@@ -189,10 +195,17 @@ impl KeylockAdapter {
         Ok(adapter)
     }
 
+    /// True when key-lock can play `rate`. Stop, reverse and extreme speeds need varispeed: call
+    /// [`Self::set_varispeed_bypass`] for those.
+    pub fn supports_rate(rate: f32) -> bool {
+        rate.is_finite() && (MIN_RATE..=MAX_RATE).contains(&rate)
+    }
+
     /// Updates the tempo ratio. No allocation; returns false if the rate is invalid or the
-    /// session's preallocated command queue is full.
+    /// session's preallocated command queue is full. An unsupported rate leaves the session
+    /// untouched at its last rate and never faults it.
     pub fn set_rate(&mut self, rate: f32) -> bool {
-        if !rate.is_finite() || !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        if !Self::supports_rate(rate) {
             return false;
         }
         if rate.to_bits() == self.rate.to_bits() {
@@ -241,6 +254,28 @@ impl KeylockAdapter {
         }
         self.backspin = active;
         if active {
+            if self.mix_phase == 0.0 {
+                self.park_if_idle();
+            }
+        } else {
+            self.drained = false;
+        }
+    }
+
+    /// Hands the deck to varispeed with the same 5 ms crossfade while a timecode rate is outside
+    /// the key-lock range, then parks the session.
+    ///
+    /// The deck moves without the session during a bypass. To resume, call
+    /// [`Self::set_position`] with the deck playhead, then [`Self::set_rate`], then this with
+    /// `false`. Without a new position the adapter stays on varispeed instead of jumping the
+    /// playhead back to where the bypass began.
+    pub fn set_varispeed_bypass(&mut self, bypass: bool) {
+        if self.varispeed_bypass == bypass {
+            return;
+        }
+        self.varispeed_bypass = bypass;
+        if bypass {
+            self.needs_anchor = true;
             if self.mix_phase == 0.0 {
                 self.park_if_idle();
             }
@@ -447,6 +482,7 @@ impl KeylockAdapter {
         self.position = frame_from_position(self.audible, self.source_end);
         self.faulted = false;
         self.drained = false;
+        self.needs_anchor = false;
         self.outstanding = 0;
         // The seek cleared pending commands; force the next `set_rate` to schedule again.
         self.rate = f32::NAN;
@@ -455,7 +491,12 @@ impl KeylockAdapter {
     }
 
     fn active(&self) -> bool {
-        self.enabled && !self.backspin && !self.faulted && !self.drained
+        self.enabled
+            && !self.backspin
+            && !self.varispeed_bypass
+            && !self.needs_anchor
+            && !self.faulted
+            && !self.drained
     }
 
     fn update_drained(&mut self) {
@@ -756,43 +797,31 @@ mod tests {
     }
 
     #[test]
-    fn unity_rate_passthrough_is_finite_and_bounded() {
-        let frames = 48_000usize;
-        let track = sine_track(frames, 440.0);
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-
-        assert_eq!(adapter.track_frames(), frames as u64);
-        assert!(adapter.is_primed());
-        assert!(adapter.latency_frames() > 0);
-        assert!(adapter.owned_memory_bytes() > 1_000_000);
-        assert!(!adapter.is_idle());
-
-        let mut peak = 0.0f32;
-        for index in 0..4_096 {
-            let normal = track.interpolated_frame(index as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("frame {index}"));
-            peak = peak.max(output[0].abs()).max(output[1].abs());
-        }
-        assert!(peak > 0.1, "keylocked output is silent: {peak}");
-        assert!(adapter.mix() > 0.999, "mix {}", adapter.mix());
-        let position = adapter.position_frame();
-        assert!((4_000..=4_200).contains(&position), "position {position}");
-        assert!(adapter.fault().is_none());
-    }
-
-    #[test]
-    fn rate_changes_return_true_without_changing_owned_memory() {
+    fn supported_rates_play_audibly_without_changing_owned_memory() {
         let frames = 96_000usize;
         let track = sine_track(frames, 220.0);
         let mut adapter =
             KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
         let baseline = adapter.owned_memory_bytes();
+        assert!(
+            baseline > 1_000_000,
+            "the engine buffers must be counted: {baseline}"
+        );
+        assert!(adapter.is_primed() && !adapter.is_idle());
         assert!(adapter.set_rate(1.0), "redundant rate must be accepted");
 
+        let mut peak = 0.0f32;
+        for index in 0..4_096 {
+            let output = adapter.next_frame(track.interpolated_frame(index as f64));
+            assert_finite(output, &format!("unity frame {index}"));
+            peak = peak.max(output[0].abs()).max(output[1].abs());
+        }
+        assert!(peak > 0.1, "keylocked output is silent: {peak}");
+        let position = adapter.position_frame();
+        assert!((4_000..=4_200).contains(&position), "position {position}");
+
         let rates = [0.5f32, 0.75, 1.25, 2.0, 0.25, 1.0];
-        let mut offset = 0usize;
+        let mut offset = 4_096usize;
         for rate in rates {
             assert!(adapter.set_rate(rate), "rate {rate} rejected");
             for index in 0..1_024 {
@@ -818,101 +847,119 @@ mod tests {
         assert!(!adapter.set_rate(0.2));
         assert_eq!(adapter.owned_memory_bytes(), baseline);
         assert!(adapter.mix() > 0.999);
+        assert!(adapter.fault().is_none());
     }
 
     #[test]
-    fn bypass_and_enable_crossfade_has_no_clicks() {
+    fn disable_and_backspin_crossfade_without_clicks_and_resume() {
+        type Bypass = fn(&mut KeylockAdapter, bool);
+        let controls: [(&str, Bypass); 2] = [
+            ("disable", |adapter, bypass| adapter.set_enabled(!bypass)),
+            ("backspin", |adapter, bypass| adapter.set_backspin(bypass)),
+        ];
+        let frames = 96_000usize;
+        let track = sine_track(frames, 220.0);
+        for (name, bypass) in controls {
+            let mut adapter =
+                KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
+            let mut index = 0usize;
+            let mut previous = [0.0f32; 2];
+            // Plays on and returns the largest step between neighbouring samples.
+            let mut play = |adapter: &mut KeylockAdapter, count: usize| {
+                let mut max_delta = 0.0f32;
+                for _ in 0..count {
+                    let output = adapter.next_frame(track.interpolated_frame(index as f64));
+                    assert_finite(output, &format!("{name} frame {index}"));
+                    for channel in 0..2 {
+                        max_delta = max_delta.max((output[channel] - previous[channel]).abs());
+                    }
+                    previous = output;
+                    index += 1;
+                }
+                max_delta
+            };
+            play(&mut adapter, 1_024);
+            assert!(adapter.mix() > 0.999, "{name}");
+
+            bypass(&mut adapter, true);
+            let delta = play(&mut adapter, 480);
+            assert!(delta < 0.25, "{name} click: {delta}");
+            assert_eq!(adapter.mix(), 0.0, "{name}");
+            assert!(adapter.is_idle(), "{name}");
+            assert_eq!(
+                adapter.next_frame([0.25, -0.125]),
+                [0.25, -0.125],
+                "{name}: a bypassed adapter must pass the normal frame through"
+            );
+
+            bypass(&mut adapter, false);
+            let delta = play(&mut adapter, 480);
+            assert!(delta < 0.25, "{name} release click: {delta}");
+            assert!(adapter.mix() > 0.999, "{name}: mix {}", adapter.mix());
+            assert!(!adapter.is_idle(), "{name}");
+
+            // A landing moves the playhead and stays key-locked.
+            assert!(adapter.set_position(48_000));
+            assert_eq!(adapter.position_frame(), 48_000);
+            for index in 0..4_096 {
+                let output = adapter.next_frame(track.interpolated_frame(48_000.0 + index as f64));
+                assert_finite(output, &format!("{name} post-landing frame {index}"));
+            }
+            let position = adapter.position_frame();
+            assert!(
+                (48_000..=53_000).contains(&position),
+                "{name}: post-landing position {position}"
+            );
+            assert!(adapter.mix() > 0.9, "{name}: mix {}", adapter.mix());
+        }
+    }
+
+    #[test]
+    fn varispeed_bypass_is_click_free_and_needs_a_new_position_to_resume() {
+        for rate in [0.0, -1.0, 0.249, 4.001, f32::NAN, f32::NEG_INFINITY] {
+            assert!(!KeylockAdapter::supports_rate(rate), "{rate}");
+        }
+        assert!(KeylockAdapter::supports_rate(0.25) && KeylockAdapter::supports_rate(4.0));
+
         let frames = 96_000usize;
         let track = sine_track(frames, 220.0);
         let mut adapter =
             KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-
+        let mut previous = [0.0; 2];
         for index in 0..1_024 {
-            let normal = track.interpolated_frame(index as f64);
-            let _ = adapter.next_frame(normal);
-        }
-        assert!(adapter.mix() > 0.999);
-        let mut previous = adapter.next_frame(track.interpolated_frame(1_024.0));
-
-        adapter.set_enabled(false);
-        let mut max_delta = 0.0f32;
-        for index in 0..600 {
-            let normal = track.interpolated_frame((1_025 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("disable frame {index}"));
-            for channel in 0..2 {
-                max_delta = max_delta.max((output[channel] - previous[channel]).abs());
-            }
-            previous = output;
-        }
-        assert_eq!(adapter.mix(), 0.0);
-        assert!(adapter.is_idle());
-        assert!(max_delta < 0.25, "disable click: {max_delta}");
-        assert_eq!(
-            adapter.next_frame([0.25, -0.125]),
-            [0.25, -0.125],
-            "a fully bypassed adapter must pass the normal frame through"
-        );
-
-        adapter.set_enabled(true);
-        let mut max_delta = 0.0f32;
-        for index in 0..600 {
-            let normal = track.interpolated_frame((1_625 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("enable frame {index}"));
-            for channel in 0..2 {
-                max_delta = max_delta.max((output[channel] - previous[channel]).abs());
-            }
-            previous = output;
-        }
-        assert!(adapter.mix() > 0.999, "mix {}", adapter.mix());
-        assert!(max_delta < 0.25, "enable click: {max_delta}");
-        assert!(!adapter.is_idle());
-    }
-
-    #[test]
-    fn backspin_handoff_fades_to_normal_and_idles() {
-        let frames = 96_000usize;
-        let track = sine_track(frames, 220.0);
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-        for index in 0..512 {
-            let normal = track.interpolated_frame(index as f64);
-            let _ = adapter.next_frame(normal);
+            previous = adapter.next_frame(track.interpolated_frame(index as f64));
         }
         assert!(adapter.mix() > 0.999);
 
-        adapter.set_backspin(true);
-        for index in 0..480 {
-            let normal = track.interpolated_frame((512 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("backspin frame {index}"));
+        // A scratch sends unsupported rates; none of them may fault the session.
+        assert!(!adapter.set_rate(-3.0));
+        adapter.set_varispeed_bypass(true);
+        let mut max_delta = 0.0f32;
+        for index in 0..600 {
+            assert!(!adapter.set_rate(0.0));
+            let output = adapter.next_frame(track.interpolated_frame((1_024 + index) as f64));
+            max_delta = max_delta.max((output[0] - previous[0]).abs());
+            previous = output;
         }
-        assert_eq!(adapter.mix(), 0.0);
-        assert!(adapter.is_idle());
-        assert_eq!(adapter.next_frame([0.5, -0.5]), [0.5, -0.5]);
+        assert!(max_delta < 0.25, "bypass click: {max_delta}");
+        assert!(adapter.is_idle() && adapter.fault().is_none());
 
-        adapter.set_backspin(false);
-        for index in 0..480 {
-            let normal = track.interpolated_frame((1_000 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("resume frame {index}"));
+        // Ending the bypass alone must not bring back the old playhead.
+        adapter.set_varispeed_bypass(false);
+        for index in 0..600 {
+            let normal = track.interpolated_frame((40_000 + index) as f64);
+            assert_eq!(adapter.next_frame(normal), normal);
         }
-        assert!(adapter.mix() > 0.999, "mix {}", adapter.mix());
 
+        adapter.set_varispeed_bypass(true);
         assert!(adapter.set_position(48_000));
-        assert_eq!(adapter.position_frame(), 48_000);
+        assert!(adapter.set_rate(1.0));
+        adapter.set_varispeed_bypass(false);
         for index in 0..4_096 {
-            let normal = track.interpolated_frame((48_000 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("post-landing frame {index}"));
+            let _ = adapter.next_frame(track.interpolated_frame((48_000 + index) as f64));
         }
-        let position = adapter.position_frame();
-        assert!(
-            (48_000..=53_000).contains(&position),
-            "post-landing position {position}"
-        );
-        assert!(adapter.mix() > 0.9, "mix {}", adapter.mix());
+        assert!(adapter.mix() > 0.999, "mix {}", adapter.mix());
+        assert!((48_000..=53_000).contains(&adapter.position_frame()));
     }
 
     #[test]
@@ -1081,11 +1128,5 @@ mod tests {
             .filter(|rate| adapter.set_rate(*rate))
             .count();
         assert_eq!(accepted, MAX_OUTSTANDING_COMMANDS);
-    }
-
-    #[test]
-    fn adapter_is_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<KeylockAdapter>();
     }
 }

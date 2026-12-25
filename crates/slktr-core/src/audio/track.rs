@@ -964,6 +964,9 @@ fn resample_to_engine_rate(
 /// `2^-32`, the fractional part of one fixed-point source frame.
 const FRAC_SCALE: f32 = 1.0 / 4_294_967_296.0;
 
+/// Largest decoded sample magnitude kept. Real files stay far below it, and the filters far above.
+const MAX_PCM_SAMPLE: f32 = 65_536.0;
+
 #[inline]
 fn sanitize_pcm(sample: f32) -> f32 {
     if sample.is_nan() {
@@ -971,7 +974,7 @@ fn sanitize_pcm(sample: f32) -> f32 {
     } else if sample.is_infinite() {
         sample.signum()
     } else {
-        sample
+        sample.clamp(-MAX_PCM_SAMPLE, MAX_PCM_SAMPLE)
     }
 }
 
@@ -1117,6 +1120,8 @@ mod tests {
 
     #[test]
     fn from_pcm_normalizes_48k_channel_layouts() {
+        assert!(Track::from_pcm("empty", 48_000, 2, &[]).is_err());
+
         let source = vec![0.5f32; 441];
         let track = Track::from_pcm("test", 44_100, 1, &source).unwrap();
         assert_eq!(
@@ -1192,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_handles_empty_truncated_and_short_tracks() {
+    fn overview_handles_empty_truncated_short_and_miscounted_tracks() {
         for (samples, frames) in [
             (&[][..], 0),
             (&[0.5f32][..], 1),
@@ -1220,6 +1225,14 @@ mod tests {
                     .all(|peak| (*peak - 0.25).abs() < 1.0e-6),
                 "short track of {frames} frames lost its peak"
             );
+        }
+
+        // A frame count beyond the buffer used to risk overflow in the bucket math, and an odd
+        // trailing sample is not a complete stereo frame.
+        for (samples, frames) in [(&[0.5f32, 0.5][..], usize::MAX), (&[0.5, 0.5, 1.0][..], 2)] {
+            let overview = peak_overview(samples, frames);
+            assert_overview_invariants(&overview);
+            assert!(overview.iter().all(|peak| *peak == 0.5), "{frames} frames");
         }
     }
 
@@ -1310,24 +1323,6 @@ mod tests {
         let track = Track::from_pcm("sanitize", ENGINE_RATE, 2, &samples).unwrap();
         assert_eq!(track.overview(), &overview[..]);
         assert_overview_invariants(track.overview());
-    }
-
-    #[test]
-    fn overview_clamps_inconsistent_frame_counts() {
-        // A frame count beyond the buffer used to risk overflow in the bucket math.
-        let overview = peak_overview(&[0.5, 0.5], usize::MAX);
-        assert_overview_invariants(&overview);
-        assert!(overview.iter().all(|peak| *peak == 0.5));
-
-        // An odd trailing sample is not a complete stereo frame and must be ignored.
-        let overview = peak_overview(&[0.5, 0.5, 1.0], 2);
-        assert_overview_invariants(&overview);
-        assert!(overview.iter().all(|peak| *peak == 0.5));
-    }
-
-    #[test]
-    fn rejects_empty_audio() {
-        assert!(Track::from_pcm("empty", 48_000, 2, &[]).is_err());
     }
 
     #[test]
@@ -1651,5 +1646,25 @@ mod tests {
             samples.push(fundamental * 0.8 - overtone);
         }
         samples
+    }
+
+    /// A corrupt float file can hold samples near `f32::MAX`. Interpolation and the deck filters
+    /// would overflow on them, and the filters would then stay NaN.
+    #[test]
+    fn huge_finite_samples_stay_small_enough_for_the_deck_filters() {
+        use crate::audio::biquad::LinkwitzRiley;
+
+        for rate in [44_100, ENGINE_RATE] {
+            let mut pcm = [f32::MAX, f32::MIN, f32::MIN, f32::MAX].repeat(64);
+            pcm.extend([0.5; 9_600]);
+            let track = Track::from_pcm("corrupt", rate, 2, &pcm).unwrap();
+            let mut filter = LinkwitzRiley::lowpass(ENGINE_RATE as f32, 90.0);
+            let mut last = 0.0;
+            for frame in 0..track.frames() {
+                last = filter.process(track.interpolated_frame(frame as f64 + 0.5)[0]);
+                assert!(last.is_finite(), "{rate} Hz, frame {frame}");
+            }
+            assert!((last - 0.5).abs() < 0.1, "{rate} Hz: {last}");
+        }
     }
 }

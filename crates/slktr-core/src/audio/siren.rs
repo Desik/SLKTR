@@ -253,7 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_waveforms_are_finite_and_bounded() {
+    fn every_waveform_and_lfo_shape_stays_finite_and_bounded() {
         for waveform in [
             SirenWaveform::Sine,
             SirenWaveform::Square,
@@ -261,15 +261,28 @@ mod tests {
             SirenWaveform::Triangle,
             SirenWaveform::Reed,
         ] {
-            let mut siren = Siren::new(48_000.0);
-            siren.set_waveform(waveform);
-            let mut peak = 0.0f32;
-            for index in 0..48_000 {
-                let output = siren.process(index < 24_000, 330.0, 0.55, 0.45);
-                assert!(output.is_finite());
-                peak = peak.max(output.abs());
+            for choice in 0..=5 {
+                let shape = SirenLfoShape::from_choice(choice);
+                // A slow held note, then fast full-depth modulation under a rapid gate.
+                for (pitch, rate, depth, gate_frames) in
+                    [(330.0, 0.55, 0.45, 12_000), (480.0, 12.0, 1.0, 4_800)]
+                {
+                    let mut siren = Siren::new(48_000.0);
+                    siren.set_waveform(waveform);
+                    siren.set_lfo_shape(shape);
+                    let mut peak = 0.0f32;
+                    for index in 0..24_000 {
+                        let on = (index / gate_frames) % 2 == 0;
+                        let output = siren.process(on, pitch, rate, depth);
+                        assert!(output.is_finite(), "{waveform:?} {shape:?}");
+                        peak = peak.max(output.abs());
+                    }
+                    assert!(
+                        (0.01..0.35).contains(&peak),
+                        "{waveform:?} {shape:?} peaked at {peak}"
+                    );
+                }
             }
-            assert!(peak < 0.35, "{waveform:?} ran away to {peak}");
         }
     }
 
@@ -374,22 +387,5 @@ mod tests {
             "chopper should settle on the base pitch: {}",
             siren.last_pitch_hz()
         );
-    }
-
-    #[test]
-    fn all_lfo_shapes_stay_finite_and_bounded() {
-        for choice in 0..=5 {
-            let mut siren = Siren::new(48_000.0);
-            siren.set_waveform(SirenWaveform::Sawtooth);
-            siren.set_lfo_shape(SirenLfoShape::from_choice(choice));
-            let mut peak = 0.0f32;
-            for index in 0..96_000 {
-                let on = (index / 4_800) % 2 == 0;
-                let output = siren.process(on, 480.0, 12.0, 1.0);
-                assert!(output.is_finite(), "shape {choice} produced NaN");
-                peak = peak.max(output.abs());
-            }
-            assert!(peak < 0.35, "shape {choice} ran away to {peak}");
-        }
     }
 }

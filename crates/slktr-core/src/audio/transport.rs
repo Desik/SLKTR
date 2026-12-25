@@ -6,7 +6,7 @@
 
 use crate::track_meta::TrackAnalysis;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering, fence};
 
 /// One deck's transport state as published across threads.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,8 +29,12 @@ impl Default for DeckTransportSnapshot {
     }
 }
 
-/// Lock-free transport cell. The audio thread stores; any thread may read.
+/// Lock-free transport cell. The audio thread is the only writer; any thread may read.
+///
+/// A sequence counter guards the fields, so a snapshot never mixes two stores.
 pub struct AtomicDeckTransport {
+    /// Even = stable snapshot; odd = write in progress.
+    sequence: AtomicU64,
     playhead_samples: AtomicU64,
     playback_rate: AtomicU32,
     direction: AtomicI8,
@@ -46,6 +50,7 @@ impl Default for AtomicDeckTransport {
 impl AtomicDeckTransport {
     pub fn new() -> Self {
         Self {
+            sequence: AtomicU64::new(0),
             playhead_samples: AtomicU64::new(0),
             playback_rate: AtomicU32::new(1.0_f32.to_bits()),
             direction: AtomicI8::new(0),
@@ -54,34 +59,57 @@ impl AtomicDeckTransport {
     }
 
     /// Publishes a snapshot. Non-finite rates fall back to `1.0` and direction is clamped to
-    /// `-1..=1`. The playhead is stored with `Release` after the payload fields so an acquirer
-    /// observes the matching rate, direction and play state.
+    /// `-1..=1`. Wait-free and allocation-free. Call from one thread only.
     pub fn store(&self, snapshot: DeckTransportSnapshot) {
         let rate = if snapshot.playback_rate.is_finite() {
             snapshot.playback_rate
         } else {
             1.0
         };
+        // `| 1` keeps the counter ending on an even value, so readers cannot wait forever.
+        let writing = self.sequence.load(Ordering::Relaxed) | 1;
+        self.sequence.store(writing, Ordering::Relaxed);
+        fence(Ordering::Release);
+
         self.playback_rate.store(rate.to_bits(), Ordering::Relaxed);
         self.direction
             .store(snapshot.direction.clamp(-1, 1), Ordering::Relaxed);
         self.is_playing
             .store(snapshot.is_playing, Ordering::Relaxed);
         self.playhead_samples
-            .store(snapshot.playhead_samples, Ordering::Release);
+            .store(snapshot.playhead_samples, Ordering::Relaxed);
+
+        self.sequence
+            .store(writing.wrapping_add(1), Ordering::Release);
     }
 
-    /// Reads a consistent transport snapshot without locking or allocating.
+    /// Reads a tear-free transport snapshot without locking or allocating.
+    ///
+    /// Retries while a store is in progress. A store is only a few instructions long, so this
+    /// normally succeeds first time. It yields if the writer was interrupted mid-store, so call
+    /// it from UI, IPC and MIDI threads, not from the audio thread.
     pub fn snapshot(&self) -> DeckTransportSnapshot {
-        let playhead_samples = self.playhead_samples.load(Ordering::Acquire);
-        let playback_rate = f32::from_bits(self.playback_rate.load(Ordering::Relaxed));
-        let direction = self.direction.load(Ordering::Relaxed);
-        let is_playing = self.is_playing.load(Ordering::Relaxed);
-        DeckTransportSnapshot {
-            playhead_samples,
-            playback_rate,
-            direction,
-            is_playing,
+        let mut attempts = 0_u32;
+        loop {
+            let before = self.sequence.load(Ordering::Acquire);
+            if before & 1 == 0 {
+                let snapshot = DeckTransportSnapshot {
+                    playhead_samples: self.playhead_samples.load(Ordering::Relaxed),
+                    playback_rate: f32::from_bits(self.playback_rate.load(Ordering::Relaxed)),
+                    direction: self.direction.load(Ordering::Relaxed),
+                    is_playing: self.is_playing.load(Ordering::Relaxed),
+                };
+                fence(Ordering::Acquire);
+                if self.sequence.load(Ordering::Relaxed) == before {
+                    return snapshot;
+                }
+            }
+            attempts = attempts.saturating_add(1);
+            if attempts < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -201,6 +229,39 @@ mod tests {
         assert_eq!(transport.playback_rate(), 1.0);
         assert_eq!(transport.direction(), -1);
         assert!(!transport.is_playing());
+    }
+
+    #[test]
+    fn concurrent_snapshots_never_mix_two_stores() {
+        let transport = AtomicDeckTransport::new();
+        let stop = AtomicBool::new(false);
+        // Every field is derived from the playhead, so a torn read breaks the relationship.
+        let state = |n: u64| DeckTransportSnapshot {
+            playhead_samples: n,
+            playback_rate: (n % 4_096) as f32,
+            direction: (n % 3) as i8 - 1,
+            is_playing: n.is_multiple_of(2),
+        };
+        transport.store(state(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    transport.store(state(n));
+                }
+            });
+            let mut torn = None;
+            for _ in 0..200_000 {
+                let seen = transport.snapshot();
+                if seen != state(seen.playhead_samples) {
+                    torn = Some(seen);
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(torn, None, "snapshot mixed two stores");
+        });
     }
 
     #[test]

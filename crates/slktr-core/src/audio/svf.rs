@@ -60,6 +60,7 @@ mod tests {
             let x = (2.0 * PI * 55.0 * i as f32 / sr).sin();
             let (low, high, band) = filter.process(x, g, 0.1);
             assert!(low.is_finite() && high.is_finite() && band.is_finite());
+            assert!(low.abs() < 1.5, "low-pass ran away to {low}");
         }
     }
 }
