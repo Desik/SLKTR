@@ -1,15 +1,15 @@
 # SLKTR
 
-**A free, open-source live dub station.** Play a tune, cut the bass for a bar and send the last snare into tape echo. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, macOS (Apple Silicon) and Linux x64.
+**A free, open-source DJ app and dub console.** Mix your tunes on two decks. Then dub them live: cut the bass for a bar, send the last snare into tape echo and set off the siren. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, macOS (Apple Silicon) and Linux x64.
 
-[Website](https://slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
+[Website](https://slktr.app) · [Merch](https://shop.slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
 <p align="center">
   <a href="https://slktr.app">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://slktr.app/slktr.png">
       <source media="(prefers-color-scheme: light)" srcset="https://slktr.app/roots-slktr.png">
-      <img alt="SLKTR two-deck dub console" src="https://slktr.app/roots-slktr.png" width="100%">
+      <img alt="SLKTR with two decks, dub effects and the sampler" src="https://slktr.app/roots-slktr.png" width="100%">
     </picture>
   </a>
 </p>
