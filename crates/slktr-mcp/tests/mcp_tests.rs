@@ -9,8 +9,10 @@ use slktr_core::track_meta::{
     BeatGrid, BpmMultiplier, FileFingerprint, MusicalKey, TrackAnalysis, path_cache_key,
 };
 use slktr_ipc::protocol::{
-    BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams, DeckStatusResult,
-    InstantDoubleParams, NoParams, REJECTED, ReloadResult, Reply, RpcError,
+    APP_CLOSING, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
+    DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
+    FxSetParams, FxStatusResult, InstantDoubleParams, MicCaptureKind, MicSetParams,
+    MicStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -317,6 +319,81 @@ fn deck_status(deck: DeckId) -> DeckStatusResult {
     .unwrap()
 }
 
+fn mic_status() -> MicStatusResult {
+    MicStatusResult {
+        enabled: true,
+        device: Some("USB Mic".into()),
+        active_device: Some("USB Mic".into()),
+        capture_state: MicCaptureKind::Open,
+        capture_error: None,
+        gain_db: -6.0,
+        hpf_hz: 90.0,
+        eq_low_db: 1.5,
+        eq_high_db: -1.0,
+        mute: false,
+        ptt_active: false,
+        talkover_enabled: true,
+        talkover_depth_db: -12.0,
+        talkover_threshold_db: -28.0,
+        talkover_duck_db: 3.0,
+        talkover_active: true,
+        echo_send: 0.3,
+        reverb_send: 0.2,
+        peak_level: 0.55,
+        rms_level: 0.3,
+    }
+}
+
+fn fx_status() -> FxStatusResult {
+    FxStatusResult {
+        echo: EchoStatus {
+            enabled: true,
+            time_ms: 375.0,
+            sync: true,
+            division: EchoDivision::DottedEighth,
+            feedback: 0.65,
+            tone: 0.5,
+            filter_hz: 2_500.0,
+            saturation: 0.4,
+            ping_pong: true,
+            to_reverb_send: 0.35,
+            return_level: 0.7,
+        },
+        reverb: ReverbStatus {
+            enabled: true,
+            kind: ReverbKind::Spring,
+            decay: 0.65,
+            damping: 0.4,
+            tone: 0.55,
+            pre_delay_ms: 15.0,
+            return_level: 0.55,
+        },
+        master_return: FxReturnStatus {
+            level: 0.9,
+            hpf_hz: 100.0,
+            kill: false,
+        },
+        sends: FxSendsStatus {
+            deck_a: FxSendPair {
+                echo: 0.25,
+                reverb: 0.1,
+            },
+            deck_b: FxSendPair {
+                echo: 0.25,
+                reverb: 0.1,
+            },
+            mic: FxSendPair {
+                echo: 0.3,
+                reverb: 0.2,
+            },
+            siren: FxSendPair {
+                echo: 0.4,
+                reverb: 0.15,
+            },
+        },
+    }
+}
+
 fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
     Ok(match command {
         AppCommand::AppStatus(_) => Reply::AppStatus(Box::new(
@@ -325,11 +402,26 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
                 "pid": 4242,
                 "mode": {"console": "dj", "layout": "dual_deck"},
                 "audio_running": true, "master_deck": "a", "crossfader": 0.0,
-                "deck_a": deck_status(DeckId::A), "deck_b": deck_status(DeckId::B)
+                "deck_a": deck_status(DeckId::A), "deck_b": deck_status(DeckId::B),
+                "mic": {
+                    "enabled": true, "mute": false, "ptt_active": false,
+                    "capture_state": "open", "talkover_enabled": true,
+                    "talkover_active": true, "talkover_duck_db": 3.0,
+                    "peak_level": 0.55, "rms_level": 0.3
+                },
+                "fx": {
+                    "echo_enabled": true, "echo_sync": true, "echo_ping_pong": true,
+                    "reverb_enabled": true, "reverb_kind": "spring",
+                    "return_level": 0.9, "return_hpf_hz": 100.0, "return_kill": false
+                }
             }))
             .unwrap(),
         )),
         AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
+        AppCommand::MicStatus(_) | AppCommand::MicSet(_) => {
+            Reply::MicStatus(Box::new(mic_status()))
+        }
+        AppCommand::FxStatus(_) | AppCommand::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
         AppCommand::DeckLoad(load) if load.path_key_or_path == "refused.wav" => {
             return Err(RpcError::rejected("deck is playing"));
         }
@@ -453,10 +545,14 @@ fn handshake_and_catalog() {
             "slktr_deck_load",
             "slktr_deck_status",
             "slktr_deck_transport",
+            "slktr_fx_set",
+            "slktr_fx_status",
             "slktr_library_analyze",
             "slktr_library_scan",
             "slktr_library_search",
             "slktr_library_tag",
+            "slktr_mic_set",
+            "slktr_mic_status",
             "slktr_smart_crates_eval",
             "slktr_smart_crates_list",
             "slktr_smart_crates_save",
@@ -943,6 +1039,67 @@ fn live_tools_reach_the_app() {
         Some(json!(true))
     );
     assert_eq!(resource, status);
+    assert_eq!(resource["mic"]["capture_state"], "open");
+    assert_eq!(resource["fx"]["reverb_kind"], "spring");
+    assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
+
+    let mic = mcp.ok("slktr_mic_status", json!({}));
+    assert_eq!(mic["device"], "USB Mic");
+    assert_eq!(take(&seen), [AppCommand::MicStatus(NoParams {})]);
+
+    let mic_set = mcp.ok(
+        "slktr_mic_set",
+        json!({"enabled": true, "gain_db": -6.0, "hpf_hz": 90.0, "talkover_enabled": true}),
+    );
+    assert_eq!(mic_set["enabled"], true);
+    assert_eq!(
+        take(&seen),
+        [AppCommand::MicSet(MicSetParams {
+            enabled: Some(true),
+            gain_db: Some(-6.0),
+            hpf_hz: Some(90.0),
+            talkover_enabled: Some(true),
+            ..Default::default()
+        })]
+    );
+
+    let fx = mcp.ok("slktr_fx_status", json!({}));
+    assert_eq!(fx["echo"]["division"], "1/8d");
+    assert_eq!(take(&seen), [AppCommand::FxStatus(NoParams {})]);
+
+    let fx_set = mcp.ok(
+        "slktr_fx_set",
+        json!({
+            "echo_ping_pong": true,
+            "echo_division": "1/8",
+            "reverb_kind": "room",
+            "return_kill": true,
+            "deck_a_echo_send": 0.5
+        }),
+    );
+    assert_eq!(fx_set["master_return"]["hpf_hz"], 100.0);
+    assert_eq!(
+        take(&seen),
+        [AppCommand::FxSet(FxSetParams {
+            echo_ping_pong: Some(true),
+            echo_division: Some(EchoDivision::Eighth),
+            reverb_kind: Some(ReverbKind::Room),
+            return_kill: Some(true),
+            deck_a_echo_send: Some(0.5),
+            ..Default::default()
+        })]
+    );
+
+    for (tool, bad_args) in [
+        ("slktr_mic_set", json!({})),
+        ("slktr_mic_set", json!({"hpf_hz": 10.0})),
+        ("slktr_fx_set", json!({})),
+        ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),
+    ] {
+        let response = mcp.request("tools/call", json!({"name": tool, "arguments": bad_args}));
+        assert_eq!(response["error"]["code"], -32602, "{tool}: {response}");
+    }
+    assert!(take(&seen).is_empty());
 
     let refused = mcp.fail(
         "slktr_deck_load",
@@ -964,6 +1121,19 @@ fn live_tools_reach_the_app() {
     assert!(
         message.starts_with("SLKTR is not running (or is still starting); start SLKTR"),
         "{message}"
+    );
+    assert_eq!(mcp.resource("slktr://status"), json!({"running": false}));
+    mcp.finish();
+
+    // During app shutdown, APP_CLOSING maps to not_running so slktr://status stays clean.
+    let (_closing, closing_name, _) =
+        serve(|_| Err(RpcError::new(APP_CLOSING, "SLKTR is closing")));
+    let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &closing_name)], &[]);
+    let closing = mcp.fail("slktr_status", json!({}));
+    assert_eq!(
+        (&closing["kind"], &closing["rpc_code"]),
+        (&json!("not_running"), &json!(APP_CLOSING)),
+        "{closing}"
     );
     assert_eq!(mcp.resource("slktr://status"), json!({"running": false}));
     mcp.finish();

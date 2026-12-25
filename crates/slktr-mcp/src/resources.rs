@@ -23,7 +23,7 @@ pub fn list() -> Value {
         entry(
             STATUS,
             "SLKTR status",
-            "Whether SLKTR is running and, if so, what both decks and the mixer are doing",
+            "Whether SLKTR is running and, if so, what both decks, the mixer, the mic channel and the FX rack are doing",
         ),
         entry(
             CRATES,
@@ -53,17 +53,15 @@ pub fn read(ctx: &Context, uri: &str) -> Option<Result<Value, ToolError>> {
 }
 
 fn status(ctx: &Context) -> Result<Value, ToolError> {
-    match live::status(ctx) {
-        Ok(status) => {
+    match live::status_for_resource(ctx) {
+        Ok(Some(status)) => {
             let mut status = to_json(status)?;
             if let Value::Object(members) = &mut status {
                 members.insert("running".into(), Value::Bool(true));
             }
             Ok(status)
         }
-        Err(ToolError::Failed(failure)) if failure.kind == "not_running" => {
-            Ok(json!({ "running": false }))
-        }
+        Ok(None) => Ok(json!({ "running": false })),
         Err(error) => Err(error),
     }
 }

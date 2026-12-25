@@ -96,7 +96,11 @@ pub fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, ToolEr
         .find(|tool| tool.name == name)
         .ok_or(ToolError::UnknownTool)?;
     let arguments = args::check(&tool.input_schema, arguments)?;
-    if name.starts_with("slktr_deck_") || name == "slktr_status" {
+    if name.starts_with("slktr_deck_")
+        || name.starts_with("slktr_mic_")
+        || name.starts_with("slktr_fx_")
+        || name == "slktr_status"
+    {
         live::call(ctx, name, arguments)
     } else {
         library::call(ctx, name, arguments)

@@ -17,8 +17,18 @@ fn sample(name: &str, schema: &Value) -> Value {
         ("key", _) => json!("8A"),
         ("paths", _) => json!([absolute]),
         ("rules", _) => json!([{ "field": "bpm", "min": 90 }]),
+        ("hpf_hz", _) => json!(90.0),
         _ if schema["enum"].is_array() => schema["enum"][0].clone(),
-        (_, Some("integer" | "number")) => json!(1),
+        (_, Some("integer")) => {
+            let min = schema["minimum"].as_i64().unwrap_or(1);
+            let max = schema["maximum"].as_i64().unwrap_or(100);
+            json!(1_i64.clamp(min, max))
+        }
+        (_, Some("number")) => {
+            let min = schema["minimum"].as_f64().unwrap_or(1.0);
+            let max = schema["maximum"].as_f64().unwrap_or(100.0);
+            json!(1.0_f64.clamp(min, max))
+        }
         (_, Some("boolean")) => json!(true),
         (_, Some("array")) => json!(["x"]),
         _ => json!("x"),
