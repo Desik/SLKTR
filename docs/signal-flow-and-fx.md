@@ -1,0 +1,110 @@
+---
+title: Signal Flow and FX
+description: Exact audio routing for Decks A/B, LIVE inputs, the Mic Channel, Dub Siren, Sampler, and the Sound System FX Rack.
+order: 2
+---
+
+# Signal Flow and FX
+
+SLKTR processes audio in one real-time stereo graph with zero audio-thread heap allocations. Every parameter change is smoothed at block or sample boundaries to prevent clicks and zipper noise.
+
+## Full signal path
+
+```text
+[Deck A: FILE / LIVE] -> Deck Gain -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
+[Deck B: FILE / LIVE] -> Deck Gain -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
+                                                                                   |
+  +--- Pre-Xfade Cue Tap (+ Sampler Cue) --------------------> Headphone Cue Bus   |
+  |                                                                                v
+  |  Crossfader & Deck FX ON/OFF:
+  |    * FX OFF -> Clean Bypass (stays audible, no sends/punches) -----------------+---+
+  |    * FX ON  -> Processed Dry -------------------------------------+            |   |
+  |                                                                   v            |   |
+  |  [Sampler (16 pads)] --(DIRECT or THRU Deck A kills)---------> Music Dry Sum   |   |
+  |                                                                   |            |   |
+  |                                         Talkover Ducking Gain <---+ (from Mic) |   |
+  |                                         (ducks Music Dry + Clean Bypass)       |   |
+  |                                                                   v            |   |
+  |  [Dub Siren] ---------(siren_dry)----------------------------> + Dry Bus       |   |
+  |                                                                   |            |   |
+  |  ================= SOUND SYSTEM FX RACK (SEND / RETURN) ==========|=========   |   |
+  |  Sends: Deck A/B (post-isolator, FX ON), Aux Punch Bandpass,      |            |   |
+  |         Sampler per-pad sends, Dub Siren sends, Mic post-mute     |            |   |
+  |                                                                   |            |   |
+  |    echo_in   -> [Tape Echo (SAT, PP)] ----+-> echo_ret            |            |   |
+  |                          | (echo -> verb) |                       |            |   |
+  |                          v                |                       |            |   |
+  |    reverb_in -> [Pre-Delay -> Spring/Room]+-> reverb_ret          |            |   |
+  |                                           v                       |            |   |
+  |                             Wet Return HPF -> FX LVL -> FX KILL   |            |   |
+  |  =================================================================|=========   |   |
+  |                                                                   v            |   |
+  |  Dub Filter (Music-only or Master) -> Colour Filter (bipolar LP/HP)            |   |
+  |                                                                   |            |   |
+  |  [Mic Capture] -> Gain -> HPF -> 2-Band EQ -> Mute/PTT Gate       |            |   |
+  |    * Envelope Follower -> Talkover Ducking Gain (above)           |            |   |
+  |    * Post-mute Echo & Reverb Sends -> FX Rack (above)             |            |   |
+  |    * Mic Direct --------------------------------------------------+------------+---+
+  |                                                                   v
+  |                                   Sum (+ Clean Bypass + Mic Direct) -> Bus Glue
+  |                                                                   |
+  |                                                                   v
+  |                                                Master Gain -> Lookahead Limiter
+  |                                                                   |
+  |                                                     +-------------+-------------+
+  |                                                     v                           v
+  |                                            Main Output (Ch 1-2)           WAV Recorder
+  +------------------------------------------> Headphone Cue (Ch 3-4 / Separate / Split-Mono)
+```
+
+## Decks A/B and LIVE inputs
+
+- Each deck runs either decoded file audio (**FILE**) or a dedicated live capture stream (**LIVE**) through a deck gain stage, a 4-way Linkwitz-Riley (LR4) isolator (**Sub**, **Bass**, **Mids**, **Tops**) with latching kills and momentary holds, and a per-deck filter.
+- Turning **FX OFF** on a deck routes that deck straight to **Clean Bypass**: it stays audible through the crossfader and still ducks under Mic Talkover, while its echo/reverb sends, punch taps, Dub Filter, and Colour Filter are bypassed.
+- **Headphone Cue** taps each deck post-isolator, pre-crossfader, and pre-FX gate, mixed with headphone-only sampler pad cue audition.
+
+## Mic Channel
+
+The Mic Channel uses its own capture slot (`CaptureState`), isolated from Deck A and Deck B LIVE inputs, and processes audio through a dedicated vocal strip:
+
+| Control | Range / Options | Default | Notes |
+| --- | --- | --- | --- |
+| **Enable** | `OFF` / `ON` | `OFF` | Master channel gate for dry audio and FX sends. |
+| **Gain / Trim** | `-60.0` to `+12.0 dB` | `0.0 dB` | Linked with the center Master **MIC** knob. `-60 dB` is hard mute. |
+| **HPF** | `OFF` or `20` to `300 Hz` | `90 Hz` | 12 dB/oct Butterworth high-pass filter with click-free engage. |
+| **Low EQ** | `-12.0` to `+12.0 dB` | `0.0 dB` | 180 Hz low shelf for vocal body or proximity cut. |
+| **High EQ** | `-12.0` to `+12.0 dB` | `0.0 dB` | 4.5 kHz high shelf for MC presence and clarity. |
+| **Mute / PTT** | Latching `MUTE`, momentary `PTT` | Unmuted | Click-free (~5 ms) gate. Holding **PTT** overrides **MUTE** while **Enable** is on. |
+| **Talkover** | `OFF` / `ON`, Depth `-24` to `0 dB`, Threshold `-48` to `-6 dB` | `OFF`, `-12 dB`, `-28 dB` | Smooth attack/hold/release ducking driven by post-HPF, post-gate Mic audio. |
+| **Echo / Reverb Sends** | `0%` to `100%` | `0%` | Post-fader, post-mute sends into the Sound System FX Rack. |
+
+### Key Mic routing rules
+
+1. **Talkover ducks music only.** Decks A and B (including FX-OFF Clean Bypass) and Sampler dry audio duck under the MC. **Mic Direct**, **Dub Siren**, and **FX Returns** are never ducked, so echo/reverb tails and siren hits ring out naturally over speech.
+2. **Mic Direct stays clear of music filters.** Mic Direct rejoins *after* the Dub Filter and Colour Filter, and *before* Bus Glue and the Lookahead Limiter. Sweeping the music filters never muffles the MC's voice, and the Mic is always protected by the limiter and captured in master recordings.
+3. **Tails decay naturally.** Because Mic FX sends tap post-mute, muting the Mic or releasing **PTT** stops new input cleanly while existing echo and reverb tails fade out naturally.
+4. **Live meters.** The strip displays real-time post-EQ/post-gate **Peak** and **RMS** levels plus active **Talkover** attenuation in dB.
+
+## Sound System FX Rack
+
+Decks A and B, Aux Punch (bandpass-filtered), Sampler pads, Dub Siren, and the Mic Channel all feed one stereo **Send/Return FX Rack**.
+
+### Dub Tape Delay / Echo
+
+- **Time & Sync:** Free time from **20 to 2000 ms**, or tempo-synced to **1/4**, **1/8d** (dotted eighth), or **1/8**. Enabling **CLK** locks tempo sync to the active Master deck clock.
+- **Feedback & Saturation (`SAT`):** Feedback runs up to **105%** (`0.0..1.05`) for self-oscillating dub throws. Progressive tape saturation (`0%–100%`, default `25%`) and a bounded feedback ceiling keep high-feedback dubs musical and free of runaway clipping or `NaN`/`Inf`.
+- **Tone & Send Filter:** Shape repeats with the dark/bright feedback tone filter and the `20–20000 Hz` send bandpass filter.
+- **Ping-Pong (`PP`):** Cross-couples left and right delay lines for wide stereo dub repeats.
+- **Echo-to-Reverb Cross-Feed (`→VERB`):** Feeds Tape Echo wet output into the Reverb input (`0%–100%`). The cross-feed is strictly one-way (never reverb back into echo) to prevent unstable loops.
+
+### Spring and Room Reverb
+
+- **Models:** Switch between **Spring** (metallic dub tank with allpass/comb dispersion) and **Room**.
+- **Controls:** **Decay** (`0%–100%`), **Damping** (`0%–100%`), **Tone** (`0%–100%`), and stereo **Pre-Delay (`PRE`)** from **0 to 120 ms** (default `12 ms`).
+
+### Master FX Return Bus
+
+- **Return HPF (`HPF`):** 12 dB/oct high-pass filter on the summed wet return (`20–600 Hz`, default `80 Hz`) to keep sub-bass clean and tight.
+- **Return Level (`FX LVL`):** Master wet return gain (`0%–100%`, default `100%`).
+- **Return Kill (`FX KILL`):** Click-free mute/bypass for the entire wet FX return bus.
+- **Global Stop (`Shift+Backspace`):** Immediately flushes all Tape Echo, Spring/Room Reverb, pre-delay, and return filter tails in place.

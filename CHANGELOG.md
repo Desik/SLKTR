@@ -34,6 +34,7 @@
 - **Deck, backspin and sampler loads.** Deck loads now track a single state so failed or refused loads keep the loaded track, `STOP`/pause during load cancels autoplay and `NEXT` never confuses target loads. Pressing `PLAY` before a backspin starts no longer blocks future backspins, and failed pad loads no longer wipe newer loads on the same pad.
 - **Independent LIVE streams and AutoDJ phase.** Changing one LIVE deck’s input or rescanning devices leaves other active streams untouched; an `OFF` input stays silent on preset recall and `FILE → LIVE → FILE` stays paused. AutoDJ now derives its phase directly from active jobs and reports cleanup as its own phase.
 - **Library save recovery.** Background library saving retries with backoff if the save worker dies and records any final exit save failure in `library-save-failed.txt` for the next start.
+- **User guides.** Added guides for getting started, signal flow and FX, controls and MIDI, and the CLI and MCP tools under `docs/`.
 - **Verification and packages.** Added repository invariant tests (`repo_invariants.rs`) and `scripts/verify.ps1`. Unified release archive names (`SLKTR-<version>-windows-x64.zip`, `-macos-arm64.zip`, `-linux-x64.tar.gz`) with one verified `SHA256SUMS.txt` and removed outdated testing notes from the README.
 
 ## 0.1.8 - 2026-12-23

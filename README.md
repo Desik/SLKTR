@@ -2,7 +2,7 @@
 
 **A free, open-source DJ app and dub console.** Mix your tunes on two decks. Then dub them live: cut the bass for a bar, send the last snare into tape echo and set off the siren. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, macOS (Apple Silicon) and Linux x64.
 
-[Website](https://slktr.app) · [Merch](https://shop.slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
+[Website](https://slktr.app) · [Merch](https://shop.slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Docs](docs/getting-started.md) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
 <p align="center">
   <a href="https://slktr.app">
@@ -25,24 +25,31 @@
 </p>
 </details>
 
-## What’s new in 0.1.8
+## What’s new in 0.1.9
 
-- **Instant Double & Beat Jump.** Copy a deck onto the other one in place, or jump 4, 8 or 16 beats. Quick cue and jump presses now land where you expect.
-- **Smart Crates & riddim tags.** Build crates from BPM, key, genre, riddim and tags, and edit those from any track’s right-click menu.
-- **Scripts and AI assistants.** [`slktr-cli`](#command-line-control-slktr-cli) and [`slktr-mcp`](#ai-assistants-slktr-mcp) come with the app.
-- **Tidier layout.** Deck headers adapt to the window, and **REC** and **STOP AUDIO** now sit in the bottom bar so the window buttons stay in view.
+- **Mic Channel with Talkover.** Open **MIC** in the top bar for a dedicated preamp strip with its own capture stream (isolated from Deck A/B LIVE inputs), `-60` to `+12 dB` gain, 12 dB/oct HPF (`OFF` or `20–300 Hz`), 2-band vocal EQ, click-free `MUTE`, momentary `PTT`, automatic Talkover music ducking, post-mute Echo/Reverb sends, and live Peak/RMS metering.
+- **Sound System FX Rack.** Unified stereo Send/Return bus with Tape Echo saturation (`SAT`), ping-pong (`PP`), one-way echo-to-reverb cross-feed (`→VERB`), Spring Reverb damping and stereo pre-delay (`PRE`, `0–120 ms`), return HPF (`80 Hz` default), master `FX LVL`, and click-free `FX KILL`.
+- **Mouse wheel & momentary safety.** Scroll any knob or fader (`2%` per notch, `0.2%` with `Shift`; Mic HPF steps `OFF` to `20 Hz`). All momentary controls—including Mic `PTT`—share one hold table so controls never stick on focus loss, modals, or MIDI unplugs.
+- **CLI & MCP parity.** `slktr-cli` and `slktr-mcp` now read and control the Mic Channel and Sound System FX Rack, surface `deck.load` decode errors directly, and report clean shutdown status on `slktr://status`.
 
-> **Upgrading?** The library format has changed. Your old `crate.json` library is not imported, so add your folders again. The old file is left untouched.
+> **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
 [Read the full changelog](CHANGELOG.md).
+
+## Documentation
+
+- [Getting Started](docs/getting-started.md) — install, audio outputs, LIVE deck inputs, Mic setup, crates, and first dub workflow
+- [Signal Flow and FX](docs/signal-flow-and-fx.md) — full routing diagram, Mic Channel DSP and Talkover rules, and Sound System FX Rack
+- [Controls, MIDI and Presets](docs/controls-and-midi.md) — keyboard shortcuts, mouse wheel tuning, `HeldControls`, MIDI Learn, and FX-scoped presets
+- [CLI and MCP Reference](docs/cli-and-mcp.md) — `slktr-cli` commands (`deck`, `mic`, `fx`, `library`, `crates`), exit codes, TCP IPC, and all 19 `slktr-mcp` tools
 
 ## Downloads
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, and `Library/` (sample kits). On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.1.8-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.1.8-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.1.8-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.1.9-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.1.9-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.1.9-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
@@ -166,12 +173,17 @@ Your system needs:
 .\slktr-cli library search stalag --bpm-min 70 --bpm-max 80
 .\slktr-cli library tag "D:\Music\tune.flac" --riddim "Stalag" --add-tag steppers
 
-.\slktr-cli deck load a "D:\Music\tune.flac"    # loads paused
+.\slktr-cli deck load a "D:\Music\tune.flac"    # loads paused; waits for decode
 .\slktr-cli deck play a
 .\slktr-cli deck jump a -4            # four beats back
+
+.\slktr-cli mic status
+.\slktr-cli mic set --enabled true --talkover true --echo-send 0.35
+.\slktr-cli fx status
+.\slktr-cli fx set --echo-ping-pong true --echo-to-reverb 0.3 --return-hpf 90
 ```
 
-Loading takes a moment, so wait until `deck status a` shows the track before pressing play from a script. Add `--json` to any command for machine-readable output. `slktr-cli --help` lists everything else, including pause, cue, Instant Double (`deck double a`), crates and Smart Crates.
+`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [CLI and MCP Reference](docs/cli-and-mcp.md) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, crates and Smart Crates.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -227,7 +239,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Live deck tools need SLKTR to be open. Library tools work without it.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel and Sound System FX Rack; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Live deck, Mic and FX tools need SLKTR to be open. Library tools work without it. See [CLI and MCP Reference](docs/cli-and-mcp.md) for all 19 tools and resources.
 
 It comes with some safeguards:
 
@@ -431,9 +443,11 @@ controller if an older mapping combined them.
 | 209 | `deck_a_key_lock` | Deck A key-lock (preserve pitch while changing tempo) |
 | 210 | `deck_b_key_lock` | Deck B key-lock (preserve pitch while changing tempo) |
 | 211 | `echo_clock_sync` | Tape Echo `CLK` lock to master clock (enabling it also enables tempo sync) |
+| 216–226 | `mic_*` | Mic Channel: enable, gain, HPF, low/high EQ, mute, talkover enable/depth/threshold, echo/reverb sends |
+| 227–233 | `echo_ping_pong`, `echo_saturation`, `echo_to_reverb_send`, `reverb_pre_delay`, `fx_return_*` | Sound System FX Rack controls and master wet return bus |
 
-The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A FX HOLD and Deck B
-FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
+The two **FX HOLD** paddles and **Mic Push-to-Talk (`MicPtt`)** are extra MIDI **actions**, not parameters. Deck A FX HOLD, Deck B
+FX HOLD, and Mic `PTT` bind as momentary actions from their MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
 profile. Hot-cue pads and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
 no `ParamId` entries — `ParamId::COUNT` is 234 (including the sync, master, key-lock, echo-clock,

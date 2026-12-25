@@ -9,8 +9,9 @@
 /dev/
 *.wav
 
-# Only published PNG screenshots belong in app documentation
+# Published Markdown guides and PNG screenshots belong in app documentation
 /docs/*
+!/docs/*.md
 !/docs/screenshots/
 /docs/screenshots/*
 !/docs/screenshots/*.png
