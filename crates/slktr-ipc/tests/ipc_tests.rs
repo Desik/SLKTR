@@ -139,6 +139,82 @@ fn status(deck: DeckId) -> DeckStatusResult {
         sync: a,
         master: !a,
         quantize: a,
+        load_error: None,
+    }
+}
+
+fn mic_status() -> MicStatusResult {
+    MicStatusResult {
+        enabled: true,
+        device: Some("USB Mic".into()),
+        active_device: Some("USB Mic".into()),
+        capture_state: MicCaptureKind::Open,
+        capture_error: None,
+        gain_db: -3.5,
+        hpf_hz: 90.0,
+        eq_low_db: 1.5,
+        eq_high_db: -1.0,
+        mute: false,
+        ptt_active: false,
+        talkover_enabled: true,
+        talkover_depth_db: -12.0,
+        talkover_threshold_db: -28.0,
+        talkover_duck_db: 4.5,
+        talkover_active: true,
+        echo_send: 0.3,
+        reverb_send: 0.2,
+        peak_level: 0.65,
+        rms_level: 0.35,
+    }
+}
+
+fn fx_status() -> FxStatusResult {
+    FxStatusResult {
+        echo: EchoStatus {
+            enabled: true,
+            time_ms: 375.0,
+            sync: true,
+            division: EchoDivision::DottedEighth,
+            feedback: 0.6,
+            tone: 0.55,
+            filter_hz: 4_000.0,
+            saturation: 0.35,
+            ping_pong: true,
+            to_reverb_send: 0.25,
+            return_level: 0.75,
+        },
+        reverb: ReverbStatus {
+            enabled: true,
+            kind: ReverbKind::Spring,
+            decay: 0.65,
+            damping: 0.4,
+            tone: 0.5,
+            pre_delay_ms: 18.0,
+            return_level: 0.55,
+        },
+        master_return: FxReturnStatus {
+            level: 0.9,
+            hpf_hz: 100.0,
+            kill: false,
+        },
+        sends: FxSendsStatus {
+            deck_a: FxSendPair {
+                echo: 0.25,
+                reverb: 0.1,
+            },
+            deck_b: FxSendPair {
+                echo: 0.3,
+                reverb: 0.15,
+            },
+            mic: FxSendPair {
+                echo: 0.2,
+                reverb: 0.1,
+            },
+            siren: FxSendPair {
+                echo: 0.4,
+                reverb: 0.2,
+            },
+        },
     }
 }
 
@@ -155,6 +231,27 @@ fn app_status() -> AppStatusResult {
         crossfader: -0.25,
         deck_a: status(DeckId::A),
         deck_b: status(DeckId::B),
+        mic: Some(MicSummary {
+            enabled: true,
+            mute: false,
+            ptt_active: false,
+            capture_state: MicCaptureKind::Open,
+            talkover_enabled: true,
+            talkover_active: true,
+            talkover_duck_db: 4.5,
+            peak_level: 0.65,
+            rms_level: 0.35,
+        }),
+        fx: Some(FxSummary {
+            echo_enabled: true,
+            echo_sync: true,
+            echo_ping_pong: true,
+            reverb_enabled: true,
+            reverb_kind: ReverbKind::Spring,
+            return_level: 0.9,
+            return_hpf_hz: 100.0,
+            return_kill: false,
+        }),
     }
 }
 
@@ -168,6 +265,8 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             Command::AppPing(_) => pong("9.9.9"),
             Command::AppStatus(_) => Reply::AppStatus(Box::new(app_status())),
             Command::DeckStatus(p) => Reply::DeckStatus(Box::new(status(p.deck))),
+            Command::MicStatus(_) | Command::MicSet(_) => Reply::MicStatus(Box::new(mic_status())),
+            Command::FxStatus(_) | Command::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
             Command::DeckCue(p) if p.deck == DeckId::B => {
                 return Err(RpcError::rejected("Deck B says no"));
             }
@@ -189,6 +288,31 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         let params = DeckParams { deck };
         assert_eq!(client.call::<DeckStatus>(&params).unwrap(), status(deck));
     }
+    assert_eq!(
+        client.call::<MicStatus>(&NoParams {}).unwrap(),
+        mic_status()
+    );
+    assert_eq!(
+        client
+            .call::<MicSet>(&MicSetParams {
+                gain_db: Some(-3.5),
+                mute: Some(false),
+                ..Default::default()
+            })
+            .unwrap(),
+        mic_status()
+    );
+    assert_eq!(client.call::<FxStatus>(&NoParams {}).unwrap(), fx_status());
+    assert_eq!(
+        client
+            .call::<FxSet>(&FxSetParams {
+                echo_ping_pong: Some(true),
+                reverb_kind: Some(ReverbKind::Room),
+                ..Default::default()
+            })
+            .unwrap(),
+        fx_status()
+    );
 
     let a = DeckParams { deck: DeckId::A };
     let deck = json!({"deck": "a"});
@@ -227,6 +351,28 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             "library.reload",
             Value::Null,
             Command::LibraryReload(NoParams {}),
+        ),
+        ("mic.status", Value::Null, Command::MicStatus(NoParams {})),
+        (
+            "mic.set",
+            json!({"enabled": true, "gain_db": -6.0, "hpf_hz": 90.0}),
+            Command::MicSet(MicSetParams {
+                enabled: Some(true),
+                gain_db: Some(-6.0),
+                hpf_hz: Some(90.0),
+                ..Default::default()
+            }),
+        ),
+        ("fx.status", Value::Null, Command::FxStatus(NoParams {})),
+        (
+            "fx.set",
+            json!({"echo_division": "1/8d", "reverb_kind": "spring", "return_kill": true}),
+            Command::FxSet(FxSetParams {
+                echo_division: Some(EchoDivision::DottedEighth),
+                reverb_kind: Some(ReverbKind::Spring),
+                return_kill: Some(true),
+                ..Default::default()
+            }),
         ),
     ];
     for method in Command::METHODS {

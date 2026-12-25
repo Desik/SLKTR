@@ -71,6 +71,7 @@ impl IpcError {
                 protocol::APP_TIMEOUT => "timeout",
                 protocol::SERVER_BUSY => "busy",
                 protocol::UNAUTHORIZED => "unauthorized",
+                protocol::APP_CLOSING => "not_running",
                 _ => "ipc",
             },
             _ => "ipc",

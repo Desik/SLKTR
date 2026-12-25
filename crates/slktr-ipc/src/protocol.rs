@@ -25,6 +25,8 @@ pub const APP_TIMEOUT: i32 = -32001;
 pub const SERVER_BUSY: i32 = -32002;
 /// The TCP connection has not authenticated with [`AuthHello`], or the token was wrong.
 pub const UNAUTHORIZED: i32 = -32003;
+/// The app is shutting down and is no longer accepting commands.
+pub const APP_CLOSING: i32 = -32004;
 
 // ── Envelopes ─────────────────────────────────────────────────────────────────────────────
 
@@ -148,9 +150,10 @@ methods! {
     AppPing = "app.ping" (NoParams) -> PingResult;
     AppStatus = "app.status" (NoParams) -> AppStatusResult;
     DeckStatus = "deck.status" (DeckParams) -> DeckStatusResult;
-    /// Loads a track paused. Returns once decoding has started, not finished: poll
-    /// `deck.status` until `loading` is false. Rejected while the deck is playing or LIVE.
-    DeckLoad = "deck.load" (DeckLoadParams) -> Ack;
+    /// Loads a track paused and waits for decoding to finish. Returns once the track is on the
+    /// deck, or rejects with the decode error if decoding fails. Rejected while the deck is
+    /// playing or LIVE.
+    DeckLoad = "deck.load" (DeckLoadParams) -> Ack, timeout Duration::from_secs(30);
     DeckPlay = "deck.play" (DeckParams) -> Ack;
     DeckPause = "deck.pause" (DeckParams) -> Ack;
     DeckTogglePlay = "deck.toggle_play" (DeckParams) -> Ack;
@@ -161,6 +164,14 @@ methods! {
     /// Re-reads `library.db` after another process wrote to it. Returns when the app shows the
     /// new state. Unsaved edits in the app are written first and are never lost.
     LibraryReload = "library.reload" (NoParams) -> ReloadResult, timeout Duration::from_secs(20);
+    /// Reads the Mic Channel state, capture status, talkover ducking, and live level meters.
+    MicStatus = "mic.status" (NoParams) -> MicStatusResult;
+    /// Updates one or more Mic Channel settings and returns the resulting Mic state.
+    MicSet = "mic.set" (MicSetParams) -> MicStatusResult;
+    /// Reads the Sound System FX Rack state and per-source sends.
+    FxStatus = "fx.status" (NoParams) -> FxStatusResult;
+    /// Updates one or more Sound System FX Rack settings and returns the resulting FX state.
+    FxSet = "fx.set" (FxSetParams) -> FxStatusResult;
 }
 
 /// Authenticates one TCP connection. The server answers it itself, so it is not a [`Command`]
@@ -284,6 +295,172 @@ impl TryFrom<RawInstantDouble> for InstantDoubleParams {
     }
 }
 
+/// Tape delay tempo-sync beat division.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EchoDivision {
+    #[serde(rename = "1/4")]
+    Quarter,
+    #[serde(rename = "1/8d")]
+    DottedEighth,
+    #[serde(rename = "1/8")]
+    Eighth,
+}
+
+/// Reverb character model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReverbKind {
+    Spring,
+    Room,
+}
+
+/// Partial update for `mic.set`. At least one field must be set.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MicSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Input device name, or `""` / `"default"` to use the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_db: Option<f32>,
+    /// `0.0` disables the HPF; active values are `20.0..=300.0` Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hpf_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_low_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_high_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talkover_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talkover_depth_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talkover_threshold_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_send: Option<f32>,
+}
+
+impl MicSetParams {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.device.is_none()
+            && self.gain_db.is_none()
+            && self.hpf_hz.is_none()
+            && self.eq_low_db.is_none()
+            && self.eq_high_db.is_none()
+            && self.mute.is_none()
+            && self.talkover_enabled.is_none()
+            && self.talkover_depth_db.is_none()
+            && self.talkover_threshold_db.is_none()
+            && self.echo_send.is_none()
+            && self.reverb_send.is_none()
+    }
+}
+
+/// Partial update for `fx.set`. At least one field must be set.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FxSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_time_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_division: Option<EchoDivision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_feedback: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_tone: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_filter_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_saturation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_ping_pong: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_to_reverb_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_return_level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_kind: Option<ReverbKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_decay: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_damping: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_tone: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_pre_delay_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb_return_level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_hpf_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_kill: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_a_echo_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_a_reverb_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_b_echo_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_b_reverb_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_echo_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_reverb_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siren_echo_send: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siren_reverb_send: Option<f32>,
+}
+
+impl FxSetParams {
+    pub fn is_empty(&self) -> bool {
+        self.echo_enabled.is_none()
+            && self.echo_time_ms.is_none()
+            && self.echo_sync.is_none()
+            && self.echo_division.is_none()
+            && self.echo_feedback.is_none()
+            && self.echo_tone.is_none()
+            && self.echo_filter_hz.is_none()
+            && self.echo_saturation.is_none()
+            && self.echo_ping_pong.is_none()
+            && self.echo_to_reverb_send.is_none()
+            && self.echo_return_level.is_none()
+            && self.reverb_enabled.is_none()
+            && self.reverb_kind.is_none()
+            && self.reverb_decay.is_none()
+            && self.reverb_damping.is_none()
+            && self.reverb_tone.is_none()
+            && self.reverb_pre_delay_ms.is_none()
+            && self.reverb_return_level.is_none()
+            && self.return_level.is_none()
+            && self.return_hpf_hz.is_none()
+            && self.return_kill.is_none()
+            && self.deck_a_echo_send.is_none()
+            && self.deck_a_reverb_send.is_none()
+            && self.deck_b_echo_send.is_none()
+            && self.deck_b_reverb_send.is_none()
+            && self.mic_echo_send.is_none()
+            && self.mic_reverb_send.is_none()
+            && self.siren_echo_send.is_none()
+            && self.siren_reverb_send.is_none()
+    }
+}
+
 // ── Results ───────────────────────────────────────────────────────────────────────────────
 
 /// The command was accepted. The audio engine applies it at its next block, so an immediate
@@ -317,6 +494,131 @@ pub struct AppStatusResult {
     pub crossfader: f32,
     pub deck_a: DeckStatusResult,
     pub deck_b: DeckStatusResult,
+    /// Mic Channel summary, when reported by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic: Option<MicSummary>,
+    /// Sound System FX Rack summary, when reported by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<FxSummary>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicCaptureKind {
+    Off,
+    Open,
+    NoDevice,
+    Failed,
+    Lost,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MicSummary {
+    pub enabled: bool,
+    pub mute: bool,
+    pub ptt_active: bool,
+    pub capture_state: MicCaptureKind,
+    pub talkover_enabled: bool,
+    pub talkover_active: bool,
+    pub talkover_duck_db: f32,
+    pub peak_level: f32,
+    pub rms_level: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxSummary {
+    pub echo_enabled: bool,
+    pub echo_sync: bool,
+    pub echo_ping_pong: bool,
+    pub reverb_enabled: bool,
+    pub reverb_kind: ReverbKind,
+    pub return_level: f32,
+    pub return_hpf_hz: f32,
+    pub return_kill: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MicStatusResult {
+    pub enabled: bool,
+    /// Configured input device name, or `None` for the system default.
+    pub device: Option<String>,
+    /// Active capture device name when the stream is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_device: Option<String>,
+    pub capture_state: MicCaptureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_error: Option<String>,
+    pub gain_db: f32,
+    /// `0.0` means OFF; active range is `20.0..=300.0` Hz.
+    pub hpf_hz: f32,
+    pub eq_low_db: f32,
+    pub eq_high_db: f32,
+    pub mute: bool,
+    pub ptt_active: bool,
+    pub talkover_enabled: bool,
+    pub talkover_depth_db: f32,
+    pub talkover_threshold_db: f32,
+    pub talkover_duck_db: f32,
+    pub talkover_active: bool,
+    pub echo_send: f32,
+    pub reverb_send: f32,
+    pub peak_level: f32,
+    pub rms_level: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EchoStatus {
+    pub enabled: bool,
+    pub time_ms: f32,
+    pub sync: bool,
+    pub division: EchoDivision,
+    pub feedback: f32,
+    pub tone: f32,
+    pub filter_hz: f32,
+    pub saturation: f32,
+    pub ping_pong: bool,
+    pub to_reverb_send: f32,
+    pub return_level: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReverbStatus {
+    pub enabled: bool,
+    pub kind: ReverbKind,
+    pub decay: f32,
+    pub damping: f32,
+    pub tone: f32,
+    pub pre_delay_ms: f32,
+    pub return_level: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxReturnStatus {
+    pub level: f32,
+    pub hpf_hz: f32,
+    pub kill: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxSendPair {
+    pub echo: f32,
+    pub reverb: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxSendsStatus {
+    pub deck_a: FxSendPair,
+    pub deck_b: FxSendPair,
+    pub mic: FxSendPair,
+    pub siren: FxSendPair,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxStatusResult {
+    pub echo: EchoStatus,
+    pub reverb: ReverbStatus,
+    pub master_return: FxReturnStatus,
+    pub sends: FxSendsStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +681,9 @@ pub struct DeckStatusResult {
     pub sync: bool,
     pub master: bool,
     pub quantize: bool,
+    /// Error from the most recent failed load on this deck, cleared when a later load succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +701,8 @@ pub enum Reply {
     Ping(PingResult),
     AppStatus(Box<AppStatusResult>),
     DeckStatus(Box<DeckStatusResult>),
+    MicStatus(Box<MicStatusResult>),
+    FxStatus(Box<FxStatusResult>),
     Reload(ReloadResult),
 }
 
