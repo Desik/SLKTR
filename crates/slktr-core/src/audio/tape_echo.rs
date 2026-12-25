@@ -72,8 +72,20 @@ pub struct TapeEcho {
     tone: Smoothed,
     cached_tone: f32,
     modulation: Smoothed,
+    saturation: Smoothed,
+    ping_pong: Smoothed,
     phase: f32,
     sample_rate: f32,
+}
+
+#[inline]
+fn tape_saturate(sample: f32, saturation: f32) -> f32 {
+    // Unity small-signal slope keeps linear feedback decay predictable while
+    // lowering the soft-clipping knee for warmer tape harmonics as saturation rises.
+    let drive = 1.0 + saturation * 2.0;
+    let clean = sample.tanh();
+    let saturated = (sample * drive).tanh() / drive;
+    clean + (saturated - clean) * (0.75 * saturation)
 }
 
 impl TapeEcho {
@@ -90,6 +102,8 @@ impl TapeEcho {
             tone: Smoothed::with_coeff(0.6, 0.002),
             cached_tone: -1.0,
             modulation: Smoothed::with_coeff(0.15, 0.002),
+            saturation: Smoothed::with_coeff(0.25, 0.002),
+            ping_pong: Smoothed::with_coeff(0.0, 0.002),
             phase: 0.0,
             sample_rate,
         }
@@ -111,6 +125,14 @@ impl TapeEcho {
         self.modulation.set(amount.clamp(0.0, 1.0));
     }
 
+    pub fn set_saturation(&mut self, amount: f32) {
+        self.saturation.set(amount.clamp(0.0, 1.0));
+    }
+
+    pub fn set_ping_pong(&mut self, enabled: bool) {
+        self.ping_pong.set(if enabled { 1.0 } else { 0.0 });
+    }
+
     /// Processes one stereo frame, returning the delayed (wet) signal.
     #[inline]
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
@@ -118,6 +140,8 @@ impl TapeEcho {
         let feedback = self.feedback.next();
         let tone = self.tone.next();
         let modulation = self.modulation.next();
+        let saturation = self.saturation.next();
+        let ping_pong = self.ping_pong.next();
 
         let (wow, flutter) = if modulation > 0.0 {
             self.phase += 0.31 / self.sample_rate;
@@ -133,8 +157,9 @@ impl TapeEcho {
         };
 
         let base = time * self.sample_rate + wow + flutter;
+        let right_delay = base * (1.0 + 0.006 * (1.0 - ping_pong));
         let delayed_left = self.left.read(base);
-        let delayed_right = self.right.read(base * 1.006);
+        let delayed_right = self.right.read(right_delay);
 
         if (tone - self.cached_tone).abs() > 1.0e-5 {
             self.cached_tone = tone;
@@ -150,8 +175,18 @@ impl TapeEcho {
             .highpass_right
             .highpass(self.damp_right.process(delayed_right));
 
-        let next_left = input[0] + (fed_left * feedback).tanh();
-        let next_right = input[1] + (fed_right * feedback).tanh();
+        let fb_left = fed_left + (fed_right - fed_left) * ping_pong;
+        let fb_right = fed_right + (fed_left - fed_right) * ping_pong;
+
+        let mono_in = (input[0] + input[1]) * 0.5;
+        let in_left = input[0] + (mono_in - input[0]) * ping_pong;
+        let in_right = input[1] * (1.0 - ping_pong);
+
+        let sat_left = tape_saturate(fb_left * feedback, saturation);
+        let sat_right = tape_saturate(fb_right * feedback, saturation);
+
+        let next_left = 2.0 * ((in_left + sat_left) * 0.5).tanh();
+        let next_right = 2.0 * ((in_right + sat_right) * 0.5).tanh();
         self.left.write(if next_left.abs() < 1.0e-20 {
             0.0
         } else {

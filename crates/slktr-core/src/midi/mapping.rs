@@ -51,6 +51,8 @@ pub enum MidiAction {
     GlobalStop,
     /// Runtime-only per-deck FX HOLD paddle. Note On / CC >= 64 presses; release lets go.
     DeckFxHold(usize),
+    /// Runtime-only momentary Mic Push-to-Talk. Note On / CC >= 64 presses; release lets go.
+    MicPtt,
     /// Trigger one of a deck's four hot-cue pads. Cues live in `TrackAnalysisCache`, not in
     /// `ParamStore`, so these are one-shot actions rather than transient parameters.
     HotCue {
@@ -63,7 +65,7 @@ impl MidiAction {
     /// Actions whose press and release are both meaningful. These dispatch as
     /// [`Dispatch::ActionHold`] rather than a one-shot [`Dispatch::Action`].
     pub fn is_momentary(self) -> bool {
-        matches!(self, Self::DeckFxHold(_))
+        matches!(self, Self::DeckFxHold(_) | Self::MicPtt)
     }
 }
 
@@ -359,7 +361,15 @@ impl MappingTable {
             MidiEvent::Control { controller, .. } => {
                 (BindingKind::Cc, controller, BindingMode::Absolute)
             }
-            MidiEvent::Note { note, .. } => (BindingKind::Note, note, BindingMode::Toggle),
+            MidiEvent::Note { note, .. } => (
+                BindingKind::Note,
+                note,
+                if action.is_momentary() {
+                    BindingMode::Momentary
+                } else {
+                    BindingMode::Toggle
+                },
+            ),
         };
         self.learn_source(Binding {
             channel: Some(event.channel()),
@@ -1224,7 +1234,7 @@ mod tests {
         learn.toggle();
         assert!(learn.arm_action(action));
         assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
-        assert_eq!(ParamId::COUNT, 216, "hot cues use MidiAction, not ParamId");
+        assert_eq!(ParamId::COUNT, 234, "hot cues use MidiAction, not ParamId");
 
         let table = MappingTable::builtin();
         let params = ParamStore::new();
@@ -1496,5 +1506,57 @@ mod tests {
             Dispatch::Action(MidiAction::DeckCue(1))
         );
         assert_eq!(restored.dispatch(cue(0x92), &params), Dispatch::Unhandled);
+    }
+
+    #[test]
+    fn midi_learn_binds_mic_and_fx_rack_targets_including_momentary_ptt() {
+        let mut table = MappingTable::builtin();
+        let params = ParamStore::new();
+        let mut learn = LearnSession::new();
+        learn.toggle();
+
+        // Momentary Mic PTT action learns and dispatches press/release via ActionHold.
+        assert!(learn.arm_action(MidiAction::MicPtt));
+        table.learn_action_binding(MidiAction::MicPtt, note(72, 127));
+        assert_eq!(
+            table.dispatch(note(72, 127), &params),
+            Dispatch::ActionHold(MidiAction::MicPtt, true)
+        );
+        assert_eq!(
+            table.dispatch(note(72, 0), &params),
+            Dispatch::ActionHold(MidiAction::MicPtt, false)
+        );
+
+        // Key Mic and Sound System FX Rack parameters are all MIDI-learnable and dispatch cleanly.
+        let targets = [
+            ParamId::MIC_ENABLED,
+            ParamId::MIC_GAIN_DB,
+            ParamId::MIC_HPF_HZ,
+            ParamId::MIC_MUTE,
+            ParamId::MIC_TALKOVER_ENABLED,
+            ParamId::MIC_ECHO_SEND,
+            ParamId::MIC_REVERB_SEND,
+            ParamId::ECHO_PING_PONG,
+            ParamId::ECHO_SATURATION,
+            ParamId::ECHO_TO_REVERB_SEND,
+            ParamId::REVERB_PRE_DELAY_MS,
+            ParamId::FX_RETURN_HPF_HZ,
+            ParamId::FX_RETURN_LEVEL,
+            ParamId::FX_RETURN_KILL,
+        ];
+        for (offset, id) in targets.into_iter().enumerate() {
+            assert!(id.is_midi_learnable(), "{} must be learnable", id.name());
+            assert!(learn.arm(id));
+            let cc_num = 80 + offset as u8;
+            table.learn_binding(id, cc(cc_num, 127));
+            assert_eq!(table.dispatch(cc(cc_num, 127), &params), Dispatch::Handled);
+        }
+        assert!(params.get_bool(ParamId::MIC_ENABLED));
+        assert!(params.get_bool(ParamId::MIC_MUTE));
+        assert!(params.get_bool(ParamId::MIC_TALKOVER_ENABLED));
+        assert!(params.get_bool(ParamId::ECHO_PING_PONG));
+        assert!(params.get_bool(ParamId::FX_RETURN_KILL));
+        assert_eq!(params.get(ParamId::ECHO_SATURATION), 1.0);
+        assert_eq!(params.get(ParamId::ECHO_TO_REVERB_SEND), 1.0);
     }
 }

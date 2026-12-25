@@ -99,7 +99,9 @@ impl ParamSpec {
                 .unwrap_or("—")
                 .to_owned(),
             ParamKind::Continuous => {
-                if self.unit == "Hz" && value >= 1_000.0 {
+                if self.unit == "Hz" && self.min == 0.0 && value < 20.0 {
+                    "OFF".to_owned()
+                } else if self.unit == "Hz" && value >= 1_000.0 {
                     format!("{:.1} kHz", value / 1_000.0)
                 } else if self.unit == "ms" {
                     format!("{value:.0} ms")
@@ -512,12 +514,54 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     log("Deck B filter cutoff", "Hz", 40.0, 20_000.0, 20_000.0),
     linear("Deck A filter resonance", "Q", 0.2, 12.0, 0.7),
     linear("Deck B filter resonance", "Q", 0.2, 12.0, 0.7),
+    // 216..226 — v0.1.9 Phase 1 Mic Channel. Append-only.
+    boolean("Mic enabled", false),
+    linear("Mic gain", "dB", -60.0, 12.0, 0.0),
+    linear("Mic HPF", "Hz", 0.0, 300.0, 90.0),
+    linear("Mic EQ low", "dB", -12.0, 12.0, 0.0),
+    linear("Mic EQ high", "dB", -12.0, 12.0, 0.0),
+    boolean("Mic mute", false),
+    boolean("Mic talkover enabled", false),
+    linear("Mic talkover depth", "dB", -24.0, 0.0, -12.0),
+    linear("Mic talkover threshold", "dB", -48.0, -6.0, -28.0),
+    linear("Mic echo send", "gain", 0.0, 1.0, 0.0),
+    linear("Mic reverb send", "gain", 0.0, 1.0, 0.0),
+    // 227..233 — v0.1.9 Phase 2 Sound System FX Rack. Append-only.
+    boolean("Echo ping pong", false),
+    linear("Echo saturation", "gain", 0.0, 1.0, 0.25),
+    linear("Echo to reverb send", "gain", 0.0, 1.0, 0.0),
+    linear("Reverb pre delay", "ms", 0.0, 120.0, 12.0),
+    log("FX return HPF", "Hz", 20.0, 600.0, 80.0),
+    linear("FX return level", "gain", 0.0, 1.0, 1.0),
+    boolean("FX return kill", false),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 216;
+    pub const COUNT: usize = 234;
     pub const DECK_FILTERS: [Self; 2] = [Self(212), Self(213)];
     pub const DECK_RESONANCES: [Self; 2] = [Self(214), Self(215)];
+
+    // v0.1.9 Phase 1 append-only Mic Channel controls.
+    pub const MIC_ENABLED: Self = Self(216);
+    pub const MIC_GAIN_DB: Self = Self(217);
+    pub const MIC_HPF_HZ: Self = Self(218);
+    pub const MIC_EQ_LOW_DB: Self = Self(219);
+    pub const MIC_EQ_HIGH_DB: Self = Self(220);
+    pub const MIC_MUTE: Self = Self(221);
+    pub const MIC_TALKOVER_ENABLED: Self = Self(222);
+    pub const MIC_TALKOVER_DEPTH_DB: Self = Self(223);
+    pub const MIC_TALKOVER_THRESHOLD_DB: Self = Self(224);
+    pub const MIC_ECHO_SEND: Self = Self(225);
+    pub const MIC_REVERB_SEND: Self = Self(226);
+
+    // v0.1.9 Phase 2 append-only Sound System FX Rack controls.
+    pub const ECHO_PING_PONG: Self = Self(227);
+    pub const ECHO_SATURATION: Self = Self(228);
+    pub const ECHO_TO_REVERB_SEND: Self = Self(229);
+    pub const REVERB_PRE_DELAY_MS: Self = Self(230);
+    pub const FX_RETURN_HPF_HZ: Self = Self(231);
+    pub const FX_RETURN_LEVEL: Self = Self(232);
+    pub const FX_RETURN_KILL: Self = Self(233);
 
     pub const BAND_GAIN: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
     pub const BAND_KILL: [Self; 4] = [Self(4), Self(5), Self(6), Self(7)];
@@ -1057,7 +1101,47 @@ mod tests {
             ParamId::DECK_KEY_LOCKS,
             [ParamId::DECK_A_KEY_LOCK, ParamId::DECK_B_KEY_LOCK]
         );
-        assert_eq!(ParamId::COUNT, 216);
+        assert_eq!(ParamId::MIC_ENABLED.index(), 216);
+        assert_eq!(ParamId::MIC_GAIN_DB.index(), 217);
+        assert_eq!(ParamId::MIC_HPF_HZ.index(), 218);
+        assert_eq!(ParamId::MIC_EQ_LOW_DB.index(), 219);
+        assert_eq!(ParamId::MIC_EQ_HIGH_DB.index(), 220);
+        assert_eq!(ParamId::MIC_MUTE.index(), 221);
+        assert_eq!(ParamId::MIC_TALKOVER_ENABLED.index(), 222);
+        assert_eq!(ParamId::MIC_TALKOVER_DEPTH_DB.index(), 223);
+        assert_eq!(ParamId::MIC_TALKOVER_THRESHOLD_DB.index(), 224);
+        assert_eq!(ParamId::MIC_ECHO_SEND.index(), 225);
+        assert_eq!(ParamId::MIC_REVERB_SEND.index(), 226);
+        assert_eq!(ParamId::MIC_ENABLED.key(), "mic_enabled");
+        assert_eq!(ParamId::MIC_GAIN_DB.key(), "mic_gain");
+        assert_eq!(ParamId::MIC_HPF_HZ.key(), "mic_hpf");
+        assert_eq!(ParamId::MIC_EQ_LOW_DB.key(), "mic_eq_low");
+        assert_eq!(ParamId::MIC_EQ_HIGH_DB.key(), "mic_eq_high");
+        assert_eq!(ParamId::MIC_MUTE.key(), "mic_mute");
+        assert_eq!(ParamId::MIC_TALKOVER_ENABLED.key(), "mic_talkover_enabled");
+        assert_eq!(ParamId::MIC_TALKOVER_DEPTH_DB.key(), "mic_talkover_depth");
+        assert_eq!(
+            ParamId::MIC_TALKOVER_THRESHOLD_DB.key(),
+            "mic_talkover_threshold"
+        );
+        assert_eq!(ParamId::MIC_ECHO_SEND.key(), "mic_echo_send");
+        assert_eq!(ParamId::MIC_REVERB_SEND.key(), "mic_reverb_send");
+        assert_eq!(ParamId::MIC_HPF_HZ.spec().format(0.0), "OFF");
+        assert_eq!(ParamId::ECHO_PING_PONG.index(), 227);
+        assert_eq!(ParamId::ECHO_SATURATION.index(), 228);
+        assert_eq!(ParamId::ECHO_TO_REVERB_SEND.index(), 229);
+        assert_eq!(ParamId::REVERB_PRE_DELAY_MS.index(), 230);
+        assert_eq!(ParamId::FX_RETURN_HPF_HZ.index(), 231);
+        assert_eq!(ParamId::FX_RETURN_LEVEL.index(), 232);
+        assert_eq!(ParamId::FX_RETURN_KILL.index(), 233);
+        assert_eq!(ParamId::ECHO_PING_PONG.key(), "echo_ping_pong");
+        assert_eq!(ParamId::ECHO_SATURATION.key(), "echo_saturation");
+        assert_eq!(ParamId::ECHO_TO_REVERB_SEND.key(), "echo_to_reverb_send");
+        assert_eq!(ParamId::REVERB_PRE_DELAY_MS.key(), "reverb_pre_delay");
+        assert_eq!(ParamId::FX_RETURN_HPF_HZ.key(), "fx_return_hpf");
+        assert_eq!(ParamId::FX_RETURN_LEVEL.key(), "fx_return_level");
+        assert_eq!(ParamId::FX_RETURN_KILL.key(), "fx_return_kill");
+        assert_eq!(ParamId::COUNT, 234);
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
         assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");

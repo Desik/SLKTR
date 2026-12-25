@@ -436,8 +436,8 @@ The two **FX HOLD** paddles are extra MIDI **actions**, not parameters. Deck A F
 FX HOLD bind as momentary actions from the paddle’s MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
 profile. Hot-cue pads and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
-no `ParamId` entries — `ParamId::COUNT` is 216 (including the sync, master, key-lock and
-echo-clock controls above) and preset schema v1 is unchanged. The built-in Akai profile maps the
+no `ParamId` entries — `ParamId::COUNT` is 234 (including the sync, master, key-lock, echo-clock,
+Mic channel, and Sound System FX Rack controls) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
 the second row at its defaults.
 

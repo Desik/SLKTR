@@ -20,6 +20,12 @@ pub struct MeterFrame {
     pub rms_r: f32,
     pub echo_return: f32,
     pub reverb_return: f32,
+    /// Post-fader, post-mute Mic channel peak level.
+    pub mic_peak: f32,
+    /// Post-fader, post-mute Mic channel RMS level.
+    pub mic_rms: f32,
+    /// Current Talkover music ducking attenuation in dB (0.0 when idle).
+    pub talkover_duck_db: f32,
     /// Combined master gain reduction, `max(glue, limiter)`, for the header GR readout.
     pub gain_reduction_db: f32,
     /// Bus Glue's applied gain reduction before/after the limiter.
@@ -42,6 +48,9 @@ pub struct MeterBus {
     rms_r: AtomicU32,
     echo_return: AtomicU32,
     reverb_return: AtomicU32,
+    mic_peak: AtomicU32,
+    mic_rms: AtomicU32,
+    talkover_duck_db: AtomicU32,
     gain_reduction_db: AtomicU32,
     glue_gain_reduction_db: AtomicU32,
     limiter_gain_reduction_db: AtomicU32,
@@ -62,6 +71,9 @@ impl MeterBus {
             rms_r: AtomicU32::new(0),
             echo_return: AtomicU32::new(0),
             reverb_return: AtomicU32::new(0),
+            mic_peak: AtomicU32::new(0),
+            mic_rms: AtomicU32::new(0),
+            talkover_duck_db: AtomicU32::new(0),
             gain_reduction_db: AtomicU32::new(0),
             glue_gain_reduction_db: AtomicU32::new(0),
             limiter_gain_reduction_db: AtomicU32::new(0),
@@ -91,6 +103,11 @@ impl MeterBus {
             .fetch_max(frame.echo_return.max(0.0).to_bits(), ORDER);
         self.reverb_return
             .fetch_max(frame.reverb_return.max(0.0).to_bits(), ORDER);
+        self.mic_peak
+            .fetch_max(frame.mic_peak.max(0.0).to_bits(), ORDER);
+        self.mic_rms.store(frame.mic_rms.max(0.0).to_bits(), ORDER);
+        self.talkover_duck_db
+            .fetch_max(frame.talkover_duck_db.max(0.0).to_bits(), ORDER);
         self.gain_reduction_db
             .fetch_max(frame.gain_reduction_db.max(0.0).to_bits(), ORDER);
         self.glue_gain_reduction_db
@@ -124,6 +141,9 @@ impl MeterBus {
             rms_r: f32::from_bits(self.rms_r.load(ORDER)),
             echo_return: f32::from_bits(self.echo_return.swap(0, ORDER)),
             reverb_return: f32::from_bits(self.reverb_return.swap(0, ORDER)),
+            mic_peak: f32::from_bits(self.mic_peak.swap(0, ORDER)),
+            mic_rms: f32::from_bits(self.mic_rms.load(ORDER)),
+            talkover_duck_db: f32::from_bits(self.talkover_duck_db.swap(0, ORDER)),
             gain_reduction_db: f32::from_bits(self.gain_reduction_db.swap(0, ORDER)),
             glue_gain_reduction_db: f32::from_bits(self.glue_gain_reduction_db.swap(0, ORDER)),
             limiter_gain_reduction_db: f32::from_bits(

@@ -173,6 +173,25 @@ pub fn is_fx_scoped(id: ParamId) -> bool {
             | ParamId::AUX_PUNCH_ENABLED
             | ParamId::DECK_A_FX_ENABLED
             | ParamId::DECK_B_FX_ENABLED
+            // Sound System FX Rack (v0.1.9 Phase 2)
+            | ParamId::ECHO_PING_PONG
+            | ParamId::ECHO_SATURATION
+            | ParamId::ECHO_TO_REVERB_SEND
+            | ParamId::REVERB_PRE_DELAY_MS
+            | ParamId::FX_RETURN_HPF_HZ
+            | ParamId::FX_RETURN_LEVEL
+            | ParamId::FX_RETURN_KILL
+            // Mic Channel DSP & FX sends (MIC_ENABLED stays non-FX-scoped so an OFF Mic stays silent on recall)
+            | ParamId::MIC_GAIN_DB
+            | ParamId::MIC_HPF_HZ
+            | ParamId::MIC_EQ_LOW_DB
+            | ParamId::MIC_EQ_HIGH_DB
+            | ParamId::MIC_MUTE
+            | ParamId::MIC_TALKOVER_ENABLED
+            | ParamId::MIC_TALKOVER_DEPTH_DB
+            | ParamId::MIC_TALKOVER_THRESHOLD_DB
+            | ParamId::MIC_ECHO_SEND
+            | ParamId::MIC_REVERB_SEND
     ) {
         return true;
     }
@@ -391,6 +410,9 @@ pub struct AppSettings {
     pub deck_a_input_device: Option<String>,
     #[serde(default)]
     pub deck_b_input_device: Option<String>,
+    /// Dedicated Mic Channel input device (`None` selects the system default input).
+    #[serde(default)]
+    pub mic_input_device: Option<String>,
     /// Dedicated headphone cue routing. Older files without this field load as `Off`.
     #[serde(default)]
     pub phones_output: PhonesOutput,
@@ -415,6 +437,7 @@ impl Default for AppSettings {
             output_device: None,
             deck_a_input_device: None,
             deck_b_input_device: None,
+            mic_input_device: None,
             phones_output: PhonesOutput::Off,
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
@@ -1825,6 +1848,25 @@ mod tests {
             ParamId::AUX_PUNCH_ENABLED,
             ParamId::DECK_A_FX_ENABLED,
             ParamId::DECK_B_FX_ENABLED,
+            // Sound System FX Rack
+            ParamId::ECHO_PING_PONG,
+            ParamId::ECHO_SATURATION,
+            ParamId::ECHO_TO_REVERB_SEND,
+            ParamId::REVERB_PRE_DELAY_MS,
+            ParamId::FX_RETURN_HPF_HZ,
+            ParamId::FX_RETURN_LEVEL,
+            ParamId::FX_RETURN_KILL,
+            // Mic Channel DSP & FX sends
+            ParamId::MIC_GAIN_DB,
+            ParamId::MIC_HPF_HZ,
+            ParamId::MIC_EQ_LOW_DB,
+            ParamId::MIC_EQ_HIGH_DB,
+            ParamId::MIC_MUTE,
+            ParamId::MIC_TALKOVER_ENABLED,
+            ParamId::MIC_TALKOVER_DEPTH_DB,
+            ParamId::MIC_TALKOVER_THRESHOLD_DB,
+            ParamId::MIC_ECHO_SEND,
+            ParamId::MIC_REVERB_SEND,
         ];
         ids.extend(ParamId::SAMPLE_ECHO_SEND);
         ids.extend(ParamId::SAMPLE_REVERB_SEND);
@@ -1841,8 +1883,8 @@ mod tests {
             .collect::<Vec<_>>();
         actual.sort_by_key(|id| id.index());
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 90);
-        assert_eq!(non_fx_ids().len(), ParamId::COUNT - 90);
+        assert_eq!(actual.len(), 107);
+        assert_eq!(non_fx_ids().len(), ParamId::COUNT - 107);
 
         // Deck/transport/isolator/master-state parameters must never be FX-scoped.
         for id in [
@@ -1862,6 +1904,7 @@ mod tests {
             ParamId::DECK_A_LOOP_AB,
             ParamId::INPUT_ENABLED,
             ParamId::INPUT_GAIN,
+            ParamId::MIC_ENABLED,
             ParamId::DECK_A_GAIN,
             ParamId::DECK_B_GAIN,
             ParamId::DECK_A_PITCH,
@@ -2650,6 +2693,74 @@ mod tests {
         assert_eq!(clamp_queue_width(500., 1360., 420.), 368.);
         assert_eq!(clamp_queue_width(500., 1600., 420.), 420.);
         assert_eq!(clamp_queue_width(100., 1600., 420.), 200.);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_preset_keeps_mic_disabled_and_mic_device_persists_in_settings() {
+        let store = ParamStore::new();
+        assert!(!store.get_bool(ParamId::MIC_ENABLED));
+
+        // A preset saved with Mic DSP & FX Rack tweaks recalls those params without
+        // turning an OFF mic ON.
+        let preset_with_mic = SoundPreset::from_json(
+            r#"{
+                "schema_version": 1,
+                "name": "Dub MC",
+                "parameters": {
+                    "mic_enabled": 1.0,
+                    "mic_hpf": 120.0,
+                    "mic_echo_send": 0.45,
+                    "echo_ping_pong": 1.0,
+                    "echo_saturation": 0.65,
+                    "echo_to_reverb_send": 0.35,
+                    "reverb_pre_delay": 30.0,
+                    "fx_return_hpf": 110.0,
+                    "fx_return_level": 0.85,
+                    "fx_return_kill": 0.0
+                }
+            }"#,
+        )
+        .unwrap();
+        preset_with_mic.apply(&store).unwrap();
+        assert!(
+            !store.get_bool(ParamId::MIC_ENABLED),
+            "preset recall must not enable an OFF mic"
+        );
+        assert_eq!(store.get(ParamId::MIC_HPF_HZ), 120.0);
+        assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.45);
+        assert!(store.get_bool(ParamId::ECHO_PING_PONG));
+        assert_eq!(store.get(ParamId::ECHO_SATURATION), 0.65);
+        assert_eq!(store.get(ParamId::ECHO_TO_REVERB_SEND), 0.35);
+        assert_eq!(store.get(ParamId::REVERB_PRE_DELAY_MS), 30.0);
+        assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 110.0);
+        assert_eq!(store.get(ParamId::FX_RETURN_LEVEL), 0.85);
+        assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
+
+        // Legacy preset without Mic or FX Rack keys resets FX Rack to safe defaults and
+        // keeps MIC_ENABLED = false.
+        let legacy = SoundPreset::from_json(
+            r#"{"schema_version": 1, "name": "Legacy", "parameters": {"echo_feedback": 0.5}}"#,
+        )
+        .unwrap();
+        legacy.apply(&store).unwrap();
+        assert!(!store.get_bool(ParamId::MIC_ENABLED));
+        assert_eq!(store.get(ParamId::FX_RETURN_LEVEL), 1.0);
+        assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
+        assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 80.0);
+        assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.0);
+
+        // AppSettings persists mic_input_device cleanly and loads legacy files without it.
+        let dir = temp_settings_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let settings = AppSettings {
+            mic_input_device: Some("Shure SM7B (USB)".into()),
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        let loaded = load_settings_file(&path).unwrap().unwrap();
+        assert_eq!(loaded.mic_input_device.as_deref(), Some("Shure SM7B (USB)"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

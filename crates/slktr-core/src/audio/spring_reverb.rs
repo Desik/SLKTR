@@ -84,7 +84,7 @@ impl SpringLine {
         }
         let damped = self.damp.process(dispersed);
         let feedback_signal = self.highpass.highpass(damped);
-        let next = input + feedback_signal * feedback;
+        let next = 2.0 * ((input + feedback_signal * feedback) * 0.5).tanh();
         self.delay
             .write(if next.abs() < 1.0e-20 { 0.0 } else { next });
         dispersed
@@ -104,8 +104,10 @@ pub struct SpringReverb {
     left: [SpringLine; SPRING_COUNT],
     right: [SpringLine; SPRING_COUNT],
     decay: Smoothed,
+    damping: Smoothed,
     tone: Smoothed,
     cached_tone: f32,
+    cached_damping: f32,
     dc_left: OnePole,
     dc_right: OnePole,
     sample_rate: f32,
@@ -125,20 +127,24 @@ impl SpringReverb {
                 )
             }),
             decay: Smoothed::with_coeff(0.7, 0.001),
+            damping: Smoothed::with_coeff(0.42, 0.001),
             tone: Smoothed::with_coeff(0.5, 0.001),
             cached_tone: -1.0,
+            cached_damping: -1.0,
             dc_left: OnePole::new(sample_rate, 55.0),
             dc_right: OnePole::new(sample_rate, 55.0),
             sample_rate,
         };
-        reverb.update_tone_cutoffs(0.5);
+        reverb.update_tone_cutoffs(0.5, 0.42);
         reverb
     }
 
     #[inline]
-    fn update_tone_cutoffs(&mut self, tone: f32) {
+    fn update_tone_cutoffs(&mut self, tone: f32, damping: f32) {
         self.cached_tone = tone;
-        let cutoff = 700.0 * 18.0f32.powf(tone);
+        self.cached_damping = damping;
+        let bright = (tone * (1.0 - damping * 0.55)).clamp(0.0, 1.0);
+        let cutoff = 700.0 * 18.0f32.powf(bright);
         for spring in &mut self.left {
             spring.set_cutoff(self.sample_rate, cutoff);
         }
@@ -151,6 +157,10 @@ impl SpringReverb {
         self.decay.set(amount.clamp(0.0, 1.0));
     }
 
+    pub fn set_damping(&mut self, amount: f32) {
+        self.damping.set(amount.clamp(0.0, 1.0));
+    }
+
     pub fn set_tone(&mut self, amount: f32) {
         self.tone.set(amount.clamp(0.0, 1.0));
     }
@@ -158,10 +168,13 @@ impl SpringReverb {
     #[inline]
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
         let decay = self.decay.next();
+        let damping = self.damping.next();
         let tone = self.tone.next();
         let feedback = 0.46 + decay * 0.49;
-        if (tone - self.cached_tone).abs() > 2.0e-3 {
-            self.update_tone_cutoffs(tone);
+        if (tone - self.cached_tone).abs() > 2.0e-3
+            || (damping - self.cached_damping).abs() > 2.0e-3
+        {
+            self.update_tone_cutoffs(tone, damping);
         }
         let input_gain = 0.20;
 

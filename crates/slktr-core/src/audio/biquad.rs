@@ -102,6 +102,40 @@ impl Biquad {
         )
     }
 
+    /// Second-order low-shelf EQ with slope `S = 1.0`.
+    pub fn low_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let a = 10f32.powf(gain_db / 40.0);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let two_sqrt_a_alpha = sin * (2.0 * a).sqrt();
+        Self::from_coeffs(
+            a * ((a + 1.0) - (a - 1.0) * cos + two_sqrt_a_alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+            a * ((a + 1.0) - (a - 1.0) * cos - two_sqrt_a_alpha),
+            (a + 1.0) + (a - 1.0) * cos + two_sqrt_a_alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+            (a + 1.0) + (a - 1.0) * cos - two_sqrt_a_alpha,
+        )
+    }
+
+    /// Second-order high-shelf EQ with slope `S = 1.0`.
+    pub fn high_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+        let freq = freq.clamp(10.0, sample_rate * 0.49);
+        let a = 10f32.powf(gain_db / 40.0);
+        let omega = TAU * freq / sample_rate;
+        let (sin, cos) = omega.sin_cos();
+        let two_sqrt_a_alpha = sin * (2.0 * a).sqrt();
+        Self::from_coeffs(
+            a * ((a + 1.0) + (a - 1.0) * cos + two_sqrt_a_alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+            a * ((a + 1.0) + (a - 1.0) * cos - two_sqrt_a_alpha),
+            (a + 1.0) - (a - 1.0) * cos + two_sqrt_a_alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos),
+            (a + 1.0) - (a - 1.0) * cos - two_sqrt_a_alpha,
+        )
+    }
+
     /// Second-order band-pass with cutoff `freq` and quality `q`.
     pub fn bandpass(sample_rate: f32, freq: f32, q: f32) -> Self {
         let freq = freq.clamp(10.0, sample_rate * 0.49);
@@ -152,6 +186,14 @@ impl Biquad {
 
     pub fn set_bandpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
         self.replace_preserving_state(Self::bandpass(sample_rate, freq, q));
+    }
+
+    pub fn set_low_shelf(&mut self, sample_rate: f32, freq: f32, gain_db: f32) {
+        self.replace_preserving_state(Self::low_shelf(sample_rate, freq, gain_db));
+    }
+
+    pub fn set_high_shelf(&mut self, sample_rate: f32, freq: f32, gain_db: f32) {
+        self.replace_preserving_state(Self::high_shelf(sample_rate, freq, gain_db));
     }
 
     #[inline]
