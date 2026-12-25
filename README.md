@@ -27,9 +27,9 @@
 
 ## What’s new in 0.1.9
 
-- **Mic Channel with Talkover.** Open **MIC** in the top bar for a dedicated preamp strip with its own capture stream (isolated from Deck A/B LIVE inputs), `-60` to `+12 dB` gain, 12 dB/oct HPF (`OFF` or `20–300 Hz`), 2-band vocal EQ, click-free `MUTE`, momentary `PTT`, automatic Talkover music ducking, post-mute Echo/Reverb sends, and live Peak/RMS metering.
-- **Sound System FX Rack.** Unified stereo Send/Return bus with Tape Echo saturation (`SAT`), ping-pong (`PP`), one-way echo-to-reverb cross-feed (`→VERB`), Spring Reverb damping and stereo pre-delay (`PRE`, `0–120 ms`), return HPF (`80 Hz` default), master `FX LVL`, and click-free `FX KILL`.
-- **Mouse wheel & momentary safety.** Scroll any knob or fader (`2%` per notch, `0.2%` with `Shift`; Mic HPF steps `OFF` to `20 Hz`). All momentary controls—including Mic `PTT`—share one hold table so controls never stick on focus loss, modals, or MIDI unplugs.
+- **Talk over the mix.** Open **MIC** in the top bar and plug in a microphone. Turn on **TALKOVER** and the music drops while you speak, then comes back.
+- **More dub in the FX.** Push the tape echo with saturation and ping-pong, feed it into the reverb, and cut it all with **FX KILL**.
+- **Scroll to mix.** Move any knob or fader with the mouse wheel. Hold Shift for fine steps.
 - **CLI & MCP parity.** `slktr-cli` and `slktr-mcp` now read and control the Mic Channel and Sound System FX Rack, surface `deck.load` decode errors directly, and report clean shutdown status on `slktr://status`.
 
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
