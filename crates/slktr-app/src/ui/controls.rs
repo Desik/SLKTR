@@ -2486,4 +2486,236 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn wheel_blocks_all_new_mic_and_fx_knobs_behind_modals_reset_and_learn() {
+        type BlockFn = fn(&mut State);
+        let blocks: [(&str, BlockFn); 4] = [
+            ("confirm modal", |s| s.ask(PendingModal::Stop)),
+            ("editor modal", State::open_smart_crate_modal_create),
+            ("MIDI Learn", State::toggle_midi_learn),
+            ("armed RESET LIBRARY", |s| {
+                s.toggle_hamburger();
+                s.arm_library_reset(true);
+            }),
+        ];
+        let knobs: [(&str, ParamId); 14] = [
+            ("mic-gain", ParamId::MIC_GAIN_DB),
+            ("mic-hpf", ParamId::MIC_HPF_HZ),
+            ("mic-eq-low", ParamId::MIC_EQ_LOW_DB),
+            ("mic-eq-high", ParamId::MIC_EQ_HIGH_DB),
+            ("mic-talkover-depth", ParamId::MIC_TALKOVER_DEPTH_DB),
+            ("mic-talkover-threshold", ParamId::MIC_TALKOVER_THRESHOLD_DB),
+            ("mic-echo-send", ParamId::MIC_ECHO_SEND),
+            ("mic-reverb-send", ParamId::MIC_REVERB_SEND),
+            ("dj-master-mic", ParamId::MIC_GAIN_DB),
+            ("echo-saturation", ParamId::ECHO_SATURATION),
+            ("echo-to-reverb", ParamId::ECHO_TO_REVERB_SEND),
+            ("reverb-pre-delay", ParamId::REVERB_PRE_DELAY_MS),
+            ("fx-return-hpf", ParamId::FX_RETURN_HPF_HZ),
+            ("fx-return-level", ParamId::FX_RETURN_LEVEL),
+        ];
+
+        for (block_name, block) in blocks {
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+                state.mic_visible = true;
+                state.fx_visible = true;
+                state.params.set(ParamId::MIC_HPF_HZ, 0.0);
+            });
+            rig.0.update(|state, _| block(state));
+            assert!(rig.0.state.wheel_edits_blocked(), "{block_name}");
+            rig.0.frame(FRAME);
+
+            for (key, id) in knobs {
+                let before = rig.0.state.param(id);
+                let dir = if id == ParamId::FX_RETURN_LEVEL {
+                    -1.0
+                } else {
+                    1.0
+                };
+                rig.wheel(key, notch(dir, false));
+                assert_eq!(
+                    rig.0.state.param(id),
+                    before,
+                    "{key} must ignore wheel while blocked by {block_name}"
+                );
+            }
+            assert_eq!(
+                rig.0.state.learn.armed(),
+                None,
+                "wheel must never arm MIDI Learn ({block_name})"
+            );
+        }
+    }
+
+    fn rect_inside(child: [f32; 4], parent: [f32; 4], eps: f32) -> bool {
+        child[0] >= parent[0] - eps
+            && child[1] >= parent[1] - eps
+            && child[0] + child[2] <= parent[0] + parent[2] + eps
+            && child[1] + child[3] <= parent[1] + parent[3] + eps
+    }
+
+    fn rects_overlap(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+        let x_overlap = a[0] + a[2] > b[0] + eps && b[0] + b[2] > a[0] + eps;
+        let y_overlap = a[1] + a[3] > b[1] + eps && b[1] + b[3] > a[1] + eps;
+        x_overlap && y_overlap
+    }
+
+    #[test]
+    fn mic_fx_and_master_layouts_fit_without_overflow_or_overlap_at_min_window_size() {
+        let (win_w, win_h) = crate::MIN_WINDOW_SIZE;
+        let window_rect = [0.0, 0.0, win_w, win_h];
+
+        for layout in [
+            crate::preset::LayoutMode::DualDeck,
+            crate::preset::LayoutMode::SingleDeck,
+        ] {
+            for library_visible in [false, true] {
+                let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+                    state.settings.layout = layout;
+                    state.library_visible = library_visible;
+                    state.mic_visible = true;
+                    state.fx_visible = true;
+                });
+                // Extra frame after layout settles.
+                rig.0.frame(FRAME);
+
+                // 1. Mic Channel strip and all its controls stay within strip bounds with zero overlap.
+                let mic_strip = rig.rect("mic-channel-strip");
+                assert!(
+                    rect_inside(mic_strip, window_rect, 1.0),
+                    "{layout:?} lib={library_visible}: mic-channel-strip overflowed window: {mic_strip:?}"
+                );
+                let mic_controls = [
+                    "mic-enabled",
+                    "mic-capture-badge",
+                    "mic-gain",
+                    "mic-hpf",
+                    "mic-eq-low",
+                    "mic-eq-high",
+                    "mic-mute",
+                    "mic-ptt",
+                    "mic-talkover",
+                    "mic-talkover-depth",
+                    "mic-talkover-threshold",
+                    "mic-echo-send",
+                    "mic-reverb-send",
+                    "mic-level-meter",
+                ];
+                let mic_rects: Vec<(&str, [f32; 4])> =
+                    mic_controls.iter().map(|&k| (k, rig.rect(k))).collect();
+                for (key, rect) in &mic_rects {
+                    assert!(
+                        rect[2] > 0.0 && rect[3] > 0.0,
+                        "{layout:?} lib={library_visible}: {key} collapsed: {rect:?}"
+                    );
+                    assert!(
+                        rect_inside(*rect, mic_strip, 1.5),
+                        "{layout:?} lib={library_visible}: {key} {rect:?} overflowed mic-channel-strip {mic_strip:?}"
+                    );
+                }
+                for i in 0..mic_rects.len() {
+                    for j in (i + 1)..mic_rects.len() {
+                        assert!(
+                            !rects_overlap(mic_rects[i].1, mic_rects[j].1, 0.5),
+                            "{layout:?} lib={library_visible}: {} {:?} overlapped {} {:?}",
+                            mic_rects[i].0,
+                            mic_rects[i].1,
+                            mic_rects[j].0,
+                            mic_rects[j].1
+                        );
+                    }
+                }
+
+                // 2. Sound System FX Rack (Tape Echo & Reverb / FX Return) controls fit without overlap.
+                let fx_controls = [
+                    "echo-time",
+                    "echo-feedback",
+                    "echo-tone",
+                    "echo-saturation",
+                    "echo-mod",
+                    "echo-to-reverb",
+                    "echo-return",
+                    "echo-tap",
+                    "echo-sync",
+                    "echo-division",
+                    "echo-clock-sync",
+                    "echo-ping-pong",
+                    "reverb-size",
+                    "reverb-tone",
+                    "reverb-damp",
+                    "reverb-return",
+                    "reverb-pre-delay",
+                    "fx-return-hpf",
+                    "fx-return-level",
+                    "reverb-type",
+                    "fx-return-kill",
+                ];
+                let fx_rects: Vec<(&str, [f32; 4])> =
+                    fx_controls.iter().map(|&k| (k, rig.rect(k))).collect();
+                for (key, rect) in &fx_rects {
+                    assert!(
+                        rect[2] > 0.0 && rect[3] > 0.0,
+                        "{layout:?} lib={library_visible}: {key} collapsed: {rect:?}"
+                    );
+                    assert!(
+                        rect_inside(*rect, window_rect, 1.0),
+                        "{layout:?} lib={library_visible}: {key} {rect:?} overflowed window {window_rect:?}"
+                    );
+                }
+                for i in 0..fx_rects.len() {
+                    for j in (i + 1)..fx_rects.len() {
+                        assert!(
+                            !rects_overlap(fx_rects[i].1, fx_rects[j].1, 0.5),
+                            "{layout:?} lib={library_visible}: {} {:?} overlapped {} {:?}",
+                            fx_rects[i].0,
+                            fx_rects[i].1,
+                            fx_rects[j].0,
+                            fx_rects[j].1
+                        );
+                    }
+                }
+
+                // 3. Unified Master panel center controls stay within dj-master bounds with zero overlap.
+                let master = rig.rect("dj-master");
+                assert!(
+                    rect_inside(master, window_rect, 1.0),
+                    "{layout:?} lib={library_visible}: dj-master overflowed window: {master:?}"
+                );
+                let master_controls = [
+                    "dj-master-gr",
+                    "dj-master-gain",
+                    "dj-master-mic",
+                    "dj-phones-level",
+                    "dj-master-cue-mix",
+                    "dj-master-cue-split",
+                ];
+                let master_rects: Vec<(&str, [f32; 4])> =
+                    master_controls.iter().map(|&k| (k, rig.rect(k))).collect();
+                for (key, rect) in &master_rects {
+                    assert!(
+                        rect[2] > 0.0 && rect[3] > 0.0,
+                        "{layout:?} lib={library_visible}: {key} collapsed: {rect:?}"
+                    );
+                    assert!(
+                        rect_inside(*rect, master, 1.5),
+                        "{layout:?} lib={library_visible}: {key} {rect:?} overflowed dj-master {master:?}"
+                    );
+                }
+                for i in 0..master_rects.len() {
+                    for j in (i + 1)..master_rects.len() {
+                        assert!(
+                            !rects_overlap(master_rects[i].1, master_rects[j].1, 0.5),
+                            "{layout:?} lib={library_visible}: {} {:?} overlapped {} {:?}",
+                            master_rects[i].0,
+                            master_rects[i].1,
+                            master_rects[j].0,
+                            master_rects[j].1
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
