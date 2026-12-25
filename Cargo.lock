@@ -4077,7 +4077,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slktr"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "arc-swap",
  "cpal",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-cli"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "clap",
  "serde",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hound",
  "lofty",
@@ -4122,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-ipc"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "interprocess",
  "serde",
@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-mcp"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "clap",
  "serde",

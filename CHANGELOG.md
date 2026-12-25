@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.9 - 2026-12-24
+
+### Mic Channel
+
+- **Dedicated Mic strip and capture stream.** Toggle the `MIC` strip from the top bar to open a full preamp with its own `CaptureState` (isolated from Deck A and Deck B LIVE inputs, or sharing the hardware stream if the same device is chosen). The chosen input device persists in `settings.json`.
+- **Preamp, EQ, Mute and Push-to-Talk.** Control Enable, Gain/Trim (`-60` to `+12 dB`, also linked to the center Master `MIC` knob), a 12 dB/oct HPF (`OFF` or `20–300 Hz`), 2-band vocal shelf EQ (`180 Hz` low and `4.5 kHz` high), click-free `MUTE`, momentary `PTT`, and live Peak/RMS metering.
+- **Talkover ducking.** Enable Talkover with configurable `DEPTH` (`-24` to `0 dB`), `THRESH` (`-48` to `-6 dB`) and live ducking readout. Talkover ducks Decks A/B, Sampler dry and FX-OFF clean bypass while leaving Mic Direct, Dub Siren and FX returns unducked.
+- **Post-mute FX sends and routing.** Mic Echo and Reverb sends tap post-fader and post-mute so existing tails decay naturally when you mute or release `PTT`. Mic Direct rejoins after the Dub Filter and Colour Filter, before Bus Glue and the Lookahead Limiter.
+
+### Sound System FX Rack
+
+- **Unified stereo Send/Return FX bus.** Decks A/B, Mic, Dub Siren, Sampler and Aux Punch feed a single pure-Rust `SoundSystemFxRack` with Tape Echo and Spring/Room Reverb.
+- **Tape Echo upgrades.** Added tape saturation (`SAT`), stereo ping-pong (`PP`) and one-way echo-to-reverb cross-feed (`→VERB`) with bounded feedback stability.
+- **Reverb and Master Return controls.** Added Spring Reverb damping, stereo pre-delay (`PRE`, `0–120 ms`), a wet return 12 dB/oct HPF (`HPF`, default `80 Hz`), master FX return level (`FX LVL`) and click-free return kill/bypass (`FX KILL`). Global Stop flushes all echo, reverb and pre-delay tails cleanly.
+
+### Interface, controls and MIDI
+
+- **Mouse wheel control.** Scroll on knobs and faders (`2%` per notch, `0.2%` with `Shift`). Wheel input is blocked behind modals, armed `RESET LIBRARY` and MIDI Learn, and Mic HPF steps cleanly between `OFF` and `20 Hz`.
+- **MIDI Learn and presets.** Every new Mic and Sound System FX Rack control supports MIDI Learn, including momentary Push-to-Talk (`MicPtt`). Sound Presets recall FX Rack and Mic DSP/send parameters while keeping an `OFF` Mic silent and releasing `PTT`.
+- **Native Rune scrollbar.** Replaced the `rune-kit` scrollbar with Rune’s native scrollbar and removed the `rune-kit` dependency.
+- **Cleaner modals, popovers and closing.** Only one modal and one popover can stay open at a time. `RESET LIBRARY` disarms whenever the menu closes (including with `F11`). `Alt+F4` and the window close buttons now open the exit prompt on top of open Smart Crate or tag editors, keeping your text if you cancel.
+
+### Control from outside the app (`slktr-cli` and `slktr-mcp`)
+
+- **Mic and FX parity.** Added `mic.status`, `mic.set`, `fx.status` and `fx.set` JSON-RPC IPC methods, `slktr-cli mic status|set` and `slktr-cli fx status|set` commands, and `slktr_mic_status`, `slktr_mic_set`, `slktr_fx_status` and `slktr_fx_set` MCP tools. `app.status`, `slktr-cli status` and `slktr://status` now include `mic` and `fx` summaries.
+- **Direct decode failure reporting.** `slktr_deck_load` (`deck.load`) now waits for decode completion and returns decode errors directly (and exposes `load_error` on deck status) while leaving the previous track intact.
+- **Deterministic shutdown status.** Closing SLKTR returns `APP_CLOSING` (`not_running`), so `slktr://status` reports `{"running": false}` cleanly during shutdown instead of an error.
+
+### Stability and release packaging
+
+- **Momentary hold tracking.** Punches, momentary kills, pitch nudge, Dub Siren and Mic `PTT` share one hold table so controls never stick on focus loss, modals, modifier changes, MIDI Learn toggles, MIDI unplugs, Global Stop or preset recall. Siren `LATCH` behaves the same across keyboard, MIDI and UI.
+- **Deck, backspin and sampler loads.** Deck loads now track a single state so failed or refused loads keep the loaded track, `STOP`/pause during load cancels autoplay and `NEXT` never confuses target loads. Pressing `PLAY` before a backspin starts no longer blocks future backspins, and failed pad loads no longer wipe newer loads on the same pad.
+- **Independent LIVE streams and AutoDJ phase.** Changing one LIVE deck’s input or rescanning devices leaves other active streams untouched; an `OFF` input stays silent on preset recall and `FILE → LIVE → FILE` stays paused. AutoDJ now derives its phase directly from active jobs and reports cleanup as its own phase.
+- **Library save recovery.** Background library saving retries with backoff if the save worker dies and records any final exit save failure in `library-save-failed.txt` for the next start.
+- **Verification and packages.** Added repository invariant tests (`repo_invariants.rs`) and `scripts/verify.ps1`. Unified release archive names (`SLKTR-<version>-windows-x64.zip`, `-macos-arm64.zip`, `-linux-x64.tar.gz`) with one verified `SHA256SUMS.txt` and removed outdated testing notes from the README.
+
 ## 0.1.8 - 2026-12-23
 
 ### Before you upgrade
