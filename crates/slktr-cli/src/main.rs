@@ -51,7 +51,12 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
     let Cli { global, command } = cli;
     let needs_app = matches!(
         command,
-        Command::Ping | Command::Status | Command::Reload | Command::Deck(_)
+        Command::Ping
+            | Command::Status
+            | Command::Reload
+            | Command::Deck(_)
+            | Command::Mic(_)
+            | Command::Fx(_)
     );
     let flag = |name: &str, value: &Option<String>| {
         value
@@ -81,6 +86,8 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
         Command::Status => live::status(&ctx),
         Command::Reload => live::reload(&ctx),
         Command::Deck(command) => live::deck(&ctx, command),
+        Command::Mic(command) => live::mic(&ctx, command),
+        Command::Fx(command) => live::fx(&ctx, command),
         Command::Library(command) => library::library(&ctx, command),
         Command::Crates(command) => library::crates(&ctx, command),
         Command::SmartCrates(command) => library::smart_crates(&ctx, command),

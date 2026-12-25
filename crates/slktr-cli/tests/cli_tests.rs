@@ -13,8 +13,10 @@ use slktr_core::track_meta::{
 };
 use slktr_ipc::protocol::{
     APP_TIMEOUT, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
-    DeckStatusResult, INTERNAL_ERROR, InstantDoubleParams, NoParams, PingResult, REJECTED,
-    ReloadResult, Reply, RpcError,
+    DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
+    FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, MicCaptureKind, MicSetParams,
+    MicStatusResult, NoParams, PingResult, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus,
+    RpcError,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::Read;
@@ -217,6 +219,81 @@ fn deck_status(deck: DeckId) -> DeckStatusResult {
     .unwrap()
 }
 
+fn mic_status() -> MicStatusResult {
+    MicStatusResult {
+        enabled: true,
+        device: Some("USB Mic".into()),
+        active_device: Some("USB Mic".into()),
+        capture_state: MicCaptureKind::Open,
+        capture_error: None,
+        gain_db: -6.0,
+        hpf_hz: 90.0,
+        eq_low_db: 2.0,
+        eq_high_db: -1.0,
+        mute: false,
+        ptt_active: false,
+        talkover_enabled: true,
+        talkover_depth_db: -12.0,
+        talkover_threshold_db: -28.0,
+        talkover_duck_db: 0.0,
+        talkover_active: false,
+        echo_send: 0.3,
+        reverb_send: 0.2,
+        peak_level: 0.5,
+        rms_level: 0.25,
+    }
+}
+
+fn fx_status() -> FxStatusResult {
+    FxStatusResult {
+        echo: EchoStatus {
+            enabled: true,
+            time_ms: 375.0,
+            sync: true,
+            division: EchoDivision::DottedEighth,
+            feedback: 0.65,
+            tone: 0.5,
+            filter_hz: 2_500.0,
+            saturation: 0.4,
+            ping_pong: true,
+            to_reverb_send: 0.35,
+            return_level: 0.7,
+        },
+        reverb: ReverbStatus {
+            enabled: true,
+            kind: ReverbKind::Room,
+            decay: 0.7,
+            damping: 0.4,
+            tone: 0.6,
+            pre_delay_ms: 25.0,
+            return_level: 0.55,
+        },
+        master_return: FxReturnStatus {
+            level: 0.9,
+            hpf_hz: 120.0,
+            kill: false,
+        },
+        sends: FxSendsStatus {
+            deck_a: FxSendPair {
+                echo: 0.4,
+                reverb: 0.1,
+            },
+            deck_b: FxSendPair {
+                echo: 0.25,
+                reverb: 0.25,
+            },
+            mic: FxSendPair {
+                echo: 0.3,
+                reverb: 0.2,
+            },
+            siren: FxSendPair {
+                echo: 0.3,
+                reverb: 0.5,
+            },
+        },
+    }
+}
+
 fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
     Ok(match command {
         AppCommand::AppPing(_) => Reply::Ping(PingResult {
@@ -229,11 +306,26 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
                 "pid": 4242,
                 "mode": {"console": "dj", "layout": "dual_deck"},
                 "audio_running": true, "master_deck": "a", "crossfader": 0.0,
-                "deck_a": deck_status(DeckId::A), "deck_b": deck_status(DeckId::B)
+                "deck_a": deck_status(DeckId::A), "deck_b": deck_status(DeckId::B),
+                "mic": {
+                    "enabled": true, "mute": false, "ptt_active": false,
+                    "capture_state": "open", "talkover_enabled": true,
+                    "talkover_active": false, "talkover_duck_db": 0.0,
+                    "peak_level": 0.5, "rms_level": 0.25
+                },
+                "fx": {
+                    "echo_enabled": true, "echo_sync": true, "echo_ping_pong": true,
+                    "reverb_enabled": true, "reverb_kind": "room",
+                    "return_level": 0.9, "return_hpf_hz": 120.0, "return_kill": false
+                }
             }))
             .unwrap(),
         )),
         AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
+        AppCommand::MicStatus(_) | AppCommand::MicSet(_) => {
+            Reply::MicStatus(Box::new(mic_status()))
+        }
+        AppCommand::FxStatus(_) | AppCommand::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
         AppCommand::LibraryReload(_) => Reply::Reload(ReloadResult {
             tracks: 3,
             crates: 2,
@@ -770,6 +862,172 @@ fn live_commands_reach_the_app() {
         (human.stdout.as_str(), human.stderr.as_str()),
         ("Deck A: play accepted\n", "")
     );
+}
+
+#[test]
+fn mic_and_fx_commands_reach_the_app() {
+    let sandbox = Sandbox::new();
+    let (_server, name, seen) = serve(answer);
+    let run = |args: &[&str]| sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], args);
+
+    let mic_json = run(&["mic", "status", "--json"]).json();
+    assert_eq!(mic_json["enabled"], true);
+    assert_eq!(mic_json["capture_state"], "open");
+    assert_eq!(take(&seen), [AppCommand::MicStatus(NoParams {})]);
+
+    let mic_set = run(&[
+        "mic",
+        "set",
+        "--enabled",
+        "true",
+        "--device",
+        "USB Mic",
+        "--gain",
+        "-6",
+        "--hpf",
+        "90",
+        "--eq-low",
+        "2",
+        "--eq-high",
+        "-1",
+        "--mute",
+        "false",
+        "--talkover",
+        "true",
+        "--talkover-depth",
+        "-12",
+        "--talkover-threshold",
+        "-28",
+        "--echo-send",
+        "0.3",
+        "--reverb-send",
+        "0.2",
+        "--json",
+    ])
+    .json();
+    assert_eq!(mic_set["device"], "USB Mic");
+    assert_eq!(
+        take(&seen),
+        [AppCommand::MicSet(MicSetParams {
+            enabled: Some(true),
+            device: Some("USB Mic".into()),
+            gain_db: Some(-6.0),
+            hpf_hz: Some(90.0),
+            eq_low_db: Some(2.0),
+            eq_high_db: Some(-1.0),
+            mute: Some(false),
+            talkover_enabled: Some(true),
+            talkover_depth_db: Some(-12.0),
+            talkover_threshold_db: Some(-28.0),
+            echo_send: Some(0.3),
+            reverb_send: Some(0.2),
+        })]
+    );
+
+    let fx_json = run(&["fx", "status", "--json"]).json();
+    assert_eq!(fx_json["echo"]["division"], "1/8d");
+    assert_eq!(fx_json["reverb"]["kind"], "room");
+    assert_eq!(take(&seen), [AppCommand::FxStatus(NoParams {})]);
+
+    let fx_set = run(&[
+        "fx",
+        "set",
+        "--echo-time",
+        "375",
+        "--echo-sync",
+        "true",
+        "--echo-division",
+        "1/8d",
+        "--echo-feedback",
+        "0.65",
+        "--echo-tone",
+        "0.5",
+        "--echo-filter",
+        "2500",
+        "--echo-saturation",
+        "0.4",
+        "--echo-ping-pong",
+        "true",
+        "--echo-to-reverb",
+        "0.35",
+        "--reverb-kind",
+        "room",
+        "--reverb-decay",
+        "0.7",
+        "--reverb-damping",
+        "0.4",
+        "--reverb-tone",
+        "0.6",
+        "--reverb-pre-delay",
+        "25",
+        "--return-level",
+        "0.9",
+        "--return-hpf",
+        "120",
+        "--return-kill",
+        "false",
+        "--deck-a-echo",
+        "0.4",
+        "--deck-b-reverb",
+        "0.25",
+        "--mic-echo",
+        "0.3",
+        "--siren-reverb",
+        "0.5",
+        "--json",
+    ])
+    .json();
+    assert_eq!(fx_set["master_return"]["hpf_hz"], 120.0);
+    assert_eq!(
+        take(&seen),
+        [AppCommand::FxSet(FxSetParams {
+            echo_time_ms: Some(375.0),
+            echo_sync: Some(true),
+            echo_division: Some(EchoDivision::DottedEighth),
+            echo_feedback: Some(0.65),
+            echo_tone: Some(0.5),
+            echo_filter_hz: Some(2_500.0),
+            echo_saturation: Some(0.4),
+            echo_ping_pong: Some(true),
+            echo_to_reverb_send: Some(0.35),
+            reverb_kind: Some(ReverbKind::Room),
+            reverb_decay: Some(0.7),
+            reverb_damping: Some(0.4),
+            reverb_tone: Some(0.6),
+            reverb_pre_delay_ms: Some(25.0),
+            return_level: Some(0.9),
+            return_hpf_hz: Some(120.0),
+            return_kill: Some(false),
+            deck_a_echo_send: Some(0.4),
+            deck_b_reverb_send: Some(0.25),
+            mic_echo_send: Some(0.3),
+            siren_reverb_send: Some(0.5),
+            ..Default::default()
+        })]
+    );
+
+    // `mic set` and `fx set` require at least one option.
+    for bad in [&["mic", "set", "--json"][..], &["fx", "set", "--json"]] {
+        assert_eq!(run(bad).json_error(2)["kind"], "usage", "{bad:?}");
+    }
+    assert!(take(&seen).is_empty());
+
+    let human_status = run(&["status"]).ok();
+    assert!(
+        human_status.stdout.contains("Mic\n"),
+        "{}",
+        human_status.stdout
+    );
+    assert!(
+        human_status.stdout.contains("FX Rack\n"),
+        "{}",
+        human_status.stdout
+    );
+    let human_mic = run(&["mic", "status"]).ok();
+    assert!(human_mic.stdout.contains("USB Mic"), "{}", human_mic.stdout);
+    let human_fx = run(&["fx", "status"]).ok();
+    assert!(human_fx.stdout.contains("Tape Echo"), "{}", human_fx.stdout);
+    assert!(human_fx.stdout.contains("FX Sends"), "{}", human_fx.stdout);
 }
 
 #[test]

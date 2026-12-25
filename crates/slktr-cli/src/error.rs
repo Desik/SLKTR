@@ -94,7 +94,9 @@ impl CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slktr_ipc::protocol::{APP_TIMEOUT, INTERNAL_ERROR, REJECTED, RpcError, SERVER_BUSY};
+    use slktr_ipc::protocol::{
+        APP_CLOSING, APP_TIMEOUT, INTERNAL_ERROR, REJECTED, RpcError, SERVER_BUSY,
+    };
     use std::time::Duration;
 
     #[test]
@@ -111,6 +113,7 @@ mod tests {
             (rpc(APP_TIMEOUT), 4, "timeout"),
             (rpc(SERVER_BUSY), 4, "busy"),
             (rpc(UNAUTHORIZED), 4, "unauthorized"),
+            (rpc(APP_CLOSING), 3, "not_running"),
             (rpc(INTERNAL_ERROR), 1, "ipc"),
         ] {
             assert_eq!((error.exit_code(), error.kind()), (exit, kind), "{error:?}");

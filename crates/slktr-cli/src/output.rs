@@ -10,8 +10,9 @@ use slktr_core::smart_crate::{MatchMode, SmartCrateRule, TextMatchOp};
 use slktr_core::track_meta::MusicalKey;
 use slktr_ipc::Redactor;
 use slktr_ipc::protocol::{
-    AppStatusResult, ConsoleKind, DeckId, DeckSource, DeckStatusResult, LayoutKind, PingResult,
-    ReloadResult,
+    AppStatusResult, ConsoleKind, DeckId, DeckSource, DeckStatusResult, EchoDivision,
+    FxStatusResult, LayoutKind, MicCaptureKind, MicStatusResult, PingResult, ReloadResult,
+    ReverbKind,
 };
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -778,7 +779,246 @@ impl Render for AppStatusResult {
             writeln!(out)?;
             deck.render(out)?;
         }
+        if let Some(mic) = &self.mic {
+            writeln!(out)?;
+            writeln!(out, "Mic")?;
+            let duck = if mic.talkover_active {
+                format!("-{:.1} dB", mic.talkover_duck_db)
+            } else {
+                "idle".into()
+            };
+            record(
+                out,
+                "  ",
+                &[
+                    ("enabled", on_off(mic.enabled)),
+                    ("capture", capture_kind_label(mic.capture_state).into()),
+                    ("mute", on_off(mic.mute)),
+                    ("ptt", on_off(mic.ptt_active)),
+                    (
+                        "talkover",
+                        format!("{} ({duck})", on_off(mic.talkover_enabled)),
+                    ),
+                    (
+                        "level",
+                        format!(
+                            "peak {:.0}% / rms {:.0}%",
+                            mic.peak_level * 100.0,
+                            mic.rms_level * 100.0
+                        ),
+                    ),
+                ],
+            )?;
+        }
+        if let Some(fx) = &self.fx {
+            writeln!(out)?;
+            writeln!(out, "FX Rack")?;
+            record(
+                out,
+                "  ",
+                &[
+                    (
+                        "echo",
+                        format!(
+                            "{} (sync {}, ping-pong {})",
+                            on_off(fx.echo_enabled),
+                            on_off(fx.echo_sync),
+                            on_off(fx.echo_ping_pong)
+                        ),
+                    ),
+                    (
+                        "reverb",
+                        format!(
+                            "{} ({})",
+                            on_off(fx.reverb_enabled),
+                            reverb_kind_label(fx.reverb_kind)
+                        ),
+                    ),
+                    (
+                        "return",
+                        format!(
+                            "{:.0}%, HPF {:.0} Hz, kill {}",
+                            fx.return_level * 100.0,
+                            fx.return_hpf_hz,
+                            on_off(fx.return_kill)
+                        ),
+                    ),
+                ],
+            )?;
+        }
         Ok(())
+    }
+}
+
+fn capture_kind_label(kind: MicCaptureKind) -> &'static str {
+    match kind {
+        MicCaptureKind::Off => "off",
+        MicCaptureKind::Open => "open",
+        MicCaptureKind::NoDevice => "no device",
+        MicCaptureKind::Failed => "failed",
+        MicCaptureKind::Lost => "lost",
+    }
+}
+
+fn echo_division_label(division: EchoDivision) -> &'static str {
+    match division {
+        EchoDivision::Quarter => "1/4",
+        EchoDivision::DottedEighth => "1/8d",
+        EchoDivision::Eighth => "1/8",
+    }
+}
+
+fn reverb_kind_label(kind: ReverbKind) -> &'static str {
+    match kind {
+        ReverbKind::Spring => "spring",
+        ReverbKind::Room => "room",
+    }
+}
+
+impl Render for MicStatusResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "Mic")?;
+        let hpf = if self.hpf_hz < 20.0 {
+            "off".into()
+        } else {
+            format!("{:.0} Hz", self.hpf_hz)
+        };
+        let talkover = format!(
+            "{} (depth {:.1} dB, threshold {:.1} dB, {})",
+            on_off(self.talkover_enabled),
+            self.talkover_depth_db,
+            self.talkover_threshold_db,
+            if self.talkover_active {
+                format!("ducking -{:.1} dB", self.talkover_duck_db)
+            } else {
+                "idle".into()
+            }
+        );
+        let mut fields = vec![
+            ("enabled", on_off(self.enabled)),
+            (
+                "device",
+                self.device
+                    .clone()
+                    .unwrap_or_else(|| "system default".into()),
+            ),
+            ("capture", capture_kind_label(self.capture_state).into()),
+            ("gain", format!("{:+.1} dB", self.gain_db)),
+            ("hpf", hpf),
+            (
+                "eq",
+                format!(
+                    "low {:+.1} dB, high {:+.1} dB",
+                    self.eq_low_db, self.eq_high_db
+                ),
+            ),
+            ("mute", on_off(self.mute)),
+            ("ptt", on_off(self.ptt_active)),
+            ("talkover", talkover),
+            (
+                "sends",
+                format!(
+                    "echo {:.0}%, reverb {:.0}%",
+                    self.echo_send * 100.0,
+                    self.reverb_send * 100.0
+                ),
+            ),
+            (
+                "level",
+                format!(
+                    "peak {:.0}% / rms {:.0}%",
+                    self.peak_level * 100.0,
+                    self.rms_level * 100.0
+                ),
+            ),
+        ];
+        if let Some(error) = &self.capture_error {
+            fields.push(("error", error.clone()));
+        }
+        record(out, "  ", &fields)
+    }
+}
+
+impl Render for FxStatusResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "Tape Echo")?;
+        record(
+            out,
+            "  ",
+            &[
+                ("enabled", on_off(self.echo.enabled)),
+                (
+                    "delay",
+                    format!(
+                        "{:.0} ms (sync {}, division {})",
+                        self.echo.time_ms,
+                        on_off(self.echo.sync),
+                        echo_division_label(self.echo.division)
+                    ),
+                ),
+                ("feedback", format!("{:.0}%", self.echo.feedback * 100.0)),
+                ("tone", format!("{:.0}%", self.echo.tone * 100.0)),
+                ("filter", format!("{:.0} Hz", self.echo.filter_hz)),
+                (
+                    "saturation",
+                    format!("{:.0}%", self.echo.saturation * 100.0),
+                ),
+                ("ping-pong", on_off(self.echo.ping_pong)),
+                (
+                    "echo->reverb",
+                    format!("{:.0}%", self.echo.to_reverb_send * 100.0),
+                ),
+                ("return", format!("{:.0}%", self.echo.return_level * 100.0)),
+            ],
+        )?;
+        writeln!(out)?;
+        writeln!(out, "Reverb")?;
+        record(
+            out,
+            "  ",
+            &[
+                ("enabled", on_off(self.reverb.enabled)),
+                ("kind", reverb_kind_label(self.reverb.kind).into()),
+                ("decay", format!("{:.0}%", self.reverb.decay * 100.0)),
+                ("damping", format!("{:.0}%", self.reverb.damping * 100.0)),
+                ("tone", format!("{:.0}%", self.reverb.tone * 100.0)),
+                ("pre-delay", format!("{:.0} ms", self.reverb.pre_delay_ms)),
+                (
+                    "return",
+                    format!("{:.0}%", self.reverb.return_level * 100.0),
+                ),
+            ],
+        )?;
+        writeln!(out)?;
+        writeln!(out, "FX Return")?;
+        record(
+            out,
+            "  ",
+            &[
+                ("level", format!("{:.0}%", self.master_return.level * 100.0)),
+                ("hpf", format!("{:.0} Hz", self.master_return.hpf_hz)),
+                ("kill", on_off(self.master_return.kill)),
+            ],
+        )?;
+        writeln!(out)?;
+        writeln!(out, "FX Sends")?;
+        let pair = |p: slktr_ipc::protocol::FxSendPair| {
+            format!(
+                "echo {:.0}%, reverb {:.0}%",
+                p.echo * 100.0,
+                p.reverb * 100.0
+            )
+        };
+        record(
+            out,
+            "  ",
+            &[
+                ("deck a", pair(self.sends.deck_a)),
+                ("deck b", pair(self.sends.deck_b)),
+                ("mic", pair(self.sends.mic)),
+                ("siren", pair(self.sends.siren)),
+            ],
+        )
     }
 }
 

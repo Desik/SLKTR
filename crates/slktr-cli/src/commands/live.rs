@@ -1,13 +1,14 @@
 //! Commands answered by the running app.
 
 use super::Context;
-use crate::cli::{Deck, DeckCommand};
+use crate::cli::{Deck, DeckCommand, FxCommand, MicCommand};
 use crate::error::{CliError, CliResult};
 use crate::output::{Accepted, Reload, redact};
 use slktr_ipc::protocol::{
     AppPing, AppStatus, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad,
-    DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus, DeckTogglePlay,
-    InstantDoubleParams, LibraryReload, Method, NoParams,
+    DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus, DeckTogglePlay, FxSet,
+    FxSetParams, FxStatus, InstantDoubleParams, LibraryReload, Method, MicSet, MicSetParams,
+    MicStatus, NoParams,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -90,6 +91,69 @@ pub fn deck(ctx: &Context, command: &DeckCommand) -> CliResult {
         ok: true,
         message: format!("Deck {deck:?}: {done}"),
     })
+}
+
+pub fn mic(ctx: &Context, command: &MicCommand) -> CliResult {
+    match command {
+        MicCommand::Status => ctx.out.emit(&call::<MicStatus>(ctx, &NoParams {})?),
+        MicCommand::Set(args) => {
+            let params = MicSetParams {
+                enabled: args.enabled,
+                device: args.device.clone(),
+                gain_db: args.gain_db,
+                hpf_hz: args.hpf_hz,
+                eq_low_db: args.eq_low_db,
+                eq_high_db: args.eq_high_db,
+                mute: args.mute,
+                talkover_enabled: args.talkover_enabled,
+                talkover_depth_db: args.talkover_depth_db,
+                talkover_threshold_db: args.talkover_threshold_db,
+                echo_send: args.echo_send,
+                reverb_send: args.reverb_send,
+            };
+            ctx.out.emit(&call::<MicSet>(ctx, &params)?)
+        }
+    }
+}
+
+pub fn fx(ctx: &Context, command: &FxCommand) -> CliResult {
+    match command {
+        FxCommand::Status => ctx.out.emit(&call::<FxStatus>(ctx, &NoParams {})?),
+        FxCommand::Set(args) => {
+            let params = FxSetParams {
+                echo_enabled: args.echo_enabled,
+                echo_time_ms: args.echo_time_ms,
+                echo_sync: args.echo_sync,
+                echo_division: args.echo_division.map(Into::into),
+                echo_feedback: args.echo_feedback,
+                echo_tone: args.echo_tone,
+                echo_filter_hz: args.echo_filter_hz,
+                echo_saturation: args.echo_saturation,
+                echo_ping_pong: args.echo_ping_pong,
+                echo_to_reverb_send: args.echo_to_reverb_send,
+                echo_return_level: args.echo_return_level,
+                reverb_enabled: args.reverb_enabled,
+                reverb_kind: args.reverb_kind.map(Into::into),
+                reverb_decay: args.reverb_decay,
+                reverb_damping: args.reverb_damping,
+                reverb_tone: args.reverb_tone,
+                reverb_pre_delay_ms: args.reverb_pre_delay_ms,
+                reverb_return_level: args.reverb_return_level,
+                return_level: args.return_level,
+                return_hpf_hz: args.return_hpf_hz,
+                return_kill: args.return_kill,
+                deck_a_echo_send: args.deck_a_echo_send,
+                deck_a_reverb_send: args.deck_a_reverb_send,
+                deck_b_echo_send: args.deck_b_echo_send,
+                deck_b_reverb_send: args.deck_b_reverb_send,
+                mic_echo_send: args.mic_echo_send,
+                mic_reverb_send: args.mic_reverb_send,
+                siren_echo_send: args.siren_echo_send,
+                siren_reverb_send: args.siren_reverb_send,
+            };
+            ctx.out.emit(&call::<FxSet>(ctx, &params)?)
+        }
+    }
 }
 
 /// An existing local file is sent as an absolute path, since the app has its own working
