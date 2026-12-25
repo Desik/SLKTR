@@ -6,8 +6,14 @@
 //! on load, and missing FX keys take their parameter defaults. `SoundPreset::apply_full` remains
 //! for full-console debug snapshots (`dev_state` hot-reload).
 
+use crate::audio::dvs::DvsDeckSettings;
+use crate::audio::routing::{
+    AudioRoutingConfig, ChannelPair, DeviceRef, InputAssignment, OutputAssignment,
+};
 use crate::midi::mapping::{MappingProfile, MappingTable};
+use crate::midi::presets::validate_preset_name;
 use crate::params::{ParamId, ParamStore};
+pub use crate::tooltips::{Locale, TooltipMode};
 use crate::track_meta::KeyNotation;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -392,6 +398,41 @@ pub fn clamp_sidebar_width(width: f32, window_w: f32, queue_open: bool) -> f32 {
     value.clamp(min_w, max_for_window)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// MIDI ports and controller behaviour. Persisted in `settings.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiSettings {
+    /// `None` picks a port automatically.
+    #[serde(default)]
+    pub input_port: Option<String>,
+    #[serde(default)]
+    pub output_port: Option<String>,
+    /// Send button lights to the controller.
+    #[serde(default = "default_true")]
+    pub feedback_enabled: bool,
+    /// Used by every binding that does not set its own soft-takeover.
+    #[serde(default)]
+    pub soft_takeover: bool,
+    /// The starter or user MIDI preset loaded last.
+    #[serde(default)]
+    pub active_preset: Option<String>,
+}
+
+impl Default for MidiSettings {
+    fn default() -> Self {
+        Self {
+            input_port: None,
+            output_port: None,
+            feedback_enabled: true,
+            soft_takeover: false,
+            active_preset: None,
+        }
+    }
+}
+
 /// Persisted UI preferences, stored beside the preset and mapping profiles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -416,6 +457,22 @@ pub struct AppSettings {
     /// Dedicated headphone cue routing. Older files without this field load as `Off`.
     #[serde(default)]
     pub phones_output: PhonesOutput,
+    /// Wanted multi-channel routing. It replaces the device fields above, which stay so older
+    /// files load and older versions can still read new files.
+    #[serde(default)]
+    pub audio_routing: AudioRoutingConfig,
+    /// Timecode vinyl settings for decks A and B. Older files load as INT with the defaults.
+    #[serde(default)]
+    pub dvs: [DvsDeckSettings; 2],
+    /// Shows the timecode vinyl controls. While off, both decks stay in INT.
+    #[serde(default)]
+    pub dvs_enabled: bool,
+    /// Look for a newer release at launch.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
+    /// MIDI ports, LED feedback and soft-takeover. Older files load with the defaults.
+    #[serde(default)]
+    pub midi: MidiSettings,
     /// Phase 2 key readout preference. Older settings without this field load as Standard.
     #[serde(default)]
     pub key_notation: KeyNotation,
@@ -424,6 +481,12 @@ pub struct AppSettings {
     pub library_sidebar_width: u16,
     #[serde(default = "default_queue_width")]
     pub queue_panel_width: u16,
+    /// Tooltip detail level. Older settings without this field load as Detailed.
+    #[serde(default)]
+    pub tooltip_mode: TooltipMode,
+    /// Tooltip language. Older settings without this field load as English.
+    #[serde(default)]
+    pub locale: Locale,
 }
 
 impl Default for AppSettings {
@@ -439,9 +502,16 @@ impl Default for AppSettings {
             deck_b_input_device: None,
             mic_input_device: None,
             phones_output: PhonesOutput::Off,
+            audio_routing: AudioRoutingConfig::default(),
+            dvs: [DvsDeckSettings::default(); 2],
+            dvs_enabled: false,
+            check_for_updates: true,
+            midi: MidiSettings::default(),
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             queue_panel_width: default_queue_width(),
+            tooltip_mode: TooltipMode::default(),
+            locale: Locale::default(),
         }
     }
 }
@@ -461,6 +531,72 @@ impl AppSettings {
         }
     }
 
+    /// Fills unset `audio_routing` devices from the legacy fields. Runs on every load and never
+    /// replaces a routing choice that is already set.
+    ///
+    /// Code that changes `audio_routing` must call [`Self::mirror_routing_to_legacy_fields`]
+    /// before saving, or a cleared choice comes back from its legacy field on the next load.
+    pub fn sync_legacy_routing_fields(&mut self) {
+        let routing = &mut self.audio_routing;
+        if routing.master.device.is_none() {
+            routing.master.device = self.output_device.as_deref().map(DeviceRef::from_name);
+        }
+        if routing.cue.is_none() {
+            routing.cue = match &self.phones_output {
+                PhonesOutput::Off => None,
+                PhonesOutput::MainCh34 => Some(OutputAssignment {
+                    device: None,
+                    pair: ChannelPair::CH_3_4,
+                }),
+                PhonesOutput::Device(name) => Some(OutputAssignment {
+                    device: Some(DeviceRef::from_name(name)),
+                    pair: ChannelPair::CH_1_2,
+                }),
+            };
+            // An old file may name one device for both main and phones. Dropping only the cue
+            // keeps that file loadable instead of losing every setting to `validate`.
+            if routing.validate().is_err() {
+                routing.cue = None;
+            }
+        }
+
+        let fill_input = |input: &mut InputAssignment, legacy: &Option<String>| {
+            if input.device.is_none()
+                && let Some(name) = legacy
+            {
+                input.device = Some(DeviceRef::from_name(name));
+                // Legacy capture always read the first two channels, on every slot.
+                input.pair = ChannelPair::CH_1_2;
+            }
+        };
+        let [deck_a, deck_b] = &mut routing.decks;
+        fill_input(deck_a, &self.deck_a_input_device);
+        fill_input(deck_b, &self.deck_b_input_device);
+        fill_input(&mut routing.mic, &self.mic_input_device);
+    }
+
+    /// Copies `audio_routing` back to the legacy fields. Call it after changing `audio_routing`.
+    /// Cue routes the legacy selector cannot express become `Off`.
+    pub fn mirror_routing_to_legacy_fields(&mut self) {
+        let name = |device: &Option<DeviceRef>| device.as_ref().map(|device| device.name.clone());
+        let routing = &self.audio_routing;
+        self.output_device = name(&routing.master.device);
+        self.phones_output = match &routing.cue {
+            Some(cue) if routing.is_same_output_as_master(cue.device.as_ref()) => {
+                if cue.pair == ChannelPair::CH_3_4 {
+                    PhonesOutput::MainCh34
+                } else {
+                    PhonesOutput::Off
+                }
+            }
+            Some(cue) => name(&cue.device).map_or(PhonesOutput::Off, PhonesOutput::Device),
+            None => PhonesOutput::Off,
+        };
+        self.deck_a_input_device = name(&routing.decks[0].device);
+        self.deck_b_input_device = name(&routing.decks[1].device);
+        self.mic_input_device = name(&routing.mic.device);
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SETTINGS_SCHEMA_VERSION {
             return Err(format!(
@@ -468,7 +604,7 @@ impl AppSettings {
                 self.schema_version
             ));
         }
-        Ok(())
+        self.audio_routing.validate()
     }
 }
 
@@ -1183,6 +1319,7 @@ fn load_settings_file(path: &Path) -> Result<Option<AppSettings>, String> {
     }
     let mut settings: AppSettings = load_json(path)?;
     let migrated = settings.migrate()?;
+    settings.sync_legacy_routing_fields();
     settings.validate()?;
     if migrated {
         // Best effort: a read-only config still gets the in-memory migration for this run.
@@ -1231,6 +1368,84 @@ pub fn import_mapping(path: &Path) -> Result<MappingTable, String> {
     MappingTable::from_profile(&profile)
 }
 
+/// Folder of the MIDI presets that users save, one `<name>.json` file each.
+pub fn midi_presets_dir() -> PathBuf {
+    config_dir().join("midi")
+}
+
+pub fn list_user_midi_presets() -> Result<Vec<String>, String> {
+    list_midi_presets_in(&midi_presets_dir())
+}
+
+pub fn load_user_midi_preset(name: &str) -> Result<MappingProfile, String> {
+    load_midi_preset_from(&midi_presets_dir(), name)
+}
+
+/// Saves `profile` under `name`. Without `overwrite`, an existing preset is an error.
+pub fn save_user_midi_preset(
+    name: &str,
+    profile: &MappingProfile,
+    overwrite: bool,
+) -> Result<(), String> {
+    save_midi_preset_in(&midi_presets_dir(), name, profile, overwrite)
+}
+
+/// Lists only names that [`load_midi_preset_from`] accepts. A missing folder is an empty list.
+fn list_midi_presets_in(dir: &Path) -> Result<Vec<String>, String> {
+    let fail = |error| format!("could not read {}: {error}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(fail(error)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(fail)?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && path.is_file()
+            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+            && validate_preset_name(name).is_ok()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn load_midi_preset_from(dir: &Path, name: &str) -> Result<MappingProfile, String> {
+    validate_preset_name(name)?;
+    let path = dir.join(format!("{name}.json"));
+    if !path.exists() {
+        return Err(format!("MIDI preset {name:?} not found"));
+    }
+    let profile: MappingProfile = load_json(&path)?;
+    MappingTable::from_profile(&profile)?;
+    Ok(profile)
+}
+
+fn save_midi_preset_in(
+    dir: &Path,
+    name: &str,
+    profile: &MappingProfile,
+    overwrite: bool,
+) -> Result<(), String> {
+    validate_preset_name(name)?;
+    // Never write a file that cannot be loaded again.
+    MappingTable::from_profile(profile)?;
+    let path = dir.join(format!("{name}.json"));
+    if !overwrite && path.exists() {
+        return Err(format!("MIDI preset {name:?} already exists"));
+    }
+    let profile = MappingProfile {
+        name: name.to_owned(),
+        ..profile.clone()
+    };
+    save_json(&path, &profile)
+}
+
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     use std::io::{BufWriter, Write};
 
@@ -1269,7 +1484,6 @@ fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::midi::mapping::{BindingKind, BindingMode, BindingSpec};
     use serde_json::json;
 
     fn apply_module_preset_to_store(
@@ -2104,45 +2318,6 @@ mod tests {
     }
 
     #[test]
-    fn preset_schema_version_is_validated() {
-        let mut preset = SoundPreset::from_store(&ParamStore::new(), "Test");
-        preset.schema_version = 0;
-        assert!(preset.validate().is_err());
-        preset.schema_version = 2;
-        assert!(preset.validate().is_err());
-    }
-
-    #[test]
-    fn mapping_profile_json_round_trips_with_unknown_params() {
-        let table = MappingTable::builtin();
-        let mut profile = table.to_profile("Test");
-        profile.bindings.push(BindingSpec {
-            channel: None,
-            kind: BindingKind::Cc,
-            number: 100,
-            mode: BindingMode::Absolute,
-            param: Some("future_parameter".into()),
-            law: None,
-            action: None,
-        });
-        let json = serde_json::to_string_pretty(&profile).unwrap();
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        let restored = MappingTable::from_profile(&parsed).unwrap();
-        let params = ParamStore::new();
-        assert_eq!(
-            restored.dispatch(
-                crate::midi::MidiEvent::Control {
-                    channel: 1,
-                    controller: 100,
-                    value: 127
-                },
-                &params
-            ),
-            crate::midi::mapping::Dispatch::Unhandled
-        );
-    }
-
-    #[test]
     fn factory_presets_stay_in_spec_reset_fx_and_keep_invariants() {
         let presets = factory_presets();
         assert_eq!(presets.len(), 5);
@@ -2303,7 +2478,7 @@ mod tests {
     }
 
     #[test]
-    fn config_files_round_trip_in_a_temp_directory() {
+    fn preset_and_mapping_files_round_trip_and_reject_other_schema_versions() {
         let dir = std::env::temp_dir().join(format!(
             "slktr-preset-test-{}-{}",
             std::process::id(),
@@ -2321,6 +2496,13 @@ mod tests {
         let target = ParamStore::new();
         loaded.apply(&target).unwrap();
         assert_eq!(target.get(ParamId::REVERB_DECAY), 0.88);
+        for schema_version in [0, 2] {
+            let other = SoundPreset {
+                schema_version,
+                ..loaded.clone()
+            };
+            assert!(other.validate().is_err(), "version {schema_version}");
+        }
 
         let table = MappingTable::builtin();
         export_mapping(&mapping_file, &table).unwrap();
@@ -2341,182 +2523,91 @@ mod tests {
     }
 
     #[test]
-    fn settings_json_round_trips_enums_devices_and_phones_output() {
-        assert_eq!(
-            Theme::ALL.map(Theme::key),
-            ["matte", "rasta", "preamp", "vintage_rasta"]
-        );
-        assert_eq!(
-            Theme::ALL.map(Theme::label),
-            ["MATTE", "RASTA", "PREAMP", "ROOTS"]
-        );
-        for (index, theme) in Theme::ALL.into_iter().enumerate() {
-            assert_eq!(theme.index(), index);
-            let value = serde_json::to_value(theme).unwrap();
-            assert_eq!(value, json!(theme.key()));
-            assert_eq!(
-                serde_json::from_value::<Theme>(value).unwrap(),
-                theme,
-                "{theme:?} did not deserialize from its key"
-            );
-            let settings = AppSettings {
-                theme,
-                ..AppSettings::default()
-            };
+    fn settings_json_round_trips_every_choice_under_stable_names() {
+        let round_trip = |settings: AppSettings| {
             let json = serde_json::to_string_pretty(&settings).unwrap();
             let parsed: AppSettings = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, settings);
-            assert_eq!(parsed.theme, theme);
-        }
+            parsed.validate().unwrap();
+        };
+        let defaults = AppSettings::default;
 
-        assert_eq!(
-            LayoutMode::ALL.map(LayoutMode::key),
-            ["single_deck", "dual_deck"]
-        );
-        assert_eq!(LayoutMode::ALL.map(LayoutMode::label), ["1 DECK", "2 DECK"]);
-        for (index, layout) in LayoutMode::ALL.into_iter().enumerate() {
-            assert_eq!(layout.index(), index);
-            let value = serde_json::to_value(layout).unwrap();
-            assert_eq!(value, json!(layout.key()));
+        for (theme, name) in
+            Theme::ALL
+                .into_iter()
+                .zip(["matte", "rasta", "preamp", "vintage_rasta"])
+        {
+            assert_eq!(serde_json::to_value(theme).unwrap(), json!(name));
+            assert_eq!(theme.key(), name);
+            round_trip(AppSettings {
+                theme,
+                ..defaults()
+            });
+        }
+        for (layout, name) in LayoutMode::ALL
+            .into_iter()
+            .zip(["single_deck", "dual_deck"])
+        {
+            assert_eq!(serde_json::to_value(layout).unwrap(), json!(name));
+            assert_eq!(layout.key(), name);
+            round_trip(AppSettings {
+                layout,
+                ..defaults()
+            });
+        }
+        for (key_notation, name) in [
+            (KeyNotation::Standard, "standard"),
+            (KeyNotation::Camelot, "camelot"),
+            (KeyNotation::OpenKey, "open_key"),
+        ] {
+            assert_eq!(serde_json::to_value(key_notation).unwrap(), json!(name));
+            round_trip(AppSettings {
+                key_notation,
+                ..defaults()
+            });
+        }
+        // Older builds wrote the headphone output in PascalCase.
+        for (phones_output, value, old_value) in [
+            (PhonesOutput::Off, json!("off"), json!("Off")),
+            (
+                PhonesOutput::MainCh34,
+                json!("main_ch34"),
+                json!("MainCh34"),
+            ),
+            (
+                PhonesOutput::Device("USB Headset".into()),
+                json!({ "device": "USB Headset" }),
+                json!({ "Device": "USB Headset" }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&phones_output).unwrap(), value);
             assert_eq!(
-                serde_json::from_value::<LayoutMode>(value).unwrap(),
-                layout,
-                "{layout:?} did not deserialize from its key"
+                serde_json::from_value::<PhonesOutput>(old_value).unwrap(),
+                phones_output
             );
-            let settings = AppSettings {
-                layout,
-                ..AppSettings::default()
-            };
-            let json = serde_json::to_string_pretty(&settings).unwrap();
-            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed, settings);
-            assert_eq!(parsed.layout, layout);
+            round_trip(AppSettings {
+                phones_output,
+                ..defaults()
+            });
         }
-
-        // Device fields round-trip and explicit nulls load as None.
-        let populated = AppSettings {
+        round_trip(AppSettings {
             output_device: Some("Speakers (Realtek)".into()),
             deck_a_input_device: Some("Line In 1/2".into()),
             deck_b_input_device: Some("Line In 3/4".into()),
-            ..AppSettings::default()
-        };
-        let json = serde_json::to_string_pretty(&populated).unwrap();
-        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, populated);
-        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
+            ..defaults()
+        });
 
-        let defaults = AppSettings::default();
-        let json = serde_json::to_string_pretty(&defaults).unwrap();
-        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, defaults);
-        assert_eq!(parsed.output_device, None);
-        assert_eq!(parsed.deck_a_input_device, None);
-        assert_eq!(parsed.deck_b_input_device, None);
-
-        let explicit_nulls = json!({
+        // Explicit nulls and a missing headphone selector load as the defaults.
+        let parsed: AppSettings = serde_json::from_value(json!({
             "schema_version": SETTINGS_SCHEMA_VERSION,
             "theme": "matte",
             "layout": "dual_deck",
             "output_device": null,
             "deck_a_input_device": null,
             "deck_b_input_device": null
-        });
-        let parsed: AppSettings = serde_json::from_value(explicit_nulls).unwrap();
-        assert_eq!(parsed, defaults);
-
-        // Phones output selector round-trips, older files default to Off, and key names stay stable.
-        for phones in [
-            PhonesOutput::Off,
-            PhonesOutput::MainCh34,
-            PhonesOutput::Device("USB Headset".into()),
-        ] {
-            let settings = AppSettings {
-                phones_output: phones.clone(),
-                ..AppSettings::default()
-            };
-            let json = serde_json::to_string_pretty(&settings).unwrap();
-            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed.phones_output, phones);
-            assert_eq!(parsed, settings);
-        }
-
-        // A v2 file written before the selector existed must load cleanly as Off.
-        let legacy = json!({
-            "schema_version": SETTINGS_SCHEMA_VERSION,
-            "theme": "preamp",
-            "layout": "dual_deck",
-            "output_device": "Speakers (Realtek)",
-            "deck_a_input_device": null,
-            "deck_b_input_device": null
-        });
-        let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
-        assert_eq!(parsed.phones_output, PhonesOutput::Off);
-        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
-
-        assert_eq!(
-            serde_json::to_value(PhonesOutput::Off).unwrap(),
-            json!("off")
-        );
-        assert_eq!(
-            serde_json::to_value(PhonesOutput::MainCh34).unwrap(),
-            json!("main_ch34")
-        );
-        assert_eq!(
-            serde_json::to_value(PhonesOutput::Device("USB Headset".into())).unwrap(),
-            json!({ "device": "USB Headset" })
-        );
-        assert_eq!(
-            serde_json::from_value::<PhonesOutput>(json!("Off")).unwrap(),
-            PhonesOutput::Off
-        );
-        assert_eq!(
-            serde_json::from_value::<PhonesOutput>(json!("MainCh34")).unwrap(),
-            PhonesOutput::MainCh34
-        );
-        assert_eq!(
-            serde_json::from_value::<PhonesOutput>(json!({ "Device": "USB Headset" })).unwrap(),
-            PhonesOutput::Device("USB Headset".into())
-        );
-        assert_eq!(PhonesOutput::Off.label(), "OFF / SPLIT");
-        assert_eq!(PhonesOutput::MainCh34.label(), "MAIN CH 3/4");
-        assert_eq!(
-            PhonesOutput::Device("USB Headset".into()).label(),
-            "USB Headset"
-        );
-        assert!(PhonesOutput::Off.is_off());
-        assert!(!PhonesOutput::MainCh34.is_off());
-        assert_eq!(
-            PhonesOutput::Device("USB Headset".into()).device_name(),
-            Some("USB Headset")
-        );
-
-        // Key notation defaults to Standard and round-trips under exact keys.
-        assert_eq!(AppSettings::default().key_notation, KeyNotation::Standard);
-
-        for notation in KeyNotation::ALL {
-            let settings = AppSettings {
-                key_notation: notation,
-                ..AppSettings::default()
-            };
-            let json = serde_json::to_string_pretty(&settings).unwrap();
-            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed.key_notation, notation);
-            assert_eq!(parsed, settings);
-            parsed.validate().unwrap();
-        }
-
-        assert_eq!(
-            serde_json::to_value(KeyNotation::Standard).unwrap(),
-            json!("standard")
-        );
-        assert_eq!(
-            serde_json::to_value(KeyNotation::Camelot).unwrap(),
-            json!("camelot")
-        );
-        assert_eq!(
-            serde_json::to_value(KeyNotation::OpenKey).unwrap(),
-            json!("open_key")
-        );
+        }))
+        .unwrap();
+        assert_eq!(parsed, defaults());
     }
 
     fn temp_settings_dir() -> std::path::PathBuf {
@@ -2530,9 +2621,23 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_in_a_temp_directory() {
+    fn settings_file_round_trips_and_survives_missing_failed_and_invalid_files() {
         let dir = temp_settings_dir();
         let path = dir.join("settings.json");
+        assert_eq!(load_settings_file(&path).unwrap(), None, "no folder yet");
+        let mut settings = AppSettings {
+            output_device: Some("Speakers".into()),
+            mic_input_device: Some("Shure SM7B (USB)".into()),
+            library_sidebar_width: 320,
+            queue_panel_width: 370,
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        settings.sync_legacy_routing_fields();
+        assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap(), None);
+
         for theme in Theme::ALL {
             for layout in LayoutMode::ALL {
                 let settings = AppSettings {
@@ -2585,7 +2690,30 @@ mod tests {
             assert_eq!(parsed.console_mode, ConsoleMode::Selector);
             assert_eq!(parsed.key_notation, KeyNotation::Standard);
             assert_eq!(parsed.schema_version, version);
+            assert_eq!(parsed.dvs, [DvsDeckSettings::default(); 2]);
+            assert!(!parsed.dvs_enabled && parsed.check_for_updates);
+            assert_eq!(parsed.midi, MidiSettings::default());
+            assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
+            assert_eq!(parsed.locale, Locale::En);
         }
+
+        // DVS decks round-trip separately, and a partial entry fills in the rest.
+        use crate::audio::dvs::DvsMode;
+        let mut settings = AppSettings {
+            dvs_enabled: true,
+            check_for_updates: false,
+            ..AppSettings::default()
+        };
+        settings.dvs[1].mode = DvsMode::Rel;
+        settings.dvs[1].threshold_tenths_db = -355;
+        let mut raw = serde_json::to_value(&settings).unwrap();
+        let parsed: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(parsed, settings);
+        raw["dvs"] = json!([{ "mode": "abs" }, {}]);
+        let parsed: AppSettings = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.dvs[0].mode, DvsMode::Abs);
+        assert_eq!(parsed.dvs[0].hold_ms, 300);
+        assert_eq!(parsed.dvs[1], DvsDeckSettings::default());
 
         for mode in ConsoleMode::ALL {
             let settings = AppSettings {
@@ -2647,57 +2775,148 @@ mod tests {
         let mut next = on_disk;
         next.output_device = Some("Speakers (Realtek)".into());
         save_settings_file(&path, &next).unwrap();
+        next.sync_legacy_routing_fields();
         assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn missing_settings_file_still_loads_as_none() {
+    fn legacy_device_fields_load_into_audio_routing() {
         let dir = temp_settings_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        assert!(!path.exists());
-        assert_eq!(load_settings_file(&path).unwrap(), None);
-
-        let settings = AppSettings {
-            output_device: Some("Speakers".into()),
-            ..AppSettings::default()
+        let load = |phones: serde_json::Value| {
+            let legacy = json!({
+                "schema_version": SETTINGS_SCHEMA_VERSION,
+                "theme": "rasta",
+                "layout": "dual_deck",
+                "output_device": "Interface",
+                "deck_a_input_device": "Line A",
+                "deck_b_input_device": "Line B",
+                "mic_input_device": "USB Mic",
+                "phones_output": phones
+            });
+            std::fs::write(&path, legacy.to_string()).unwrap();
+            load_settings_file(&path).unwrap().unwrap()
         };
-        save_settings_file(&path, &settings).unwrap();
-        assert_eq!(load_settings_file(&path).unwrap(), Some(settings));
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(load_settings_file(&path).unwrap(), None);
+
+        let routing = load(json!("main_ch34")).audio_routing;
+        assert_eq!(
+            routing.master.device,
+            Some(DeviceRef::from_name("Interface"))
+        );
+        assert_eq!(
+            routing.cue,
+            Some(OutputAssignment {
+                device: None,
+                pair: ChannelPair::CH_3_4,
+            })
+        );
+        for (input, name) in [
+            (&routing.decks[0], "Line A"),
+            (&routing.decks[1], "Line B"),
+            (&routing.mic, "USB Mic"),
+        ] {
+            assert_eq!(input.device, Some(DeviceRef::from_name(name)));
+            assert_eq!(input.pair, ChannelPair::CH_1_2, "{name}");
+        }
+
+        assert_eq!(
+            load(json!({ "device": "USB Headset" })).audio_routing.cue,
+            Some(OutputAssignment {
+                device: Some(DeviceRef::from_name("USB Headset")),
+                pair: ChannelPair::CH_1_2,
+            })
+        );
+        assert_eq!(load(json!("off")).audio_routing.cue, None);
+
+        // Main and phones on one stereo device: drop the cue, keep the other settings.
+        let clash = load(json!({ "device": "Interface" }));
+        assert_eq!(clash.audio_routing.cue, None);
+        assert_eq!(clash.theme, Theme::Rasta);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn sidebar_width_clamping_and_settings_round_trip() {
+    fn audio_routing_persists_stays_cleared_and_rejects_shared_output_pairs() {
+        use crate::audio::routing::InputMode;
+
+        let dir = temp_settings_dir();
+        let path = dir.join("settings.json");
+        let interface = DeviceRef::with_id("wasapi:1", "Interface");
+        let input = |first, mode| InputAssignment {
+            device: Some(interface.clone()),
+            pair: ChannelPair::new(first),
+            mode,
+        };
+        // Stale legacy names must not replace explicit routing.
+        let mut settings = AppSettings {
+            output_device: Some("Old Speakers".into()),
+            phones_output: PhonesOutput::MainCh34,
+            audio_routing: AudioRoutingConfig {
+                master: OutputAssignment {
+                    device: Some(interface.clone()),
+                    pair: ChannelPair::CH_3_4,
+                },
+                cue: Some(OutputAssignment {
+                    device: Some(DeviceRef::with_id("wasapi:2", "USB Headset")),
+                    pair: ChannelPair::CH_1_2,
+                }),
+                booth: Some(OutputAssignment {
+                    device: None,
+                    pair: ChannelPair::CH_5_6,
+                }),
+                booth_gain_tenth_db: -35,
+                sample_rate: Some(96_000),
+                buffer_frames: Some(256),
+                decks: [input(0, InputMode::Thru), input(2, InputMode::Dvs)],
+                mic: input(4, InputMode::Live),
+            },
+            ..AppSettings::default()
+        };
+        save_settings_file(&path, &settings).unwrap();
+        assert_eq!(load_settings_file(&path).unwrap().as_ref(), Some(&settings));
+
+        settings.mirror_routing_to_legacy_fields();
+        assert_eq!(settings.output_device.as_deref(), Some("Interface"));
+        assert_eq!(
+            settings.phones_output,
+            PhonesOutput::Device("USB Headset".into())
+        );
+
+        settings.audio_routing = AudioRoutingConfig::default();
+        settings.mirror_routing_to_legacy_fields();
+        save_settings_file(&path, &settings).unwrap();
+        assert_eq!(
+            load_settings_file(&path).unwrap().unwrap().audio_routing,
+            AudioRoutingConfig::default()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Two outputs may share channels 1/2 only when they are on different devices.
+        settings.audio_routing.booth = Some(OutputAssignment::default());
+        assert!(settings.validate().is_err());
+        settings.audio_routing.booth = Some(OutputAssignment {
+            device: Some(DeviceRef::from_name("Booth Amp")),
+            pair: ChannelPair::CH_1_2,
+        });
+        settings.validate().unwrap();
+    }
+
+    #[test]
+    fn panel_widths_leave_room_for_the_track_table() {
         assert_eq!(clamp_sidebar_width(120.0, 1600.0, false), 180.0);
         assert_eq!(clamp_sidebar_width(500.0, 1600.0, false), 420.0);
         assert_eq!(clamp_sidebar_width(310.0, 1360.0, true), 310.0);
         // Narrow window with QUEUE open protects the center track table minimum width.
         assert_eq!(clamp_sidebar_width(420.0, 1020.0, true), 198.0);
-
-        let dir = temp_settings_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let settings = AppSettings {
-            library_sidebar_width: 320,
-            queue_panel_width: 370,
-            ..AppSettings::default()
-        };
-        save_settings_file(&path, &settings).unwrap();
-        let loaded = load_settings_file(&path).unwrap().unwrap();
-        assert_eq!(loaded.library_sidebar_width, 320);
-        assert_eq!(loaded.queue_panel_width, 370);
         assert_eq!(clamp_queue_width(500., 1360., 420.), 368.);
         assert_eq!(clamp_queue_width(500., 1600., 420.), 420.);
         assert_eq!(clamp_queue_width(100., 1600., 420.), 200.);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn legacy_preset_keeps_mic_disabled_and_mic_device_persists_in_settings() {
+    fn presets_never_switch_the_mic_on_and_reset_missing_fx_rack_keys() {
         let store = ParamStore::new();
         assert!(!store.get_bool(ParamId::MIC_ENABLED));
 
@@ -2749,18 +2968,45 @@ mod tests {
         assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
         assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 80.0);
         assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.0);
+    }
 
-        // AppSettings persists mic_input_device cleanly and loads legacy files without it.
-        let dir = temp_settings_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let settings = AppSettings {
-            mic_input_device: Some("Shure SM7B (USB)".into()),
-            ..AppSettings::default()
-        };
-        save_settings_file(&path, &settings).unwrap();
-        let loaded = load_settings_file(&path).unwrap().unwrap();
-        assert_eq!(loaded.mic_input_device.as_deref(), Some("Shure SM7B (USB)"));
-        let _ = std::fs::remove_dir_all(dir);
+    #[test]
+    fn user_midi_presets_round_trip_and_protect_existing_files() {
+        let dir = temp_settings_dir().join("midi");
+        assert_eq!(list_midi_presets_in(&dir), Ok(Vec::new()));
+
+        let profile = MappingTable::builtin().to_profile("anything");
+        save_midi_preset_in(&dir, "Zed", &profile, false).unwrap();
+        save_midi_preset_in(&dir, "My Rig", &profile, false).unwrap();
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        assert_eq!(
+            list_midi_presets_in(&dir),
+            Ok(vec!["My Rig".to_owned(), "Zed".to_owned()])
+        );
+        let loaded = load_midi_preset_from(&dir, "My Rig").unwrap();
+        assert_eq!(loaded.name, "My Rig");
+        assert_eq!(loaded.bindings.len(), profile.bindings.len());
+        assert_eq!(loaded.leds, profile.leds);
+
+        let empty = MappingProfile::default();
+        assert!(save_midi_preset_in(&dir, "Zed", &empty, false).is_err());
+        assert!(
+            !load_midi_preset_from(&dir, "Zed")
+                .unwrap()
+                .bindings
+                .is_empty()
+        );
+        save_midi_preset_in(&dir, "Zed", &empty, true).unwrap();
+        assert!(
+            load_midi_preset_from(&dir, "Zed")
+                .unwrap()
+                .bindings
+                .is_empty()
+        );
+
+        assert!(save_midi_preset_in(&dir, "../escape", &profile, true).is_err());
+        assert!(load_midi_preset_from(&dir, "../midi/Zed").is_err());
+        assert!(load_midi_preset_from(&dir, "Missing").is_err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

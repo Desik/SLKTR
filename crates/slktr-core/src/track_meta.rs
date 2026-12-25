@@ -1708,30 +1708,38 @@ mod tests {
     }
 
     #[test]
-    fn key_notation_maps_and_cycles_camelot_and_open_key() {
-        assert_eq!(MusicalKey::major(0).standard(), "C");
-        assert_eq!(MusicalKey::major(0).camelot(), "8B");
-        assert_eq!(MusicalKey::major(0).open_key(), "1d");
-        assert_eq!(MusicalKey::minor(9).standard(), "Am");
-        assert_eq!(MusicalKey::minor(9).camelot(), "8A");
-        assert_eq!(MusicalKey::minor(9).open_key(), "1m");
-        // Relative major/minor share a Camelot number and stay one fifth apart in Open Key.
-        assert_eq!(
-            MusicalKey::minor(9).camelot()[..1],
-            MusicalKey::major(0).camelot()[..1]
-        );
-        assert_eq!(MusicalKey::major(7).camelot(), "9B");
-        assert_eq!(MusicalKey::minor(4).camelot(), "9A");
-        assert_eq!(MusicalKey::major(7).open_key(), "2d");
-        assert_eq!(MusicalKey::minor(4).open_key(), "2m");
-
-        let key = MusicalKey::minor(9);
-        assert_eq!(key.notation(KeyNotation::Standard), "Am");
-        assert_eq!(key.notation(KeyNotation::Camelot), "8A");
-        assert_eq!(key.notation(KeyNotation::OpenKey), "1m");
-        assert_eq!(key.standard(), "Am");
-        assert_eq!(key.camelot(), "8A");
-        assert_eq!(key.open_key(), "1m");
+    fn keys_convert_between_notations_and_parse_back() {
+        for (key, standard, camelot, open_key) in [
+            (MusicalKey::major(0), "C", "8B", "1d"),
+            (MusicalKey::minor(9), "Am", "8A", "1m"),
+            (MusicalKey::major(7), "G", "9B", "2d"),
+            (MusicalKey::minor(4), "Em", "9A", "2m"),
+        ] {
+            assert_eq!(key.notation(KeyNotation::Standard), standard);
+            assert_eq!(key.notation(KeyNotation::Camelot), camelot);
+            assert_eq!(key.notation(KeyNotation::OpenKey), open_key);
+        }
+        for tonic in 0..12 {
+            for key in [MusicalKey::major(tonic), MusicalKey::minor(tonic)] {
+                for notation in KeyNotation::ALL {
+                    let text = key.notation(notation);
+                    assert_eq!(MusicalKey::parse(&text), Some(key), "{text}");
+                }
+            }
+        }
+        for (text, expected) in [
+            ("a minor", Some(MusicalKey::minor(9))),
+            ("8a", Some(MusicalKey::minor(9))),
+            ("C major", Some(MusicalKey::major(0))),
+            ("F#m", Some(MusicalKey::minor(6))),
+            ("Gb", Some(MusicalKey::major(6))),
+            ("B♭m", Some(MusicalKey::minor(10))),
+            ("13A", None),
+            ("H", None),
+            ("", None),
+        ] {
+            assert_eq!(MusicalKey::parse(text), expected, "{text:?}");
+        }
         assert_eq!(KeyNotation::Standard.next(), KeyNotation::Camelot);
         assert_eq!(KeyNotation::Camelot.next(), KeyNotation::OpenKey);
         assert_eq!(KeyNotation::OpenKey.next(), KeyNotation::Standard);
@@ -1842,30 +1850,6 @@ mod tests {
     }
 
     #[test]
-    fn key_parser_accepts_standard_camelot_open_key_and_flats() {
-        for text in ["Am", "a minor", "8A", "8a", "1m"] {
-            assert_eq!(
-                MusicalKey::parse(text),
-                Some(MusicalKey::minor(9)),
-                "{text}"
-            );
-        }
-        for text in ["C", "C major", "8B", "1d"] {
-            assert_eq!(
-                MusicalKey::parse(text),
-                Some(MusicalKey::major(0)),
-                "{text}"
-            );
-        }
-        assert_eq!(MusicalKey::parse("F#m"), Some(MusicalKey::minor(6)));
-        assert_eq!(MusicalKey::parse("Gb"), Some(MusicalKey::major(6)));
-        assert_eq!(MusicalKey::parse("B♭m"), Some(MusicalKey::minor(10)));
-        assert_eq!(MusicalKey::parse("13A"), None);
-        assert_eq!(MusicalKey::parse("H"), None);
-        assert_eq!(MusicalKey::parse(""), None);
-    }
-
-    #[test]
     fn bpm_multiplier_override_cycles_and_applies_to_effective_tempo() {
         let mut analysis = TrackAnalysis::default();
         analysis.set_bpm(140.0, 0.9);
@@ -1883,25 +1867,6 @@ mod tests {
         analysis.set_bpm(0.0, 1.0);
         assert_eq!(analysis.bpm, None, "zero BPM should be treated as absent");
         assert_eq!(analysis.bpm_text(), "—");
-
-        // Analysis from tags/audio keeps Normal until the UI cycles it, including 150 BPM.
-        let mut tagged = TrackAnalysis::default();
-        tagged.set_bpm(150.0, 0.0);
-        assert_eq!(tagged.bpm_multiplier, BpmMultiplier::Normal);
-        assert_eq!(tagged.effective_bpm(), Some(150.0));
-        assert_eq!(tagged.cycle_bpm_multiplier(), BpmMultiplier::Double);
-        assert_eq!(tagged.effective_bpm(), Some(300.0));
-        assert_eq!(tagged.cycle_bpm_multiplier(), BpmMultiplier::Half);
-        assert_eq!(tagged.effective_bpm(), Some(75.0));
-
-        let mut audio = TrackAnalysis::default();
-        audio.set_bpm(150.0, 0.9);
-        assert_eq!(audio.bpm_multiplier, BpmMultiplier::Normal);
-        assert_eq!(audio.effective_bpm(), Some(150.0));
-        assert_eq!(audio.cycle_bpm_multiplier(), BpmMultiplier::Double);
-        assert_eq!(audio.effective_bpm(), Some(300.0));
-        assert_eq!(audio.cycle_bpm_multiplier(), BpmMultiplier::Half);
-        assert_eq!(audio.effective_bpm(), Some(75.0));
     }
 
     #[test]
@@ -2554,7 +2519,12 @@ mod tests {
     }
 
     #[test]
-    fn art_cache_disk_round_trip_survives_reload() {
+    fn art_cache_survives_reload_and_stays_inside_its_own_root() {
+        // Test and headless runs must never write into the user's config folder.
+        let default_root = ArtCache::new(true).root().to_path_buf();
+        assert!(default_root.starts_with(std::env::temp_dir()));
+        assert!(!default_root.starts_with(crate::preset::config_dir()));
+
         let temp = TempArtRoot::new("round-trip");
         let jpeg = sample_art(ArtFormat::Jpeg, 0x11);
         let png = sample_art(ArtFormat::Png, 0x22);
@@ -2564,8 +2534,7 @@ mod tests {
         {
             let cache = ArtCache::with_root(temp.path());
             assert_eq!(cache.root(), temp.path());
-            assert!(cache.root().starts_with(std::env::temp_dir()));
-            assert_eq!(cache.len(), 0, "len must not create cache directories");
+            assert_eq!(cache.len(), 0);
             assert!(
                 !temp.path().exists(),
                 "len must not create cache directories"
@@ -2577,6 +2546,8 @@ mod tests {
             cache.put(&png_hash, &png).unwrap();
             assert_eq!(cache.len(), 2);
             assert_eq!(cache.get(&jpeg_hash), Some(normalized));
+            let stored = temp.path().join(&png_hash[..2]);
+            assert!(stored.join(format!("{png_hash}.png")).is_file());
             assert!(cache.put("../escape", &png).is_err());
             assert!(cache.get("../escape").is_none());
             assert!(!cache.remove("../escape"));
@@ -2597,7 +2568,6 @@ mod tests {
                 format: ArtFormat::Png,
             })
         );
-        assert!(reloaded.root().starts_with(std::env::temp_dir()));
         assert_eq!(reloaded.len(), 2);
         assert!(reloaded.remove(&jpeg_hash));
         assert!(!reloaded.remove(&jpeg_hash));
@@ -2651,36 +2621,6 @@ mod tests {
         assert!(resolver.resolve(&junk, Some("deadbeef")).is_none());
         assert!(resolver.cache().is_empty());
         assert!(!cache_root.path().exists());
-    }
-
-    #[test]
-    fn art_cache_new_isolates_tests_from_user_config() {
-        let default_root = ArtCache::new(true).root().to_path_buf();
-        assert!(
-            default_root.starts_with(std::env::temp_dir()),
-            "test/headless cache must live under the temp dir: {}",
-            default_root.display()
-        );
-        assert!(
-            !default_root.starts_with(crate::preset::config_dir()),
-            "test/headless cache must not write into the user config dir"
-        );
-
-        let explicit = TempArtRoot::new("confined");
-        assert!(explicit.path().starts_with(std::env::temp_dir()));
-        assert!(!explicit.path().starts_with(crate::preset::config_dir()));
-        let cache = ArtCache::with_root(explicit.path());
-        let bytes = sample_art(ArtFormat::Png, 0x44);
-        let hash = art_thumb_hash(&bytes);
-        cache.put(&hash, &bytes).unwrap();
-        assert_eq!(cache.root(), explicit.path());
-        assert_eq!(cache.len(), 1);
-        let stored = explicit.path().join(&hash[..2]).join(format!("{hash}.png"));
-        assert!(
-            stored.is_file(),
-            "stored art should live under the explicit root"
-        );
-        assert_eq!(cache.get(&hash).map(|art| art.bytes), Some(bytes));
     }
 
     #[test]

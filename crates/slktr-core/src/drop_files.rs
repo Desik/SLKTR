@@ -38,11 +38,15 @@ impl TrackDragPayload {
 }
 
 /// Drop targets for an in-app track drag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrackDropTarget {
     DeckA,
     DeckB,
-    Queue { insert_index: usize },
+    Queue {
+        insert_index: usize,
+    },
+    /// A custom crate in the library sidebar, by name.
+    UserCrate(String),
 }
 
 /// Confirmation modal state when a track load targets a currently playing or LIVE deck.
@@ -56,11 +60,17 @@ pub struct PendingDeckDrop {
 }
 
 /// A place a desktop drag can land. Indices are zero-based and normalized on construction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropTarget {
     Deck(usize),
     /// The Unified Library sidebar and its backing deck list.
     Crate(usize),
+    /// The main library table.
+    LibraryTable,
+    /// A custom crate in the library sidebar, by name.
+    UserCrate(String),
+    /// The PREPARE queue panel.
+    Queue,
     SamplePad(usize),
 }
 
@@ -70,6 +80,7 @@ impl DropTarget {
             Self::Deck(deck) => Self::Deck(deck.min(1)),
             Self::Crate(deck) => Self::Crate(deck.min(1)),
             Self::SamplePad(pad) => Self::SamplePad(pad.min(PAD_COUNT - 1)),
+            Self::LibraryTable | Self::UserCrate(_) | Self::Queue => self,
         }
     }
 }
@@ -79,17 +90,22 @@ pub fn target_label(target: DropTarget) -> String {
     match target.normalized() {
         DropTarget::Deck(0) => "Deck A".to_owned(),
         DropTarget::Deck(_) => "Deck B".to_owned(),
-        DropTarget::Crate(_) => "the library".to_owned(),
+        DropTarget::Crate(_) | DropTarget::LibraryTable => "the library".to_owned(),
+        DropTarget::UserCrate(name) => format!("crate '{name}'"),
+        DropTarget::Queue => "the queue".to_owned(),
         DropTarget::SamplePad(pad) => format!("sample pad {:02}", pad + 1),
     }
 }
 
 /// Which drop targets currently show the accent border. Only the innermost target under the
 /// pointer is true at a time, and every hover/false or drop clears the whole set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DropHover {
     deck: [bool; 2],
     library: bool,
+    library_table: bool,
+    user_crate: Option<String>,
+    queue: bool,
     pads: [bool; PAD_COUNT],
 }
 
@@ -102,18 +118,46 @@ impl DropHover {
         self.library
     }
 
+    pub fn library_table(&self) -> bool {
+        self.library_table
+    }
+
+    pub fn user_crate(&self, name: &str) -> bool {
+        self.user_crate.as_deref() == Some(name)
+    }
+
+    pub fn queue(&self) -> bool {
+        self.queue
+    }
+
     pub fn pad(&self, pad: usize) -> bool {
         self.pads[pad.min(PAD_COUNT - 1)]
     }
 
     pub fn any(&self) -> bool {
-        self.library || self.deck.iter().any(|&over| over) || self.pads.iter().any(|&over| over)
+        self.library
+            || self.library_table
+            || self.user_crate.is_some()
+            || self.queue
+            || self.deck.iter().any(|&over| over)
+            || self.pads.iter().any(|&over| over)
     }
 
     pub fn set(&mut self, target: DropTarget, over: bool) {
         match target.normalized() {
             DropTarget::Deck(deck) => self.deck[deck] = over,
             DropTarget::Crate(_) => self.library = over,
+            DropTarget::LibraryTable => self.library_table = over,
+            DropTarget::UserCrate(name) => {
+                // Entering a new row can arrive before leaving the old one, so a late leave
+                // must not clear the newer row's highlight.
+                if over {
+                    self.user_crate = Some(name);
+                } else if self.user_crate(&name) {
+                    self.user_crate = None;
+                }
+            }
+            DropTarget::Queue => self.queue = over,
             DropTarget::SamplePad(pad) => self.pads[pad] = over,
         }
     }
@@ -156,6 +200,9 @@ pub fn classify_drop(paths: &[PathBuf]) -> DropBatch {
 pub enum DropAction {
     Deck { deck: usize, batch: DropBatch },
     Crate { deck: usize, batch: DropBatch },
+    LibraryTable { batch: DropBatch },
+    UserCrate { name: String, batch: DropBatch },
+    Queue { batch: DropBatch },
     Pad { pad: usize, batch: DropBatch },
 }
 
@@ -164,18 +211,22 @@ pub fn plan_drop(target: DropTarget, paths: &[PathBuf]) -> DropAction {
     match target.normalized() {
         DropTarget::Deck(deck) => DropAction::Deck { deck, batch },
         DropTarget::Crate(deck) => DropAction::Crate { deck, batch },
+        DropTarget::LibraryTable => DropAction::LibraryTable { batch },
+        DropTarget::UserCrate(name) => DropAction::UserCrate { name, batch },
+        DropTarget::Queue => DropAction::Queue { batch },
         DropTarget::SamplePad(pad) => DropAction::Pad { pad, batch },
     }
 }
 
-/// Deck and crate drops take folders as well as supported audio files.
+/// Deck and crate drops take folders as well as supported audio files. This runs on every move of a
+/// desktop drag, so the extension is checked first and most drags never touch the disk.
 pub fn accepts_folder_or_audio(path: &Path) -> bool {
-    path.is_dir() || is_supported_audio(path)
+    is_supported_audio(path) || path.is_dir()
 }
 
 /// Sample pads take one supported audio file each; a folder is rejected with status text.
 pub fn accepts_audio_file(path: &Path) -> bool {
-    !path.is_dir() && is_supported_audio(path)
+    is_supported_audio(path) && !path.is_dir()
 }
 
 /// File names for a status line, capped so a many-file drop stays readable in the footer.
@@ -272,57 +323,116 @@ mod tests {
             "pads should reject non-audio files"
         );
 
-        let mut hover = DropHover::default();
-        hover.set(DropTarget::Deck(1), true);
-        assert!(hover.deck(1), "deck hover should be tracked");
-        assert!(!hover.deck(0), "other decks should not be hovered");
-        assert!(hover.any(), "hover should report an active target");
-        hover.set(DropTarget::Deck(1), false);
-        assert!(!hover.any(), "clearing the only hover should clear any()");
-
-        hover.set(DropTarget::Crate(0), true);
-        hover.set(DropTarget::SamplePad(7), true);
-        assert!(hover.library(), "library hover should be tracked");
-        assert!(hover.pad(7), "pad hover should be tracked");
-        hover.clear();
-        assert!(!hover.any(), "clear should reset every hover slot");
-        assert!(!hover.library(), "clear should reset library hover");
-        assert!(!hover.pad(7), "clear should reset pad hover");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn plan_routes_to_each_deck_crate_and_pad() {
-        let dir = temp_dir("plan");
-        let wav = dir.join("tune.wav");
-        touch(&wav);
-        let paths = vec![wav.clone()];
-
-        match plan_drop(DropTarget::Deck(0), &paths) {
-            DropAction::Deck { deck, batch } => {
-                assert_eq!(deck, 0);
-                assert_eq!(batch.audio, paths);
-            }
-            other => panic!("expected Deck A route, got {other:?}"),
+    fn every_target_routes_the_whole_mixed_batch() {
+        let dir = temp_dir("mixed");
+        let folder = dir.join("set");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (wav, mp3, txt) = (
+            dir.join("one.wav"),
+            dir.join("two.mp3"),
+            dir.join("notes.txt"),
+        );
+        for path in [&wav, &mp3, &txt] {
+            touch(path);
         }
-        match plan_drop(DropTarget::Deck(9), &paths) {
-            DropAction::Deck { deck, .. } => assert_eq!(deck, 1),
-            other => panic!("expected normalized Deck B route, got {other:?}"),
-        }
-        match plan_drop(DropTarget::Crate(1), &paths) {
-            DropAction::Crate { deck, batch } => {
-                assert_eq!(deck, 1);
-                assert_eq!(batch.audio, paths);
-            }
-            other => panic!("expected crate B route, got {other:?}"),
-        }
-        match plan_drop(DropTarget::SamplePad(4), &paths) {
-            DropAction::Pad { pad, batch } => {
-                assert_eq!(pad, 4);
-                assert_eq!(batch.audio, paths);
-            }
-            other => panic!("expected pad 05 route, got {other:?}"),
+        let paths = [txt.clone(), wav.clone(), folder.clone(), mp3.clone()];
+        let batch = DropBatch {
+            audio: vec![wav, mp3],
+            folders: vec![folder],
+            unsupported: vec![txt],
+        };
+        let on_deck = |deck| DropAction::Deck {
+            deck,
+            batch: batch.clone(),
+        };
+        for (target, label, expected) in [
+            (DropTarget::Deck(0), "Deck A", on_deck(0)),
+            (DropTarget::Deck(1), "Deck B", on_deck(1)),
+            // An out-of-range deck falls back to Deck B.
+            (DropTarget::Deck(9), "Deck B", on_deck(1)),
+            (
+                DropTarget::Crate(1),
+                "the library",
+                DropAction::Crate {
+                    deck: 1,
+                    batch: batch.clone(),
+                },
+            ),
+            (
+                DropTarget::SamplePad(4),
+                "sample pad 05",
+                DropAction::Pad {
+                    pad: 4,
+                    batch: batch.clone(),
+                },
+            ),
+            (
+                DropTarget::LibraryTable,
+                "the library",
+                DropAction::LibraryTable {
+                    batch: batch.clone(),
+                },
+            ),
+            (
+                DropTarget::UserCrate("Dub Set".into()),
+                "crate 'Dub Set'",
+                DropAction::UserCrate {
+                    name: "Dub Set".into(),
+                    batch: batch.clone(),
+                },
+            ),
+            (
+                DropTarget::Queue,
+                "the queue",
+                DropAction::Queue {
+                    batch: batch.clone(),
+                },
+            ),
+        ] {
+            assert_eq!(plan_drop(target.clone(), &paths), expected);
+            assert_eq!(target_label(target), label);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hover_tracks_one_target_at_a_time_and_ignores_a_late_crate_leave() {
+        let crate_target = |name: &str| DropTarget::UserCrate(name.into());
+        for target in [
+            DropTarget::Deck(0),
+            DropTarget::Deck(1),
+            DropTarget::Crate(0),
+            DropTarget::SamplePad(7),
+            DropTarget::LibraryTable,
+            crate_target("Roots"),
+            DropTarget::Queue,
+        ] {
+            let mut hover = DropHover::default();
+            hover.set(target.clone(), true);
+            assert_eq!(hover.deck(0), target == DropTarget::Deck(0));
+            assert_eq!(hover.deck(1), target == DropTarget::Deck(1));
+            assert_eq!(hover.pad(7), target == DropTarget::SamplePad(7));
+            // The sidebar, table and user crates each have their own highlight.
+            assert_eq!(hover.library(), target == DropTarget::Crate(0));
+            assert_eq!(hover.library_table(), target == DropTarget::LibraryTable);
+            assert_eq!(hover.user_crate("Roots"), target == crate_target("Roots"));
+            assert_eq!(hover.queue(), target == DropTarget::Queue);
+            assert!(hover.any());
+            let mut cleared = hover.clone();
+            cleared.clear();
+            assert_eq!(cleared, DropHover::default());
+            hover.set(target, false);
+            assert!(!hover.any());
+        }
+
+        let mut hover = DropHover::default();
+        hover.set(crate_target("Roots"), true);
+        hover.set(crate_target("Dub"), true);
+        hover.set(crate_target("Roots"), false);
+        assert!(hover.user_crate("Dub") && !hover.user_crate("Roots"));
     }
 }

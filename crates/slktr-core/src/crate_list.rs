@@ -2270,40 +2270,24 @@ mod tests {
 
     #[test]
     fn scan_filters_supported_audio_extensions_case_insensitively() {
-        assert!(is_supported_audio(Path::new("TRACK.WAV")));
-        assert!(is_supported_audio(Path::new("track.Aiff")));
-        assert!(!is_supported_audio(Path::new("track.txt")));
-
         let dir = temp_dir("scan");
         let sub = dir.join("nested");
         std::fs::create_dir_all(&sub).unwrap();
-        write_file(&dir.join("one.wav"));
-        write_file(&dir.join("two.MP3"));
-        write_file(&dir.join("notes.txt"));
-        write_file(&sub.join("three.flac"));
-        write_file(&sub.join("ignore.ogg.tmp"));
-
-        let result = scan_folder(&dir);
-        assert_eq!(result.entries.len(), 3, "only supported audio should scan");
-        assert!(result.entries.iter().any(|entry| entry.format == "WAV"));
-        assert!(result.entries.iter().any(|entry| entry.format == "MP3"));
-        assert!(result.entries.iter().any(|entry| entry.format == "FLAC"));
-        let _ = std::fs::remove_dir_all(dir);
-
-        let dir = temp_dir("case-ext");
-        write_file(&dir.join("UPPER.WAV"));
-        write_file(&dir.join("Mixed.FlAc"));
-        write_file(&dir.join("song.Mp3"));
-        write_file(&dir.join("notes.txt"));
-        write_file(&dir.join("fake.wav.tmp"));
-        write_file(&dir.join("no-extension"));
+        for name in ["UPPER.WAV", "two.Mp3", "notes.txt", "fake.wav.tmp", "none"] {
+            write_file(&dir.join(name));
+        }
+        write_file(&sub.join("Mixed.FlAc"));
+        write_file(&sub.join("four.Aiff"));
 
         let result = scan_folder(&dir);
         assert!(result.root_error.is_none());
-        assert_eq!(result.entries.len(), 3, "mixed-case extensions should scan");
-        assert!(result.entries.iter().any(|entry| entry.format == "WAV"));
-        assert!(result.entries.iter().any(|entry| entry.format == "FLAC"));
-        assert!(result.entries.iter().any(|entry| entry.format == "MP3"));
+        let mut formats: Vec<_> = result
+            .entries
+            .iter()
+            .map(|entry| entry.format.as_str())
+            .collect();
+        formats.sort_unstable();
+        assert_eq!(formats, ["AIFF", "FLAC", "MP3", "WAV"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2562,6 +2546,16 @@ mod tests {
             .unwrap();
         assert_eq!(nested_track.track_index(), Some(1));
         assert_eq!(nested_track.depth, 2);
+
+        // An empty root path must not capture loose tracks.
+        let rows = model_list(&["loose.wav"], &["", "zeta"]).visible_rows();
+        assert_eq!(
+            row_layout(&rows),
+            vec![
+                (None, 0, PathBuf::from("zeta")),
+                (Some(0), 0, PathBuf::from("loose.wav")),
+            ]
+        );
     }
 
     #[test]
@@ -2604,17 +2598,6 @@ mod tests {
         assert_eq!(list.folders, vec![dir.clone()]);
         assert_eq!(list.entries.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn empty_root_path_does_not_capture_loose_tracks() {
-        let list = model_list(&["loose.wav"], &["", "zeta"]);
-        let rows = list.visible_rows();
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| !row.path.as_os_str().is_empty()));
-        assert_eq!(rows[0].path, PathBuf::from("zeta"));
-        assert_eq!(rows[1].track_index(), Some(0));
-        assert_eq!(rows[1].depth, 0);
     }
 
     #[test]

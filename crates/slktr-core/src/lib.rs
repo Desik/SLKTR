@@ -15,4 +15,6 @@ pub mod params;
 pub mod preset;
 pub mod sample_kit;
 pub mod smart_crate;
+pub mod tooltips;
 pub mod track_meta;
+pub mod update_check;

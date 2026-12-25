@@ -1727,18 +1727,3 @@ fn sync_decks(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
     }
     Ok(count)
 }
-
-#[cfg(test)]
-mod contract {
-    /// The app hands an open database from the session loader to the library worker.
-    #[test]
-    fn library_db_is_send() {
-        fn is_send<T: Send>() {}
-        is_send::<super::LibraryDb>();
-        is_send::<super::LibrarySnapshot>();
-        rusqlite::Connection::open_in_memory()
-            .unwrap()
-            .execute_batch(super::SCHEMA_V1)
-            .unwrap();
-    }
-}

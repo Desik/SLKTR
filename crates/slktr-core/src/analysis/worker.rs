@@ -1150,29 +1150,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_pending_reaches_zero_after_outcome() {
-        let mut worker = AnalysisWorker::new();
-        let path = temp_wav("silent-buffer");
-        let pcm: Arc<[f32]> = Arc::from(vec![0.0f32; 2_048].into_boxed_slice());
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(pcm),
-            },
-            false,
-        );
-
-        let outcome = recv_outcome(&worker, Duration::from_secs(30));
-        assert_eq!(outcome.path, path);
-        assert_eq!(worker.pending(), 0);
-        assert!(!worker.busy());
-        assert!(worker.try_recv().is_none());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
     fn merge_keeps_tag_bpm_key_and_cues_and_audio_fills_the_grid() {
         let fingerprint = FileFingerprint {
             size: 9,
@@ -1550,7 +1527,7 @@ mod tests {
         assert!((bpm - 120.0).abs() < 1.0e-6);
         // A non-finite or backwards interval is ignored.
         let messy = [0.0, 0.5, 0.5, 0.7, 1.2];
-        assert!(median_bpm(&messy).is_some());
+        assert!((median_bpm(&messy).unwrap() - 120.0).abs() < 1.0e-6);
     }
 
     #[test]

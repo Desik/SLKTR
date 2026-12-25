@@ -1,16 +1,29 @@
 //! Versioned MIDI mapping profiles, the built-in Akai profile and the single dispatch path.
 
+use crate::audio::dvs::DvsMode;
 use crate::midi::MidiEvent;
+use crate::midi::feedback::{LedMessageKind, LedRule, LedStateSource};
 use crate::params::{ParamId, ParamKind, ParamStore, gain_db_from_fader, gain_db_to_fader};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
-pub const MAPPING_SCHEMA_VERSION: u32 = 2;
+/// v2 added channels. v3 adds 14-bit sources, pitch bend, relative encodings, response shaping,
+/// soft-takeover and LED rules. Every v3 field is optional, so v1 and v2 files still load.
+pub const MAPPING_SCHEMA_VERSION: u32 = 3;
+
+const SENSITIVITY_RANGE: (f32, f32) = (0.05, 8.0);
+const DEADZONE_MAX: f32 = 0.25;
+/// CC `n` (0–31) carries the high 7 bits of a 14-bit control and CC `n + 32` the low 7 bits.
+const LSB_OFFSET: u8 = 32;
+const MAX_14BIT: u16 = 16_383;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingKind {
     Cc,
     Note,
+    /// One pitch-bend control per channel. The binding's `number` is always 0.
+    PitchBend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +42,80 @@ pub enum ParamLaw {
     #[default]
     Curve,
     Fader,
+}
+
+/// How many bits the control sends. A 14-bit CC binding is stored under its MSB controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingResolution {
+    #[default]
+    #[serde(rename = "7bit")]
+    SevenBit,
+    #[serde(rename = "14bit")]
+    FourteenBit,
+}
+
+/// How an endless encoder packs a signed step into a 7-bit value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RelativeEncoding {
+    /// 1..=63 is up, 127..=65 is down.
+    #[default]
+    TwosComplement,
+    /// 64 is rest, above is up, below is down.
+    BinaryOffset,
+    /// Bit 6 is the sign, bits 0–5 are the step.
+    SignMagnitude,
+}
+
+pub fn decode_relative(encoding: RelativeEncoding, value: u8) -> i8 {
+    let value = value & 0x7F;
+    match encoding {
+        RelativeEncoding::TwosComplement => match value {
+            0 | 64 => 0,
+            1..=63 => value as i8,
+            _ => (i16::from(value) - 128) as i8,
+        },
+        RelativeEncoding::BinaryOffset => (i16::from(value) - 64) as i8,
+        RelativeEncoding::SignMagnitude => {
+            let step = (value & 0x3F) as i8;
+            if value & 0x40 != 0 { -step } else { step }
+        }
+    }
+}
+
+/// Response of an absolute control over its 0..=1 travel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingCurve {
+    #[default]
+    Linear,
+    /// Moves fast at the bottom of the travel.
+    Logarithmic,
+    /// Moves slowly at the bottom of the travel.
+    Exponential,
+    /// Slow at both ends, fast in the middle.
+    SCurve,
+}
+
+impl BindingCurve {
+    /// Maps 0..=1 to 0..=1. Both ends are exact on every curve, and 0.5 is exact on `Linear` and
+    /// `SCurve`.
+    pub fn apply(self, x: f32) -> f32 {
+        if x.is_nan() || x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        match self {
+            Self::Linear => x,
+            Self::Logarithmic => (1.0 + 9.0 * x).log10(),
+            Self::Exponential => (10.0_f32.powf(x) - 1.0) / 9.0,
+            Self::SCurve => x * x * (3.0 - 2.0 * x),
+        }
+        .clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +145,11 @@ pub enum MidiAction {
     HotCue {
         deck: usize,
         slot: usize,
+    },
+    /// Select what controls a deck. The mode lives in `AppSettings`, not in `ParamStore`.
+    DeckDvsMode {
+        deck: usize,
+        mode: DvsMode,
     },
 }
 
@@ -90,7 +182,28 @@ pub struct Binding {
     pub kind: BindingKind,
     pub number: u8,
     pub mode: BindingMode,
+    pub resolution: BindingResolution,
+    pub encoding: Option<RelativeEncoding>,
+    pub sensitivity: Option<f32>,
+    pub curve: BindingCurve,
+    pub deadzone: f32,
+    pub invert: bool,
+    /// `None` follows the global soft-takeover setting.
+    pub soft_takeover: Option<bool>,
     target: Target,
+}
+
+impl Binding {
+    pub fn target(&self) -> LearnTarget {
+        match self.target {
+            Target::Param { id, .. } => LearnTarget::Param(id),
+            Target::Action(action) => LearnTarget::Action(action),
+        }
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,19 +220,77 @@ pub struct BindingSpec {
     pub law: Option<ParamLaw>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<MidiAction>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub resolution: BindingResolution,
+    /// Step format of a relative encoder. `None` means two's complement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<RelativeEncoding>,
+    /// Step multiplier of a relative encoder, 0.05..=8.0. `None` means 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub curve: BindingCurve,
+    /// Ignored travel, 0.0..=0.25: either side of the centre on centred controls such as pitch
+    /// and crossfader, and at the bottom on all others.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub deadzone: f32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub invert: bool,
+    /// `None` follows the global soft-takeover setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_takeover: Option<bool>,
+}
+
+impl BindingSpec {
+    /// A spec with no target yet, listening on all channels, with every option at its default.
+    pub fn new(kind: BindingKind, number: u8, mode: BindingMode) -> Self {
+        Self {
+            channel: None,
+            kind,
+            number,
+            mode,
+            param: None,
+            law: None,
+            action: None,
+            resolution: BindingResolution::default(),
+            encoding: None,
+            sensitivity: None,
+            curve: BindingCurve::default(),
+            deadzone: 0.0,
+            invert: false,
+            soft_takeover: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MappingProfile {
     pub schema_version: u32,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default)]
     pub bindings: Vec<BindingSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leds: Vec<LedRule>,
+}
+
+impl Default for MappingProfile {
+    fn default() -> Self {
+        Self {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: String::new(),
+            description: None,
+            bindings: Vec::new(),
+            leds: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct MappingTable {
     bindings: Vec<Binding>,
+    leds: Vec<LedRule>,
 }
 
 impl Default for MappingTable {
@@ -147,14 +318,200 @@ impl From<MidiAction> for LearnTarget {
     }
 }
 
+/// Finds a parameter by its key. Deck A's oldest parameters have no deck letter in their key
+/// (`deck_pitch`, `sub_gain`), so `deck_a_<name>` is also accepted when `deck_b_<name>` exists.
+fn param_from_key(key: &str) -> Option<ParamId> {
+    ParamId::from_key(key).or_else(|| {
+        let name = key.strip_prefix("deck_a_")?;
+        ParamId::from_key(&format!("deck_b_{name}"))?;
+        ParamId::from_key(&format!("deck_{name}")).or_else(|| ParamId::from_key(name))
+    })
+}
+
+impl LearnTarget {
+    /// Parses `param:<key>` or `action:<name>[:a|b[:slot|mode]]`. Slots and pads count from 1.
+    pub fn parse_canonical(s: &str) -> Result<LearnTarget, String> {
+        let text = s.trim().to_ascii_lowercase();
+        if let Some(key) = text.strip_prefix("param:") {
+            return param_from_key(key)
+                .map(Self::Param)
+                .ok_or_else(|| format!("unknown parameter {key:?}"));
+        }
+        let Some(action) = text.strip_prefix("action:") else {
+            return Err(format!(
+                "invalid MIDI target {s:?}: use param:<key> or action:<name>"
+            ));
+        };
+
+        let deck = |letter: &str| match letter {
+            "a" => Ok(0),
+            "b" => Ok(1),
+            _ => Err(format!("invalid deck {letter:?} in {s:?}: use a or b")),
+        };
+        let slot = |number: &str, count: usize| match number.parse::<usize>() {
+            Ok(slot) if (1..=count).contains(&slot) => Ok(slot - 1),
+            _ => Err(format!(
+                "invalid number {number:?} in {s:?}: use 1 to {count}"
+            )),
+        };
+        let parts = action.split(':').collect::<Vec<_>>();
+        let action = match parts.as_slice() {
+            ["play_pause"] => MidiAction::PlayPause,
+            ["deck_play_pause", d] => MidiAction::DeckPlayPause(deck(d)?),
+            ["deck_cue", d] => MidiAction::DeckCue(deck(d)?),
+            ["deck_a_rewind"] => MidiAction::DeckARewind,
+            ["deck_b_rewind"] => MidiAction::DeckBRewind,
+            ["toggle_record"] => MidiAction::ToggleRecord,
+            ["tap_tempo"] => MidiAction::TapTempo,
+            ["trigger_pad", n] => {
+                MidiAction::TriggerPad(slot(n, crate::audio::sampler::PAD_COUNT)?)
+            }
+            ["cycle_filter_mode"] => MidiAction::CycleFilterMode,
+            ["crate_prev"] => MidiAction::CratePrev,
+            ["crate_next"] => MidiAction::CrateNext,
+            ["crate_load_selected"] => MidiAction::CrateLoadSelected,
+            ["crate_toggle"] => MidiAction::CrateToggle,
+            ["global_stop"] => MidiAction::GlobalStop,
+            ["deck_fx_hold", d] => MidiAction::DeckFxHold(deck(d)?),
+            ["mic_ptt"] => MidiAction::MicPtt,
+            ["hot_cue", d, n] => MidiAction::HotCue {
+                deck: deck(d)?,
+                slot: slot(n, 4)?,
+            },
+            ["dvs_mode", d, mode] => MidiAction::DeckDvsMode {
+                deck: deck(d)?,
+                mode: match *mode {
+                    "int" => DvsMode::Int,
+                    "abs" => DvsMode::Abs,
+                    "rel" => DvsMode::Rel,
+                    "thru" => DvsMode::Thru,
+                    _ => {
+                        return Err(format!(
+                            "invalid DVS mode {mode:?} in {s:?}: use int, abs, rel or thru"
+                        ));
+                    }
+                },
+            },
+            _ => return Err(format!("unknown MIDI action {s:?}")),
+        };
+        Ok(Self::Action(action))
+    }
+
+    /// The string [`Self::parse_canonical`] reads back to this target.
+    pub fn canonical_key(&self) -> String {
+        let deck = |deck: usize| if deck == 0 { "a" } else { "b" };
+        let action = match *self {
+            Self::Param(id) => {
+                let key = id.key();
+                // Name deck A in `deck_pitch`, `deck_gain` and `deck_loop`, to match deck B.
+                if let Some(name) = key.strip_prefix("deck_") {
+                    let alias = format!("deck_a_{name}");
+                    if param_from_key(&alias) == Some(id) {
+                        return format!("param:{alias}");
+                    }
+                }
+                return format!("param:{key}");
+            }
+            Self::Action(action) => action,
+        };
+        let name = match action {
+            MidiAction::PlayPause => "play_pause".to_owned(),
+            MidiAction::DeckPlayPause(d) => format!("deck_play_pause:{}", deck(d)),
+            MidiAction::DeckCue(d) => format!("deck_cue:{}", deck(d)),
+            MidiAction::DeckARewind => "deck_a_rewind".to_owned(),
+            MidiAction::DeckBRewind => "deck_b_rewind".to_owned(),
+            MidiAction::ToggleRecord => "toggle_record".to_owned(),
+            MidiAction::TapTempo => "tap_tempo".to_owned(),
+            MidiAction::TriggerPad(pad) => format!("trigger_pad:{}", pad + 1),
+            MidiAction::CycleFilterMode => "cycle_filter_mode".to_owned(),
+            MidiAction::CratePrev => "crate_prev".to_owned(),
+            MidiAction::CrateNext => "crate_next".to_owned(),
+            MidiAction::CrateLoadSelected => "crate_load_selected".to_owned(),
+            MidiAction::CrateToggle => "crate_toggle".to_owned(),
+            MidiAction::GlobalStop => "global_stop".to_owned(),
+            MidiAction::DeckFxHold(d) => format!("deck_fx_hold:{}", deck(d)),
+            MidiAction::MicPtt => "mic_ptt".to_owned(),
+            MidiAction::HotCue { deck: d, slot } => format!("hot_cue:{}:{}", deck(d), slot + 1),
+            MidiAction::DeckDvsMode { deck: d, mode } => {
+                let mode = match mode {
+                    DvsMode::Int => "int",
+                    DvsMode::Abs => "abs",
+                    DvsMode::Rel => "rel",
+                    DvsMode::Thru => "thru",
+                };
+                format!("dvs_mode:{}:{mode}", deck(d))
+            }
+        };
+        format!("action:{name}")
+    }
+}
+
+/// The physical control a binding listens to, for binding without a live MIDI message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingSource {
+    /// 1–16, or `None` for all channels.
+    pub channel: Option<u8>,
+    pub kind: BindingKind,
+    /// CC or note number. For 14-bit CC this is the MSB controller, 0–31. Unused for pitch bend.
+    pub number: u8,
+    pub resolution: BindingResolution,
+    /// Set for an endless encoder; `None` for a fader, knob or button.
+    pub encoding: Option<RelativeEncoding>,
+}
+
+impl From<MidiEvent> for BindingSource {
+    fn from(event: MidiEvent) -> Self {
+        let (kind, number) = event_address(event);
+        Self {
+            channel: Some(event.channel()),
+            kind,
+            number,
+            resolution: BindingResolution::SevenBit,
+            encoding: None,
+        }
+    }
+}
+
+impl BindingSource {
+    fn validate(&self) -> Result<(), String> {
+        validate_channel(self.channel)?;
+        if self.number > 127 {
+            return Err(format!("invalid MIDI number {}", self.number));
+        }
+        if self.encoding.is_some() && self.kind != BindingKind::Cc {
+            return Err("relative encoding needs a CC".to_owned());
+        }
+        let mode = if self.encoding.is_some() {
+            BindingMode::Relative
+        } else {
+            BindingMode::Absolute
+        };
+        validate_resolution(self.kind, self.number, mode, self.resolution).map(|_| ())
+    }
+}
+
+/// The MSB of a just-learned control, waiting briefly for a matching LSB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingMsb {
+    pub channel: u8,
+    pub controller: u8,
+    pub value: u8,
+    pub at: Instant,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LearnSession {
     active: bool,
     armed: Option<LearnTarget>,
     mapped: Option<(LearnTarget, MidiEvent, bool)>,
+    deadline: Option<Instant>,
+    pending_msb: Option<PendingMsb>,
 }
 
 impl LearnSession {
+    /// How soon CC `n + 32` must follow CC `n` to count as its low 7 bits.
+    pub const PAIR_WINDOW: Duration = Duration::from_millis(30);
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -163,17 +520,18 @@ impl LearnSession {
         self.active
     }
 
+    /// The armed target, or `None` once its timeout has passed.
     pub fn armed(&self) -> Option<LearnTarget> {
-        self.armed
+        self.armed.filter(|_| !self.is_expired())
     }
 
     pub fn selected(&self) -> Option<LearnTarget> {
-        self.armed.or_else(|| self.mapped.map(|m| m.0))
+        self.armed().or_else(|| self.mapped.map(|m| m.0))
     }
 
     /// The armed parameter, if any. Retained for callers that only need a parameter target.
     pub fn armed_param(&self) -> Option<ParamId> {
-        match self.armed {
+        match self.armed() {
             Some(LearnTarget::Param(id)) => Some(id),
             _ => None,
         }
@@ -188,9 +546,60 @@ impl LearnSession {
     }
 
     pub fn confirm(&mut self, event: MidiEvent, saved: bool) {
-        if let Some(target) = self.armed.take() {
-            self.mapped = Some((target, event, saved));
+        let Some(target) = self.armed() else {
+            return;
+        };
+        self.clear_armed();
+        self.mapped = Some((target, event, saved));
+        if let MidiEvent::Control {
+            channel,
+            controller,
+            value,
+        } = event
+            && controller < LSB_OFFSET
+        {
+            self.pending_msb = Some(PendingMsb {
+                channel,
+                controller,
+                value,
+                at: Instant::now(),
+            });
         }
+    }
+
+    pub fn pending_msb(&self) -> Option<PendingMsb> {
+        self.pending_msb
+    }
+
+    /// Call with every event that follows [`Self::confirm`]. If `event` is the LSB of the control
+    /// just learned, turns that binding into a 14-bit one and returns true. The caller must then
+    /// save the mapping and must not dispatch `event`.
+    pub fn try_upgrade_14bit(&mut self, event: MidiEvent, table: &mut MappingTable) -> bool {
+        self.try_upgrade_14bit_at(event, table, Instant::now())
+    }
+
+    /// As [`Self::try_upgrade_14bit`], for an event that arrived at `now`.
+    pub fn try_upgrade_14bit_at(
+        &mut self,
+        event: MidiEvent,
+        table: &mut MappingTable,
+        now: Instant,
+    ) -> bool {
+        let Some(msb) = self.pending_msb else {
+            return false;
+        };
+        if now.saturating_duration_since(msb.at) > Self::PAIR_WINDOW {
+            self.pending_msb = None;
+            return false;
+        }
+        let is_lsb = matches!(event, MidiEvent::Control { channel, controller, .. }
+            if channel == msb.channel && controller == msb.controller + LSB_OFFSET);
+        if !is_lsb {
+            return false;
+        }
+        self.pending_msb = None;
+        self.mapped
+            .is_some_and(|(target, ..)| table.upgrade_to_14bit(target, msb.channel, msb.controller))
     }
 
     pub fn toggle(&mut self) -> bool {
@@ -209,27 +618,166 @@ impl LearnSession {
     /// Arms a control while learn is active. Repeated presses keep the same target armed.
     /// Inert legacy inserts stay dispatchable from old profiles but are not learn targets.
     pub fn arm(&mut self, id: ParamId) -> bool {
-        if !self.active || !id.is_midi_learnable() {
-            return false;
-        }
-        self.mapped = None;
-        self.armed = Some(LearnTarget::Param(id));
-        true
+        self.active && self.arm_target(id.into(), None)
     }
 
     /// Arms a performance action while learn is active.
     pub fn arm_action(&mut self, action: MidiAction) -> bool {
-        if !self.active {
+        self.active && self.arm_target(action.into(), None)
+    }
+
+    /// Turns learn on if needed and arms `target`, for remote callers. After `timeout` the target
+    /// no longer counts as armed; the caller should then clear or exit the session. Returns false
+    /// if the target cannot be learned.
+    pub fn arm_with_timeout(&mut self, target: LearnTarget, timeout: Option<Duration>) -> bool {
+        if !self.arm_target(target, timeout) {
             return false;
         }
-        self.mapped = None;
-        self.armed = Some(LearnTarget::Action(action));
+        self.active = true;
         true
+    }
+
+    fn arm_target(&mut self, target: LearnTarget, timeout: Option<Duration>) -> bool {
+        if matches!(target, LearnTarget::Param(id) if !id.is_midi_learnable()) {
+            return false;
+        }
+        self.clear_armed();
+        self.armed = Some(target);
+        self.deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        true
+    }
+
+    /// True when a target was armed with a timeout that has now passed.
+    pub fn is_expired(&self) -> bool {
+        self.armed.is_some()
+            && self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Time left to move a control: 0 once expired, `None` without an armed timeout.
+    pub fn timeout_remaining_ms(&self) -> Option<u64> {
+        self.armed?;
+        let left = self.deadline?.saturating_duration_since(Instant::now());
+        Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
     }
 
     pub fn clear_armed(&mut self) {
         self.mapped = None;
         self.armed = None;
+        self.deadline = None;
+        self.pending_msb = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Pickup {
+    last_hw: Option<f32>,
+    picked_up: bool,
+}
+
+/// Stops a parameter from jumping when a physical control is not where the software value is.
+/// The control takes over only once it reaches or crosses the current value.
+#[derive(Clone, Debug)]
+pub struct SoftTakeoverTracker {
+    params: Box<[Pickup]>,
+}
+
+impl Default for SoftTakeoverTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoftTakeoverTracker {
+    /// How far software may drift from the last hardware position before pickup is lost.
+    const RELEASE: f32 = 0.05;
+    /// How close the control must come to pick up without crossing.
+    const PICKUP: f32 = 0.025;
+
+    pub fn new() -> Self {
+        Self {
+            params: vec![Pickup::default(); ParamId::COUNT].into_boxed_slice(),
+        }
+    }
+
+    /// Forgets every control, for example after a preset or controller change.
+    pub fn reset(&mut self) {
+        self.params.fill(Pickup::default());
+    }
+
+    pub fn reset_param(&mut self, id: ParamId) {
+        self.params[id.index()] = Pickup::default();
+    }
+
+    /// Returns the position to apply, or `None` while the control has not picked up. Both
+    /// positions are normalized to 0..=1.
+    pub fn filter(&mut self, id: ParamId, hw_norm: f32, current_norm: f32) -> Option<f32> {
+        if !hw_norm.is_finite() {
+            return None;
+        }
+        let state = &mut self.params[id.index()];
+        let previous = state.last_hw.replace(hw_norm);
+        let distance = (hw_norm - current_norm).abs();
+
+        // After pickup the software value is the last hardware position, unless software moved it.
+        let still_held = state.picked_up
+            && (distance <= Self::RELEASE
+                || previous.is_some_and(|last| (last - current_norm).abs() <= Self::RELEASE));
+        let crossed =
+            previous.is_some_and(|last| (last - current_norm) * (hw_norm - current_norm) <= 0.0);
+        state.picked_up = still_held || distance <= Self::PICKUP || crossed;
+        state.picked_up.then_some(hw_norm)
+    }
+}
+
+/// One control message, reduced to what a binding needs.
+#[derive(Clone, Copy)]
+enum Input {
+    Note { on: bool },
+    Value { value: u16, centre: u16, max: u16 },
+}
+
+impl Input {
+    fn seven_bit(value: u8) -> Self {
+        Self::Value {
+            value: u16::from(value.min(127)),
+            centre: 64,
+            max: 127,
+        }
+    }
+
+    fn fourteen_bit(value: u16) -> Self {
+        Self::Value {
+            value: value.min(MAX_14BIT),
+            centre: 8_192,
+            max: MAX_14BIT,
+        }
+    }
+
+    fn is_on(self) -> bool {
+        match self {
+            Self::Note { on } => on,
+            Self::Value { value, centre, .. } => value >= centre,
+        }
+    }
+}
+
+impl From<MidiEvent> for Input {
+    fn from(event: MidiEvent) -> Self {
+        match event {
+            MidiEvent::Control { value, .. } => Self::seven_bit(value),
+            MidiEvent::Note { velocity, .. } => Self::Note { on: velocity > 0 },
+            MidiEvent::PitchBend { value, .. } => Self::fourteen_bit(value),
+        }
+    }
+}
+
+fn event_address(event: MidiEvent) -> (BindingKind, u8) {
+    match event {
+        MidiEvent::Control { controller, .. } => (BindingKind::Cc, controller),
+        MidiEvent::Note { note, .. } => (BindingKind::Note, note),
+        MidiEvent::PitchBend { .. } => (BindingKind::PitchBend, 0),
     }
 }
 
@@ -237,6 +785,7 @@ impl MappingTable {
     pub fn builtin() -> Self {
         Self::from_profile(&akai_profile()).unwrap_or_else(|_| Self {
             bindings: Vec::new(),
+            leds: Vec::new(),
         })
     }
 
@@ -250,16 +799,14 @@ impl MappingTable {
 
         let mut bindings = Vec::new();
         for spec in &profile.bindings {
-            if let Some(channel) = spec.channel
-                && !(1..=16).contains(&channel)
-            {
-                return Err(format!("invalid MIDI channel {channel}"));
-            }
+            validate_channel(spec.channel)?;
             if !mode_is_valid(spec.kind, spec.mode) {
                 continue;
             }
+            let resolution =
+                validate_resolution(spec.kind, spec.number, spec.mode, spec.resolution)?;
             let target = if let Some(key) = &spec.param {
-                let Some(id) = ParamId::from_key(key) else {
+                let Some(id) = param_from_key(key) else {
                     continue;
                 };
                 Target::Param {
@@ -271,27 +818,56 @@ impl MappingTable {
             } else {
                 continue;
             };
+            let number = if spec.kind == BindingKind::PitchBend {
+                0
+            } else {
+                spec.number
+            };
             // One message maps to one target. A later profile entry replaces an earlier one.
             bindings.retain(|binding: &Binding| {
                 binding.kind != spec.kind
-                    || binding.number != spec.number
+                    || binding.number != number
                     || binding.channel != spec.channel
             });
             bindings.push(Binding {
                 channel: spec.channel,
                 kind: spec.kind,
-                number: spec.number,
+                number,
                 mode: spec.mode,
+                resolution,
+                encoding: spec.encoding,
+                sensitivity: spec
+                    .sensitivity
+                    .filter(|value| value.is_finite())
+                    .map(|value| value.clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1)),
+                curve: spec.curve,
+                deadzone: if spec.deadzone.is_finite() {
+                    spec.deadzone.clamp(0.0, DEADZONE_MAX)
+                } else {
+                    0.0
+                },
+                invert: spec.invert,
+                soft_takeover: spec.soft_takeover,
                 target,
             });
         }
-        Ok(Self { bindings })
+        for led in &profile.leds {
+            validate_channel(Some(led.channel))?;
+            if led.number > 127 || led.on_value > 127 || led.off_value > 127 {
+                return Err(format!("LED rule {} has a value above 127", led.number));
+            }
+        }
+        Ok(Self {
+            bindings,
+            leds: profile.leds.clone(),
+        })
     }
 
     pub fn to_profile(&self, name: &str) -> MappingProfile {
         MappingProfile {
             schema_version: MAPPING_SCHEMA_VERSION,
             name: name.to_owned(),
+            description: None,
             bindings: self
                 .bindings
                 .iter()
@@ -308,9 +884,17 @@ impl MappingTable {
                         param,
                         law,
                         action,
+                        resolution: binding.resolution,
+                        encoding: binding.encoding,
+                        sensitivity: binding.sensitivity,
+                        curve: binding.curve,
+                        deadzone: binding.deadzone,
+                        invert: binding.invert,
+                        soft_takeover: binding.soft_takeover,
                     }
                 })
                 .collect(),
+            leds: self.leds.clone(),
         }
     }
 
@@ -318,34 +902,13 @@ impl MappingTable {
         &self.bindings
     }
 
+    pub fn leds(&self) -> &[LedRule] {
+        &self.leds
+    }
+
     /// Arms one controller message for a parameter and replaces its previous binding.
     pub fn learn_binding(&mut self, id: ParamId, event: MidiEvent) {
-        self.clear_param(id);
-        let (kind, number, mode, law) = match event {
-            MidiEvent::Control { controller, .. } => (
-                BindingKind::Cc,
-                controller,
-                BindingMode::Absolute,
-                default_law(id),
-            ),
-            MidiEvent::Note { note, .. } => (
-                BindingKind::Note,
-                note,
-                if momentary_param(id) {
-                    BindingMode::Momentary
-                } else {
-                    BindingMode::Toggle
-                },
-                ParamLaw::Curve,
-            ),
-        };
-        self.learn_source(Binding {
-            channel: Some(event.channel()),
-            kind,
-            number,
-            mode,
-            target: Target::Param { id, law },
-        });
+        self.install(id.into(), event.into());
     }
 
     pub fn clear_param(&mut self, id: ParamId) {
@@ -356,28 +919,7 @@ impl MappingTable {
 
     /// Binds one controller message to a performance action and replaces its previous binding.
     pub fn learn_action_binding(&mut self, action: MidiAction, event: MidiEvent) {
-        self.clear_action(action);
-        let (kind, number, mode) = match event {
-            MidiEvent::Control { controller, .. } => {
-                (BindingKind::Cc, controller, BindingMode::Absolute)
-            }
-            MidiEvent::Note { note, .. } => (
-                BindingKind::Note,
-                note,
-                if action.is_momentary() {
-                    BindingMode::Momentary
-                } else {
-                    BindingMode::Toggle
-                },
-            ),
-        };
-        self.learn_source(Binding {
-            channel: Some(event.channel()),
-            kind,
-            number,
-            mode,
-            target: Target::Action(action),
-        });
+        self.install(action.into(), event.into());
     }
 
     pub fn clear_action(&mut self, action: MidiAction) {
@@ -386,27 +928,162 @@ impl MappingTable {
         );
     }
 
-    fn learn_source(&mut self, learned: Binding) {
+    /// Binds the control that sent `event`, with an explicit resolution or encoder format.
+    pub fn learn_binding_ex(
+        &mut self,
+        target: LearnTarget,
+        event: MidiEvent,
+        resolution: BindingResolution,
+        encoding: Option<RelativeEncoding>,
+    ) -> Result<(), String> {
+        self.bind_explicit(
+            target,
+            BindingSource {
+                resolution,
+                encoding,
+                ..event.into()
+            },
+        )
+    }
+
+    /// Binds a described control and replaces the target's previous binding. On an error the
+    /// table is unchanged.
+    pub fn bind_explicit(
+        &mut self,
+        target: LearnTarget,
+        source: BindingSource,
+    ) -> Result<(), String> {
+        source.validate()?;
+        if matches!(target, LearnTarget::Param(id) if !id.is_midi_learnable()) {
+            return Err(format!("{} cannot be mapped", target.canonical_key()));
+        }
+        self.install(target, source);
+        Ok(())
+    }
+
+    /// Adjusts `sensitivity` and `invert` on the binding for `target`, if one exists.
+    pub fn set_target_options(
+        &mut self,
+        target: LearnTarget,
+        sensitivity: Option<f32>,
+        invert: Option<bool>,
+    ) {
+        if let Some(binding) = self.bindings.iter_mut().find(|b| b.target() == target) {
+            if let Some(sens) = sensitivity {
+                binding.sensitivity = Some(sens.clamp(0.01, 10.0));
+            }
+            if let Some(inv) = invert {
+                binding.invert = inv;
+            }
+        }
+    }
+
+    fn install(&mut self, target: LearnTarget, source: BindingSource) {
+        let (target, momentary) = match target {
+            LearnTarget::Param(id) => {
+                self.clear_param(id);
+                let law = if source.kind == BindingKind::Note {
+                    ParamLaw::Curve
+                } else {
+                    default_law(id)
+                };
+                (Target::Param { id, law }, momentary_param(id))
+            }
+            LearnTarget::Action(action) => {
+                self.clear_action(action);
+                (Target::Action(action), action.is_momentary())
+            }
+        };
+        let mode = match source.kind {
+            BindingKind::Note if momentary => BindingMode::Momentary,
+            BindingKind::Note => BindingMode::Toggle,
+            _ if source.encoding.is_some() => BindingMode::Relative,
+            _ => BindingMode::Absolute,
+        };
+        let (number, resolution) = if source.kind == BindingKind::PitchBend {
+            (0, BindingResolution::FourteenBit)
+        } else {
+            (source.number, source.resolution)
+        };
+
         // Replace a conflicting omni default, but keep the opposite deck's explicit binding.
         self.bindings.retain(|b| {
-            b.kind != learned.kind
-                || b.number != learned.number
-                || (b.channel.is_some() && b.channel != learned.channel)
+            b.kind != source.kind
+                || b.number != number
+                || (b.channel.is_some() && b.channel != source.channel)
         });
-        self.bindings.push(learned);
+        if source.kind == BindingKind::Cc {
+            if resolution == BindingResolution::FourteenBit {
+                self.clear_lsb(source.channel, number);
+            } else if let Some(msb) = number.checked_sub(LSB_OFFSET) {
+                // This CC is now a control of its own, so it cannot also be an LSB.
+                for b in &mut self.bindings {
+                    if b.kind == BindingKind::Cc
+                        && b.number == msb
+                        && (b.channel.is_none()
+                            || source.channel.is_none()
+                            || b.channel == source.channel)
+                    {
+                        b.resolution = BindingResolution::SevenBit;
+                    }
+                }
+            }
+        }
+        self.bindings.push(Binding {
+            channel: source.channel,
+            kind: source.kind,
+            number,
+            mode,
+            resolution,
+            encoding: source.encoding,
+            sensitivity: None,
+            curve: BindingCurve::default(),
+            deadzone: 0.0,
+            invert: false,
+            soft_takeover: None,
+            target,
+        });
+    }
+
+    /// Removes the binding that a new 14-bit control's LSB would otherwise hide.
+    fn clear_lsb(&mut self, channel: Option<u8>, msb_cc: u8) {
+        self.bindings.retain(|b| {
+            b.kind != BindingKind::Cc
+                || b.number != msb_cc + LSB_OFFSET
+                || (channel.is_some() && b.channel != channel)
+        });
+    }
+
+    /// Turns the 7-bit binding of `target` into a 14-bit one. Buttons stay 7-bit: they gain
+    /// nothing, and the upgrade would hide CC `msb_cc + 32`.
+    fn upgrade_to_14bit(&mut self, target: LearnTarget, channel: u8, msb_cc: u8) -> bool {
+        if !matches!(target, LearnTarget::Param(id) if id.spec().kind == ParamKind::Continuous) {
+            return false;
+        }
+        let Some(binding) = self.bindings.iter_mut().find(|b| {
+            b.kind == BindingKind::Cc
+                && b.number == msb_cc
+                && b.channel == Some(channel)
+                && b.mode == BindingMode::Absolute
+                && b.target() == target
+        }) else {
+            return false;
+        };
+        binding.resolution = BindingResolution::FourteenBit;
+        self.clear_lsb(Some(channel), msb_cc);
+        true
     }
 
     fn binding_for(&self, event: MidiEvent) -> Option<&Binding> {
-        let (kind, number) = match event {
-            MidiEvent::Control { controller, .. } => (BindingKind::Cc, controller),
-            MidiEvent::Note { note, .. } => (BindingKind::Note, note),
-        };
+        let (kind, number) = event_address(event);
+        self.binding_at(kind, number, event.channel())
+    }
+
+    fn binding_at(&self, kind: BindingKind, number: u8, channel: u8) -> Option<&Binding> {
         self.bindings
             .iter()
             .filter(|b| {
-                b.kind == kind
-                    && b.number == number
-                    && b.channel.is_none_or(|c| c == event.channel())
+                b.kind == kind && b.number == number && b.channel.is_none_or(|c| c == channel)
             })
             .max_by_key(|b| b.channel.is_some())
     }
@@ -433,37 +1110,206 @@ impl MappingTable {
         (holds && momentary_param(id)).then_some(id)
     }
 
+    /// Whether CC `msb_cc` on `channel` is the high half of a 14-bit control. Its CC `msb_cc + 32`
+    /// must then be combined with it instead of being dispatched alone.
+    pub fn is_14bit_cc(&self, channel: u8, msb_cc: u8) -> bool {
+        self.binding_at(BindingKind::Cc, msb_cc, channel)
+            .is_some_and(|b| b.resolution == BindingResolution::FourteenBit)
+    }
+
     pub fn dispatch(&self, event: MidiEvent, params: &ParamStore) -> Dispatch {
+        self.dispatch_with_takeover(event, params, None, false)
+    }
+
+    /// Dispatches one message. Soft-takeover applies to absolute, continuous parameters when
+    /// `soft_takeover` is given and the binding, or else `global_soft_takeover`, asks for it.
+    pub fn dispatch_with_takeover(
+        &self,
+        event: MidiEvent,
+        params: &ParamStore,
+        soft_takeover: Option<&mut SoftTakeoverTracker>,
+        global_soft_takeover: bool,
+    ) -> Dispatch {
         let Some(binding) = self.binding_for(event) else {
             return Dispatch::Unhandled;
         };
+        let tracker = soft_takeover.filter(|_| binding.wants_takeover(global_soft_takeover));
+        binding.dispatch(event.into(), params, tracker)
+    }
 
-        match binding.target {
+    /// Dispatches a combined MSB/LSB value for MSB controller `controller`. A 7-bit binding gets
+    /// the high 7 bits.
+    pub fn dispatch_14bit(
+        &self,
+        channel: u8,
+        controller: u8,
+        value_14bit: u16,
+        params: &ParamStore,
+        soft_takeover: Option<&mut SoftTakeoverTracker>,
+        global_soft_takeover: bool,
+    ) -> Dispatch {
+        let Some(binding) = self.binding_at(BindingKind::Cc, controller, channel) else {
+            return Dispatch::Unhandled;
+        };
+        let value = value_14bit.min(MAX_14BIT);
+        let input = match binding.resolution {
+            BindingResolution::FourteenBit => Input::fourteen_bit(value),
+            BindingResolution::SevenBit => Input::seven_bit((value >> 7) as u8),
+        };
+        let tracker = soft_takeover.filter(|_| binding.wants_takeover(global_soft_takeover));
+        binding.dispatch(input, params, tracker)
+    }
+}
+
+impl Binding {
+    fn wants_takeover(&self, global: bool) -> bool {
+        self.soft_takeover.unwrap_or(global)
+    }
+
+    fn dispatch(
+        &self,
+        input: Input,
+        params: &ParamStore,
+        tracker: Option<&mut SoftTakeoverTracker>,
+    ) -> Dispatch {
+        let on = input.is_on() != self.invert;
+        match self.target {
             Target::Param { id, law } => {
-                apply_param(id, law, binding.mode, event, params);
+                self.apply_param(id, law, input, params, tracker);
                 Dispatch::Handled
             }
-            Target::Action(action) if action.is_momentary() => match event {
-                MidiEvent::Note { velocity, .. } => Dispatch::ActionHold(action, velocity > 0),
-                MidiEvent::Control { value, .. } => Dispatch::ActionHold(action, value >= 64),
-            },
-            Target::Action(action) => match event {
-                MidiEvent::Note { velocity, .. } if velocity > 0 => Dispatch::Action(action),
-                MidiEvent::Control { value, .. } if binding.mode == BindingMode::Relative => {
-                    let delta = relative_delta(value);
-                    if delta > 0.0 {
-                        Dispatch::Action(directional_action(action, 1))
-                    } else if delta < 0.0 {
-                        Dispatch::Action(directional_action(action, -1))
-                    } else {
-                        Dispatch::Handled
+            Target::Action(action) if action.is_momentary() => Dispatch::ActionHold(action, on),
+            Target::Action(action) => match input {
+                Input::Value { value, .. } if self.mode == BindingMode::Relative => {
+                    match self.relative_step(value).signum() {
+                        0 => Dispatch::Handled,
+                        direction => Dispatch::Action(directional_action(action, direction)),
                     }
                 }
-                MidiEvent::Control { value, .. } if value >= 64 => Dispatch::Action(action),
+                _ if on => Dispatch::Action(action),
                 _ => Dispatch::Handled,
             },
         }
     }
+
+    fn relative_step(&self, value: u16) -> i8 {
+        let step = decode_relative(self.encoding.unwrap_or_default(), value as u8);
+        if self.invert { -step } else { step }
+    }
+
+    fn apply_param(
+        &self,
+        id: ParamId,
+        law: ParamLaw,
+        input: Input,
+        params: &ParamStore,
+        tracker: Option<&mut SoftTakeoverTracker>,
+    ) {
+        let spec = id.spec();
+        let on = input.is_on() != self.invert;
+        match (input, self.mode) {
+            (Input::Note { .. }, BindingMode::Momentary) => set_momentary(id, on, params),
+            (Input::Note { .. }, BindingMode::Toggle) => {
+                if on {
+                    toggle_param(id, spec.kind, spec.variants.len(), params);
+                }
+            }
+            (Input::Value { .. }, BindingMode::Switch) => set_switch(id, on, params),
+            (Input::Value { value, .. }, BindingMode::Relative) => {
+                let step = self.relative_step(value);
+                if spec.kind == ParamKind::Boolean {
+                    if step != 0 {
+                        params.set_bool(id, step > 0);
+                    }
+                } else {
+                    let delta = f32::from(step) * self.sensitivity.unwrap_or(1.0) / 64.0;
+                    let next = (get_normalized(id, law, params) + delta).clamp(0.0, 1.0);
+                    set_normalized(id, law, next, params);
+                }
+            }
+            (Input::Value { value, centre, max }, BindingMode::Absolute) => {
+                if spec.kind == ParamKind::Boolean {
+                    params.set_bool(id, on);
+                    return;
+                }
+                // Bipolar controls (crossfader, pitch, colour sweep) use CC 64, or 8192 at 14
+                // bits, as physical centre detent: each half of the travel maps to half of the
+                // range, so the detent lands on exact 0.0 while both ends still reach exact
+                // min/max.
+                let amount = if law == ParamLaw::Curve && spec.min < 0.0 && spec.max > 0.0 {
+                    if value <= centre {
+                        f32::from(value) / (2.0 * f32::from(centre))
+                    } else {
+                        0.5 + f32::from(value - centre) / (2.0 * f32::from(max - centre))
+                    }
+                } else {
+                    f32::from(value) / f32::from(max)
+                };
+                let centred = law == ParamLaw::Curve && spec.min < 0.0 && spec.min == -spec.max;
+                let mut amount = self.shape(amount, centred);
+                if spec.kind == ParamKind::Continuous
+                    && let Some(tracker) = tracker
+                {
+                    let current = get_normalized(id, law, params);
+                    let Some(accepted) = tracker.filter(id, amount, current) else {
+                        return;
+                    };
+                    amount = accepted;
+                }
+                set_normalized(id, law, amount, params);
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies invert, deadzone and curve to an absolute position. On `centred` controls the
+    /// deadzone and the curve work outwards from the centre, so the centre stays exact.
+    fn shape(&self, amount: f32, centred: bool) -> f32 {
+        let amount = if self.invert { 1.0 - amount } else { amount };
+        if !centred {
+            return self
+                .curve
+                .apply((amount - self.deadzone) / (1.0 - self.deadzone));
+        }
+        let offset = amount - 0.5;
+        let half = ((offset.abs() - self.deadzone) / (0.5 - self.deadzone)).clamp(0.0, 1.0);
+        match self.curve {
+            BindingCurve::Linear | BindingCurve::SCurve => {
+                self.curve.apply(0.5 + 0.5 * half.copysign(offset))
+            }
+            curve => 0.5 + 0.5 * curve.apply(half).copysign(offset),
+        }
+    }
+}
+
+fn validate_channel(channel: Option<u8>) -> Result<(), String> {
+    match channel {
+        Some(channel) if !(1..=16).contains(&channel) => {
+            Err(format!("invalid MIDI channel {channel}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks a binding's resolution. Pitch bend is always 14-bit, whatever the file says.
+fn validate_resolution(
+    kind: BindingKind,
+    number: u8,
+    mode: BindingMode,
+    resolution: BindingResolution,
+) -> Result<BindingResolution, String> {
+    if kind == BindingKind::PitchBend {
+        return Ok(BindingResolution::FourteenBit);
+    }
+    if resolution == BindingResolution::FourteenBit {
+        if kind != BindingKind::Cc || mode == BindingMode::Relative {
+            return Err("14-bit resolution needs an absolute CC or pitch bend".to_owned());
+        }
+        if number >= LSB_OFFSET {
+            return Err(format!("14-bit CC must be 0 to 31, not {number}"));
+        }
+    }
+    Ok(resolution)
 }
 
 fn mode_is_valid(kind: BindingKind, mode: BindingMode) -> bool {
@@ -473,6 +1319,7 @@ fn mode_is_valid(kind: BindingKind, mode: BindingMode) -> bool {
             BindingMode::Absolute | BindingMode::Relative | BindingMode::Switch
         ),
         BindingKind::Note => matches!(mode, BindingMode::Momentary | BindingMode::Toggle),
+        BindingKind::PitchBend => matches!(mode, BindingMode::Absolute | BindingMode::Switch),
     }
 }
 
@@ -497,63 +1344,10 @@ fn momentary_param(id: ParamId) -> bool {
         || id == ParamId::REVERB_PUNCH
 }
 
-fn apply_param(
-    id: ParamId,
-    law: ParamLaw,
-    mode: BindingMode,
-    event: MidiEvent,
-    params: &ParamStore,
-) {
-    let spec = id.spec();
-    match event {
-        MidiEvent::Control { value, .. } => match mode {
-            BindingMode::Switch => set_switch(id, value, params),
-            BindingMode::Relative => {
-                let delta = relative_delta(value) / 64.0;
-                if spec.kind == ParamKind::Boolean {
-                    if delta != 0.0 {
-                        params.set_bool(id, delta > 0.0);
-                    }
-                } else {
-                    let current = match law {
-                        ParamLaw::Fader => gain_db_to_fader(params.get(id)),
-                        ParamLaw::Curve => spec.normalize(params.get(id)),
-                    };
-                    let next = (current + delta).clamp(0.0, 1.0);
-                    set_normalized(id, law, next, params);
-                }
-            }
-            BindingMode::Absolute => {
-                // Bipolar controls (crossfader, pitch, colour sweep) use CC 64 as physical
-                // centre detent: map 0..=64 -> 0.0..=0.5 and 64..=127 -> 0.5..=1.0 so centre
-                // detent lands on exact 0.0 while 0 and 127 still reach exact min/max.
-                let amount = if law == ParamLaw::Curve && spec.min < 0.0 && spec.max > 0.0 {
-                    if value <= 64 {
-                        f32::from(value) / 128.0
-                    } else {
-                        0.5 + f32::from(value - 64) / 126.0
-                    }
-                } else {
-                    f32::from(value) / 127.0
-                };
-                match spec.kind {
-                    ParamKind::Boolean => params.set_bool(id, value >= 64),
-                    ParamKind::Choice | ParamKind::Continuous => {
-                        set_normalized(id, law, amount, params);
-                    }
-                }
-            }
-            BindingMode::Momentary | BindingMode::Toggle => {}
-        },
-        MidiEvent::Note { velocity, .. } => match mode {
-            BindingMode::Momentary => set_momentary(id, velocity > 0, params),
-            BindingMode::Toggle => {
-                if velocity > 0 {
-                    toggle_param(id, spec.kind, spec.variants.len(), params);
-                }
-            }
-            BindingMode::Absolute | BindingMode::Relative | BindingMode::Switch => {}
-        },
+fn get_normalized(id: ParamId, law: ParamLaw, params: &ParamStore) -> f32 {
+    match law {
+        ParamLaw::Fader => gain_db_to_fader(params.get(id)),
+        ParamLaw::Curve => id.spec().normalize(params.get(id)),
     }
 }
 
@@ -565,12 +1359,12 @@ fn set_normalized(id: ParamId, law: ParamLaw, amount: f32, params: &ParamStore) 
     params.set(id, value);
 }
 
-fn set_switch(id: ParamId, value: u8, params: &ParamStore) {
+fn set_switch(id: ParamId, on: bool, params: &ParamStore) {
     let spec = id.spec();
     match spec.kind {
-        ParamKind::Boolean => params.set_bool(id, value >= 64),
-        ParamKind::Choice => params.set(id, if value >= 64 { 1.0 } else { 0.0 }),
-        ParamKind::Continuous => params.set(id, if value >= 64 { spec.max } else { spec.min }),
+        ParamKind::Boolean => params.set_bool(id, on),
+        ParamKind::Choice => params.set(id, if on { 1.0 } else { 0.0 }),
+        ParamKind::Continuous => params.set(id, if on { spec.max } else { spec.min }),
     }
 }
 
@@ -623,53 +1417,51 @@ fn directional_action(action: MidiAction, direction: i8) -> MidiAction {
     }
 }
 
-fn relative_delta(value: u8) -> f32 {
-    if value == 0 || value == 64 {
-        0.0
-    } else if value < 64 {
-        f32::from(value)
-    } else {
-        f32::from(value) - 128.0
+pub(crate) fn param_spec(
+    kind: BindingKind,
+    number: u8,
+    mode: BindingMode,
+    id: ParamId,
+) -> BindingSpec {
+    BindingSpec {
+        param: Some(id.key()),
+        law: (kind != BindingKind::Note).then(|| default_law(id)),
+        ..BindingSpec::new(kind, number, mode)
     }
 }
 
 fn cc_spec(number: u8, mode: BindingMode, param: ParamId, law: ParamLaw) -> BindingSpec {
     BindingSpec {
-        channel: None,
-        kind: BindingKind::Cc,
-        number,
-        mode,
-        param: Some(param.key()),
         law: Some(law),
-        action: None,
+        ..param_spec(BindingKind::Cc, number, mode, param)
     }
 }
 
 fn note_spec(number: u8, mode: BindingMode, param: ParamId) -> BindingSpec {
-    BindingSpec {
-        channel: None,
-        kind: BindingKind::Note,
-        number,
-        mode,
-        param: Some(param.key()),
-        law: None,
-        action: None,
-    }
+    param_spec(BindingKind::Note, number, mode, param)
 }
 
-fn action_spec(number: u8, action: MidiAction) -> BindingSpec {
+pub(crate) fn action_spec(number: u8, action: MidiAction) -> BindingSpec {
     BindingSpec {
-        channel: None,
-        kind: BindingKind::Note,
-        number,
-        mode: BindingMode::Toggle,
-        param: None,
-        law: None,
         action: Some(action),
+        ..BindingSpec::new(BindingKind::Note, number, BindingMode::Toggle)
     }
 }
 
-fn akai_profile() -> MappingProfile {
+/// A button light: full on while `source` is active, otherwise off.
+pub(crate) fn note_led(channel: u8, number: u8, source: LedStateSource) -> LedRule {
+    LedRule {
+        channel,
+        kind: LedMessageKind::Note,
+        number,
+        source,
+        on_value: 127,
+        off_value: 0,
+        invert: false,
+    }
+}
+
+pub(crate) fn akai_profile() -> MappingProfile {
     use BindingMode::{Absolute, Momentary, Switch, Toggle};
     use ParamLaw::{Curve, Fader};
 
@@ -767,7 +1559,18 @@ fn akai_profile() -> MappingProfile {
     MappingProfile {
         schema_version: MAPPING_SCHEMA_VERSION,
         name: "8-Fader Console".to_owned(),
+        description: Some("Eight-fader mixer such as the Akai MIDI Mix.".to_owned()),
         bindings,
+        // The bindings listen on all channels, but a light needs one. The MIDI Mix uses 1.
+        leds: vec![
+            note_led(1, 25, LedStateSource::DeckPlay(0)),
+            note_led(1, 26, LedStateSource::Recording),
+            note_led(1, 2, LedStateSource::FilterEnabled),
+            note_led(1, 8, LedStateSource::DeckLoop(0)),
+            note_led(1, 37, LedStateSource::DeckHeadphoneCue(0)),
+            note_led(1, 38, LedStateSource::DeckHeadphoneCue(1)),
+            note_led(1, 39, LedStateSource::DeckPlay(1)),
+        ],
     }
 }
 
@@ -789,6 +1592,31 @@ mod tests {
         ParamId::SIREN_LFO_SHAPE,
     ];
 
+    const MIC_AND_FX_RACK_PARAMS: [ParamId; 14] = [
+        ParamId::MIC_ENABLED,
+        ParamId::MIC_GAIN_DB,
+        ParamId::MIC_HPF_HZ,
+        ParamId::MIC_MUTE,
+        ParamId::MIC_TALKOVER_ENABLED,
+        ParamId::MIC_ECHO_SEND,
+        ParamId::MIC_REVERB_SEND,
+        ParamId::ECHO_PING_PONG,
+        ParamId::ECHO_SATURATION,
+        ParamId::ECHO_TO_REVERB_SEND,
+        ParamId::REVERB_PRE_DELAY_MS,
+        ParamId::FX_RETURN_HPF_HZ,
+        ParamId::FX_RETURN_LEVEL,
+        ParamId::FX_RETURN_KILL,
+    ];
+
+    /// Saves the table as JSON and loads it back, as closing and reopening the app does.
+    fn reloaded(table: &MappingTable) -> MappingTable {
+        let json = serde_json::to_string(&table.to_profile("saved")).unwrap();
+        let profile: MappingProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(profile.schema_version, MAPPING_SCHEMA_VERSION);
+        MappingTable::from_profile(&profile).unwrap()
+    }
+
     fn cc(number: u8, value: u8) -> MidiEvent {
         MidiEvent::Control {
             channel: 1,
@@ -806,115 +1634,97 @@ mod tests {
     }
 
     #[test]
-    fn builtin_map_covers_faders_master_law_and_momentaries() {
+    fn builtin_map_drives_each_control_and_nothing_else() {
         let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        assert_eq!(table.dispatch(cc(19, 127), &params), Dispatch::Handled);
-        assert!((params.get(ParamId::BAND_GAIN[0]) - 12.0).abs() < 1.0e-5);
-        table.dispatch(cc(19, 0), &params);
-        assert_eq!(params.get(ParamId::BAND_GAIN[0]), -60.0);
-
-        let faders = [
-            (19, ParamId::BAND_GAIN[0]),
-            (23, ParamId::BAND_GAIN[1]),
-            (27, ParamId::BAND_GAIN[2]),
-            (31, ParamId::BAND_GAIN[3]),
-            (35, ParamId::BAND_GAIN_B[0]),
-            (39, ParamId::BAND_GAIN_B[1]),
-            (43, ParamId::BAND_GAIN_B[2]),
-            (47, ParamId::BAND_GAIN_B[3]),
-            (51, ParamId::MASTER_GAIN),
-        ];
-        for (controller, id) in faders {
-            table.dispatch(cc(controller, 127), &params);
-            assert!(
-                (params.get(id) - 12.0).abs() < 1.0e-5,
-                "CC {controller} did not reach {}",
-                id.name()
-            );
-            table.dispatch(cc(controller, 0), &params);
-            assert!(
-                (params.get(id) + 60.0).abs() < 1.0e-5,
-                "CC {controller} did not reach -60 dB"
-            );
-        }
-        assert_eq!(params.get(ParamId::DECK_A_GAIN), 0.0);
-        assert_eq!(params.get(ParamId::DECK_B_GAIN), 0.0);
-
-        table.dispatch(note(13, 127), &params);
-        assert!(params.get_bool(ParamId::BAND_KILL_MOMENTARY[0]));
-        table.dispatch(note(13, 0), &params);
-        assert!(!params.get_bool(ParamId::BAND_KILL_MOMENTARY[0]));
-
-        table.dispatch(note(11, 127), &params);
-        assert!(params.get_bool(ParamId::SIREN_TRIGGER));
-        table.dispatch(note(11, 0), &params);
-        assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
-
-        table.dispatch(note(29, 127), &params);
-        assert!(params.get_bool(ParamId::ECHO_PUNCH));
-        table.dispatch(note(29, 0), &params);
-        assert!(!params.get_bool(ParamId::ECHO_PUNCH));
-
-        table.dispatch(note(30, 127), &params);
-        assert!(params.get_bool(ParamId::REVERB_PUNCH));
-        table.dispatch(note(30, 0), &params);
-        assert!(!params.get_bool(ParamId::REVERB_PUNCH));
-    }
-
-    #[test]
-    fn note_bindings_toggle_booleans_choices_and_return_actions() {
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        table.dispatch(note(1, 127), &params);
-        assert!(params.get_bool(ParamId::BAND_KILL[0]));
-        table.dispatch(note(1, 127), &params);
-        assert!(!params.get_bool(ParamId::BAND_KILL[0]));
-        assert_eq!(
-            table.dispatch(note(3, 127), &params),
-            Dispatch::Action(MidiAction::TriggerPad(0))
-        );
-        assert_eq!(
-            table.dispatch(note(25, 127), &params),
-            Dispatch::Action(MidiAction::PlayPause)
-        );
-
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            table.learn_binding(id, note(80 + offset as u8, 127));
-        }
-
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            let number = 80 + offset as u8;
-            if id.spec().kind != ParamKind::Boolean {
-                continue;
+        // Sends one message to a fresh console and checks every parameter afterwards.
+        let check = |params: &ParamStore, event, id: ParamId, expected: f32| {
+            let before = params.snapshot();
+            assert_eq!(table.dispatch(event, params), Dispatch::Handled);
+            for (other, value) in before {
+                let expected = if other == id { expected } else { value };
+                assert!(
+                    (params.get(other) - expected).abs() < 1.0e-5,
+                    "{event:?}: {} is {}, expected {expected}",
+                    other.name(),
+                    params.get(other)
+                );
             }
-            params.set_bool(id, false);
-            table.dispatch(note(number, 127), &params);
-            assert!(params.get_bool(id), "{} did not toggle ON", id.name());
-            // Note-off is ignored by a Toggle binding; the next Note-On flips again.
-            table.dispatch(note(number, 0), &params);
-            table.dispatch(note(number, 127), &params);
-            assert!(!params.get_bool(id), "{} did not toggle OFF", id.name());
+        };
+
+        for (controller, id, low, high) in [
+            (19, ParamId::BAND_GAIN[0], -60.0, 12.0),
+            (23, ParamId::BAND_GAIN[1], -60.0, 12.0),
+            (27, ParamId::BAND_GAIN[2], -60.0, 12.0),
+            (31, ParamId::BAND_GAIN[3], -60.0, 12.0),
+            (35, ParamId::BAND_GAIN_B[0], -60.0, 12.0),
+            (39, ParamId::BAND_GAIN_B[1], -60.0, 12.0),
+            (43, ParamId::BAND_GAIN_B[2], -60.0, 12.0),
+            (47, ParamId::BAND_GAIN_B[3], -60.0, 12.0),
+            (51, ParamId::MASTER_GAIN, -60.0, 12.0),
+            (2, ParamId::DECK_B_GAIN, -60.0, 12.0),
+            (1, ParamId::CROSSFADER, -1.0, 1.0),
+        ] {
+            let params = ParamStore::new();
+            check(&params, cc(controller, 127), id, high);
+            check(&params, cc(controller, 0), id, low);
         }
 
-        let shape_note = 80
-            + PHASE5_PARAMS
-                .iter()
-                .position(|id| *id == ParamId::SIREN_LFO_SHAPE)
-                .unwrap() as u8;
-        params.set(ParamId::SIREN_LFO_SHAPE, 0.0);
-        table.dispatch(note(shape_note, 127), &params);
-        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 1);
-        table.dispatch(note(shape_note, 127), &params);
-        assert_eq!(params.get_choice(ParamId::SIREN_LFO_SHAPE), 2);
+        for (number, id, held) in [
+            (13, ParamId::BAND_KILL_MOMENTARY[0], 1.0),
+            (11, ParamId::SIREN_TRIGGER, 1.0),
+            (29, ParamId::ECHO_PUNCH, 1.0),
+            (30, ParamId::REVERB_PUNCH, 1.0),
+            (35, ParamId::DECK_A_NUDGE, 3.5),
+            (36, ParamId::DECK_B_NUDGE, 3.5),
+        ] {
+            let params = ParamStore::new();
+            check(&params, note(number, 127), id, held);
+            check(&params, note(number, 0), id, 0.0);
+        }
+
+        for (number, id) in [
+            (1, ParamId::BAND_KILL[0]),
+            (37, ParamId::DECK_A_CUE),
+            (38, ParamId::DECK_B_CUE),
+        ] {
+            let params = ParamStore::new();
+            check(&params, note(number, 127), id, 1.0);
+            check(&params, note(number, 0), id, 1.0);
+            check(&params, note(number, 127), id, 0.0);
+        }
+
+        let buttons = [
+            (3, MidiAction::TriggerPad(0)),
+            (14, MidiAction::GlobalStop),
+            (25, MidiAction::PlayPause),
+            (31, MidiAction::CratePrev),
+            (32, MidiAction::CrateNext),
+            (33, MidiAction::CrateLoadSelected),
+            (34, MidiAction::CrateToggle),
+            (39, MidiAction::DeckPlayPause(1)),
+            (40, MidiAction::DeckCue(1)),
+            (41, MidiAction::DeckARewind),
+            (42, MidiAction::DeckBRewind),
+        ];
+        let second_pad_row = (43..=50).zip((8..=15).map(MidiAction::TriggerPad));
+        let params = ParamStore::new();
+        for (number, action) in buttons.into_iter().chain(second_pad_row) {
+            assert_eq!(
+                table.dispatch(note(number, 127), &params),
+                Dispatch::Action(action),
+                "note {number}"
+            );
+            assert_eq!(
+                table.dispatch(note(number, 0), &params),
+                Dispatch::Handled,
+                "note {number} release"
+            );
+        }
     }
 
     #[test]
-    fn relative_encoders_move_parameters_and_toggles() {
+    fn relative_encoders_move_parameters_toggles_and_the_crate_cursor() {
         let profile = MappingProfile {
-            schema_version: MAPPING_SCHEMA_VERSION,
             name: "test".to_owned(),
             bindings: vec![cc_spec(
                 99,
@@ -922,6 +1732,7 @@ mod tests {
                 ParamId::MASTER_GAIN,
                 ParamLaw::Fader,
             )],
+            ..MappingProfile::default()
         };
         let table = MappingTable::from_profile(&profile).unwrap();
         let params = ParamStore::new();
@@ -935,20 +1746,19 @@ mod tests {
         let bindings = PHASE5_PARAMS
             .into_iter()
             .enumerate()
-            .map(|(offset, id)| BindingSpec {
-                channel: None,
-                kind: BindingKind::Cc,
-                number: 90 + offset as u8,
-                mode: BindingMode::Relative,
-                param: Some(id.key()),
-                law: Some(ParamLaw::Curve),
-                action: None,
+            .map(|(offset, id)| {
+                cc_spec(
+                    90 + offset as u8,
+                    BindingMode::Relative,
+                    id,
+                    ParamLaw::Curve,
+                )
             })
             .collect();
         let profile = MappingProfile {
-            schema_version: MAPPING_SCHEMA_VERSION,
             name: "phase5-encoders".to_owned(),
             bindings,
+            ..MappingProfile::default()
         };
         let table = MappingTable::from_profile(&profile).unwrap();
         let params = ParamStore::new();
@@ -989,6 +1799,18 @@ mod tests {
                     id.name()
                 );
             }
+        }
+
+        let crate_encoder = table_of(BindingSpec {
+            action: Some(MidiAction::CrateNext),
+            ..BindingSpec::new(BindingKind::Cc, 99, BindingMode::Relative)
+        });
+        for (value, expected) in [
+            (1, Dispatch::Action(MidiAction::CrateNext)),
+            (127, Dispatch::Action(MidiAction::CratePrev)),
+            (64, Dispatch::Handled),
+        ] {
+            assert_eq!(crate_encoder.dispatch(cc(99, value), &params), expected);
         }
     }
 
@@ -1052,268 +1874,140 @@ mod tests {
     }
 
     #[test]
-    fn phase5_parameters_learn_absolute_cc() {
+    fn learned_parameters_cover_their_range_and_survive_a_save() {
+        let targets = || {
+            (70..).zip(
+                PHASE5_PARAMS
+                    .into_iter()
+                    .chain(MIC_AND_FX_RACK_PARAMS)
+                    .collect::<Vec<_>>(),
+            )
+        };
         let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            table.learn_binding(id, cc(70 + offset as u8, 0));
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        for (number, id) in targets() {
+            assert!(learn.arm(id), "{} must be learnable", id.name());
+            table.learn_binding(id, cc(number, 0));
         }
 
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            let number = 70 + offset as u8;
-            let spec = id.spec();
-            if spec.kind == ParamKind::Boolean {
-                table.dispatch(cc(number, 0), &params);
-                assert!(!params.get_bool(id), "{} CC 0 was not OFF", id.name());
-                table.dispatch(cc(number, 127), &params);
-                assert!(params.get_bool(id), "{} CC 127 was not ON", id.name());
-            } else {
-                table.dispatch(cc(number, 127), &params);
-                assert!(
-                    (params.get(id) - spec.max).abs() < 1.0e-4,
-                    "{} did not reach max: {}",
-                    id.name(),
-                    params.get(id)
-                );
-                table.dispatch(cc(number, 0), &params);
-                assert!(
-                    (params.get(id) - spec.min).abs() < 1.0e-4,
-                    "{} did not reach min: {}",
-                    id.name(),
-                    params.get(id)
-                );
+        for table in [&table, &reloaded(&table)] {
+            let params = ParamStore::new();
+            for (number, id) in targets() {
+                let spec = id.spec();
+                for (value, expected) in [(127, spec.max), (0, spec.min)] {
+                    assert_eq!(
+                        table.dispatch(cc(number, value), &params),
+                        Dispatch::Handled
+                    );
+                    assert!(
+                        (params.get(id) - expected).abs() < 1.0e-4,
+                        "{} at CC value {value}: {}",
+                        id.name(),
+                        params.get(id)
+                    );
+                }
             }
-        }
-    }
-
-    #[test]
-    fn mapping_profiles_round_trip_and_ignore_unknown_keys() {
-        let mut table = MappingTable::builtin();
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            table.learn_binding(id, cc(100 + offset as u8, 0));
-        }
-        let profile = table.to_profile("phase5");
-        assert_eq!(profile.schema_version, MAPPING_SCHEMA_VERSION);
-        for id in PHASE5_PARAMS {
-            assert!(
-                profile
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.param.as_deref() == Some(id.key().as_str())),
-                "{} missing from the mapping profile",
-                id.name()
+            // Bindings that were not learned survive the save too.
+            assert_eq!(
+                table.dispatch(note(3, 127), &params),
+                Dispatch::Action(MidiAction::TriggerPad(0))
             );
         }
 
-        let json = serde_json::to_string(&profile).unwrap();
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.schema_version, MAPPING_SCHEMA_VERSION);
-        let restored = MappingTable::from_profile(&parsed).unwrap();
+        // A file from a newer version may name a parameter that does not exist here.
+        let mut profile = table.to_profile("future");
+        profile.bindings.push(BindingSpec {
+            param: Some("future_parameter".into()),
+            ..BindingSpec::new(BindingKind::Cc, 120, BindingMode::Absolute)
+        });
+        let table = MappingTable::from_profile(&profile).unwrap();
+        assert_eq!(
+            table.dispatch(cc(120, 127), &ParamStore::new()),
+            Dispatch::Unhandled
+        );
+    }
+
+    #[test]
+    fn learned_notes_toggle_switches_and_step_choices() {
+        let mut table = MappingTable::builtin();
         let params = ParamStore::new();
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            restored.dispatch(cc(100 + offset as u8, 127), &params);
-            let spec = id.spec();
-            if spec.kind == ParamKind::Boolean {
-                assert!(params.get_bool(id), "{} did not restore ON", id.name());
-            } else {
-                assert!(
-                    (params.get(id) - spec.max).abs() < 1.0e-4,
-                    "{} did not restore max",
+        for (number, id) in (80..).zip(PHASE5_PARAMS) {
+            // A press steps to the next value and wraps. A release changes nothing.
+            let steps = match id.spec().kind {
+                ParamKind::Boolean => 2,
+                ParamKind::Choice => id.spec().variants.len(),
+                ParamKind::Continuous => continue,
+            };
+            table.learn_binding(id, note(number, 127));
+            params.set(id, 0.0);
+            for step in 1..=steps {
+                table.dispatch(note(number, 127), &params);
+                table.dispatch(note(number, 0), &params);
+                assert_eq!(
+                    params.get_choice(id),
+                    step % steps,
+                    "{} after press {step}",
                     id.name()
                 );
             }
         }
-
-        let table = MappingTable::builtin();
-        let profile = table.to_profile("test");
-        let json = serde_json::to_string(&profile).unwrap();
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        let restored = MappingTable::from_profile(&parsed).unwrap();
-        let params = ParamStore::new();
-        assert_eq!(
-            restored.dispatch(note(3, 127), &params),
-            Dispatch::Action(MidiAction::TriggerPad(0))
-        );
-
-        let mut with_unknown = profile.clone();
-        with_unknown.bindings.push(BindingSpec {
-            channel: None,
-            kind: BindingKind::Cc,
-            number: 100,
-            mode: BindingMode::Absolute,
-            param: Some("future_parameter".into()),
-            law: None,
-            action: None,
-        });
-        let restored = MappingTable::from_profile(&with_unknown).unwrap();
-        assert_eq!(
-            restored.dispatch(cc(100, 127), &params),
-            Dispatch::Unhandled,
-            "unknown parameter keys should be ignored"
-        );
     }
 
     #[test]
-    fn learned_actions_dispatch_hold_round_trip_and_clear() {
+    fn learned_actions_dispatch_hold_survive_a_save_and_clear() {
+        let params = ParamStore::new();
+        for (action, momentary) in [
+            (MidiAction::DeckFxHold(0), true),
+            (MidiAction::DeckFxHold(1), true),
+            (MidiAction::MicPtt, true),
+            (MidiAction::HotCue { deck: 1, slot: 3 }, false),
+            (MidiAction::HotCue { deck: 0, slot: 2 }, false),
+            (MidiAction::GlobalStop, false),
+            (MidiAction::DeckARewind, false),
+            (MidiAction::DeckBRewind, false),
+        ] {
+            let mut learn = LearnSession::new();
+            learn.toggle();
+            assert!(learn.arm_action(action));
+            assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
+
+            for message in [note as fn(u8, u8) -> MidiEvent, cc] {
+                let mut table = MappingTable::builtin();
+                table.clear_action(action);
+                table.learn_action_binding(action, message(101, 127));
+                for table in [&table, &reloaded(&table)] {
+                    let (press, release) = if momentary {
+                        (
+                            Dispatch::ActionHold(action, true),
+                            Dispatch::ActionHold(action, false),
+                        )
+                    } else {
+                        (Dispatch::Action(action), Dispatch::Handled)
+                    };
+                    assert_eq!(table.dispatch(message(101, 127), &params), press);
+                    assert_eq!(table.dispatch(message(101, 0), &params), release);
+                }
+                table.clear_action(action);
+                assert_eq!(
+                    table.dispatch(message(101, 127), &params),
+                    Dispatch::Unhandled,
+                    "{action:?}"
+                );
+            }
+        }
+
+        // Clearing also removes the built-in button, and the saved name must not change.
         let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        table.learn_action_binding(MidiAction::DeckFxHold(0), note(71, 127));
-        assert_eq!(
-            table.dispatch(note(71, 127), &params),
-            Dispatch::ActionHold(MidiAction::DeckFxHold(0), true)
-        );
-        assert_eq!(
-            table.dispatch(note(71, 0), &params),
-            Dispatch::ActionHold(MidiAction::DeckFxHold(0), false)
-        );
-
-        table.learn_action_binding(MidiAction::DeckFxHold(1), cc(101, 127));
-        assert_eq!(
-            table.dispatch(cc(101, 127), &params),
-            Dispatch::ActionHold(MidiAction::DeckFxHold(1), true)
-        );
-        assert_eq!(
-            table.dispatch(cc(101, 0), &params),
-            Dispatch::ActionHold(MidiAction::DeckFxHold(1), false)
-        );
-
-        let profile = table.to_profile("hold-paddles");
-        let json = serde_json::to_string(&profile).unwrap();
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        let restored = MappingTable::from_profile(&parsed).unwrap();
-        assert_eq!(
-            restored.dispatch(note(71, 127), &params),
-            Dispatch::ActionHold(MidiAction::DeckFxHold(0), true)
-        );
-        assert_eq!(
-            restored.dispatch(note(71, 0), &params),
-            Dispatch::ActionHold(MidiAction::DeckFxHold(0), false)
-        );
-
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(learn.arm_action(MidiAction::DeckFxHold(1)));
-        assert_eq!(
-            learn.armed(),
-            Some(LearnTarget::Action(MidiAction::DeckFxHold(1)))
-        );
-
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        let action = MidiAction::HotCue { deck: 1, slot: 3 };
-        assert!(!action.is_momentary());
-        table.learn_action_binding(action, note(72, 127));
-        assert_eq!(
-            table.dispatch(note(72, 127), &params),
-            Dispatch::Action(action)
-        );
-        assert_eq!(table.dispatch(note(72, 0), &params), Dispatch::Handled);
-
-        let second = MidiAction::HotCue { deck: 0, slot: 2 };
-        table.learn_action_binding(second, cc(103, 127));
-        assert_eq!(
-            table.dispatch(cc(103, 127), &params),
-            Dispatch::Action(second)
-        );
-        assert_eq!(table.dispatch(cc(103, 0), &params), Dispatch::Handled);
-
-        let profile = table.to_profile("hot-cues");
-        let json = serde_json::to_string(&profile).unwrap();
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        let restored = MappingTable::from_profile(&parsed).unwrap();
-        assert_eq!(
-            restored.dispatch(note(72, 127), &params),
-            Dispatch::Action(action)
-        );
-        assert_eq!(
-            restored.dispatch(cc(103, 127), &params),
-            Dispatch::Action(second)
-        );
-
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(learn.arm_action(action));
-        assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
-        assert_eq!(ParamId::COUNT, 234, "hot cues use MidiAction, not ParamId");
-
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        assert_eq!(
-            table.dispatch(note(14, 127), &params),
-            Dispatch::Action(MidiAction::GlobalStop)
-        );
-        assert_eq!(table.dispatch(note(14, 0), &params), Dispatch::Handled);
-        assert!(!MidiAction::GlobalStop.is_momentary());
-
-        let mut learned = MappingTable::builtin();
-        learned.clear_action(MidiAction::GlobalStop);
-        learned.learn_action_binding(MidiAction::GlobalStop, cc(104, 127));
-        assert_eq!(
-            learned.dispatch(cc(104, 127), &params),
-            Dispatch::Action(MidiAction::GlobalStop)
-        );
-        let profile = learned.to_profile("global-stop");
-        let json = serde_json::to_string(&profile).unwrap();
-        assert!(
-            json.contains("\"global_stop\""),
-            "serialized action: {json}"
-        );
-        let parsed: MappingProfile = serde_json::from_str(&json).unwrap();
-        let restored = MappingTable::from_profile(&parsed).unwrap();
-        assert_eq!(
-            restored.dispatch(cc(104, 127), &params),
-            Dispatch::Action(MidiAction::GlobalStop)
-        );
-
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(learn.arm_action(MidiAction::GlobalStop));
-        assert_eq!(
-            learn.armed(),
-            Some(LearnTarget::Action(MidiAction::GlobalStop))
-        );
-
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        assert_eq!(
-            table.dispatch(note(41, 127), &params),
-            Dispatch::Action(MidiAction::DeckARewind)
-        );
-        assert_eq!(
-            table.dispatch(note(42, 127), &params),
-            Dispatch::Action(MidiAction::DeckBRewind)
-        );
-
-        let mut learned = MappingTable::builtin();
-        learned.clear_action(MidiAction::DeckARewind);
-        assert_eq!(
-            learned.dispatch(note(41, 127), &params),
-            Dispatch::Unhandled
-        );
-        learned.learn_action_binding(MidiAction::DeckARewind, note(70, 127));
-        assert_eq!(
-            learned.dispatch(note(70, 127), &params),
-            Dispatch::Action(MidiAction::DeckARewind)
-        );
-        learned.clear_action(MidiAction::DeckARewind);
-        assert_eq!(
-            learned.dispatch(note(70, 127), &params),
-            Dispatch::Unhandled
-        );
-
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(learn.arm_action(MidiAction::DeckBRewind));
-        assert_eq!(
-            learn.armed(),
-            Some(LearnTarget::Action(MidiAction::DeckBRewind))
-        );
+        table.clear_action(MidiAction::DeckARewind);
+        assert_eq!(table.dispatch(note(41, 127), &params), Dispatch::Unhandled);
+        let json = serde_json::to_string(&table.to_profile("names")).unwrap();
+        assert!(json.contains("\"global_stop\""), "{json}");
     }
 
     #[test]
     fn mapping_profile_load_validates_schema_and_keeps_legacy_inserts_inert() {
         let profile = MappingProfile {
-            schema_version: MAPPING_SCHEMA_VERSION,
             name: "legacy-inserts".to_owned(),
             bindings: vec![
                 cc_spec(
@@ -1329,6 +2023,7 @@ mod tests {
                     ParamLaw::Curve,
                 ),
             ],
+            ..MappingProfile::default()
         };
         let table = MappingTable::from_profile(&profile).unwrap();
         let params = ParamStore::new();
@@ -1369,117 +2064,6 @@ mod tests {
     }
 
     #[test]
-    fn crossfader_deck_b_nudge_and_cue_are_mappable() {
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-
-        table.dispatch(cc(1, 0), &params);
-        assert!((params.get(ParamId::CROSSFADER) + 1.0).abs() < 1.0e-6);
-        table.dispatch(cc(1, 127), &params);
-        assert!((params.get(ParamId::CROSSFADER) - 1.0).abs() < 1.0e-6);
-
-        table.dispatch(cc(2, 127), &params);
-        assert!((params.get(ParamId::DECK_B_GAIN) - 12.0).abs() < 1.0e-5);
-        assert_eq!(params.get(ParamId::DECK_A_GAIN), 0.0);
-
-        table.dispatch(note(35, 127), &params);
-        assert!((params.get(ParamId::DECK_A_NUDGE) - 3.5).abs() < 1.0e-6);
-        table.dispatch(note(35, 0), &params);
-        assert_eq!(params.get(ParamId::DECK_A_NUDGE), 0.0);
-        table.dispatch(note(36, 127), &params);
-        assert!((params.get(ParamId::DECK_B_NUDGE) - 3.5).abs() < 1.0e-6);
-        table.dispatch(note(36, 0), &params);
-        assert_eq!(params.get(ParamId::DECK_B_NUDGE), 0.0);
-
-        table.dispatch(note(37, 127), &params);
-        assert!(params.get_bool(ParamId::DECK_A_CUE));
-        table.dispatch(note(37, 127), &params);
-        assert!(!params.get_bool(ParamId::DECK_A_CUE));
-        table.dispatch(note(38, 127), &params);
-        assert!(params.get_bool(ParamId::DECK_B_CUE));
-
-        assert_eq!(
-            table.dispatch(note(39, 127), &params),
-            Dispatch::Action(MidiAction::DeckPlayPause(1))
-        );
-        assert_eq!(
-            table.dispatch(note(40, 127), &params),
-            Dispatch::Action(MidiAction::DeckCue(1))
-        );
-    }
-
-    #[test]
-    fn crate_actions_dispatch_from_buttons_and_relative_encoders() {
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        assert_eq!(
-            table.dispatch(note(31, 127), &params),
-            Dispatch::Action(MidiAction::CratePrev)
-        );
-        assert_eq!(
-            table.dispatch(note(32, 127), &params),
-            Dispatch::Action(MidiAction::CrateNext)
-        );
-        assert_eq!(
-            table.dispatch(note(33, 127), &params),
-            Dispatch::Action(MidiAction::CrateLoadSelected)
-        );
-        assert_eq!(
-            table.dispatch(note(34, 127), &params),
-            Dispatch::Action(MidiAction::CrateToggle)
-        );
-
-        let profile = MappingProfile {
-            schema_version: MAPPING_SCHEMA_VERSION,
-            name: "encoder".to_owned(),
-            bindings: vec![BindingSpec {
-                channel: None,
-                kind: BindingKind::Cc,
-                number: 99,
-                mode: BindingMode::Relative,
-                param: None,
-                law: None,
-                action: Some(MidiAction::CrateNext),
-            }],
-        };
-        let encoder = MappingTable::from_profile(&profile).unwrap();
-        assert_eq!(
-            encoder.dispatch(cc(99, 1), &params),
-            Dispatch::Action(MidiAction::CrateNext)
-        );
-        assert_eq!(
-            encoder.dispatch(cc(99, 127), &params),
-            Dispatch::Action(MidiAction::CratePrev)
-        );
-        assert_eq!(encoder.dispatch(cc(99, 64), &params), Dispatch::Handled);
-    }
-
-    #[test]
-    fn second_pad_row_parameters_and_notes_are_mapped() {
-        let start = ParamId::SAMPLE_START[15].key();
-        assert_eq!(start, "pad_16_start");
-        assert_eq!(ParamId::from_key(&start), Some(ParamId::SAMPLE_START[15]));
-        assert_eq!(
-            ParamId::from_key("pad_16_play_mode"),
-            Some(ParamId::SAMPLE_PLAY_MODE[15])
-        );
-
-        let table = MappingTable::builtin();
-        let params = ParamStore::new();
-        assert_eq!(
-            table.dispatch(note(50, 127), &params),
-            Dispatch::Action(MidiAction::TriggerPad(15))
-        );
-        for (note_number, pad) in (43..=50).zip(8..=15) {
-            assert_eq!(
-                table.dispatch(note(note_number, 127), &params),
-                Dispatch::Action(MidiAction::TriggerPad(pad)),
-                "note {note_number}"
-            );
-        }
-    }
-
-    #[test]
     fn learning_two_decks_survives_save_and_replaces_legacy_omni() {
         let legacy: MappingProfile = serde_json::from_str(
             r#"{"schema_version":1,"name":"legacy",
@@ -1508,55 +2092,388 @@ mod tests {
         assert_eq!(restored.dispatch(cue(0x92), &params), Dispatch::Unhandled);
     }
 
+    fn table_of(spec: BindingSpec) -> MappingTable {
+        MappingTable::from_profile(&MappingProfile {
+            bindings: vec![spec],
+            ..MappingProfile::default()
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn midi_learn_binds_mic_and_fx_rack_targets_including_momentary_ptt() {
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        let mut learn = LearnSession::new();
-        learn.toggle();
-
-        // Momentary Mic PTT action learns and dispatches press/release via ActionHold.
-        assert!(learn.arm_action(MidiAction::MicPtt));
-        table.learn_action_binding(MidiAction::MicPtt, note(72, 127));
-        assert_eq!(
-            table.dispatch(note(72, 127), &params),
-            Dispatch::ActionHold(MidiAction::MicPtt, true)
-        );
-        assert_eq!(
-            table.dispatch(note(72, 0), &params),
-            Dispatch::ActionHold(MidiAction::MicPtt, false)
-        );
-
-        // Key Mic and Sound System FX Rack parameters are all MIDI-learnable and dispatch cleanly.
-        let targets = [
-            ParamId::MIC_ENABLED,
-            ParamId::MIC_GAIN_DB,
-            ParamId::MIC_HPF_HZ,
-            ParamId::MIC_MUTE,
-            ParamId::MIC_TALKOVER_ENABLED,
-            ParamId::MIC_ECHO_SEND,
-            ParamId::MIC_REVERB_SEND,
-            ParamId::ECHO_PING_PONG,
-            ParamId::ECHO_SATURATION,
-            ParamId::ECHO_TO_REVERB_SEND,
-            ParamId::REVERB_PRE_DELAY_MS,
-            ParamId::FX_RETURN_HPF_HZ,
-            ParamId::FX_RETURN_LEVEL,
-            ParamId::FX_RETURN_KILL,
-        ];
-        for (offset, id) in targets.into_iter().enumerate() {
-            assert!(id.is_midi_learnable(), "{} must be learnable", id.name());
-            assert!(learn.arm(id));
-            let cc_num = 80 + offset as u8;
-            table.learn_binding(id, cc(cc_num, 127));
-            assert_eq!(table.dispatch(cc(cc_num, 127), &params), Dispatch::Handled);
+    fn relative_encodings_decode_and_scale_with_sensitivity() {
+        use RelativeEncoding::{BinaryOffset, SignMagnitude, TwosComplement};
+        for (encoding, value, step) in [
+            (TwosComplement, 0, 0),
+            (TwosComplement, 1, 1),
+            (TwosComplement, 63, 63),
+            (TwosComplement, 64, 0),
+            (TwosComplement, 65, -63),
+            (TwosComplement, 127, -1),
+            (BinaryOffset, 0, -64),
+            (BinaryOffset, 63, -1),
+            (BinaryOffset, 64, 0),
+            (BinaryOffset, 65, 1),
+            (BinaryOffset, 127, 63),
+            (SignMagnitude, 0, 0),
+            (SignMagnitude, 1, 1),
+            (SignMagnitude, 63, 63),
+            (SignMagnitude, 64, 0),
+            (SignMagnitude, 65, -1),
+            (SignMagnitude, 127, -63),
+        ] {
+            assert_eq!(
+                decode_relative(encoding, value),
+                step,
+                "{encoding:?} {value}"
+            );
         }
-        assert!(params.get_bool(ParamId::MIC_ENABLED));
-        assert!(params.get_bool(ParamId::MIC_MUTE));
-        assert!(params.get_bool(ParamId::MIC_TALKOVER_ENABLED));
-        assert!(params.get_bool(ParamId::ECHO_PING_PONG));
-        assert!(params.get_bool(ParamId::FX_RETURN_KILL));
-        assert_eq!(params.get(ParamId::ECHO_SATURATION), 1.0);
-        assert_eq!(params.get(ParamId::ECHO_TO_REVERB_SEND), 1.0);
+
+        // The last sensitivity is out of range and clamps to 8.
+        for (sensitivity, factor) in [(None, 1.0), (Some(0.5), 0.5), (Some(99.0), 8.0)] {
+            for (encoding, down) in [
+                (TwosComplement, 126),
+                (BinaryOffset, 62),
+                (SignMagnitude, 66),
+            ] {
+                let table = table_of(BindingSpec {
+                    encoding: Some(encoding),
+                    sensitivity,
+                    ..cc_spec(
+                        9,
+                        BindingMode::Relative,
+                        ParamId::ECHO_SEND,
+                        ParamLaw::Curve,
+                    )
+                });
+                let params = ParamStore::new();
+                params.set(ParamId::ECHO_SEND, 0.5);
+                table.dispatch(cc(9, down), &params);
+                let expected = 0.5 - 2.0 * factor / 64.0;
+                assert!((params.get(ParamId::ECHO_SEND) - expected).abs() < 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn curves_deadzones_and_invert_shape_absolute_controls() {
+        for curve in [
+            BindingCurve::Linear,
+            BindingCurve::Logarithmic,
+            BindingCurve::Exponential,
+            BindingCurve::SCurve,
+        ] {
+            assert_eq!(curve.apply(0.0), 0.0);
+            assert_eq!(curve.apply(1.0), 1.0);
+            assert_eq!(curve.apply(f32::NAN), 0.0);
+            let mut last = 0.0;
+            for step in 1..=100 {
+                let value = curve.apply(step as f32 / 100.0);
+                assert!(value > last, "{curve:?} must rise at step {step}");
+                last = value;
+            }
+
+            // The centre detent survives every curve, a deadzone and invert.
+            for invert in [false, true] {
+                let table = table_of(BindingSpec {
+                    curve,
+                    invert,
+                    deadzone: 0.02,
+                    ..cc_spec(
+                        1,
+                        BindingMode::Absolute,
+                        ParamId::CROSSFADER,
+                        ParamLaw::Curve,
+                    )
+                });
+                let params = ParamStore::new();
+                for centre in [62, 64, 66] {
+                    params.set(ParamId::CROSSFADER, 0.7);
+                    table.dispatch(cc(1, centre), &params);
+                    assert_eq!(params.get(ParamId::CROSSFADER), 0.0, "{curve:?} {centre}");
+                }
+                let sign = if invert { -1.0 } else { 1.0 };
+                table.dispatch(cc(1, 127), &params);
+                assert_eq!(params.get(ParamId::CROSSFADER), sign);
+                table.dispatch(cc(1, 0), &params);
+                assert_eq!(params.get(ParamId::CROSSFADER), -sign);
+            }
+        }
+        assert_eq!(BindingCurve::Linear.apply(0.5), 0.5);
+        assert_eq!(BindingCurve::SCurve.apply(0.5), 0.5);
+        assert!(BindingCurve::Logarithmic.apply(0.5) > 0.5);
+        assert!(BindingCurve::Exponential.apply(0.5) < 0.5);
+
+        // Other controls have their deadzone at the bottom, and inverted buttons swap on and off.
+        let table = table_of(BindingSpec {
+            deadzone: 0.1,
+            ..cc_spec(
+                2,
+                BindingMode::Absolute,
+                ParamId::ECHO_SEND,
+                ParamLaw::Curve,
+            )
+        });
+        let params = ParamStore::new();
+        table.dispatch(cc(2, 12), &params);
+        assert_eq!(params.get(ParamId::ECHO_SEND), 0.0);
+        table.dispatch(cc(2, 127), &params);
+        assert_eq!(params.get(ParamId::ECHO_SEND), 1.0);
+        let table = table_of(BindingSpec {
+            invert: true,
+            ..cc_spec(
+                3,
+                BindingMode::Switch,
+                ParamId::FILTER_ENABLED,
+                ParamLaw::Curve,
+            )
+        });
+        table.dispatch(cc(3, 0), &params);
+        assert!(params.get_bool(ParamId::FILTER_ENABLED));
+        table.dispatch(cc(3, 127), &params);
+        assert!(!params.get_bool(ParamId::FILTER_ENABLED));
+    }
+
+    #[test]
+    fn soft_takeover_waits_for_pickup_and_rearms_after_a_software_jump() {
+        let id = ParamId::ECHO_SEND;
+        let mut table = table_of(cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve));
+        let params = ParamStore::new();
+        let mut tracker = SoftTakeoverTracker::new();
+        params.set(id, 0.5);
+        let mut send = |table: &MappingTable, value: u8| {
+            table.dispatch_with_takeover(cc(5, value), &params, Some(&mut tracker), true);
+            params.get(id)
+        };
+        assert_eq!(send(&table, 0), 0.5);
+        assert_eq!(send(&table, 40), 0.5);
+        // Crosses 0.5 without landing near it.
+        assert!((send(&table, 90) - 90.0 / 127.0).abs() < 1.0e-6);
+        // A fast move after pickup is followed.
+        assert!((send(&table, 20) - 20.0 / 127.0).abs() < 1.0e-6);
+
+        params.set(id, 0.9);
+        assert_eq!(send(&table, 25), 0.9);
+        assert_eq!(send(&table, 60), 0.9);
+        // Near enough counts as reaching it.
+        assert!((send(&table, 113) - 113.0 / 127.0).abs() < 1.0e-6);
+
+        // A binding can opt out of the global setting.
+        params.set(id, 0.1);
+        table.bindings[0].soft_takeover = Some(false);
+        assert_eq!(send(&table, 127), 1.0);
+
+        tracker.reset_param(id);
+        assert_eq!(tracker.filter(id, 0.2, 0.8), None);
+    }
+
+    #[test]
+    fn pitch_reaches_exact_centre_and_ends_at_14_bits() {
+        let id = ParamId::DECK_A_PITCH;
+        let mut table = MappingTable::builtin();
+        let mut source = BindingSource {
+            channel: Some(1),
+            kind: BindingKind::Cc,
+            number: 0,
+            resolution: BindingResolution::FourteenBit,
+            encoding: None,
+        };
+        table.bind_explicit(id.into(), source).unwrap();
+        assert!(table.is_14bit_cc(1, 0));
+        assert!(!table.is_14bit_cc(2, 0));
+        let bend = |value| MidiEvent::PitchBend { channel: 2, value };
+        table.learn_binding(ParamId::DECK_B_PITCH, bend(0));
+
+        let params = ParamStore::new();
+        for (value, expected) in [(0, -12.0), (8_192, 0.0), (16_383, 12.0)] {
+            params.set(id, 5.0);
+            params.set(ParamId::DECK_B_PITCH, 5.0);
+            assert_eq!(
+                table.dispatch_14bit(1, 0, value, &params, None, false),
+                Dispatch::Handled
+            );
+            table.dispatch(bend(value), &params);
+            assert_eq!(params.get(id), expected);
+            assert_eq!(params.get(ParamId::DECK_B_PITCH), expected);
+        }
+        table.dispatch_14bit(1, 0, 8_193, &params, None, false);
+        assert!(params.get(id) > 0.0 && params.get(id) < 0.01);
+
+        // Invalid sources are refused and leave the table alone.
+        source.number = 40;
+        assert!(table.bind_explicit(id.into(), source).is_err());
+        source.number = 0;
+        source.encoding = Some(RelativeEncoding::BinaryOffset);
+        assert!(table.bind_explicit(id.into(), source).is_err());
+        assert!(table.is_14bit_cc(1, 0));
+    }
+
+    #[test]
+    fn learning_a_paired_cc_upgrades_it_to_14_bits_within_the_window() {
+        let lsb = cc(39, 5);
+        for (id, delay_ms, upgraded) in [
+            (ParamId::DECK_A_PITCH, 5, true),
+            (ParamId::DECK_A_PITCH, 31, false),
+            (ParamId::FILTER_ENABLED, 5, false),
+        ] {
+            let mut table = MappingTable::builtin();
+            let mut learn = LearnSession::new();
+            assert!(learn.arm_with_timeout(id.into(), Some(Duration::from_secs(60))));
+            assert!(learn.active() && learn.timeout_remaining_ms().is_some());
+            table.learn_binding(id, cc(7, 64));
+            learn.confirm(cc(7, 64), true);
+            let at = learn.pending_msb().unwrap().at + Duration::from_millis(delay_ms);
+            assert!(!learn.try_upgrade_14bit_at(cc(8, 1), &mut table, at));
+            assert_eq!(
+                learn.try_upgrade_14bit_at(lsb, &mut table, at),
+                upgraded,
+                "{} after {delay_ms} ms",
+                id.name()
+            );
+            assert_eq!(table.is_14bit_cc(1, 7), upgraded);
+        }
+
+        // A control bound to the LSB number afterwards must not be swallowed.
+        let mut table = MappingTable::builtin();
+        table
+            .learn_binding_ex(
+                ParamId::DECK_A_PITCH.into(),
+                cc(7, 0),
+                BindingResolution::FourteenBit,
+                None,
+            )
+            .unwrap();
+        table.learn_binding(ParamId::ECHO_SEND, lsb);
+        assert!(!table.is_14bit_cc(1, 7));
+
+        let mut learn = LearnSession::new();
+        learn.arm_with_timeout(ParamId::ECHO_SEND.into(), Some(Duration::ZERO));
+        assert!(learn.is_expired());
+        assert_eq!(learn.armed(), None);
+        assert_eq!(learn.timeout_remaining_ms(), Some(0));
+    }
+
+    #[test]
+    fn canonical_targets_round_trip() {
+        let mut keys = [
+            "param:deck_a_pitch",
+            "param:deck_b_pitch",
+            "param:sub_gain",
+            "action:play_pause",
+            "action:deck_a_rewind",
+            "action:deck_b_rewind",
+            "action:toggle_record",
+            "action:tap_tempo",
+            "action:trigger_pad:1",
+            "action:trigger_pad:16",
+            "action:cycle_filter_mode",
+            "action:crate_prev",
+            "action:crate_next",
+            "action:crate_load_selected",
+            "action:crate_toggle",
+            "action:global_stop",
+            "action:mic_ptt",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for deck in ["a", "b"] {
+            for name in [
+                "deck_play_pause:?",
+                "deck_cue:?",
+                "deck_fx_hold:?",
+                "hot_cue:?:1",
+                "hot_cue:?:4",
+                "dvs_mode:?:int",
+                "dvs_mode:?:abs",
+                "dvs_mode:?:rel",
+                "dvs_mode:?:thru",
+            ] {
+                keys.push(format!("action:{}", name.replace('?', deck)));
+            }
+        }
+        for key in keys {
+            let target = LearnTarget::parse_canonical(&key).unwrap();
+            assert_eq!(target.canonical_key(), key);
+        }
+        for id in ParamId::all() {
+            let target = LearnTarget::Param(id);
+            assert_eq!(
+                LearnTarget::parse_canonical(&target.canonical_key()),
+                Ok(target)
+            );
+        }
+        assert_eq!(
+            LearnTarget::parse_canonical("param:deck_a_sub_gain"),
+            Ok(LearnTarget::Param(ParamId::BAND_GAIN[0]))
+        );
+        assert_eq!(
+            LearnTarget::parse_canonical("action:dvs_mode:a:rel"),
+            Ok(LearnTarget::Action(MidiAction::DeckDvsMode {
+                deck: 0,
+                mode: DvsMode::Rel
+            }))
+        );
+        for bad in [
+            "",
+            "deck_pitch",
+            "param:nope",
+            "action:nope",
+            "action:trigger_pad:0",
+            "action:trigger_pad:17",
+            "action:hot_cue:a:5",
+            "action:hot_cue:c:1",
+            "action:deck_cue",
+            "action:dvs_mode:a:vinyl",
+            "action:play_pause:a",
+        ] {
+            assert!(LearnTarget::parse_canonical(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn v2_files_load_with_defaults_and_v3_fields_survive_a_round_trip() {
+        let v2: MappingProfile = serde_json::from_str(
+            r#"{"schema_version":2,"name":"old","bindings":[
+                {"channel":2,"kind":"cc","number":3,"mode":"absolute","param":"deck_b_pitch","law":"curve"}]}"#,
+        )
+        .unwrap();
+        let table = MappingTable::from_profile(&v2).unwrap();
+        let binding = &table.bindings()[0];
+        assert_eq!(binding.resolution, BindingResolution::SevenBit);
+        assert_eq!((binding.deadzone, binding.invert), (0.0, false));
+        assert_eq!(binding.soft_takeover, None);
+        assert!(table.leds().is_empty());
+
+        let v3: MappingProfile = serde_json::from_str(
+            r#"{"schema_version":3,"name":"new","bindings":[
+                {"kind":"cc","number":3,"mode":"absolute","param":"deck_a_pitch","resolution":"14bit",
+                 "curve":"s_curve","deadzone":0.9,"invert":true,"soft_takeover":true},
+                {"kind":"cc","number":99,"mode":"relative","param":"echo_send",
+                 "encoding":"sign_magnitude","sensitivity":2.0},
+                {"kind":"note","number":4,"mode":"toggle",
+                 "action":{"deck_dvs_mode":{"deck":1,"mode":"thru"}}}],
+              "leds":[{"channel":1,"kind":"note","number":4,
+                 "source":{"deck_dvs_mode":{"deck":1,"mode":"thru"}},
+                 "on_value":127,"off_value":0,"invert":false}]}"#,
+        )
+        .unwrap();
+        let saved = MappingTable::from_profile(&v3).unwrap().to_profile("new");
+        let saved: MappingProfile =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let table = MappingTable::from_profile(&saved).unwrap();
+        let pitch = &table.bindings()[0];
+        assert_eq!(pitch.target(), ParamId::DECK_A_PITCH.into());
+        assert_eq!(pitch.resolution, BindingResolution::FourteenBit);
+        assert_eq!(pitch.curve, BindingCurve::SCurve);
+        assert_eq!((pitch.deadzone, pitch.invert), (0.25, true));
+        assert_eq!(pitch.soft_takeover, Some(true));
+        let encoder = &table.bindings()[1];
+        assert_eq!(encoder.encoding, Some(RelativeEncoding::SignMagnitude));
+        assert_eq!(encoder.sensitivity, Some(2.0));
+        assert_eq!(table.leds().len(), 1);
+
+        let mut bad = saved;
+        bad.leds[0].channel = 17;
+        assert!(MappingTable::from_profile(&bad).is_err());
     }
 }

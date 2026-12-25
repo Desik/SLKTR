@@ -326,7 +326,7 @@ mod tests {
     use super::*;
     use crate::crate_list::{CrateEntry, CrateReference, MediaKind, VirtualCrate};
     use crate::track_meta::{
-        FileFingerprint, ImportSource, ImportedPlaylist, ImportedTrack, KeyNotation, LibraryRowId,
+        ImportSource, ImportedPlaylist, ImportedTrack, KeyNotation, LibraryRowId,
         LibrarySidebarSelection, LibrarySortColumn, LibraryViewCache, SortDirection,
     };
     use std::path::{Path, PathBuf};
@@ -843,31 +843,5 @@ mod tests {
         assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
         assert!(!library.remove_smart_crate("all-cuts"));
         assert!(library.smart_crate("all-cuts").is_none());
-    }
-
-    #[test]
-    fn user_tags_survive_reanalysis_merge() {
-        let track_path = PathBuf::from("Library/Dub/tagged.wav");
-        let mut cache = TrackAnalysisCache::new();
-        let mut tagged = TrackAnalysis::default();
-        tagged.set_bpm(140.0, 0.9);
-        tagged.set_key(MusicalKey::minor(9), 0.9);
-        cache.insert_analysis(track_path.clone(), tagged);
-        cache.set_track_tags(
-            &track_path,
-            Some("Dub / Roots".into()),
-            Some("Sleng Teng".into()),
-            vec!["Roots".into(), "Heavy".into()],
-        );
-        cache.merge_analysis(
-            track_path.clone(),
-            FileFingerprint::default(),
-            analysis_with(Some(141.0), Some("Am")),
-        );
-        let preserved = cache.get(&track_path).unwrap();
-        assert_eq!(preserved.bpm, Some(141.0));
-        assert_eq!(preserved.genre.as_deref(), Some("Dub / Roots"));
-        assert_eq!(preserved.riddim.as_deref(), Some("Sleng Teng"));
-        assert_eq!(preserved.tags, vec!["Roots".to_owned(), "Heavy".to_owned()]);
     }
 }

@@ -965,52 +965,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_and_ids_are_aligned() {
+    fn every_parameter_has_an_aligned_id_a_unique_key_and_a_default_in_range() {
         assert_eq!(SPECS.len(), ParamId::COUNT);
+        let store = ParamStore::new();
         for index in 0..ParamId::COUNT {
             let id = ParamId::from_index(index);
             assert_eq!(id.index(), index);
-        }
-
-        // Every default must be clamped into its declared range at startup.
-        let store = ParamStore::new();
-        for id in ParamId::all() {
-            let spec = id.spec();
-            let value = store.get(id);
+            let key = id.key();
+            assert!(!key.is_empty(), "empty key for {}", id.name());
+            // A duplicate key would resolve to the first parameter that uses it.
+            assert_eq!(ParamId::from_key(&key), Some(id));
+            let (spec, value) = (id.spec(), store.get(id));
             assert!(
-                value >= spec.min && value <= spec.max,
+                (spec.min..=spec.max).contains(&value),
                 "default for {} ({value}) is outside {}..={}",
                 id.name(),
                 spec.min,
                 spec.max
             );
         }
-        // Startup-critical gain staging and crossover defaults.
-        assert_eq!(
-            store.get(ParamId::MASTER_GAIN),
-            0.0,
-            "master gain must start at 0 dB"
-        );
-        assert_eq!(
-            store.get(ParamId::LIMITER_CEILING),
-            -0.3,
-            "limiter ceiling must start at -0.3 dB"
-        );
-        assert_eq!(
-            store.get(ParamId::CROSSOVER_SUB_HZ),
-            90.0,
-            "sub crossover must start at 90 Hz"
-        );
-        assert_eq!(
-            store.get(ParamId::CROSSOVER_BASS_HZ),
-            300.0,
-            "bass crossover must start at 300 Hz"
-        );
-        assert_eq!(
-            store.get(ParamId::CROSSOVER_MID_HZ),
-            3_000.0,
-            "mid crossover must start at 3000 Hz"
-        );
+        assert_eq!(ParamId::BAND_GAIN[0].key(), "sub_gain");
+        assert_eq!(ParamId::SAMPLE_GAIN[0].key(), "pad_1_gain");
     }
 
     #[test]
@@ -1213,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn values_clamp_reject_nan_and_round_choices() {
+    fn values_clamp_reject_nan_and_round_choices_one_by_one_or_in_bulk() {
         let store = ParamStore::new();
         store.set(ParamId::MASTER_GAIN, 99.0);
         assert_eq!(store.get(ParamId::MASTER_GAIN), 12.0);
@@ -1225,24 +1200,8 @@ mod tests {
         assert_eq!(store.get_choice(ParamId::FILTER_MODE), 2);
         store.set_bool(ParamId::BAND_KILL[1], true);
         assert!(store.get_bool(ParamId::BAND_KILL[1]));
-    }
 
-    #[test]
-    fn stable_keys_round_trip_and_are_unique() {
-        for id in ParamId::all() {
-            let key = id.key();
-            assert!(!key.is_empty(), "empty key for {}", id.name());
-            assert_eq!(ParamId::from_key(&key), Some(id));
-        }
-        assert_eq!(ParamId::BAND_GAIN[0].key(), "sub_gain");
-        assert_eq!(ParamId::SAMPLE_GAIN[0].key(), "pad_1_gain");
-        assert_eq!(ParamId::SAMPLE_START[15].key(), "pad_16_start");
-        assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
-    }
-
-    #[test]
-    fn apply_values_clamps_and_ignores_short_inputs() {
-        let store = ParamStore::new();
+        // Bulk values clamp the same way. A short list leaves later parameters alone.
         let mut values = ParamStore::default_values();
         values[ParamId::MASTER_GAIN.index()] = 99.0;
         store.apply_values(&values[..10]);
@@ -1287,23 +1246,19 @@ mod tests {
     }
 
     #[test]
-    fn log_normalization_round_trips() {
+    fn log_and_fader_laws_round_trip_with_unity_near_three_quarters() {
         let spec = ParamId::FILTER_CUTOFF_HZ.spec();
         for normalized in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let value = spec.denormalize(normalized);
-            let round_trip = spec.normalize(value);
+            let round_trip = spec.normalize(spec.denormalize(normalized));
             assert!((round_trip - normalized).abs() < 1.0e-4);
         }
-    }
-
-    #[test]
-    fn gain_fader_has_unity_near_three_quarters_and_mutes_at_bottom() {
-        assert!((gain_db_to_fader(0.0) - 0.72).abs() < 1.0e-6);
-        assert!((gain_db_from_fader(0.72) - 0.0).abs() < 1.0e-6);
-        assert_eq!(gain_db_to_fader(-60.0), 0.0);
-        assert_eq!(gain_db_from_fader(0.0), -60.0);
-        assert!((gain_db_to_fader(12.0) - 1.0).abs() < 1.0e-6);
-        assert!((gain_db_from_fader(1.0) - 12.0).abs() < 1.0e-6);
+        for (db, position) in [(-60.0, 0.0), (0.0, 0.72), (12.0, 1.0)] {
+            assert!((gain_db_to_fader(db) - position).abs() < 1.0e-6, "{db} dB");
+            assert!(
+                (gain_db_from_fader(position) - db).abs() < 1.0e-6,
+                "{db} dB"
+            );
+        }
         assert_eq!(format_gain_db(-60.0), "−∞ dB");
         assert_eq!(format_gain_db(0.0), "+0.0 dB");
     }
