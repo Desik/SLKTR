@@ -164,6 +164,12 @@ impl DeckLoadSlot {
         self.failed.take().map(|failed| failed.error)
     }
 
+    pub(crate) fn take_failed(&mut self) -> Option<(u64, String)> {
+        self.failed
+            .take()
+            .map(|failed| (failed.request, failed.error))
+    }
+
     pub fn has_landed(&self) -> bool {
         self.landed.is_some()
     }

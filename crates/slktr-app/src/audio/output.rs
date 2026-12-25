@@ -1026,7 +1026,8 @@ mod tests {
         use crate::audio::input::{InputBus, InputStats, input_ring};
         let buses =
             std::array::from_fn(|_| InputBus::new(input_ring().1, Arc::new(InputStats::default())));
-        OutputController::closed(Dsp::new(buses))
+        let mic_bus = InputBus::new(input_ring().1, Arc::new(InputStats::default()));
+        OutputController::closed(Dsp::new(buses, mic_bus))
     }
 
     #[test]
@@ -1053,7 +1054,8 @@ mod tests {
         shared.set_playing(true);
         let buses =
             std::array::from_fn(|_| InputBus::new(input_ring().1, Arc::new(InputStats::default())));
-        let dsp = Dsp::new(buses);
+        let mic_bus = InputBus::new(input_ring().1, Arc::new(InputStats::default()));
+        let dsp = Dsp::new(buses, mic_bus);
 
         let stop = Arc::new(AtomicBool::new(false));
         let control_stop = stop.clone();

@@ -18,10 +18,12 @@ pub(crate) struct OfflineGraph {
     shared: Shared,
     dsp: Dsp,
     input_producers: [rtrb::Producer<f32>; 2],
+    mic_producer: rtrb::Producer<f32>,
     /// Simulated capture backlog delivered just ahead of each render block. Feeding it at block
     /// cadence preserves the jitter-buffer contract instead of preloading seconds of latency
     /// that the live-input servo would correctly trim away.
     pending_inputs: [VecDeque<f32>; 2],
+    pending_mic: VecDeque<f32>,
     input_stats: [Arc<InputStats>; 2],
 }
 
@@ -31,18 +33,25 @@ impl OfflineGraph {
         let shared = Shared::new(params.clone());
         let (producer_a, consumer_a) = super::input::input_ring();
         let (producer_b, consumer_b) = super::input::input_ring();
+        let (producer_mic, consumer_mic) = super::input::input_ring();
         let stats_a = Arc::new(InputStats::default());
         let stats_b = Arc::new(InputStats::default());
-        let dsp = Dsp::new([
-            InputBus::new(consumer_a, stats_a.clone()),
-            InputBus::new(consumer_b, stats_b.clone()),
-        ]);
+        let stats_mic = Arc::new(InputStats::default());
+        let dsp = Dsp::new(
+            [
+                InputBus::new(consumer_a, stats_a.clone()),
+                InputBus::new(consumer_b, stats_b.clone()),
+            ],
+            InputBus::new(consumer_mic, stats_mic),
+        );
         Self {
             params,
             shared,
             dsp,
             input_producers: [producer_a, producer_b],
+            mic_producer: producer_mic,
             pending_inputs: [VecDeque::new(), VecDeque::new()],
+            pending_mic: VecDeque::new(),
             input_stats: [stats_a, stats_b],
         }
     }
@@ -52,6 +61,15 @@ impl OfflineGraph {
     pub(crate) fn push_deck_input(&mut self, deck: usize, samples: &[f32]) {
         assert!(deck < 2, "deck {deck} has no capture ring");
         self.pending_inputs[deck].extend(samples.iter().copied());
+    }
+
+    /// Queues interleaved stereo samples for the dedicated Mic capture stream.
+    pub(crate) fn push_mic_input(&mut self, samples: &[f32]) {
+        self.pending_mic.extend(samples.iter().copied());
+    }
+
+    pub(crate) fn set_mic_ptt_hold(&mut self, held: bool) {
+        self.shared.set_mic_ptt_hold(held);
     }
 
     pub(crate) fn deck_input_underruns(&self, deck: usize) -> u64 {
@@ -143,6 +161,17 @@ impl OfflineGraph {
                 }
                 pushed += 1;
             }
+        }
+        let mut pushed_mic = 0usize;
+        while pushed_mic < max_samples {
+            let Some(sample) = self.pending_mic.pop_front() else {
+                break;
+            };
+            if self.mic_producer.push(sample).is_err() {
+                self.pending_mic.push_front(sample);
+                break;
+            }
+            pushed_mic += 1;
         }
         self.dsp.render(&self.shared, output, 2);
     }
@@ -3268,5 +3297,113 @@ mod tests {
         ramp.cancel();
         assert_eq!(ramp.update(0.0, dt), None);
         assert_eq!(ramp.target(), None);
+    }
+
+    #[test]
+    fn mic_channel_talkover_ducks_music_and_bypass_but_not_siren_or_mic_direct() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        // Deck A plays steady 0.2 DC with FX OFF (clean bypass) to confirm even FX-OFF decks duck.
+        graph.set_deck_track(0, dc_track(0.2, 5.0));
+        graph.params.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+        graph.play_deck(0);
+
+        // Enable Mic with HPF OFF, Talkover ON (-12 dB depth, -24 dB threshold).
+        graph.params.set_bool(ParamId::MIC_ENABLED, true);
+        graph.params.set(ParamId::MIC_HPF_HZ, 0.0);
+        graph.params.set_bool(ParamId::MIC_MUTE, false);
+        graph.params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+        graph.params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -12.0);
+        graph.params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
+
+        // Close the global Dub Filter aggressively to prove Mic Direct bypasses it.
+        close_music_filter(&graph);
+
+        // Push 2 seconds of 0.3 DC into Mic.
+        graph.push_mic_input(&vec![0.3f32; 48_000 * 2 * 2]);
+        let output = render_blocks(&mut graph, 24, 2_048);
+        assert_finite_bounded(&output, "mic + talkover + bypass deck");
+        let (left, _) = settled_levels(&output, 0.2);
+        let expected_ducked_deck = 0.2 * 10.0f32.powf(-12.0 / 20.0);
+        let expected_sum = expected_ducked_deck + 0.3;
+        assert!(
+            (left - expected_sum).abs() < 0.02,
+            "expected ducked deck ({expected_ducked_deck:.3}) + unducked mic (0.3) = {expected_sum:.3}, got {left:.3}"
+        );
+
+        let meter = graph.meters();
+        assert!(
+            meter.mic_peak > 0.25 && meter.mic_rms > 0.25,
+            "mic meters should publish peak & RMS: peak={}, rms={}",
+            meter.mic_peak,
+            meter.mic_rms
+        );
+        assert!(
+            (meter.talkover_duck_db - 12.0).abs() < 0.5,
+            "talkover meter should report ~12 dB ducking, got {}",
+            meter.talkover_duck_db
+        );
+
+        // Disable the 40 Hz music Dub Filter so the 440 Hz Siren passes cleanly,
+        // then trigger Siren while Talkover is active: Siren dry is NOT ducked.
+        graph.params.set_bool(ParamId::FILTER_ENABLED, false);
+        graph.params.set(ParamId::SIREN_WAVEFORM, 0.0);
+        graph.params.set(ParamId::SIREN_PITCH_HZ, 440.0);
+        graph.params.set(ParamId::SIREN_RATE_HZ, 0.0);
+        graph.params.set(ParamId::SIREN_DEPTH, 0.0);
+        graph.params.set(ParamId::SIREN_DRY, 1.0);
+        graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
+        graph.push_mic_input(&vec![0.3f32; 48_000 * 2]);
+        let with_siren = render_blocks(&mut graph, 10, 2_048);
+        assert_finite_bounded(&with_siren, "mic talkover + siren");
+        let siren_peak = with_siren
+            .iter()
+            .skip(with_siren.len() / 2)
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(
+            siren_peak > expected_sum + 0.20,
+            "siren must not be ducked by talkover, peak={siren_peak:.3}, base={expected_sum:.3}"
+        );
+    }
+
+    #[test]
+    fn mic_fx_sends_feed_echo_and_decay_naturally_on_mute() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::MIC_ENABLED, true);
+        graph.params.set(ParamId::MIC_HPF_HZ, 0.0);
+        graph.params.set_bool(ParamId::MIC_MUTE, true);
+        graph.params.set(ParamId::MIC_ECHO_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 0.8);
+        graph.params.set(ParamId::ECHO_TIME_MS, 40.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.65);
+
+        // Hold PTT to send a vocal-band tone burst into Tape Echo.
+        let mic_tone: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.4;
+                [s, s]
+            })
+            .collect();
+        graph.set_mic_ptt_hold(true);
+        graph.push_mic_input(&mic_tone);
+        let _ = render_blocks(&mut graph, 12, 2_048);
+
+        // Release PTT (mic returns to muted): direct mic goes silent, echo tail still rings.
+        graph.set_mic_ptt_hold(false);
+        graph.push_mic_input(&mic_tone);
+        let tail = render_blocks(&mut graph, 8, 2_048);
+        assert_finite_bounded(&tail, "mic echo tail after PTT release");
+        let tail_rms = rms(&tail[tail.len() / 4..tail.len() / 2]);
+        assert!(
+            tail_rms > 0.01,
+            "echo tail from mic send should ring out after PTT release, rms={tail_rms}"
+        );
+        let meter = graph.meters();
+        assert!(
+            meter.mic_rms < 1.0e-3,
+            "direct mic RMS should be silent after PTT release, got {}",
+            meter.mic_rms
+        );
     }
 }

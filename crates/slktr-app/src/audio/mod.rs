@@ -3,8 +3,8 @@
 #[cfg(test)]
 pub use slktr_core::audio::svf;
 pub use slktr_core::audio::{
-    biquad, clock, deck, demo, filter, graph, inserts, keylock, master, meter, reverb, sampler,
-    siren, spring_reverb, tape_echo, track, transport,
+    biquad, clock, deck, demo, filter, fx_rack, graph, inserts, keylock, master, meter, mic,
+    sampler, siren, tape_echo, track, transport,
 };
 
 mod backspin;

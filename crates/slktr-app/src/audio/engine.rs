@@ -13,20 +13,21 @@ use super::deck::Deck;
 use super::deck_load::{DeckLoad, DeckLoadSlot, LandedDeckLoad};
 use super::demo;
 use super::filter::{DubFilter, FilterMode, SendBandpass};
+use super::fx_rack::SoundSystemFxRack;
 use super::input::{
-    DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_HPF_HZ, DEFAULT_LIVE_WIDTH_PCT, InputBus, InputDeviceInfo,
-    LiveInputController, clamp_live_buffer_ms, clamp_live_hpf_hz, clamp_live_width_pct,
+    CAPTURE_MIC, DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_HPF_HZ, DEFAULT_LIVE_WIDTH_PCT,
+    DEFAULT_MIC_BUFFER_MS, InputBus, InputDeviceInfo, LiveInputController, clamp_live_buffer_ms,
+    clamp_live_hpf_hz, clamp_live_width_pct,
 };
 use super::inserts::Inserts;
 use super::keylock::{KeylockAdapter, KeylockConfig};
 use super::master::LookaheadLimiter;
 use super::meter::{MeterBus, MeterFrame};
+use super::mic::MicChannel;
 use super::output::OutputController;
-use super::reverb::Reverb;
 use super::sampler::{PAD_COUNT, PadPlayMode, SampleBank, Sampler};
 use super::siren::{Siren, SirenLfoShape, SirenWaveform};
-use super::spring_reverb::SpringReverb;
-use super::tape_echo::{TapeEcho, division_seconds};
+use super::tape_echo::division_seconds;
 use super::track::{ENGINE_RATE, PlaybackDecodeGuard, Track};
 use super::transport::{AtomicDeckTransport, DeckTransportSnapshot, beat_jump_target_for_analysis};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
@@ -633,6 +634,10 @@ pub struct Shared {
     decks: [DeckShared; DECK_COUNT],
     /// Runtime-only momentary FX paddles. Never serialized and never a `ParamId`.
     fx_hold: [AtomicBool; DECK_COUNT],
+    /// Runtime-only momentary Push-to-Talk state. Never serialized and never a `ParamId`.
+    mic_ptt_hold: AtomicBool,
+    /// Runtime-only Mic jitter-buffer target in ms (default 15 ms for low-latency voice).
+    mic_buf_ms: AtomicU32,
     meters: MeterBus,
     clock: ClockBus,
     /// Lazily built key-lock adapters. The audio callback takes a non-blocking `try_lock` once
@@ -669,6 +674,8 @@ impl Shared {
             params,
             decks: std::array::from_fn(|_| DeckShared::new()),
             fx_hold: std::array::from_fn(|_| AtomicBool::new(false)),
+            mic_ptt_hold: AtomicBool::new(false),
+            mic_buf_ms: AtomicU32::new(DEFAULT_MIC_BUFFER_MS.to_bits()),
             meters: MeterBus::new(),
             clock: ClockBus::new(),
             keylock: std::array::from_fn(|_| Mutex::new(None)),
@@ -705,6 +712,16 @@ impl Shared {
         if let Some(state) = self.fx_hold.get(deck) {
             state.store(held, ORDER);
         }
+    }
+
+    /// Sets the runtime-only Push-to-Talk hold state for the Mic channel.
+    pub(crate) fn set_mic_ptt_hold(&self, held: bool) {
+        self.mic_ptt_hold.store(held, ORDER);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mic_ptt_held(&self) -> bool {
+        self.mic_ptt_hold.load(ORDER)
     }
 
     #[cfg(test)]
@@ -1021,17 +1038,22 @@ impl Engine {
         let shared = Arc::new(Shared::new(params));
         let (producer_a, consumer_a) = super::input::input_ring();
         let (producer_b, consumer_b) = super::input::input_ring();
+        let (producer_mic, consumer_mic) = super::input::input_ring();
         let stats_a = Arc::new(super::input::InputStats::default());
         let stats_b = Arc::new(super::input::InputStats::default());
+        let stats_mic = Arc::new(super::input::InputStats::default());
         let input = Arc::new(Mutex::new(LiveInputController::new(
-            [producer_a, producer_b],
-            [stats_a.clone(), stats_b.clone()],
+            [producer_a, producer_b, producer_mic],
+            [stats_a.clone(), stats_b.clone(), stats_mic.clone()],
             CaptureHost::system(),
         )));
-        let dsp = Dsp::new([
-            InputBus::new(consumer_a, stats_a),
-            InputBus::new(consumer_b, stats_b),
-        ]);
+        let dsp = Dsp::new(
+            [
+                InputBus::new(consumer_a, stats_a),
+                InputBus::new(consumer_b, stats_b),
+            ],
+            InputBus::new(consumer_mic, stats_mic),
+        );
         let mut controller = OutputController::new(shared.clone(), dsp, headless);
         controller.reopen(shared.clone(), device, phones);
         let selection = Self::output_selection(&controller);
@@ -1371,6 +1393,10 @@ impl Engine {
         self.shared.decks.get(deck)?.load_slot().take_error()
     }
 
+    pub(crate) fn take_deck_load_failure(&self, deck: usize) -> Option<(u64, String)> {
+        self.shared.decks.get(deck)?.load_slot().take_failed()
+    }
+
     pub fn take_load_error(&self) -> Option<String> {
         self.take_deck_load_error(0)
     }
@@ -1662,6 +1688,109 @@ impl Engine {
         self.shared.set_deck_fx_hold(deck, held);
     }
 
+    /// Runtime-only Mic Push-to-Talk hold state. Never serialized.
+    #[allow(dead_code)]
+    pub fn set_mic_ptt_hold(&self, held: bool) {
+        self.shared.set_mic_ptt_hold(held);
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_ptt_held(&self) -> bool {
+        self.shared.mic_ptt_held()
+    }
+
+    /// Selects the capture device for the dedicated Mic slot without disturbing Deck A or B.
+    #[allow(dead_code)]
+    pub fn set_mic_input_device(&self, name: Option<String>) -> Result<(), CaptureState> {
+        let mut input = self.lock_input();
+        input.set_device(CAPTURE_MIC, name);
+        input.sync();
+        let state = input.state(CAPTURE_MIC);
+        if state.is_failure() {
+            return Err(state.clone());
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_input_device(&self) -> Option<String> {
+        self.lock_input().device(CAPTURE_MIC).map(str::to_owned)
+    }
+
+    /// Enables or disables the Mic channel and opens/closes its dedicated capture stream.
+    /// If opening fails, `MIC_ENABLED` returns to `false` without touching Deck A or B.
+    #[allow(dead_code)]
+    pub fn set_mic_enabled(&self, enabled: bool) -> Result<(), CaptureState> {
+        self.shared.params.set_bool(ParamId::MIC_ENABLED, enabled);
+        match self.sync_mic_source() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_mic_source(&self) -> Option<CaptureState> {
+        let mut input = self.lock_input();
+        self.follow_mic_source(&mut input)
+    }
+
+    fn follow_mic_source(&self, input: &mut LiveInputController) -> Option<CaptureState> {
+        let enabled = self.shared.params.get_bool(ParamId::MIC_ENABLED);
+        input.set_live(CAPTURE_MIC, enabled);
+        input.sync();
+        let state = input.state(CAPTURE_MIC);
+        if state.is_failure() {
+            let failure = state.clone();
+            self.shared.params.set_bool(ParamId::MIC_ENABLED, false);
+            input.set_live(CAPTURE_MIC, false);
+            input.sync();
+            Some(failure)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_input_state(&self) -> CaptureState {
+        self.lock_input().state(CAPTURE_MIC).clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_input_stats(&self) -> (u64, u64) {
+        self.lock_input()
+            .stats(CAPTURE_MIC)
+            .map_or((0, 0), |stats| (stats.underruns(), stats.overruns()))
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_input_stream_info(&self) -> Option<(u32, u16)> {
+        self.lock_input().stream_format(CAPTURE_MIC)
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_input_buffer_ms(&self) -> f32 {
+        self.lock_input()
+            .stats(CAPTURE_MIC)
+            .map_or(0.0, |stats| stats.buffer_ms())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_mic_buffer_ms(&self, ms: f32) {
+        self.shared
+            .mic_buf_ms
+            .store(clamp_live_buffer_ms(ms).to_bits(), ORDER);
+    }
+
+    #[allow(dead_code)]
+    pub fn mic_buffer_ms(&self) -> f32 {
+        let value = f32::from_bits(self.shared.mic_buf_ms.load(ORDER));
+        if value.is_finite() {
+            value
+        } else {
+            DEFAULT_MIC_BUFFER_MS
+        }
+    }
+
     /// Follows the source parameters, whoever wrote them: the UI, a preset or MIDI. A deck
     /// entering LIVE is paused; one whose stream does not open returns to FILE as it was.
     pub fn sync_deck_sources(&self) -> [Option<CaptureState>; 2] {
@@ -1698,15 +1827,22 @@ impl Engine {
         input.set_live(deck, false);
     }
 
-    /// Polls stream health. A lost deck is returned to FILE without touching the other deck.
+    /// Polls stream health. A lost deck is returned to FILE without touching the other deck or
+    /// the Mic; a lost Mic stream disables `MIC_ENABLED` without touching either deck.
     pub fn poll_live_inputs(&self) -> [Option<CaptureState>; 2] {
         let mut input = self.lock_input();
         let mut ended = self.follow_sources(&mut input);
-        for (deck, lost) in input.poll().into_iter().enumerate() {
+        let _ = self.follow_mic_source(&mut input);
+        let [lost_a, lost_b, lost_mic] = input.poll();
+        for (deck, lost) in [lost_a, lost_b].into_iter().enumerate() {
             if lost.is_some() {
                 self.return_to_file(&mut input, deck);
                 ended[deck] = lost;
             }
+        }
+        if lost_mic.is_some() {
+            self.shared.params.set_bool(ParamId::MIC_ENABLED, false);
+            input.set_live(CAPTURE_MIC, false);
         }
         ended
     }
@@ -2474,6 +2610,8 @@ pub(crate) struct Dsp {
     clock: MasterClock,
     keylock: [KeylockDeckState; DECK_COUNT],
     input_buses: [InputBus; DECK_COUNT],
+    mic_bus: InputBus,
+    mic: MicChannel,
     deck_gains: [Smoothed; DECK_COUNT],
     crossfade: [Smoothed; DECK_COUNT],
     cue_gains: [Smoothed; DECK_COUNT],
@@ -2484,14 +2622,7 @@ pub(crate) struct Dsp {
     deck_echo_sends: [Smoothed; DECK_COUNT],
     deck_reverb_sends: [Smoothed; DECK_COUNT],
     deck_fx_gates: [Smoothed; DECK_COUNT],
-    echo: TapeEcho,
-    echo_gate: Smoothed,
-    echo_return: Smoothed,
-    reverb: Reverb,
-    spring: SpringReverb,
-    reverb_type: Smoothed,
-    reverb_gate: Smoothed,
-    reverb_return: Smoothed,
+    fx_rack: SoundSystemFxRack,
     deck_filters: [DubFilter; DECK_COUNT],
     wash: [DubFilter; DECK_COUNT],
     dub_filter_music: DubFilter,
@@ -2549,15 +2680,17 @@ struct KeylockDeckState {
 }
 
 impl Dsp {
-    pub(crate) fn new(input_buses: [InputBus; DECK_COUNT]) -> Self {
+    pub(crate) fn new(input_buses: [InputBus; DECK_COUNT], mic_bus: InputBus) -> Self {
         let (cue_cmd_tx, cue_cmd_rx) = RingBuffer::new(8);
         let (cue_retire_tx, cue_retire_rx) = RingBuffer::new(8);
-        let mut dsp = Self {
+        Self {
             crossovers: std::array::from_fn(|_| [Crossover::new(), Crossover::new()]),
             decks: std::array::from_fn(|_| Deck::new()),
             clock: MasterClock::new(),
             keylock: [KeylockDeckState::default(); DECK_COUNT],
             input_buses,
+            mic_bus,
+            mic: MicChannel::new(ENGINE_RATE as f32),
             deck_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
             crossfade: std::array::from_fn(|_| {
                 Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002)
@@ -2583,14 +2716,7 @@ impl Dsp {
                 Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
                 Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             ],
-            echo: TapeEcho::new(ENGINE_RATE as f32),
-            echo_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
-            echo_return: Smoothed::with_coeff(0.7, PUNCH_SMOOTH_COEFF),
-            reverb: Reverb::new(ENGINE_RATE as f32),
-            spring: SpringReverb::new(ENGINE_RATE as f32),
-            reverb_type: Smoothed::with_coeff(0.0, 0.001),
-            reverb_gate: Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
-            reverb_return: Smoothed::with_coeff(0.55, PUNCH_SMOOTH_COEFF),
+            fx_rack: SoundSystemFxRack::new(ENGINE_RATE as f32),
             deck_filters: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
             wash: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
             dub_filter_music: DubFilter::new(ENGINE_RATE as f32),
@@ -2622,14 +2748,7 @@ impl Dsp {
             cue_retire_rx: Some(cue_retire_rx),
             fx_tail_clear_seen: 0,
             applied_seek: [SeekRequest::EMPTY; DECK_COUNT],
-        };
-        dsp.echo.set_time(0.321);
-        dsp.echo.set_feedback(0.55);
-        dsp.echo.set_tone(0.55);
-        dsp.echo.set_modulation(0.18);
-        dsp.reverb.set_size(0.62);
-        dsp.reverb.set_damping(0.42);
-        dsp
+        }
     }
 
     /// The output controller keeps this handle so a failed phone device can be detached with a
@@ -2662,9 +2781,7 @@ impl Dsp {
         let tail_clear = shared.fx_tail_clear.load(Ordering::Acquire);
         if tail_clear != self.fx_tail_clear_seen {
             self.fx_tail_clear_seen = tail_clear;
-            self.echo.clear();
-            self.reverb.clear();
-            self.spring.clear();
+            self.fx_rack.clear();
             for filter in &mut self.deck_filters {
                 filter.reset_if_active();
             }
@@ -2810,6 +2927,12 @@ impl Dsp {
             bus.set_width_pct(f32::from_bits(shared.live_width_pct[deck].load(ORDER)));
             bus.read_block(frames, live);
         }
+        let mic_enabled = params.get_bool(ParamId::MIC_ENABLED);
+        let mic_ptt_held = shared.mic_ptt_hold.load(ORDER);
+        self.mic_bus
+            .set_buffer_target_ms(f32::from_bits(shared.mic_buf_ms.load(ORDER)));
+        self.mic_bus.read_block(frames, mic_enabled);
+        self.mic.set_targets(params, mic_ptt_held);
 
         let mut keylock_using = [false; DECK_COUNT];
         let mut keylock_owns_loop = [false; DECK_COUNT];
@@ -2991,23 +3114,14 @@ impl Dsp {
         } else {
             params.get(ParamId::ECHO_TIME_MS) / 1_000.0
         };
-        let echo_feedback = params.get(ParamId::ECHO_FEEDBACK);
-        let echo_tone = params.get(ParamId::ECHO_TONE);
-        let echo_modulation = params.get(ParamId::ECHO_MODULATION);
-        let echo_return = params.get(ParamId::ECHO_RETURN);
         let echo_send = params.get(ParamId::ECHO_SEND);
         let echo_punch = params.get_bool(ParamId::ECHO_PUNCH);
         let echo_punch_hz = params.get(ParamId::ECHO_SEND_BANDPASS_HZ);
         let echo_punch_q = params.get(ParamId::ECHO_SEND_BANDPASS_Q);
-        let reverb_size = params.get(ParamId::REVERB_DECAY);
-        let reverb_damping = params.get(ParamId::REVERB_DAMPING);
-        let reverb_tone = params.get(ParamId::REVERB_TONE);
-        let reverb_return = params.get(ParamId::REVERB_RETURN);
         let reverb_send = params.get(ParamId::REVERB_SEND);
         let reverb_punch = params.get_bool(ParamId::REVERB_PUNCH);
         let reverb_punch_hz = params.get(ParamId::REVERB_SEND_BANDPASS_HZ);
         let reverb_punch_q = params.get(ParamId::REVERB_SEND_BANDPASS_Q);
-        let reverb_type = params.get_choice(ParamId::REVERB_TYPE);
         let filter_cutoff = params.get(ParamId::FILTER_CUTOFF_HZ);
         let filter_resonance = params.get(ParamId::FILTER_RESONANCE);
         let filter_mode = FilterMode::from_choice(params.get_choice(ParamId::FILTER_MODE));
@@ -3056,31 +3170,8 @@ impl Dsp {
             shared.sampler_cue_cmd.load(Ordering::Acquire),
         );
 
-        self.echo_gate
-            .set(if params.get_bool(ParamId::ECHO_ENABLED) {
-                1.0
-            } else {
-                0.0
-            });
-        self.reverb_gate
-            .set(if params.get_bool(ParamId::REVERB_ENABLED) {
-                1.0
-            } else {
-                0.0
-            });
-        self.echo.set_time(echo_time);
-        self.echo.set_feedback(echo_feedback);
-        self.echo.set_tone(echo_tone);
-        self.echo.set_modulation(echo_modulation);
-        self.reverb.set_size(reverb_size);
-        self.reverb.set_damping(reverb_damping);
-        self.spring.set_decay(reverb_size);
-        self.spring.set_tone(reverb_tone);
-        self.echo_return.set(echo_return);
-        self.reverb_return.set(reverb_return);
+        self.fx_rack.set_targets(params, echo_time);
         self.limiter_ceiling.set(limiter_ceiling);
-        self.reverb_type
-            .set(if reverb_type == 0 { 0.0 } else { 1.0 });
         for (deck, filter) in self.deck_filters.iter_mut().enumerate() {
             let id = ParamId::DECK_FILTERS[deck];
             let cutoff = params.get(id);
@@ -3154,6 +3245,9 @@ impl Dsp {
         let mut peak_r = 0.0f32;
         let mut echo_return_peak = 0.0f32;
         let mut reverb_return_peak = 0.0f32;
+        let mut mic_peak = 0.0f32;
+        let mut mic_sum_sq = 0.0f64;
+        let mut talkover_duck_db = 0.0f32;
         let mut sum_sq_l = 0.0f64;
         let mut sum_sq_r = 0.0f64;
         let mut gain_reduction_db = 0.0f32;
@@ -3381,6 +3475,31 @@ impl Dsp {
             reverb_input[0] += sample_output.reverb[0] * sample_send_gate;
             reverb_input[1] += sample_output.reverb[1] * sample_send_gate;
 
+            // Dedicated Mic Channel: post-fader, post-mute FX sends feed the FX bus;
+            // Talkover ducks Music Dry (Decks A/B + Sampler + Clean Bypass) while leaving
+            // Dub Siren, Mic Direct, and FX returns unducked.
+            let mic_raw = if mic_enabled {
+                self.mic_bus.frame(frame)
+            } else {
+                [0.0, 0.0]
+            };
+            let mic_out = self.mic.process(mic_raw);
+            mic_peak = mic_peak.max(mic_out.peak);
+            mic_sum_sq += f64::from(mic_out.dry[0]) * f64::from(mic_out.dry[0])
+                + f64::from(mic_out.dry[1]) * f64::from(mic_out.dry[1]);
+            talkover_duck_db = talkover_duck_db.max(mic_out.duck_db);
+
+            dry[0] *= mic_out.talkover_gain;
+            dry[1] *= mic_out.talkover_gain;
+            let bypass = [
+                bypass[0] * mic_out.talkover_gain,
+                bypass[1] * mic_out.talkover_gain,
+            ];
+            echo_input[0] += mic_out.echo_send[0];
+            echo_input[1] += mic_out.echo_send[1];
+            reverb_input[0] += mic_out.reverb_send[0];
+            reverb_input[1] += mic_out.reverb_send[1];
+
             let siren = self
                 .siren
                 .process(siren_on, siren_pitch, siren_rate, siren_depth);
@@ -3408,40 +3527,10 @@ impl Dsp {
             reverb_input[1] =
                 (reverb_input[1] + reverb_punch_slice[1] * reverb_punch_gain) * reverb_send;
 
-            // Bypass both the input and return so an off module can't accumulate new tails.
-            let echo_gate = self.echo_gate.next();
-            let reverb_gate = self.reverb_gate.next();
-            let echo = self
-                .echo
-                .process(echo_input.map(|sample| sample * echo_gate));
-            let reverb_input = reverb_input.map(|sample| sample * reverb_gate);
-            let reverb_mix = self.reverb_type.next();
-            let reverb = if reverb_mix <= 1.0e-5 {
-                self.spring.process(reverb_input)
-            } else if reverb_mix >= 1.0 - 1.0e-5 {
-                self.reverb.process(reverb_input)
-            } else {
-                let spring = self.spring.process(reverb_input);
-                let room = self.reverb.process(reverb_input);
-                [
-                    spring[0] + (room[0] - spring[0]) * reverb_mix,
-                    spring[1] + (room[1] - spring[1]) * reverb_mix,
-                ]
-            };
-            let echo_return_gain = self.echo_return.next() * echo_gate;
-            let reverb_return_gain = self.reverb_return.next() * reverb_gate;
-            let echo_tap = [echo[0] * echo_return_gain, echo[1] * echo_return_gain];
-            let reverb_tap = [
-                reverb[0] * reverb_return_gain,
-                reverb[1] * reverb_return_gain,
-            ];
-            echo_return_peak = echo_return_peak
-                .max(echo_tap[0].abs())
-                .max(echo_tap[1].abs());
-            reverb_return_peak = reverb_return_peak
-                .max(reverb_tap[0].abs())
-                .max(reverb_tap[1].abs());
-            let wet = [echo_tap[0] + reverb_tap[0], echo_tap[1] + reverb_tap[1]];
+            let fx_out = self.fx_rack.process(echo_input, reverb_input);
+            echo_return_peak = echo_return_peak.max(fx_out.echo_peak);
+            reverb_return_peak = reverb_return_peak.max(fx_out.reverb_peak);
+            let wet = fx_out.wet;
 
             // Music-only filters the dry bus and adds the wet returns afterwards. Master filters
             // the full post-FX sum. Outside a routing crossfade, only the active path runs.
@@ -3469,11 +3558,11 @@ impl Dsp {
                 ]
             };
 
-            // Colour is an insert on the processed path only; FX-OFF decks rejoin afterwards so
-            // Bus Glue then compresses the full mix, dry bypass included, before the limiter.
+            // Colour is an insert on the processed path only; FX-OFF decks and Mic Direct
+            // rejoin afterwards so Bus Glue then compresses the full mix before the limiter.
             let [left, right] = self.inserts.process_color([left, right]);
-            let left = left + bypass[0];
-            let right = right + bypass[1];
+            let left = left + bypass[0] + mic_out.dry[0];
+            let right = right + bypass[1] + mic_out.dry[1];
             let ([left, right], glue_reduction_db) = self.inserts.process_glue([left, right]);
             let master_gain = self.master.next();
             let ceiling = self.limiter_ceiling.next();
@@ -3652,6 +3741,9 @@ impl Dsp {
             rms_r: (sum_sq_r / frames).sqrt() as f32,
             echo_return: echo_return_peak,
             reverb_return: reverb_return_peak,
+            mic_peak,
+            mic_rms: (mic_sum_sq / (2.0 * frames)).sqrt() as f32,
+            talkover_duck_db,
             gain_reduction_db,
             glue_gain_reduction_db,
             limiter_gain_reduction_db,
@@ -3683,16 +3775,23 @@ mod tests {
     fn test_dsp() -> Dsp {
         let (_producer_a, consumer_a) = crate::audio::input::input_ring();
         let (_producer_b, consumer_b) = crate::audio::input::input_ring();
-        Dsp::new([
+        let (_producer_mic, consumer_mic) = crate::audio::input::input_ring();
+        Dsp::new(
+            [
+                InputBus::new(
+                    consumer_a,
+                    Arc::new(crate::audio::input::InputStats::default()),
+                ),
+                InputBus::new(
+                    consumer_b,
+                    Arc::new(crate::audio::input::InputStats::default()),
+                ),
+            ],
             InputBus::new(
-                consumer_a,
+                consumer_mic,
                 Arc::new(crate::audio::input::InputStats::default()),
             ),
-            InputBus::new(
-                consumer_b,
-                Arc::new(crate::audio::input::InputStats::default()),
-            ),
-        ])
+        )
     }
 
     #[test]
@@ -4782,13 +4881,18 @@ mod tests {
 
         let (mut producer_a, consumer_a) = input_ring();
         let (_producer_b, consumer_b) = input_ring();
+        let (_producer_mic, consumer_mic) = input_ring();
         let stats_a = Arc::new(InputStats::default());
         let stats_b = Arc::new(InputStats::default());
+        let stats_mic = Arc::new(InputStats::default());
         shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
-        let mut dsp = Dsp::new([
-            InputBus::new(consumer_a, stats_a.clone()),
-            InputBus::new(consumer_b, stats_b),
-        ]);
+        let mut dsp = Dsp::new(
+            [
+                InputBus::new(consumer_a, stats_a.clone()),
+                InputBus::new(consumer_b, stats_b),
+            ],
+            InputBus::new(consumer_mic, stats_mic),
+        );
         let block = 480usize;
         let mut output = vec![0.0f32; block * 2];
         let push_dc = |producer: &mut Producer<f32>, left: f32, right: f32, frames: usize| {
@@ -4861,15 +4965,20 @@ mod tests {
 
         let (mut producer_a, consumer_a) = input_ring();
         let (_producer_b, consumer_b) = input_ring();
+        let (_producer_mic, consumer_mic) = input_ring();
         let stats_a = Arc::new(InputStats::default());
         let stats_b = Arc::new(InputStats::default());
+        let stats_mic = Arc::new(InputStats::default());
         let shared = test_shared();
         shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
         shared.live_buf_ms[0].store(45.0f32.to_bits(), ORDER);
-        let mut dsp = Dsp::new([
-            InputBus::new(consumer_a, stats_a.clone()),
-            InputBus::new(consumer_b, stats_b),
-        ]);
+        let mut dsp = Dsp::new(
+            [
+                InputBus::new(consumer_a, stats_a.clone()),
+                InputBus::new(consumer_b, stats_b),
+            ],
+            InputBus::new(consumer_mic, stats_mic),
+        );
         let block = 480usize;
         let mut output = vec![0.0f32; block * 2];
         for _ in 0..2160 {

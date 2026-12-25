@@ -59,7 +59,13 @@ pub const INPUT_WAVEFORM_BINS: usize = 192;
 const INPUT_WAVEFORM_BIN_FRAMES: usize = ENGINE_RATE as usize / 40;
 
 pub const DEFAULT_LIVE_BUFFER_MS: f32 = 25.0;
+pub const DEFAULT_MIC_BUFFER_MS: f32 = 15.0;
 pub const MIN_LIVE_BUFFER_MS: f32 = 15.0;
+
+pub const CAPTURE_DECK_A: usize = 0;
+pub const CAPTURE_DECK_B: usize = 1;
+pub const CAPTURE_MIC: usize = 2;
+pub const CAPTURE_SLOTS: usize = 3;
 pub const MAX_LIVE_BUFFER_MS: f32 = 80.0;
 pub const DEFAULT_LIVE_HPF_HZ: f32 = 0.0;
 pub const MIN_LIVE_HPF_HZ: f32 = 20.0;
@@ -1035,8 +1041,8 @@ impl FeedState {
     }
 }
 
-/// The session each deck listens to a stream under, or zero while it does not.
-type Listeners = [AtomicU64; 2];
+/// The session each capture slot listens to a stream under, or zero while it does not.
+type Listeners = [AtomicU64; CAPTURE_SLOTS];
 
 struct CaptureStream {
     stream: AudioInputStream,
@@ -1045,12 +1051,12 @@ struct CaptureStream {
 }
 
 impl CaptureStream {
-    fn is_heard_by(&self, deck: usize) -> bool {
-        self.listeners[deck].load(Ordering::Acquire) != 0
+    fn is_heard_by(&self, slot: usize) -> bool {
+        self.listeners[slot].load(Ordering::Acquire) != 0
     }
 }
 
-/// The device a deck's settings resolve to right now.
+/// The device a capture slot's settings resolve to right now.
 struct ResolvedDevice {
     id: String,
     name: String,
@@ -1059,41 +1065,42 @@ struct ResolvedDevice {
 
 pub struct LiveInputController {
     host: CaptureHost,
-    feeds: [Arc<Mutex<FeedState>>; 2],
-    feed_formats: [Arc<AtomicU64>; 2],
-    stats: [Arc<InputStats>; 2],
+    feeds: [Arc<Mutex<FeedState>>; CAPTURE_SLOTS],
+    feed_formats: [Arc<AtomicU64>; CAPTURE_SLOTS],
+    stats: [Arc<InputStats>; CAPTURE_SLOTS],
     devices: Vec<AudioInputDevice>,
-    desired: [Option<String>; 2],
-    live: [bool; 2],
+    desired: [Option<String>; CAPTURE_SLOTS],
+    live: [bool; CAPTURE_SLOTS],
     /// One per device in use.
     streams: Vec<CaptureStream>,
-    /// The device id each deck was last connected to. Kept when that failed, so a broken device
+    /// The device id each slot was last connected to. Kept when that failed, so a broken device
     /// is not retried on every poll.
-    connected: [Option<String>; 2],
-    state: [CaptureState; 2],
+    connected: [Option<String>; CAPTURE_SLOTS],
+    state: [CaptureState; CAPTURE_SLOTS],
 }
 
 impl LiveInputController {
     pub fn new(
-        producers: [Producer<f32>; 2],
-        stats: [Arc<InputStats>; 2],
+        producers: [Producer<f32>; CAPTURE_SLOTS],
+        stats: [Arc<InputStats>; CAPTURE_SLOTS],
         host: CaptureHost,
     ) -> Self {
-        let [producer_a, producer_b] = producers;
+        let [producer_a, producer_b, producer_mic] = producers;
         let feeds = [
             Arc::new(Mutex::new(FeedState::new(producer_a, stats[0].clone()))),
             Arc::new(Mutex::new(FeedState::new(producer_b, stats[1].clone()))),
+            Arc::new(Mutex::new(FeedState::new(producer_mic, stats[2].clone()))),
         ];
         Self {
             devices: (host.list)(),
             host,
             feeds,
-            feed_formats: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
+            feed_formats: std::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
             stats,
-            desired: [None, None],
-            live: [false, false],
+            desired: std::array::from_fn(|_| None),
+            live: [false; CAPTURE_SLOTS],
             streams: Vec::new(),
-            connected: [None, None],
+            connected: std::array::from_fn(|_| None),
             state: Default::default(),
         }
     }
@@ -1141,65 +1148,71 @@ impl LiveInputController {
             .and_then(|format| unpack_stream_format(format.load(Ordering::Acquire)))
     }
 
-    /// Brings the streams in line with each deck's LIVE switch and device. Only decks whose
-    /// device changed are touched; the other deck's stream and session carry on.
+    /// Brings the streams in line with each slot's LIVE switch and device. Only slots whose
+    /// device changed are touched; every other slot's stream and session carry on.
     pub fn sync(&mut self) {
-        let wanted: [Option<ResolvedDevice>; 2] =
-            std::array::from_fn(|deck| self.live[deck].then(|| self.resolve(deck)).flatten());
-        let changed: [bool; 2] = std::array::from_fn(|deck| {
-            self.connected[deck].as_deref() != wanted[deck].as_ref().map(|device| &*device.id)
+        let wanted: [Option<ResolvedDevice>; CAPTURE_SLOTS] =
+            std::array::from_fn(|slot| self.live[slot].then(|| self.resolve(slot)).flatten());
+        let changed: [bool; CAPTURE_SLOTS] = std::array::from_fn(|slot| {
+            self.connected[slot].as_deref() != wanted[slot].as_ref().map(|device| &*device.id)
         });
 
         // Leave and close first: a device may allow only one capture at a time.
-        for (deck, changed) in changed.into_iter().enumerate() {
+        for (slot, changed) in changed.into_iter().enumerate() {
             if changed {
-                self.disconnect(deck);
+                self.disconnect(slot);
             }
         }
         self.close_unheard_streams();
 
-        let mut failed = [None, None];
-        for deck in 0..2 {
-            if changed[deck]
-                && let Some(device) = &wanted[deck]
+        let mut failed: [Option<String>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
+        for slot in 0..CAPTURE_SLOTS {
+            if changed[slot]
+                && let Some(device) = &wanted[slot]
             {
-                self.connected[deck] = Some(device.id.clone());
-                failed[deck] = self.connect(deck, &device.id).err();
+                self.connected[slot] = Some(device.id.clone());
+                failed[slot] = self.connect(slot, &device.id).err();
             }
         }
 
-        let same_device = self.connected[0].is_some() && self.connected[0] == self.connected[1];
-        for (deck, device) in wanted.into_iter().enumerate() {
+        for (slot, device) in wanted.into_iter().enumerate() {
+            let active_stream = self.streams.iter().find(|s| s.is_heard_by(slot));
             let next = match device {
-                None if self.live[deck] => CaptureState::NoDevice,
+                None if self.live[slot] => CaptureState::NoDevice,
                 None => CaptureState::Off,
-                Some(device) if self.streams.iter().any(|s| s.is_heard_by(deck)) => {
+                Some(device) if active_stream.is_some() => {
+                    let shared = active_stream.is_some_and(|stream| {
+                        (0..CAPTURE_SLOTS)
+                            .filter(|&other| stream.is_heard_by(other))
+                            .count()
+                            > 1
+                    });
                     CaptureState::Open {
                         device: device.name,
-                        shared: same_device,
+                        shared,
                         fallback: device.fallback,
                     }
                 }
                 // Not listening: this attempt failed, or an earlier one did and stands.
-                Some(_) => match failed[deck].take() {
+                Some(_) => match failed[slot].take() {
                     Some(error) => CaptureState::Failed(error),
                     None => continue,
                 },
             };
-            self.state[deck] = next;
+            self.state[slot] = next;
         }
     }
 
-    /// Takes a deck off its stream. Its new session makes a callback already under way drop the
-    /// deck's samples, and the render bus drain what is left in the ring.
-    fn disconnect(&mut self, deck: usize) {
+    /// Takes a slot off its stream. Its new session makes a callback already under way drop the
+    /// slot's samples, and the render bus drain what is left in the ring.
+    fn disconnect(&mut self, slot: usize) {
         for stream in &self.streams {
-            stream.listeners[deck].store(0, Ordering::Release);
+            stream.listeners[slot].store(0, Ordering::Release);
         }
-        self.connected[deck] = None;
-        self.feed_formats[deck].store(0, Ordering::Release);
-        let session = self.stats[deck].begin_session();
-        self.feeds[deck]
+        self.connected[slot] = None;
+        self.feed_formats[slot].store(0, Ordering::Release);
+        let session = self.stats[slot].begin_session();
+        self.feeds[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .reset_for_session(session);
@@ -1207,7 +1220,7 @@ impl LiveInputController {
 
     fn close_unheard_streams(&mut self) {
         self.streams.retain(|stream| {
-            let heard = (0..2).any(|deck| stream.is_heard_by(deck));
+            let heard = (0..CAPTURE_SLOTS).any(|slot| stream.is_heard_by(slot));
             if !heard {
                 stream.stream.stop();
             }
@@ -1215,8 +1228,8 @@ impl LiveInputController {
         });
     }
 
-    /// Puts a disconnected deck on the device's stream, opening it if no deck uses it yet.
-    fn connect(&mut self, deck: usize, id: &str) -> Result<(), String> {
+    /// Puts a disconnected slot on the device's stream, opening it if no slot uses it yet.
+    fn connect(&mut self, slot: usize, id: &str) -> Result<(), String> {
         let index = match self.streams.iter().position(|stream| stream.id == id) {
             Some(index) => index,
             None => {
@@ -1237,9 +1250,9 @@ impl LiveInputController {
             stream, listeners, ..
         } = &self.streams[index];
         let format = pack_stream_format(stream.sample_rate(), stream.channels());
-        self.feed_formats[deck].store(format, Ordering::Release);
-        // Last: from here on the callback feeds the deck.
-        listeners[deck].store(self.stats[deck].session_generation(), Ordering::Release);
+        self.feed_formats[slot].store(format, Ordering::Release);
+        // Last: from here on the callback feeds the slot.
+        listeners[slot].store(self.stats[slot].session_generation(), Ordering::Release);
         Ok(())
     }
 
@@ -1250,20 +1263,20 @@ impl LiveInputController {
         let feeds = self.feeds.clone();
         let formats = self.feed_formats.clone();
         move |samples| {
-            for deck in 0..2 {
-                let session = listeners[deck].load(Ordering::Acquire);
+            for slot in 0..CAPTURE_SLOTS {
+                let session = listeners[slot].load(Ordering::Acquire);
                 if session == 0 {
                     continue;
                 }
                 let Some((source_rate, channels)) =
-                    unpack_stream_format(formats[deck].load(Ordering::Acquire))
+                    unpack_stream_format(formats[slot].load(Ordering::Acquire))
                 else {
                     continue;
                 };
-                let Ok(mut feed) = feeds[deck].try_lock() else {
+                let Ok(mut feed) = feeds[slot].try_lock() else {
                     continue;
                 };
-                // Checked under the lock: the deck may have left this stream meanwhile.
+                // Checked under the lock: the slot may have left this stream meanwhile.
                 if feed.session_gen == session {
                     feed.push_samples(samples, source_rate, channels);
                 }
@@ -1271,8 +1284,8 @@ impl LiveInputController {
         }
     }
 
-    fn resolve(&self, deck: usize) -> Option<ResolvedDevice> {
-        let requested = self.desired[deck].as_deref();
+    fn resolve(&self, slot: usize) -> Option<ResolvedDevice> {
+        let requested = self.desired[slot].as_deref();
         let resolved = |device: &AudioInputDevice, fallback| ResolvedDevice {
             id: device.id.clone(),
             name: device.name.clone(),
@@ -1293,10 +1306,10 @@ impl LiveInputController {
             .map(|device| resolved(device, requested.is_some()))
     }
 
-    /// Reports streams that ended by themselves. Their decks leave LIVE; a separate stream for
-    /// the other deck is untouched.
-    pub fn poll(&mut self) -> [Option<CaptureState>; 2] {
-        let mut ended = [None, None];
+    /// Reports streams that ended by themselves. Their slots leave LIVE; separate streams for
+    /// other slots are untouched.
+    pub fn poll(&mut self) -> [Option<CaptureState>; CAPTURE_SLOTS] {
+        let mut ended: [Option<CaptureState>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
         for index in (0..self.streams.len()).rev() {
             let reason = match self.streams[index].stream.state() {
                 _ if self.streams[index].stream.is_running() => continue,
@@ -1305,19 +1318,31 @@ impl LiveInputController {
             };
             let dead = self.streams.remove(index);
             dead.stream.stop();
-            for deck in (0..2).filter(|&deck| dead.is_heard_by(deck)) {
-                self.live[deck] = false;
-                self.disconnect(deck);
-                self.state[deck] = CaptureState::Lost(reason.clone());
-                ended[deck] = Some(self.state[deck].clone());
-                eprintln!("slktr input: Deck {} {}", deck + 1, self.state[deck]);
+            for slot in (0..CAPTURE_SLOTS).filter(|&slot| dead.is_heard_by(slot)) {
+                self.live[slot] = false;
+                self.disconnect(slot);
+                self.state[slot] = CaptureState::Lost(reason.clone());
+                ended[slot] = Some(self.state[slot].clone());
+                if slot == CAPTURE_MIC {
+                    eprintln!("slktr input: Mic {}", self.state[slot]);
+                } else {
+                    eprintln!("slktr input: Deck {} {}", slot + 1, self.state[slot]);
+                }
             }
         }
         ended
     }
 
+    /// Disables only the two deck LIVE slots (0 and 1), leaving the Mic slot untouched.
+    #[allow(dead_code)]
+    pub fn disable_decks(&mut self) {
+        self.live[CAPTURE_DECK_A] = false;
+        self.live[CAPTURE_DECK_B] = false;
+        self.sync();
+    }
+
     pub fn disable_all(&mut self) {
-        self.live = [false, false];
+        self.live = [false; CAPTURE_SLOTS];
         self.sync();
     }
 }
@@ -1333,15 +1358,20 @@ mod tests {
 
     type Opened = Arc<Mutex<Vec<(String, rune::AudioInputFeeder)>>>;
 
-    /// A controller over two code-driven devices, plus one that refuses to open.
-    fn test_controller() -> (LiveInputController, [Consumer<f32>; 2], Opened) {
+    /// A controller over code-driven devices, plus one that refuses to open.
+    fn test_controller() -> (LiveInputController, [Consumer<f32>; CAPTURE_SLOTS], Opened) {
         let opened = Opened::default();
         let log = opened.clone();
         let host = CaptureHost {
             list: Box::new(|| {
-                [("one", true), ("two", false), ("broken", false)]
-                    .map(|(id, default)| AudioInputDevice::new(id, id, default, 2, ENGINE_RATE))
-                    .to_vec()
+                [
+                    ("one", true),
+                    ("two", false),
+                    ("mic", false),
+                    ("broken", false),
+                ]
+                .map(|(id, default)| AudioInputDevice::new(id, id, default, 2, ENGINE_RATE))
+                .to_vec()
             }),
             open: Box::new(move |config| {
                 let (stream, feeder) =
@@ -1356,9 +1386,13 @@ mod tests {
         };
         let (producer_a, consumer_a) = input_ring();
         let (producer_b, consumer_b) = input_ring();
-        let controller =
-            LiveInputController::new([producer_a, producer_b], Default::default(), host);
-        (controller, [consumer_a, consumer_b], opened)
+        let (producer_mic, consumer_mic) = input_ring();
+        let controller = LiveInputController::new(
+            [producer_a, producer_b, producer_mic],
+            Default::default(),
+            host,
+        );
+        (controller, [consumer_a, consumer_b, consumer_mic], opened)
     }
 
     fn open_state(device: &str, shared: bool, fallback: bool) -> CaptureState {
@@ -1439,7 +1473,7 @@ mod tests {
         // Losing Deck A's device leaves Deck B capturing.
         opened.lock().unwrap()[1].1.disconnect("unplugged");
         let lost = CaptureState::Lost("unplugged".into());
-        assert_eq!(input.poll(), [Some(lost), None]);
+        assert_eq!(input.poll(), [Some(lost), None, None]);
         input.sync();
         assert_eq!(input.state(0), &CaptureState::Off);
         assert_eq!(input.state(1), &open_state("one", false, false));
@@ -1448,6 +1482,76 @@ mod tests {
         input.sync();
         assert_eq!(input.state(1), &CaptureState::NoDevice);
         assert!(input.state(1).is_failure());
+    }
+
+    #[test]
+    fn mic_slot_is_isolated_from_deck_live_streams_and_shares_device_without_reopen() {
+        let (mut input, rings, opened) = test_controller();
+        let opens = || opened.lock().unwrap().len();
+        let feed = |stream: usize| {
+            let samples = [0.25_f32; 64];
+            opened.lock().unwrap()[stream].1.push_samples(&samples);
+        };
+
+        // Deck A on "one", Deck B on "two".
+        input.set_device(CAPTURE_DECK_A, Some("one".into()));
+        input.set_device(CAPTURE_DECK_B, Some("two".into()));
+        input.set_live(CAPTURE_DECK_A, true);
+        input.set_live(CAPTURE_DECK_B, true);
+        input.sync();
+        let session_a = input.stats[CAPTURE_DECK_A].session_generation();
+        let session_b = input.stats[CAPTURE_DECK_B].session_generation();
+        assert_eq!(opens(), 2);
+
+        // Enable Mic on dedicated "mic" device, refresh devices, toggle off/on: decks stay untouched.
+        input.set_device(CAPTURE_MIC, Some("mic".into()));
+        input.set_live(CAPTURE_MIC, true);
+        input.refresh_devices();
+        input.sync();
+        assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
+        assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
+        assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
+        assert_eq!(opens(), 3);
+
+        // Losing the Mic device only transitions CAPTURE_MIC to Lost; both decks keep streaming.
+        opened.lock().unwrap()[2].1.disconnect("usb pulled");
+        let lost = CaptureState::Lost("usb pulled".into());
+        assert_eq!(input.poll(), [None, None, Some(lost)]);
+        assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
+        assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
+        let before_a = rings[CAPTURE_DECK_A].slots();
+        let before_b = rings[CAPTURE_DECK_B].slots();
+        feed(0);
+        feed(1);
+        assert!(rings[CAPTURE_DECK_A].slots() > before_a);
+        assert!(rings[CAPTURE_DECK_B].slots() > before_b);
+
+        // Switching Mic onto Deck A's device ("one") fans out without opening a second stream.
+        input.set_device(CAPTURE_MIC, Some("one".into()));
+        input.set_live(CAPTURE_MIC, true);
+        input.sync();
+        assert_eq!(
+            opens(),
+            3,
+            "reusing Deck A's device must not reopen hardware"
+        );
+        assert_eq!(input.state(CAPTURE_DECK_A), &open_state("one", true, false));
+        assert_eq!(input.state(CAPTURE_MIC), &open_state("one", true, false));
+        assert_eq!(
+            input.state(CAPTURE_DECK_B),
+            &open_state("two", false, false)
+        );
+        let before_mic = rings[CAPTURE_MIC].slots();
+        feed(0);
+        assert!(rings[CAPTURE_MIC].slots() > before_mic);
+
+        // disable_decks closes Deck A & B without interrupting Mic.
+        let session_mic = input.stats[CAPTURE_MIC].session_generation();
+        input.disable_decks();
+        assert_eq!(input.state(CAPTURE_DECK_A), &CaptureState::Off);
+        assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::Off);
+        assert_eq!(input.state(CAPTURE_MIC), &open_state("one", false, false));
+        assert_eq!(input.stats[CAPTURE_MIC].session_generation(), session_mic);
     }
 
     const RATE: f32 = ENGINE_RATE as f32;
