@@ -160,3 +160,70 @@ fn readme_param_count_matches_core() {
         "App/README.md ParamId::COUNT documentation drifted; expected {expected:?}"
     );
 }
+
+#[test]
+fn release_workflow_param_count_matches_core() {
+    let workflow = fs::read_to_string(app_root().join(".github/workflows/release.yml"))
+        .expect("read .github/workflows/release.yml");
+    let expected = format!(
+        "pub const COUNT: usize = {}",
+        slktr_core::params::ParamId::COUNT
+    );
+    assert!(
+        workflow.contains(&expected),
+        ".github/workflows/release.yml ParamId::COUNT check drifted; expected {expected:?}"
+    );
+}
+
+#[test]
+fn every_crate_root_forbids_unsafe_code() {
+    let crates = app_root().join("crates");
+    for root in [
+        "slktr-core/src/lib.rs",
+        "slktr-ipc/src/lib.rs",
+        "slktr-cli/src/main.rs",
+        "slktr-mcp/src/main.rs",
+        "slktr-app/src/main.rs",
+    ] {
+        let source = fs::read_to_string(crates.join(root)).expect("read crate root");
+        assert!(
+            source
+                .lines()
+                .any(|line| line.trim() == "#![forbid(unsafe_code)]"),
+            "{root} must forbid unsafe code"
+        );
+    }
+}
+
+#[test]
+fn every_tooltip_has_text_and_falls_back_to_english() {
+    use slktr_core::tooltips::{Locale, TooltipId, tooltip_for};
+
+    for &id in TooltipId::ALL {
+        for locale in [Locale::En, Locale::Es] {
+            let spec = tooltip_for(id, locale);
+            assert!(
+                !spec.title.trim().is_empty() && !spec.detail.trim().is_empty(),
+                "{id:?} has no tooltip text for {locale:?}"
+            );
+        }
+    }
+}
+
+/// Rune draws its own tooltip for `help`, which would double up with `ui/tooltip.rs`.
+#[test]
+fn ui_uses_only_the_slktr_tooltip_overlay() {
+    let ui = app_root().join("crates/slktr-app/src/ui");
+    for entry in fs::read_dir(&ui).expect("read src/ui") {
+        let path = entry.expect("read src/ui entry").path();
+        let source = fs::read_to_string(&path).expect("read UI source");
+        for (index, line) in source.lines().enumerate() {
+            assert!(
+                !line.contains(".help(") && !line.contains(".help_when_truncated("),
+                "{}:{}: use `TooltipExt` instead of Rune's `help`",
+                path.display(),
+                index + 1
+            );
+        }
+    }
+}

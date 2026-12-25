@@ -15,18 +15,37 @@ impl TempDir {
 
     /// Silent: the tests open the real output device when there is one.
     pub(crate) fn wav(&self, name: &str, seconds: u32) -> PathBuf {
+        self.constant(name, seconds, 0)
+    }
+
+    /// Not silent, so AutoDJ does not trim it away. The constant level is inaudible.
+    pub(crate) fn tone(&self, name: &str, seconds: u32) -> PathBuf {
+        self.constant(name, seconds, 1_200)
+    }
+
+    fn constant(&self, name: &str, seconds: u32, level: i16) -> PathBuf {
+        const RATE: u32 = 44_100;
+        const FRAME_BYTES: u16 = 4;
         let path = self.0.join(name);
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-        for _ in 0..44_100 * seconds * 2 {
-            writer.write_sample(0_i16).unwrap();
-        }
-        writer.finalize().unwrap();
+        // Written whole: a sample at a time takes seconds for the long files in a debug build.
+        let samples = (RATE * seconds * 2) as usize;
+        let data = level.to_le_bytes().repeat(samples);
+        let length = data.len() as u32;
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + length).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * u32::from(FRAME_BYTES)).to_le_bytes());
+        wav.extend_from_slice(&FRAME_BYTES.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&length.to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(&path, wav).unwrap();
         path
     }
 
@@ -59,6 +78,15 @@ impl State {
         }
         self.adopt_deck_loads();
     }
+
+    pub(crate) fn wait_for_deck_loads(&mut self) {
+        let started = Instant::now();
+        while self.engine.deck_loading(0) || self.engine.deck_loading(1) {
+            assert!(started.elapsed() < Duration::from_secs(10), "load hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.adopt_successful_loads();
+    }
 }
 
 /// Polls like the UI until both decks have adopted the outcome of their loads.
@@ -71,19 +99,34 @@ fn settle(state: &mut State) {
     }
 }
 
+/// p02, p04: a second load, Global Stop and PAUSE while a long track is still loading.
 #[test]
-fn p02_second_load_while_loading() {
-    let dir = TempDir::new("p02");
-    let (first, second) = (dir.wav("first.wav", 120), dir.wav("second.wav", 1));
+fn a_slow_load_survives_a_second_load_and_global_stop_and_pause_cancel_its_autoplay() {
+    let dir = TempDir::new("slow");
+    // Short still has to outlast the checks on a slow machine.
+    let (long, short) = (dir.wav("long.wav", 60), dir.wav("short.wav", 30));
     let mut state = dual_deck_state();
-    state.load_track_with_policy(0, first.clone(), false, true);
-    state.load_track_with_policy(0, second, false, true);
+    state.load_track_with_policy(0, long.clone(), false, true);
+    state.load_track_with_policy(0, short.clone(), false, true);
     assert!(state.status.contains("already loading"), "{}", state.status);
     settle(&mut state);
-    assert!(state.deck_track_paths[0].is_some());
-    assert_eq!(state.deck_track_paths[0], Some(first));
-    assert_eq!(state.deck_names[0], "first");
-    assert!((state.deck_durations[0] - 120.0).abs() < 0.1);
+    assert_eq!(state.deck_track_paths[0].as_ref(), Some(&long));
+    assert_eq!(state.deck_names[0], "long");
+    assert!((state.deck_durations[0] - 60.0).abs() < 0.1);
+
+    let interrupts: [fn(&mut State); 2] = [State::global_stop, |state| state.toggle_play(0)];
+    for interrupt in interrupts {
+        state.load_track_with_policy(0, short.clone(), true, false);
+        settle(&mut state);
+        assert_eq!(state.deck_track_paths[0].as_ref(), Some(&short));
+        assert!(state.engine.is_playing_deck(0));
+        state.load_track_with_policy(0, long.clone(), true, false);
+        assert!(state.engine.deck_loading(0));
+        interrupt(&mut state);
+        settle(&mut state);
+        assert_eq!(state.deck_track_paths[0].as_ref(), Some(&long));
+        assert!(!state.engine.is_playing_deck(0));
+    }
 }
 
 #[test]
@@ -111,23 +154,10 @@ fn p03_failed_load_over_a_loaded_deck() {
 }
 
 #[test]
-fn p04_global_stop_during_load() {
-    let dir = TempDir::new("p04");
-    let long = dir.wav("long.wav", 120);
-    let mut state = dual_deck_state();
-    state.load_track_with_policy(0, long.clone(), true, true);
-    assert!(state.engine.deck_loading(0));
-    state.global_stop();
-    settle(&mut state);
-    assert_eq!(state.deck_track_paths[0], Some(long));
-    assert!(!state.engine.is_playing_deck(0));
-}
-
-#[test]
 fn p11_next_while_target_deck_is_loading() {
     let dir = TempDir::new("p11");
     let source = dir.wav("source.wav", 2);
-    let users = dir.wav("users.wav", 120);
+    let users = dir.wav("users.wav", 60);
     let queued = dir.wav("queued.wav", 1);
     let mut state = dual_deck_state();
     state.load_track_with_policy(0, source, false, true);
@@ -141,20 +171,4 @@ fn p11_next_while_target_deck_is_loading() {
     assert_eq!(state.deck_track_paths[1], Some(users));
     assert_eq!(state.deck_names[1], "users");
     assert_eq!(state.library.prepare.len(), 1);
-}
-
-#[test]
-fn pausing_during_an_autoplay_load_cancels_its_autoplay() {
-    let dir = TempDir::new("pause");
-    let (short, long) = (dir.wav("short.wav", 30), dir.wav("long.wav", 120));
-    let mut state = dual_deck_state();
-    state.load_track_with_policy(0, short, true, false);
-    settle(&mut state);
-    assert!(state.engine.is_playing_deck(0));
-    state.load_track_with_policy(0, long.clone(), true, false);
-    assert!(state.engine.deck_loading(0));
-    state.toggle_play(0);
-    settle(&mut state);
-    assert_eq!(state.deck_track_paths[0], Some(long));
-    assert!(!state.engine.is_playing_deck(0));
 }

@@ -4,11 +4,11 @@ use super::*;
 use crate::db::{LibraryDb, LibrarySnapshot};
 use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use slktr_ipc::protocol::{
-    APP_CLOSING, AppStatus, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble,
-    DeckLoad, DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckSource, DeckStatus,
-    DeckStatusResult, DeckTogglePlay, EchoDivision, FxSet, FxSetParams, FxStatus, INVALID_PARAMS,
-    InstantDoubleParams, LibraryReload, MicCaptureKind, MicSet, MicSetParams, MicStatus, NoParams,
-    PingResult, REJECTED, ReverbKind, UNAUTHORIZED,
+    APP_CLOSING, AppStatus, AudioSet, AudioSetParams, BeatJumpParams, DeckBeatJump, DeckCue,
+    DeckId, DeckInstantDouble, DeckLoad, DeckLoadParams, DeckParams, DeckPause, DeckPlay,
+    DeckSource, DeckStatus, DeckStatusResult, DeckTogglePlay, EchoDivision, FxSet, FxSetParams,
+    FxStatus, INVALID_PARAMS, InstantDoubleParams, LibraryReload, MicCaptureKind, MicSet,
+    MicSetParams, MicStatus, NoParams, PingResult, REJECTED, ReverbKind, UNAUTHORIZED,
 };
 use slktr_ipc::{Endpoint, IpcClient, IpcError, TcpConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -836,4 +836,173 @@ fn mic_and_fx_ipc_commands_drive_real_state_and_status() {
     assert!(mic_after.enabled && mic_after.mute && mic_after.talkover_enabled);
     assert!(fx_after.echo_sync && fx_after.echo_ping_pong && fx_after.return_kill);
     assert_eq!(fx_after.reverb_kind, ReverbKind::Room);
+}
+
+#[test]
+fn dvs_ipc_round_trip_guards_and_connection_thread_telemetry() {
+    use slktr_ipc::protocol::{
+        DvsCalibrate, DvsCalibrateAction, DvsCalibrateParams, DvsCalibrationState, DvsMode, DvsSet,
+        DvsSetParams, DvsStatus, DvsTelemetry, DvsTelemetryParams, DvsTimecodeFormat,
+    };
+
+    let (mut state, mut client, _endpoint) = serve(None);
+
+    // 1. Default status.
+    let status = drive(&mut state, || client.call::<DvsStatus>(&NoParams {})).unwrap();
+    assert_eq!(status.deck_a.mode, DvsMode::Int);
+    assert_eq!(status.deck_a.effective_mode, DvsMode::Int);
+    assert!(!status.deck_a.riaa);
+
+    // 2. Empty and out-of-range dvs.set updates are rejected with INVALID_PARAMS (-32602).
+    let empty_err = drive(&mut state, || {
+        client.call::<DvsSet>(&DvsSetParams::new(DeckId::A))
+    })
+    .unwrap_err();
+    match empty_err {
+        IpcError::Rpc(rpc) => assert_eq!(rpc.code, INVALID_PARAMS),
+        other => panic!("expected INVALID_PARAMS, got {other:?}"),
+    }
+
+    let mut bad_gain = DvsSetParams::new(DeckId::A);
+    bad_gain.input_gain_db = Some(99.0);
+    let gain_err = drive(&mut state, || client.call::<DvsSet>(&bad_gain)).unwrap_err();
+    match gain_err {
+        IpcError::Rpc(rpc) => assert_eq!(rpc.code, INVALID_PARAMS),
+        other => panic!("expected INVALID_PARAMS, got {other:?}"),
+    }
+
+    // DVS is off by default, so a timecode mode is refused and nothing changes.
+    assert!(!status.dvs_enabled);
+    let mut set_rel = DvsSetParams::new(DeckId::B);
+    set_rel.mode = Some(DvsMode::Rel);
+    set_rel.riaa = Some(true);
+    let refused = drive(&mut state, || client.call::<DvsSet>(&set_rel));
+    assert!(rejected(refused).contains("dvs_enabled"));
+    assert!(!state.dvs_deck_status(DeckId::B).riaa);
+
+    // 3. Valid dvs.set updates mode, format, RIAA, and gain, and reflects in deck.status.
+    let mut set_abs = DvsSetParams::new(DeckId::A);
+    set_abs.dvs_enabled = Some(true);
+    set_abs.mode = Some(DvsMode::Abs);
+    set_abs.format = Some(DvsTimecodeFormat::TraktorVinylA);
+    set_abs.riaa = Some(true);
+    set_abs.input_gain_db = Some(6.0);
+    set_abs.swap_channels = Some(true);
+    let updated = drive(&mut state, || client.call::<DvsSet>(&set_abs)).unwrap();
+    assert_eq!(updated.mode, DvsMode::Abs);
+    assert_eq!(updated.format, DvsTimecodeFormat::TraktorVinylA);
+    assert!(updated.riaa);
+    assert!((updated.input_gain_db - 6.0).abs() < 1e-4);
+    assert!(updated.swap_channels);
+
+    let deck_status = drive(&mut state, || {
+        client.call::<DeckStatus>(&DeckParams { deck: DeckId::A })
+    })
+    .unwrap();
+    let dvs_summary = deck_status.dvs.expect("deck.status should include dvs");
+    assert_eq!(dvs_summary.mode, DvsMode::Abs);
+    assert!(dvs_summary.riaa);
+
+    // 4. deck.play is rejected (-32000) while DVS owns the deck.
+    let play_err = drive(&mut state, || {
+        client.call::<DeckPlay>(&DeckParams { deck: DeckId::A })
+    })
+    .unwrap_err();
+    match play_err {
+        IpcError::Rpc(rpc) => assert_eq!(rpc.code, REJECTED),
+        other => panic!("expected REJECTED, got {other:?}"),
+    }
+
+    // 5. Switch to THRU and confirm deck.cue is rejected (-32000).
+    let mut set_thru = DvsSetParams::new(DeckId::A);
+    set_thru.mode = Some(DvsMode::Thru);
+    let thru_status = drive(&mut state, || client.call::<DvsSet>(&set_thru)).unwrap();
+    assert_eq!(thru_status.mode, DvsMode::Thru);
+
+    let cue_err = drive(&mut state, || {
+        client.call::<DeckCue>(&DeckParams { deck: DeckId::A })
+    })
+    .unwrap_err();
+    match cue_err {
+        IpcError::Rpc(rpc) => assert_eq!(rpc.code, REJECTED),
+        other => panic!("expected REJECTED, got {other:?}"),
+    }
+
+    // 6. Calibration lifecycle.
+    let cal_start = drive(&mut state, || {
+        client.call::<DvsCalibrate>(&DvsCalibrateParams {
+            deck: DeckId::A,
+            action: DvsCalibrateAction::Start,
+        })
+    })
+    .unwrap();
+    assert_eq!(cal_start.state, DvsCalibrationState::Measuring);
+
+    let cal_cancel = drive(&mut state, || {
+        client.call::<DvsCalibrate>(&DvsCalibrateParams {
+            deck: DeckId::A,
+            action: DvsCalibrateAction::Cancel,
+        })
+    })
+    .unwrap();
+    assert_eq!(cal_cancel.state, DvsCalibrationState::Idle);
+
+    // 7. dvs.telemetry is answered directly on the IPC connection thread WITHOUT draining UI IPC!
+    let telemetry = client
+        .call::<DvsTelemetry>(&DvsTelemetryParams {
+            deck: DeckId::A,
+            scope_points: 16,
+        })
+        .expect("dvs.telemetry must answer on the connection thread without UI poll");
+    assert_eq!(telemetry.deck, DeckId::A);
+    assert!(telemetry.rate.is_finite());
+    assert!(telemetry.rpm.is_finite());
+    assert!(telemetry.pitch_percent.is_finite());
+    assert!(telemetry.scope.len() <= 16);
+
+    // 8. Turning DVS off through deck B also returns deck A to INT.
+    let mut off = DvsSetParams::new(DeckId::B);
+    off.dvs_enabled = Some(false);
+    drive(&mut state, || client.call::<DvsSet>(&off)).unwrap();
+    let status = drive(&mut state, || client.call::<DvsStatus>(&NoParams {})).unwrap();
+    assert!(!status.dvs_enabled);
+    assert_eq!(status.deck_a.mode, DvsMode::Int);
+}
+
+/// `force` was accepted but ignored: any routing change cut a playing deck.
+#[test]
+fn audio_set_does_not_interrupt_a_playing_deck_without_force() {
+    let (mut state, mut client, _endpoint) = serve(None);
+    state.engine.load_demo_deck(1).unwrap();
+    let buffer = |frames, force| AudioSetParams {
+        buffer_frames: Some(frames),
+        force,
+        ..Default::default()
+    };
+    // Nothing plays, so there is nothing to protect.
+    press(&mut state, || client.call::<AudioSet>(&buffer(512, None))).unwrap();
+    assert_eq!(state.settings.audio_routing.buffer_frames, Some(512));
+
+    state.engine.play_deck(1);
+    for force in [None, Some(false)] {
+        let refused = press(&mut state, || client.call::<AudioSet>(&buffer(256, force)));
+        let message = rejected(refused);
+        assert!(message.contains("Deck B") && message.contains("--force"));
+        assert!(message.contains("force: true"), "{message}");
+    }
+    assert_eq!(state.settings.audio_routing.buffer_frames, Some(512));
+    assert_eq!(state.engine.audio_wanted_routing().buffer_frames, Some(512));
+
+    // The booth trim never touches a stream.
+    let trim = AudioSetParams {
+        booth_gain_db: Some(-6.0),
+        ..Default::default()
+    };
+    press(&mut state, || client.call::<AudioSet>(&trim)).unwrap();
+    assert_eq!(state.engine.audio_wanted_routing().booth_gain_db(), -6.0);
+
+    let forced = buffer(256, Some(true));
+    press(&mut state, || client.call::<AudioSet>(&forced)).unwrap();
+    assert_eq!(state.engine.audio_wanted_routing().buffer_frames, Some(256));
+    assert!(state.engine.is_playing_deck(1));
 }
