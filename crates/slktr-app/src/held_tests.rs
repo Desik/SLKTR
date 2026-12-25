@@ -194,3 +194,56 @@ fn mic_ptt_releases_on_focus_loss_global_stop_midi_unplug_and_preset_recall() {
     assert!(!state.mic_ptt_active());
     assert!(!state.engine.mic_ptt_held());
 }
+
+#[test]
+fn mic_ptt_releases_on_modals_overlays_and_panel_hide() {
+    let mut state = dual_deck_state();
+    state.mic_visible = true;
+
+    type OpenOverlay = fn(&mut State);
+    let transitions: [(&str, OpenOverlay); 8] = [
+        ("stop confirm modal", |s| s.ask(PendingModal::Stop)),
+        ("exit confirm modal", |s| s.ask(PendingModal::Exit)),
+        ("smart crate editor", State::open_smart_crate_modal_create),
+        ("track tags editor", |s| {
+            s.open_track_tag_modal(PathBuf::from("staged://track.wav"));
+        }),
+        ("hamburger menu overlay", State::toggle_hamburger),
+        ("header popover overlay", |s| {
+            s.toggle_header_popover(HeaderPopover::Auto);
+        }),
+        ("dropdown overlay", |s| {
+            s.toggle_dropdown(DropdownId::MicInput);
+        }),
+        ("library context menu", |s| {
+            s.open_library_menu(LibraryMenu::Crate("Dub".into()), 0.0, 0.0);
+        }),
+    ];
+
+    for (label, open) in transitions {
+        state.modal = None;
+        state.popover = None;
+        state.hold_with_pointer(HeldControl::MicPtt, true);
+        assert!(state.mic_ptt_active(), "{label}: setup failed");
+        open(&mut state);
+        assert!(
+            !state.mic_ptt_active(),
+            "{label}: MicPtt must release when opening"
+        );
+        assert!(
+            !state.engine.mic_ptt_held(),
+            "{label}: engine mic_ptt_held must clear"
+        );
+    }
+
+    // Hiding the Mic strip while PTT is held releases PTT so an unmounted button cannot stick.
+    state.modal = None;
+    state.popover = None;
+    state.mic_visible = true;
+    state.hold_with_pointer(HeldControl::MicPtt, true);
+    assert!(state.mic_ptt_active());
+    state.toggle_mic_panel();
+    assert!(!state.mic_visible);
+    assert!(!state.mic_ptt_active());
+    assert!(!state.engine.mic_ptt_held());
+}

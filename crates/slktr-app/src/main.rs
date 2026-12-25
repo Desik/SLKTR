@@ -1564,6 +1564,9 @@ impl State {
 
     pub fn toggle_mic_panel(&mut self) {
         self.mic_visible = !self.mic_visible;
+        if !self.mic_visible {
+            self.release_mic_ptt_holds();
+        }
     }
 
     pub fn mic_ptt_active(&self) -> bool {
@@ -1580,6 +1583,9 @@ impl State {
             return;
         }
         let next = !self.params.get_bool(ParamId::MIC_ENABLED);
+        if !next {
+            self.release_mic_ptt_holds();
+        }
         match self.engine.set_mic_enabled(next) {
             Ok(()) => {
                 self.mic_input_status = self.engine.mic_input_state();

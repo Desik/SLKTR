@@ -55,6 +55,7 @@ impl State {
         if self.show_exit_confirm() {
             return;
         }
+        self.release_mic_ptt_holds();
         let over = match self.modal.take() {
             Some(Modal::Editor(editor)) => Some(editor),
             Some(Modal::Confirm { over, .. }) => over,
@@ -100,6 +101,7 @@ impl State {
     }
 
     pub(crate) fn open_editor(&mut self, editor: Editor) {
+        self.release_mic_ptt_holds();
         self.close_library_menu();
         match &mut self.modal {
             Some(Modal::Confirm { over, .. }) => *over = Some(editor),
@@ -161,7 +163,11 @@ impl State {
 
 impl State {
     pub fn toggle_header_popover(&mut self, target: HeaderPopover) {
-        self.popover = (!self.is_header_popover_open(target)).then_some(Popover::Header(target));
+        let opening = !self.is_header_popover_open(target);
+        if opening {
+            self.release_mic_ptt_holds();
+        }
+        self.popover = opening.then_some(Popover::Header(target));
     }
 
     pub fn close_header_popover(&mut self) {
@@ -192,6 +198,7 @@ impl State {
             self.close_dropdown();
             return;
         }
+        self.release_mic_ptt_holds();
         match id {
             DropdownId::Output => self.output_devices = self.engine.output_devices(),
             DropdownId::PhonesOutput => {
@@ -241,6 +248,7 @@ impl State {
             self.popover = None;
             return;
         }
+        self.release_mic_ptt_holds();
         self.output_devices = self.engine.output_devices();
         self.phones_output_devices = self.engine.phones_output_devices();
         self.main_ch34_available = self.engine.main_supports_ch34();
@@ -266,6 +274,7 @@ impl State {
     }
 
     pub(crate) fn open_library_menu(&mut self, menu: LibraryMenu, x: f32, y: f32) {
+        self.release_mic_ptt_holds();
         self.popover = Some(Popover::Library { menu, x, y });
     }
 
