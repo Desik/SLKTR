@@ -25,12 +25,12 @@
 </p>
 </details>
 
-## What’s new in 0.1.9
+## What’s new in 0.2.0
 
-- **Talk over the mix.** Open **MIC** in the top bar and plug in a microphone. Turn on **TALKOVER** and the music drops while you speak, then comes back.
-- **More dub in the FX.** Push the tape echo with saturation and ping-pong, feed it into the reverb, and cut it all with **FX KILL**.
-- **Scroll to mix.** Move any knob or fader with the mouse wheel. Hold Shift for fine steps.
-- **CLI & MCP parity.** `slktr-cli` and `slktr-mcp` now read and control the Mic Channel and Sound System FX Rack, surface `deck.load` decode errors directly, and report clean shutdown status on `slktr://status`.
+- **Use every output on your interface.** Send the main mix, headphones and booth to their own stereo outputs, and choose the inputs for each deck and the Mic.
+- **Your controller lights up.** Buttons follow what SLKTR is doing, pitch faders move more smoothly, and you can save a preset for each controller.
+- **Play your tracks from timecode vinyl.** Control a deck with a Serato, Traktor or MixVibes record, or play real vinyl through the deck with THRU. A live scope helps you calibrate. This has not been tested on physical turntables yet, so [check your setup first](docs/hardware-io-and-dvs.md#known-limits-in-020).
+- **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` can now read and change audio routing, timecode and MIDI settings.
 
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -40,16 +40,17 @@
 
 - [Getting Started](docs/getting-started.md) — install, audio outputs, LIVE deck inputs, Mic setup, crates, and first dub workflow
 - [Signal Flow and FX](docs/signal-flow-and-fx.md) — full routing diagram, Mic Channel DSP and Talkover rules, and Sound System FX Rack
-- [Controls, MIDI and Presets](docs/controls-and-midi.md) — keyboard shortcuts, mouse wheel tuning, `HeldControls`, MIDI Learn, and FX-scoped presets
-- [CLI and MCP Reference](docs/cli-and-mcp.md) — `slktr-cli` commands (`deck`, `mic`, `fx`, `library`, `crates`), exit codes, TCP IPC, and all 19 `slktr-mcp` tools
+- [Controls, MIDI and Presets](docs/controls-and-midi.md) — keyboard shortcuts, mouse wheel tuning, `HeldControls`, MIDI Learn, 14-bit faders, encoders, controller lights, and presets
+- [Hardware I/O and DVS](docs/hardware-io-and-dvs.md) — multi-channel audio routing, software RIAA, timecode calibration, deck modes, and known limits
+- [CLI and MCP Reference](docs/cli-and-mcp.md) — `slktr-cli` commands (`deck`, `mic`, `fx`, `audio`, `dvs`, `midi`, `library`, `crates`), exit codes, TCP IPC, and all 36 `slktr-mcp` tools
 
 ## Downloads
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, and `Library/` (sample kits). On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.1.9-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.1.9-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.1.9-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.2.0-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.2.0-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.2.0-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
@@ -119,11 +120,11 @@ Your system needs:
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads plus **SET 1**, **-10** and **+10** to set the downbeat and nudge the beat grid by 10 ms, with beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator drawn over the waveform.
 
-**Cue the next tune.** Choose a second output under **PHONES OUT**, or use **Main Ch 3/4** on a four-channel interface. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
+**Cue the next tune.** Choose a second output under **PHONES OUT**, or use **Main Ch 3/4** on a four-channel interface. For other channels or a booth output, open **AUDIO I/O & CHANNEL MATRIX** in the menu. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
-**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings.
+**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The learn bar also loads starter presets. The Reloop RP-8000 MK2 preset is provisional, so check it on your hardware first.
 
 </details>
 
@@ -162,7 +163,7 @@ Your system needs:
 <details>
 <summary><strong>Command line control · slktr-cli</strong></summary>
 
-`slktr-cli` sits in the same download as the app. Deck commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
+`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS and MIDI commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
 
 ```powershell
 .\slktr-cli ping                      # is SLKTR running?
@@ -181,9 +182,16 @@ Your system needs:
 .\slktr-cli mic set --enabled true --talkover true --echo-send 0.35
 .\slktr-cli fx status
 .\slktr-cli fx set --echo-ping-pong true --echo-to-reverb 0.3 --return-hpf 90
+
+.\slktr-cli audio devices
+.\slktr-cli audio set --master 1/2 --cue 3/4 --booth 5/6
+.\slktr-cli dvs status
+.\slktr-cli dvs calibrate a
+.\slktr-cli midi preset list
+.\slktr-cli midi learn start param:deck_a_pitch
 ```
 
-`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [CLI and MCP Reference](docs/cli-and-mcp.md) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, crates and Smart Crates.
+`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [CLI and MCP Reference](docs/cli-and-mcp.md) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, crates and Smart Crates.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -239,7 +247,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel and Sound System FX Rack; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Live deck, Mic and FX tools need SLKTR to be open. Library tools work without it. See [CLI and MCP Reference](docs/cli-and-mcp.md) for all 19 tools and resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings, and MIDI ports, mappings and presets; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, and MIDI tools need SLKTR to be open. Library tools work without it. See [CLI and MCP Reference](docs/cli-and-mcp.md) for all 36 tools and resources.
 
 It comes with some safeguards:
 
@@ -247,6 +255,7 @@ It comes with some safeguards:
 - Analysis leaves finished tracks alone unless asked to redo named ones. It cannot redo the whole library, which would replace beat grids you corrected.
 - Misspelled or unknown arguments are refused, and long result lists are capped.
 - SLKTR refuses to load onto a playing deck or change a **LIVE** deck.
+- SLKTR refuses audio routing changes that would interrupt a playing deck, unless the assistant sends `force: true`.
 
 An assistant with these tools can still start and stop audio, so think twice before connecting one during a live set.
 
@@ -389,7 +398,7 @@ music sum + punch taps + siren dry + sample pads
     ─► sum with the FX-OFF clean bypass
     ─► Bus Glue ─► master gain ─► limiter
     ─┬─► recorder (stereo master)
-     └─► stereo or split-mono monitor (L master, R cue/master blend)
+     └─► output matrix ─► Master, Cue and Booth channel pairs (or split-mono monitor)
 
 per-deck sends ─► tape echo / spring-room returns ─► back into the music/master sum
 ```
@@ -415,8 +424,8 @@ highlighted and the footer shows **WAITING** until a CC or Note On arrives, then
 its channel and message number. Click the control again to remap it, or click away to clear the
 selection.
 
-Learned bindings include the MIDI channel (1–16) in mapping schema 2. Older profiles still
-load; entries without a channel match every channel. Relearn both sides of a dual-deck
+Learned bindings include the MIDI channel (1–16). Mapping schema 3 adds 14-bit controls, relative
+encoders, soft takeover and LED rules. Schema 1 and 2 profiles still load; entries without a channel match every channel. Relearn both sides of a dual-deck
 controller if an older mapping combined them.
 
 ### MIDI parameter reference
@@ -449,7 +458,7 @@ controller if an older mapping combined them.
 The two **FX HOLD** paddles and **Mic Push-to-Talk (`MicPtt`)** are extra MIDI **actions**, not parameters. Deck A FX HOLD, Deck B
 FX HOLD, and Mic `PTT` bind as momentary actions from their MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
-profile. Hot-cue pads and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
+profile. Hot-cue pads, DVS modes (`dvs_mode`) and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
 no `ParamId` entries — `ParamId::COUNT` is 234 (including the sync, master, key-lock, echo-clock,
 Mic channel, and Sound System FX Rack controls) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with

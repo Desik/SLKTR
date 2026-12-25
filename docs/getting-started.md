@@ -17,14 +17,14 @@ SLKTR is a free, open-source DJ app and dub console. Each release download bundl
 
 Download the archive for your platform from the [GitHub Releases](https://github.com/Desik/SLKTR/releases) page:
 
-- **Windows (x64):** `SLKTR-0.1.9-windows-x64.zip`
+- **Windows (x64):** `SLKTR-0.2.0-windows-x64.zip`
   1. Extract the full ZIP folder. Keep `Library/` next to `slktr.exe` so the sample kits load.
   2. Double-click `slktr.exe`. The portable build needs no installer.
-- **macOS (Apple Silicon, macOS 14+):** `SLKTR-0.1.9-macos-arm64.zip`
+- **macOS (Apple Silicon, macOS 14+):** `SLKTR-0.2.0-macos-arm64.zip`
   1. Extract the ZIP and keep `SLKTR.app` intact (`Library/` is bundled inside `SLKTR.app`).
   2. `slktr-cli` and `slktr-mcp` sit next to `SLKTR.app`.
-- **Linux (x64, Ubuntu 22.04 / glibc 2.35+):** `SLKTR-0.1.9-linux-x64.tar.gz`
-  1. Extract the archive with `tar -xzf SLKTR-0.1.9-linux-x64.tar.gz`. Keep `Library/` next to `slktr`.
+- **Linux (x64, Ubuntu 22.04 / glibc 2.35+):** `SLKTR-0.2.0-linux-x64.tar.gz`
+  1. Extract the archive with `tar -xzf SLKTR-0.2.0-linux-x64.tar.gz`. Keep `Library/` next to `slktr`.
   2. Run `./slktr`.
   3. System packages required: ALSA (`libasound2` or `libasound2t64`), PulseAudio/PipeWire client (`libpulse0`, plus `pipewire-pulse` on PipeWire), a Vulkan driver (such as `mesa-vulkan-drivers`), standard Wayland/X11 desktop libraries, `xdg-desktop-portal` for file dialogs, and `zenity` or `kdialog` for message dialogs.
 
@@ -63,3 +63,15 @@ SLKTR manages three independent audio capture slots: **Deck A LIVE**, **Deck B L
 4. **Layer sampler and siren:** Pick a kit in the 16-pad sampler and tap **Q–I** (or **Shift + Q–I** for pads 9–16). Hold **S** for the dub siren.
 5. **Talk over the mix:** Open **MIC**, enable **TALKOVER**, and hold **PTT** (or unmute) to duck the music cleanly while your voice rides above the filters.
 6. **Record a take:** Press **M** or click **REC** in the bottom bar to capture a stereo WAV of the master output (up to three minutes per take).
+
+## Tooltips
+
+Hover over any button, knob, or fader for a moment (400 ms) to see what it does and its keyboard shortcut. Tooltips dismiss immediately as soon as you click, drag, scroll, or press a key so they never block your view while mixing.
+
+Open the top-left menu (`☰`) and use **TOOLTIPS** under **GENERAL** to switch modes (saved in `settings.json`):
+
+- **DETAILED** (default) — control name, one-sentence explanation, and shortcut badge.
+- **SIMPLE** — control name and shortcut badge only.
+- **OFF** — no hover tooltips.
+
+Hardware faceplate labels (`CUE`, `THRU`, `ISO`, `HPF`, `PP`, `ABS`, `REL`, and so on) stay in universal English.
