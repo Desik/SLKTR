@@ -52,7 +52,7 @@ Multi-channel audio routing, opt-in pure-Rust timecode vinyl (DVS) with real-vin
 
 ### Known issues
 
-- **Not yet tested on real equipment.** Timecode, Sticker Lock and multi-channel audio were tested with simulated audio, not physical turntables or interfaces.
+- **Sticker Lock is not yet tested on a real turntable.** It was added after the hardware tests and checked with simulated audio only. Timecode, `THRU` and multi-channel audio were tested on real equipment.
 - **A lost turntable input does not come back by itself.** Reconnect it, then set the deck's DVS mode to `INT` and back.
 
 ### Documentation

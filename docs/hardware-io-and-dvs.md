@@ -8,7 +8,7 @@ order: 5
 
 This guide covers audio interfaces with more than two channels, turntables and timecode vinyl (DVS, Digital Vinyl System). New in 0.2.0.
 
-> **Test your own setup before you play to an audience.** Version 0.2.0 has been tested with simulated audio, but not yet with physical turntables or multi-channel interfaces. See [Known limits in 0.2.0](#known-limits-in-020).
+> **Test your own setup before you play to an audience.** Timecode, `THRU` and multi-channel audio were tested on real equipment, but every turntable and interface is different. Sticker Lock has only been checked with simulated audio. See [Known limits in 0.2.0](#known-limits-in-020).
 
 ## Open the audio settings
 
@@ -293,7 +293,7 @@ While a deck is playing, `audio set` refuses changes that would interrupt it. Ad
 
 ## Known limits in 0.2.0
 
-- **Not yet tested on real equipment.** Tests used simulated audio, not physical turntables or multi-channel interfaces. This includes Sticker Lock. Check every input, output and deck mode on your own equipment first.
+- **Sticker Lock is not yet tested on a real turntable.** It has only been checked with simulated audio. Try it on your own equipment first.
 - **A lost turntable input does not come back by itself.** After you reconnect it, set DVS to **INT** and back. See [Reconnect a turntable input](#reconnect-a-turntable-input).
 - **The engine runs at 48 kHz only.** Your main output device must support it.
 - **ABS does not work with Traktor MK2 vinyl.** Use REL.

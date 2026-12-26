@@ -33,7 +33,7 @@
 - **OS drag-and-drop, English/Spanish tooltips and update checks.** Drop audio files or folders straight from your file manager onto decks, crates or the queue; hover any control for Detailed or Simple tooltips in **EN** or **ES**; and get a subtle header notice when a new version ships.
 - **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` now read and change audio routing, DVS, MIDI and tooltip/language settings, and check for updates (36 JSON-RPC methods and 40 MCP tools).
 
-> **Note on DVS hardware testing:** Timecode, Sticker Lock and multi-channel routing were verified with simulated audio and have not yet been tested on physical turntables. [Check known limits before your first gig](docs/hardware-io-and-dvs.md#known-limits-in-020).
+> **Note on DVS hardware testing:** Timecode, `THRU` and multi-channel routing were tested on real equipment. Sticker Lock was added later and has only been checked with simulated audio. [Check known limits before your first gig](docs/hardware-io-and-dvs.md#known-limits-in-020).
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
