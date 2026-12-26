@@ -210,6 +210,73 @@ fn every_tooltip_has_text_and_falls_back_to_english() {
     }
 }
 
+#[test]
+fn every_tooltip_has_explicit_spanish_translation() {
+    use slktr_core::tooltips::{Locale, TooltipId, localized_spec};
+
+    for &id in TooltipId::ALL {
+        let en = localized_spec(id, Locale::En).expect("English spec must exist");
+        let es = localized_spec(id, Locale::Es)
+            .unwrap_or_else(|| panic!("{id:?} is missing a Locale::Es translation"));
+        assert!(
+            !es.title.trim().is_empty() && !es.detail.trim().is_empty(),
+            "{id:?} has blank Locale::Es title or detail"
+        );
+        assert_ne!(
+            (es.title, es.detail),
+            (en.title, en.detail),
+            "{id:?} Locale::Es entry matches English silently"
+        );
+        assert_eq!(
+            es.shortcut, en.shortcut,
+            "{id:?} Locale::Es shortcut drifted from English"
+        );
+    }
+}
+
+/// Every registered tooltip must be attached to a live control in `src/ui`, so unused entries
+/// do not accumulate and translated text stays in step with what the app can show.
+#[test]
+fn every_tooltip_is_referenced_in_the_ui() {
+    use slktr_core::tooltips::TooltipId;
+    use std::collections::HashSet;
+
+    let ui = app_root().join("crates/slktr-app/src/ui");
+    let mut referenced = HashSet::new();
+    for entry in fs::read_dir(&ui).expect("read src/ui") {
+        let path = entry.expect("read src/ui entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read UI source");
+        for line in source.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            for prefix in ["TooltipId::", "Tip::"] {
+                let mut rest = code;
+                while let Some(at) = rest.find(prefix) {
+                    rest = &rest[at + prefix.len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        referenced.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    let missing: Vec<_> = TooltipId::ALL
+        .iter()
+        .map(|id| format!("{id:?}"))
+        .filter(|name| !referenced.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "every TooltipId must be attached to a live control in src/ui: {missing:?}"
+    );
+}
+
 /// Rune draws its own tooltip for `help`, which would double up with `ui/tooltip.rs`.
 #[test]
 fn ui_uses_only_the_slktr_tooltip_overlay() {
