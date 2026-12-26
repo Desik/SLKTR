@@ -2691,6 +2691,8 @@ mod tests {
             assert_eq!(parsed.key_notation, KeyNotation::Standard);
             assert_eq!(parsed.schema_version, version);
             assert_eq!(parsed.dvs, [DvsDeckSettings::default(); 2]);
+            assert_eq!(parsed.dvs[0].lead_in_offset_secs, 0.0);
+            assert_eq!(parsed.dvs[1].lead_in_offset_secs, 0.0);
             assert!(!parsed.dvs_enabled && parsed.check_for_updates);
             assert_eq!(parsed.midi, MidiSettings::default());
             assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
@@ -2706,13 +2708,17 @@ mod tests {
         };
         settings.dvs[1].mode = DvsMode::Rel;
         settings.dvs[1].threshold_tenths_db = -355;
+        settings.dvs[1].lead_in_offset_secs = 23.25;
         let mut raw = serde_json::to_value(&settings).unwrap();
+        assert_eq!(raw["dvs"][1]["lead_in_offset_secs"], json!(23.25));
         let parsed: AppSettings = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(parsed, settings);
+        assert_eq!(parsed.dvs[1].lead_in_offset_secs, 23.25);
         raw["dvs"] = json!([{ "mode": "abs" }, {}]);
         let parsed: AppSettings = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.dvs[0].mode, DvsMode::Abs);
         assert_eq!(parsed.dvs[0].hold_ms, 300);
+        assert_eq!(parsed.dvs[0].lead_in_offset_secs, 0.0);
         assert_eq!(parsed.dvs[1], DvsDeckSettings::default());
 
         for mode in ConsoleMode::ALL {

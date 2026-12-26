@@ -10,6 +10,7 @@ use super::decoder::{DvsBlock, DvsConfig};
 use super::formats::TimecodeId;
 use super::lfsr::LockState;
 use super::riaa::PhonoEq;
+use super::sanitize_lead_in_offset_secs;
 use crate::audio::deck::{DeckDrive, SEEK_RAMP_SAMPLES};
 use crate::audio::track::ENGINE_RATE;
 
@@ -98,7 +99,7 @@ pub enum SignalLossPolicy {
 ///
 /// Decibels and seconds are stored in whole tenths so the type can be `Eq`. Read them through the
 /// helper methods, which limit out-of-range values from a hand-edited file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DvsDeckSettings {
     pub mode: DvsMode,
@@ -116,7 +117,14 @@ pub struct DvsDeckSettings {
     pub hold_ms: u16,
     /// Return to timecode by itself after `on_signal_loss` has fallen back or stopped the deck.
     pub auto_relock: bool,
+    /// Sticker Lock: raw absolute timecode position in seconds that maps to track start.
+    /// `0.0..=3600.0`; non-finite values read as 0. Applied in ABS mode.
+    #[serde(default)]
+    pub lead_in_offset_secs: f32,
 }
+
+// Sanitized settings are always finite, so the marker trait holds for every value the app uses.
+impl Eq for DvsDeckSettings {}
 
 impl Default for DvsDeckSettings {
     fn default() -> Self {
@@ -131,6 +139,7 @@ impl Default for DvsDeckSettings {
             on_signal_loss: SignalLossPolicy::FallbackInt,
             hold_ms: 300,
             auto_relock: true,
+            lead_in_offset_secs: 0.0,
         }
     }
 }
@@ -143,6 +152,7 @@ impl DvsDeckSettings {
             threshold_tenths_db: self.threshold_tenths_db.clamp(-720, -120),
             lead_in_tenths_sec: self.lead_in_tenths_sec.min(1_200),
             hold_ms: self.hold_ms.min(2_000),
+            lead_in_offset_secs: sanitize_lead_in_offset_secs(self.lead_in_offset_secs),
             ..self
         }
     }
@@ -157,6 +167,11 @@ impl DvsDeckSettings {
 
     pub fn lead_in_seconds(&self) -> f32 {
         f32::from(self.sanitized().lead_in_tenths_sec) / 10.0
+    }
+
+    /// Sticker Lock offset in seconds, limited to `0.0..=3600.0`.
+    pub fn lead_in_offset_secs(&self) -> f32 {
+        sanitize_lead_in_offset_secs(self.lead_in_offset_secs)
     }
 
     /// Rounds to the nearest tenth and limits the range. Ignores non-finite values.
@@ -180,6 +195,11 @@ impl DvsDeckSettings {
         }
     }
 
+    /// Limits the Sticker Lock offset to `0.0..=3600.0`. Non-finite values become 0.
+    pub fn set_lead_in_offset_secs(&mut self, seconds: f32) {
+        self.lead_in_offset_secs = sanitize_lead_in_offset_secs(seconds);
+    }
+
     pub fn to_dvs_config(&self) -> DvsConfig {
         DvsConfig {
             phono_eq: self.riaa,
@@ -187,6 +207,7 @@ impl DvsDeckSettings {
             threshold_db: self.threshold_db(),
             swap_channels: self.swap_channels,
             lead_in_seconds: self.lead_in_seconds(),
+            lead_in_offset_secs: self.lead_in_offset_secs(),
         }
     }
 
@@ -497,7 +518,8 @@ impl DvsMachine {
         let good = matches!(signal, Signal::Good(_));
         match self.phase {
             Phase::Armed => {
-                let ready = self.effective_mode == DvsMode::Rel || needle_seconds(input).is_some();
+                let ready =
+                    self.effective_mode == DvsMode::Rel || self.needle_seconds(input).is_some();
                 if good && ready {
                     self.align = true;
                     self.enter(Phase::Locked);
@@ -562,7 +584,7 @@ impl DvsMachine {
         if self.effective_mode != DvsMode::Abs || input.track_frames == 0 {
             return (self.rate, None);
         }
-        let Some(seconds) = needle_seconds(input) else {
+        let Some(seconds) = self.needle_seconds(input) else {
             return (self.rate, None);
         };
         // The decoder reports exactly zero throughout the lead-in. Wait at the start of the
@@ -606,14 +628,31 @@ impl DvsMachine {
         let trim = (excess / (DRIFT_SECONDS * f64::from(ENGINE_RATE))).min(limit);
         (rate + trim.copysign(error), None)
     }
-}
 
-/// Needle position, once the decoder is sure of it.
-fn needle_seconds(input: &DvsStepInput) -> Option<f64> {
-    let block = input.block?;
-    block
-        .position_seconds
-        .filter(|seconds| block.lock == LockState::Locked && seconds.is_finite())
+    /// Needle position, once the decoder is sure of it. ABS subtracts the Sticker Lock offset so
+    /// the anchored record position plays the start of the track; REL ignores position entirely.
+    fn needle_seconds(&self, input: &DvsStepInput) -> Option<f64> {
+        let block = input.block?;
+        if block.lock != LockState::Locked {
+            return None;
+        }
+        let sticker = if self.effective_mode == DvsMode::Abs {
+            f64::from(self.settings.lead_in_offset_secs())
+        } else {
+            0.0
+        };
+        if let Some(raw) = block
+            .raw_position_seconds
+            .filter(|seconds| seconds.is_finite())
+        {
+            let lead_in = f64::from(self.settings.lead_in_seconds());
+            return Some((raw - lead_in - sticker).max(0.0));
+        }
+        block
+            .position_seconds
+            .filter(|seconds| seconds.is_finite())
+            .map(|seconds| (seconds - sticker).max(0.0))
+    }
 }
 
 /// Share of the way a one-pole filter moves in `frames`.
@@ -1129,17 +1168,100 @@ mod tests {
         let settings: DvsDeckSettings = serde_json::from_str(
             r#"{"mode":"thru","format":"traktor_mk2","riaa":"riaa","on_signal_loss":"fallback_int",
                 "input_gain_tenths_db":32000,"threshold_tenths_db":0,"lead_in_tenths_sec":60000,
-                "hold_ms":60000}"#,
+                "hold_ms":60000,"lead_in_offset_secs":9999.0}"#,
         )
         .unwrap();
         let config = settings.to_dvs_config();
         assert_eq!(config.input_gain_db, 48.0);
         assert_eq!(config.threshold_db, -12.0);
         assert_eq!(config.lead_in_seconds, 120.0);
+        assert_eq!(config.lead_in_offset_secs, 3_600.0);
         assert_eq!(settings.hold_frames(), ENGINE_RATE * 2);
         assert_eq!(
             DvsDeckSettings::default().to_dvs_config(),
             DvsConfig::default()
         );
+
+        // Sticker Lock offsets clamp cleanly: negative, NaN, infinite and oversized values.
+        let mut offset = DvsDeckSettings::default();
+        assert_eq!(offset.lead_in_offset_secs, 0.0);
+        for (input, expected) in [
+            (-12.0, 0.0),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (12.5, 12.5),
+            (3_600.0, 3_600.0),
+            (99_999.0, 3_600.0),
+            (f32::MAX, 3_600.0),
+        ] {
+            offset.set_lead_in_offset_secs(input);
+            assert_eq!(offset.lead_in_offset_secs, expected, "{input}");
+            assert_eq!(offset.lead_in_offset_secs(), expected, "{input}");
+            assert_eq!(offset.sanitized().lead_in_offset_secs, expected, "{input}");
+            assert_eq!(
+                offset.to_dvs_config().lead_in_offset_secs,
+                expected,
+                "{input}"
+            );
+        }
+        let hand_written = DvsDeckSettings {
+            lead_in_offset_secs: f32::NAN,
+            ..DvsDeckSettings::default()
+        };
+        assert_eq!(hand_written.sanitized().lead_in_offset_secs, 0.0);
+        // Older settings files without the field load as zero.
+        let legacy: DvsDeckSettings = serde_json::from_str(r#"{"mode":"abs"}"#).unwrap();
+        assert_eq!(legacy.lead_in_offset_secs, 0.0);
+    }
+
+    #[test]
+    fn sticker_lock_anchors_abs_and_leaves_rel_unaffected() {
+        // Raw record position 25 s with a 10 s Sticker Lock plays from 15 s.
+        let mut rig = Rig::new(DvsDeckSettings {
+            mode: DvsMode::Abs,
+            lead_in_offset_secs: 10.0,
+            ..DvsDeckSettings::default()
+        });
+        let action = rig.step(Some(block(0.0, Some(25.0))));
+        assert_eq!(action.state, DvsMachineState::Locked);
+        assert_eq!(action.seek_to_frame, Some(15 * u64::from(ENGINE_RATE)));
+
+        // The raw position wins when the decoder supplies both raw and offset positions.
+        let mut rig = Rig::new(DvsDeckSettings {
+            mode: DvsMode::Abs,
+            lead_in_offset_secs: 10.0,
+            ..DvsDeckSettings::default()
+        });
+        let mut decoded = block(0.0, Some(5.0));
+        decoded.raw_position_seconds = Some(25.0);
+        let action = rig.step(Some(decoded));
+        assert_eq!(action.seek_to_frame, Some(15 * u64::from(ENGINE_RATE)));
+
+        // A needle behind the sticker resolves to the start of the track and pulls back to 0.
+        let mut rig = Rig::new(DvsDeckSettings {
+            mode: DvsMode::Abs,
+            lead_in_offset_secs: 30.0,
+            ..DvsDeckSettings::default()
+        });
+        rig.deck.set_position(5 * u64::from(ENGINE_RATE));
+        let action = rig.step(Some(block(0.0, Some(12.0))));
+        assert_eq!(action.seek_to_frame, Some(0));
+        assert_eq!(rate(action), 0.0);
+
+        // REL follows the same speed and never seeks because of the offset.
+        let mut rig = Rig::new(DvsDeckSettings {
+            mode: DvsMode::Rel,
+            lead_in_offset_secs: 10.0,
+            ..DvsDeckSettings::default()
+        });
+        let mut action = DvsDriveAction::default();
+        for _ in 0..100 {
+            action = rig.step(Some(block(1.0, Some(25.0))));
+            assert_eq!(action.effective_mode, DvsMode::Rel);
+            assert_eq!(action.state, DvsMachineState::Locked);
+            assert_eq!(action.seek_to_frame, None);
+        }
+        assert!((rate(action) - 1.0).abs() < 0.01);
     }
 }

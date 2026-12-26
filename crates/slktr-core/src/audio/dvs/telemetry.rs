@@ -27,6 +27,8 @@ pub struct DvsTelemetrySnapshot {
     pub lock: LockState,
     pub velocity: f64,
     pub position_seconds: Option<f64>,
+    /// Raw absolute record position in seconds, before any lead-in or Sticker Lock offset.
+    pub raw_position_seconds: Option<f64>,
     pub confidence: f32,
     pub signal_quality: f32,
     pub level_db: [f32; 2],
@@ -43,6 +45,7 @@ pub struct DvsTelemetryBus {
     lock: AtomicU32,
     velocity_bits: AtomicU64,
     position_bits: AtomicU64,
+    raw_position_bits: AtomicU64,
     confidence_bits: AtomicU32,
     signal_quality_bits: AtomicU32,
     level_left_bits: AtomicU32,
@@ -66,6 +69,7 @@ impl DvsTelemetryBus {
             lock: AtomicU32::new(encode_lock(LockState::Unlocked)),
             velocity_bits: AtomicU64::new(0.0_f64.to_bits()),
             position_bits: AtomicU64::new(f64::NAN.to_bits()),
+            raw_position_bits: AtomicU64::new(f64::NAN.to_bits()),
             confidence_bits: AtomicU32::new(0.0_f32.to_bits()),
             signal_quality_bits: AtomicU32::new(0.0_f32.to_bits()),
             level_left_bits: AtomicU32::new((-96.0_f32).to_bits()),
@@ -90,6 +94,9 @@ impl DvsTelemetryBus {
             .store(block.velocity.to_bits(), Ordering::Relaxed);
         let pos = block.position_seconds.unwrap_or(f64::NAN);
         self.position_bits.store(pos.to_bits(), Ordering::Relaxed);
+        let raw_pos = block.raw_position_seconds.unwrap_or(f64::NAN);
+        self.raw_position_bits
+            .store(raw_pos.to_bits(), Ordering::Relaxed);
         self.confidence_bits
             .store(block.confidence.to_bits(), Ordering::Relaxed);
         self.signal_quality_bits
@@ -127,6 +134,8 @@ impl DvsTelemetryBus {
             let velocity = f64::from_bits(self.velocity_bits.load(Ordering::Relaxed));
             let raw_pos = f64::from_bits(self.position_bits.load(Ordering::Relaxed));
             let position_seconds = raw_pos.is_finite().then_some(raw_pos);
+            let raw_abs = f64::from_bits(self.raw_position_bits.load(Ordering::Relaxed));
+            let raw_position_seconds = raw_abs.is_finite().then_some(raw_abs);
             let confidence = f32::from_bits(self.confidence_bits.load(Ordering::Relaxed));
             let signal_quality = f32::from_bits(self.signal_quality_bits.load(Ordering::Relaxed));
             let level_left = f32::from_bits(self.level_left_bits.load(Ordering::Relaxed));
@@ -144,6 +153,7 @@ impl DvsTelemetryBus {
                     lock,
                     velocity,
                     position_seconds,
+                    raw_position_seconds,
                     confidence,
                     signal_quality,
                     level_db: [level_left, level_right],
@@ -179,5 +189,25 @@ const fn decode_lock(raw: u32) -> LockState {
         1 => LockState::Acquiring,
         2 => LockState::Locked,
         _ => LockState::Unlocked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_keeps_raw_and_effective_positions_apart() {
+        let bus = DvsTelemetryBus::new();
+        bus.publish(&DvsBlock {
+            lock: LockState::Locked,
+            position_seconds: Some(15.0),
+            raw_position_seconds: Some(25.0),
+            ..DvsBlock::default()
+        });
+        let snapshot = bus.snapshot();
+        assert_eq!(snapshot.lock, LockState::Locked);
+        assert_eq!(snapshot.position_seconds, Some(15.0));
+        assert_eq!(snapshot.raw_position_seconds, Some(25.0));
     }
 }

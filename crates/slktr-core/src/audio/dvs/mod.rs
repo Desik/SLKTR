@@ -19,6 +19,18 @@ pub mod pll;
 pub mod riaa;
 pub mod telemetry;
 
+/// Upper limit for the Sticker Lock lead-in offset, in seconds.
+pub const MAX_LEAD_IN_OFFSET_SECS: f32 = 3_600.0;
+
+/// Limits a Sticker Lock offset to `0.0..=MAX_LEAD_IN_OFFSET_SECS`. Non-finite values become 0.
+pub fn sanitize_lead_in_offset_secs(seconds: f32) -> f32 {
+    if seconds.is_finite() {
+        seconds.clamp(0.0, MAX_LEAD_IN_OFFSET_SECS)
+    } else {
+        0.0
+    }
+}
+
 pub use dc::DcBlocker;
 pub use decoder::{DvsBlock, DvsConfig, DvsDecoder};
 pub use formats::{TimecodeFormat, TimecodeId};

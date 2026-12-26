@@ -8,6 +8,7 @@ use super::formats::TimecodeFormat;
 use super::lfsr::{BitstreamDecoder, LfsrTable, LockState};
 use super::pll::QuadraturePll;
 use super::riaa::{PhonoEq, RiaaEq};
+use super::sanitize_lead_in_offset_secs;
 use super::telemetry::DvsTelemetryBus;
 
 /// Decimation factor for Lissajous scope points pushed from the audio path.
@@ -26,6 +27,8 @@ pub struct DvsConfig {
     pub swap_channels: bool,
     /// Lead-in offset subtracted from decoded absolute timecode seconds (`0.0..=120.0`).
     pub lead_in_seconds: f32,
+    /// Sticker Lock offset subtracted from decoded absolute timecode seconds (`0.0..=3600.0`).
+    pub lead_in_offset_secs: f32,
 }
 
 impl Default for DvsConfig {
@@ -36,6 +39,7 @@ impl Default for DvsConfig {
             threshold_db: -42.0,
             swap_channels: false,
             lead_in_seconds: 0.0,
+            lead_in_offset_secs: 0.0,
         }
     }
 }
@@ -45,8 +49,11 @@ impl Default for DvsConfig {
 pub struct DvsBlock {
     /// Signed playback velocity (`1.0` = nominal 33.3 RPM forward, `-1.0` = reverse).
     pub velocity: f64,
-    /// Decoded absolute position in seconds (with lead-in applied), or `None` when unlocked.
+    /// Decoded absolute position in seconds (with lead-in and Sticker Lock offsets applied), or
+    /// `None` when unlocked.
     pub position_seconds: Option<f64>,
+    /// Raw absolute record position in seconds, before any lead-in or Sticker Lock offset.
+    pub raw_position_seconds: Option<f64>,
     /// Decoded absolute position in audio frames at the decoder's sample rate, or `None`.
     pub position_samples: Option<u64>,
     /// Current bitstream lock state.
@@ -136,6 +143,7 @@ impl DvsDecoder {
         } else {
             0.0
         };
+        let lead_in_offset_secs = sanitize_lead_in_offset_secs(config.lead_in_offset_secs);
 
         self.config = DvsConfig {
             phono_eq: config.phono_eq,
@@ -143,6 +151,7 @@ impl DvsDecoder {
             threshold_db,
             swap_channels: config.swap_channels,
             lead_in_seconds,
+            lead_in_offset_secs,
         };
         self.gain_linear = 10.0_f32.powf(input_gain_db / 20.0);
         self.riaa.set_mode(self.config.phono_eq);
@@ -239,16 +248,19 @@ impl DvsDecoder {
         }
 
         let pll_out = self.pll.output();
-        let position_seconds = self
-            .bitstream
-            .position_seconds()
-            .map(|sec| (sec - f64::from(self.config.lead_in_seconds)).max(0.0));
+        let raw_position_seconds = self.bitstream.position_seconds();
+        let position_seconds = raw_position_seconds.map(|sec| {
+            (sec - f64::from(self.config.lead_in_seconds)
+                - f64::from(self.config.lead_in_offset_secs))
+            .max(0.0)
+        });
         let position_samples =
             position_seconds.map(|sec| (sec * f64::from(self.sample_rate)).round().max(0.0) as u64);
 
         let block = DvsBlock {
             velocity: pll_out.velocity,
             position_seconds,
+            raw_position_seconds,
             position_samples,
             lock: self.bitstream.lock_state(),
             confidence: pll_out.confidence.clamp(0.0, 1.0),

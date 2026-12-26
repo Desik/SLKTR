@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[path = "tooltips_es.rs"]
+mod tooltips_es;
+
 /// How much tooltip text the app shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,24 +71,23 @@ macro_rules! tooltip_ids {
 
 tooltip_ids! {
     // Header and layout
-    HamburgerMenu, LayoutSingleDeck, LayoutDualDeck, ConsoleSelector, ConsoleSelectorSplit,
+    HamburgerMenu, LayoutSingleDeck, LayoutDualDeck, ConsoleSelector,
     ConsoleMaster, ThemeToggle, MidiLearn, AutoDjToggle, AutoDjSettings, MixToggle, MixSettings,
     FullscreenToggle, WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
-    DvsEnableToggle, TooltipModeSelector, CheckUpdatesToggle, ResetLibrary, PresetMenu,
-    SamplerToggle, KeyNotationToggle,
+    DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
+    PresetMenu, SamplerToggle,
     // Decks
     DeckPlay, DeckCue, DeckSync, DeckKeyLock, DeckPitchFader, DeckPitchReset, DeckPitchRange,
-    DeckNudgeBack, DeckNudgeForward, DeckWaveformZoomIn, DeckWaveformZoomOut, DeckBeatJumpBack,
-    DeckBeatJumpForward, DeckBeatJumpSize, DeckAutoLoop, DeckLoopHalve, DeckLoopDouble,
-    DeckLoopSize, DeckHotCue, DeckInstantDoubles, DeckSourceFile, DeckSourceLive, DeckDvsInt,
-    DeckDvsAbs, DeckDvsRel, DeckDvsThru, DeckDvsCalibrate, DeckSwap, DeckHandoff, DeckLoadTrack,
-    DeckEject, DeckVinylMode, DeckSlipMode, DeckQuantize, DeckReverse, DeckTrimGain,
+    DeckNudgeBack, DeckNudgeForward, DeckBeatJumpBack, DeckBeatJumpForward, DeckBeatJumpSize,
+    DeckAutoLoop, DeckLoopHalve, DeckLoopDouble, DeckHotCue, DeckInstantDoubles, DeckSourceFile,
+    DeckSourceLive, DeckDvsMode, DeckDvsInt, DeckDvsAbs, DeckDvsRel, DeckDvsThru, DeckDvsCalibrate,
+    DeckDvsSignal, DeckDvsRelock, DeckSwap, DeckHandoff, DeckLoadTrack, DeckQuantize,
+    DeckTrimGain,
     // Mixer
     MixerIsoHigh, MixerIsoMid, MixerIsoMidLow, MixerIsoLow, MixerIsoKill, MixerChannelGain,
     MixerChannelFader, MixerChannelCue, MixerChannelFxPunch, MixerChannelFxSend, MixerMasterGain,
-    MixerBoothGain, MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend,
-    MixerPhonesGain, MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
-    MixerCrossfaderAssign,
+    MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
+    MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
     LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryQueueToggle, LibraryNewCrate,
     LibraryNewSmartCrate, LibraryCrateItem, LibraryAnalyze, LibrarySortColumn, QueueAutoDjNext,
@@ -101,19 +103,24 @@ tooltip_ids! {
     AudioSettingsDevice, AudioSettingsSampleRate, AudioSettingsBufferSize,
     AudioSettingsChannelPair, AudioSettingsApply, AudioSettingsCancel, AudioSettingsRefresh,
     DvsScopeDeckSelect, DvsScopeFormatSelect, DvsScopeRiaaToggle, DvsScopeGainTrim,
-    DvsScopeNoiseThreshold, DvsScopeCalibrate, DvsScopeClose, MidiLearnPresetPicker,
+    DvsScopeNoiseThreshold, DvsScopeCalibrate, DvsStickerLockSet, DvsStickerLockReset,
+    DvsScopeClose, MidiLearnPresetPicker,
     MidiLearnPickupToggle, MidiLearnLedToggle, MidiLearnClearBinding, MidiLearnExit,
     SmartCrateAddRule, SmartCrateRemoveRule, SmartCrateSave, SmartCrateCancel, ExitModalCancel,
     ExitModalConfirm,
 }
 
+/// Localized tooltip entry without English fallback, when a translation exists for `locale`.
+pub fn localized_spec(id: TooltipId, locale: Locale) -> Option<TooltipSpec> {
+    match locale {
+        Locale::En => Some(en_spec(id)),
+        Locale::Es => tooltips_es::es_spec(id),
+    }
+}
+
 /// The tooltip for a control. Missing or blank localized entries fall back to English.
 pub fn tooltip_for(id: TooltipId, locale: Locale) -> TooltipSpec {
-    let localized = match locale {
-        Locale::En => None,
-        Locale::Es => es_spec(id),
-    };
-    localized
+    localized_spec(id, locale)
         .filter(|spec| !spec.title.is_empty() && !spec.detail.is_empty())
         .unwrap_or_else(|| en_spec(id))
 }
@@ -148,10 +155,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::ConsoleSelector => tip(
             "Selector console",
             "Show the controls laid out for playing one record after another.",
-        ),
-        Id::ConsoleSelectorSplit => tip(
-            "Split selector console",
-            "Show the selector controls split between the two decks.",
         ),
         Id::ConsoleMaster => tip(
             "DJ console",
@@ -209,6 +212,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Tooltip detail",
             "Choose detailed tooltips, short tooltips, or none.",
         ),
+        Id::LanguageSelector => tip(
+            "Tooltip language",
+            "Choose English or Spanish for the on-screen tooltips.",
+        ),
         Id::CheckUpdatesToggle => tip(
             "Check for updates",
             "Look for a newer version of SLKTR when it starts.",
@@ -223,10 +230,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "F7",
         ),
         Id::SamplerToggle => key("Show sampler", "Open or close the sample pads.", "F2"),
-        Id::KeyNotationToggle => tip(
-            "Key notation",
-            "Change how the musical key of each track is written.",
-        ),
 
         Id::DeckPlay => key(
             "Play or pause",
@@ -259,11 +262,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Hold to speed the deck briefly and line up the beats.",
             "] (A), = (B)",
         ),
-        Id::DeckWaveformZoomIn => tip(
-            "Zoom in waveform",
-            "See a shorter part of the track in more detail.",
-        ),
-        Id::DeckWaveformZoomOut => tip("Zoom out waveform", "See a longer part of the track."),
         Id::DeckBeatJumpBack => key(
             "Jump back",
             "Move back by the chosen number of beats.",
@@ -288,7 +286,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Double loop",
             "Make the loop twice as long, or hold Shift to set its end.",
         ),
-        Id::DeckLoopSize => tip("Loop size", "Choose how many beats the loop lasts."),
         Id::DeckHotCue => tip("Hot cue", "Jump straight to a saved point in the track."),
         Id::DeckInstantDoubles => key(
             "Instant double",
@@ -302,6 +299,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::DeckSourceLive => tip(
             "Live source",
             "Send a connected turntable or player through this deck.",
+        ),
+        Id::DeckDvsMode => tip(
+            "DVS mode",
+            "Shows this deck's current mode. Click to choose INT, ABS, REL or THRU.",
         ),
         Id::DeckDvsInt => tip(
             "Internal control",
@@ -321,7 +322,15 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         ),
         Id::DeckDvsCalibrate => tip(
             "Calibrate timecode",
-            "Tune SLKTR to the signal from this deck's timecode.",
+            "Open the timecode scope and calibration, or press CAL in the waveform alert when the signal is lost. You can also click the signal meter in the second deck row.",
+        ),
+        Id::DeckDvsSignal => tip(
+            "Timecode signal",
+            "Shows the live signal quality bar while the timecode is locked, or an unlit bar when idle, stopped or the signal is lost. Click to open the DVS scope and calibration.",
+        ),
+        Id::DeckDvsRelock => tip(
+            "Re-lock timecode",
+            "Press RE-LOCK in the waveform alert to leave FALLBACK INT and follow the timecode record again.",
         ),
         Id::DeckSwap => tip(
             "Swap standby track",
@@ -337,17 +346,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Put the selected library track on this deck.",
             "Enter",
         ),
-        Id::DeckEject => tip("Eject track", "Remove the track from this deck."),
-        Id::DeckVinylMode => tip(
-            "Vinyl mode",
-            "Make the platter stop and scratch the sound like a record.",
-        ),
-        Id::DeckSlipMode => tip(
-            "Slip mode",
-            "Keep the track's time running while you loop or scratch.",
-        ),
         Id::DeckQuantize => tip("Quantize", "Move cues and loops onto the nearest beat."),
-        Id::DeckReverse => tip("Reverse", "Play this deck backwards."),
         Id::DeckTrimGain => tip(
             "Deck trim",
             "Adjust how loud this track is before the mixer.",
@@ -399,7 +398,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Choose whether this deck goes through the effects.",
         ),
         Id::MixerMasterGain => tip("Master volume", "Set how loud the main speakers are."),
-        Id::MixerBoothGain => tip("Booth volume", "Set how loud the booth speakers are."),
         Id::MixerMicMute => tip("Mute microphone", "Switch the microphone off or on."),
         Id::MixerMicPtt => tip(
             "Push to talk",
@@ -427,10 +425,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::MixerCrossfaderCurve => tip(
             "Crossfader curve",
             "Choose how sharply the crossfader changes from one deck to the other.",
-        ),
-        Id::MixerCrossfaderAssign => tip(
-            "Crossfader side",
-            "Choose which side of the crossfader controls this channel.",
         ),
 
         Id::LibrarySearch => key(
@@ -575,6 +569,14 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Calibrate signal",
             "Measure the timecode signal and set it up for you.",
         ),
+        Id::DvsStickerLockSet => tip(
+            "Set Sticker Lock",
+            "Use the current locked record position as the zero point for ABS timecode.",
+        ),
+        Id::DvsStickerLockReset => tip(
+            "Reset Sticker Lock",
+            "Return the ABS timecode zero point to the start of the record.",
+        ),
         Id::DvsScopeClose => key("Close scope", "Close the timecode scope.", "Esc"),
         Id::MidiLearnPresetPicker => tip(
             "Controller preset",
@@ -623,29 +625,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
     }
 }
 
-/// Spanish text. This is a starting sample; every other control falls back to English.
-fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
-    use TooltipId as Id;
-    match id {
-        Id::DeckPlay => Some(key(
-            "Reproducir o pausar",
-            "Inicia o pausa la pista de este plato.",
-            "Space (A), K (B)",
-        )),
-        Id::FooterStopAll => Some(key(
-            "Detener todo el audio",
-            "Detiene todos los sonidos a la vez.",
-            "Shift+Backspace",
-        )),
-        Id::FullscreenToggle => Some(key(
-            "Pantalla completa",
-            "Ocupa toda la pantalla o vuelve a una ventana.",
-            "F11",
-        )),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,21 +639,22 @@ mod tests {
         assert_eq!(unique.len(), TooltipId::ALL.len());
 
         for &id in TooltipId::ALL {
-            for locale in [Locale::En, Locale::Es] {
-                let spec = tooltip_for(id, locale);
-                assert!(!spec.title.is_empty(), "{id:?} {locale:?}");
-                assert!(!spec.detail.is_empty(), "{id:?} {locale:?}");
-            }
-            // A translation must not change or lose the keyboard shortcut.
-            assert_eq!(
-                tooltip_for(id, Locale::Es).shortcut,
-                tooltip_for(id, Locale::En).shortcut,
-                "{id:?}"
+            let en = en_spec(id);
+            assert!(!en.title.trim().is_empty(), "{id:?} En title");
+            assert!(!en.detail.trim().is_empty(), "{id:?} En detail");
+
+            let es = localized_spec(id, Locale::Es)
+                .unwrap_or_else(|| panic!("{id:?} is missing a Locale::Es entry"));
+            assert!(!es.title.trim().is_empty(), "{id:?} Es title");
+            assert!(!es.detail.trim().is_empty(), "{id:?} Es detail");
+            assert_ne!(
+                (es.title, es.detail),
+                (en.title, en.detail),
+                "{id:?} Es entry must not silently copy English"
             );
+            // A translation must not change or lose the keyboard shortcut.
+            assert_eq!(es.shortcut, en.shortcut, "{id:?}");
+            assert_eq!(tooltip_for(id, Locale::Es), es, "{id:?}");
         }
-        assert_eq!(
-            tooltip_for(TooltipId::DeckCue, Locale::Es),
-            en_spec(TooltipId::DeckCue)
-        );
     }
 }

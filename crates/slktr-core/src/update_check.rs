@@ -16,8 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long one successful check stays valid.
 pub const UPDATE_CACHE_TTL_SECS: u64 = 86_400;
-pub const DEFAULT_UPDATE_URL: &str = "https://api.github.com/repos/desik/slktr/releases/latest";
-/// Overrides [`DEFAULT_UPDATE_URL`]. It must be an `https://` address.
+/// Static release manifest hosted by the website. It may use the static or GitHub reply shape.
+pub const DEFAULT_UPDATE_URL: &str = "https://slktr.app/latest.json";
+/// Used automatically when [`DEFAULT_UPDATE_URL`] cannot be fetched or parsed.
+pub const GITHUB_FALLBACK_UPDATE_URL: &str =
+    "https://api.github.com/repos/desik/slktr/releases/latest";
+/// Overrides [`DEFAULT_UPDATE_URL`]. It must be an `https://` address and then disables the
+/// GitHub fallback.
 pub const UPDATE_URL_ENV: &str = "SLKTR_UPDATE_URL";
 
 /// Tags end up in the header, so anything longer is treated as malformed.
@@ -171,16 +176,69 @@ pub fn update_cache_path() -> PathBuf {
 // ── Release data ────────────────────────────────────────────────────────────
 
 /// Extracts `(tag_name, html_url)` from GitHub's "latest release" reply. `None` unless the tag
-/// is a semantic version and the address passes [`is_safe_release_url`].
+/// is a semantic version, the release is neither a draft nor a prerelease, and the address
+/// passes [`is_safe_release_url`].
 pub fn parse_github_release_json(body: &str) -> Option<(String, String)> {
     #[derive(Deserialize)]
     struct Release {
         tag_name: String,
         html_url: String,
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        prerelease: bool,
     }
     let release: Release = serde_json::from_str(body).ok()?;
-    (parse_semver(&release.tag_name).is_some() && is_safe_release_url(&release.html_url))
-        .then_some((release.tag_name, release.html_url))
+    (!release.draft
+        && !release.prerelease
+        && parse_semver(&release.tag_name).is_some()
+        && is_safe_release_url(&release.html_url))
+    .then_some((release.tag_name, release.html_url))
+}
+
+/// Extracts `(tag, url)` from the website's static `latest.json` reply. `None` unless the
+/// payload names a semantic version, is neither a draft nor a prerelease, and its address passes
+/// [`is_safe_release_url`]. At least one of `tag` or `version` must be present; when both are
+/// present they must name the same version. `tag` is returned when present, matching GitHub's
+/// `tag_name`.
+pub fn parse_latest_json(body: &str) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Latest {
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+        url: String,
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        prerelease: bool,
+    }
+    let latest: Latest = serde_json::from_str(body).ok()?;
+    if latest.draft || latest.prerelease || !is_safe_release_url(&latest.url) {
+        return None;
+    }
+    let version = match latest.version.as_deref() {
+        Some(text) => Some((text, parse_semver(text)?)),
+        None => None,
+    };
+    let tag = match latest.tag.as_deref() {
+        Some(text) => Some((text, parse_semver(text)?)),
+        None => None,
+    };
+    match (version, tag) {
+        (Some((_, version)), Some((tag, parsed))) if version == parsed => {
+            Some((tag.to_owned(), latest.url))
+        }
+        (Some((version, _)), None) => Some((version.to_owned(), latest.url)),
+        (None, Some((tag, _))) => Some((tag.to_owned(), latest.url)),
+        _ => None,
+    }
+}
+
+/// Parses either the static `latest.json` reply or GitHub's release reply.
+pub fn parse_update_json(body: &str) -> Option<(String, String)> {
+    parse_latest_json(body).or_else(|| parse_github_release_json(body))
 }
 
 /// Accepts plain `https://` addresses only.
@@ -265,6 +323,7 @@ type Fetch = dyn Fn(&str) -> Option<String> + Send + Sync;
 struct Shared {
     cache_path: PathBuf,
     url: String,
+    fallback_url: Option<String>,
     fetch: Box<Fetch>,
     snapshot: Mutex<UpdateSnapshot>,
     revision: AtomicU64,
@@ -280,10 +339,18 @@ impl Shared {
         self.revision.fetch_add(1, AtomicOrdering::Release);
     }
 
+    fn fetch_release(&self, url: &str) -> Option<(String, String)> {
+        (self.fetch)(url).as_deref().and_then(parse_update_json)
+    }
+
     fn run(&self) {
-        let found = (self.fetch)(&self.url)
-            .as_deref()
-            .and_then(parse_github_release_json)
+        let found = self
+            .fetch_release(&self.url)
+            .or_else(|| {
+                self.fallback_url
+                    .as_deref()
+                    .and_then(|url| self.fetch_release(url))
+            })
             .map(|(tag, url)| UpdateCache {
                 last_checked_unix: unix_now(),
                 latest_version: Some(tag),
@@ -299,6 +366,18 @@ impl Shared {
         snapshot.checking = false;
         drop(snapshot);
         self.bump();
+    }
+}
+
+/// Resolves the configured override, if any, and the fallback address. An override suppresses
+/// the GitHub fallback.
+fn update_targets(url_override: Option<String>) -> (String, Option<String>) {
+    match url_override.filter(|url| !url.is_empty()) {
+        Some(url) => (url, None),
+        None => (
+            DEFAULT_UPDATE_URL.to_owned(),
+            Some(GITHUB_FALLBACK_UPDATE_URL.to_owned()),
+        ),
     }
 }
 
@@ -318,26 +397,48 @@ impl UpdateChecker {
         cache_path: PathBuf,
         url: Option<String>,
     ) -> Self {
-        let url = url
-            .or_else(|| std::env::var(UPDATE_URL_ENV).ok())
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| DEFAULT_UPDATE_URL.to_owned());
+        let url_override = url.or_else(|| std::env::var(UPDATE_URL_ENV).ok());
+        let (url, fallback_url) = update_targets(url_override);
         let user_agent = format!("User-Agent: slktr/{current_version}");
-        Self::with_fetcher(
+        Self::with_fetcher_and_fallback(
             current_version,
             check_for_updates,
             cache_path,
             url,
+            fallback_url,
             move |url| curl(url, &user_agent),
         )
     }
 
     /// [`Self::new`] with the download replaced, so tests stay offline.
+    ///
+    /// [`DEFAULT_UPDATE_URL`] keeps the automatic GitHub fallback; any other address is treated
+    /// as an override and queried alone.
     pub fn with_fetcher(
         current_version: &str,
         check_for_updates: bool,
         cache_path: PathBuf,
         url: String,
+        fetch: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        let fallback_url =
+            (url == DEFAULT_UPDATE_URL).then(|| GITHUB_FALLBACK_UPDATE_URL.to_owned());
+        Self::with_fetcher_and_fallback(
+            current_version,
+            check_for_updates,
+            cache_path,
+            url,
+            fallback_url,
+            fetch,
+        )
+    }
+
+    fn with_fetcher_and_fallback(
+        current_version: &str,
+        check_for_updates: bool,
+        cache_path: PathBuf,
+        url: String,
+        fallback_url: Option<String>,
         fetch: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         let mut snapshot = UpdateSnapshot {
@@ -351,6 +452,7 @@ impl UpdateChecker {
             shared: Arc::new(Shared {
                 cache_path,
                 url,
+                fallback_url,
                 fetch: Box::new(fetch),
                 snapshot: Mutex::new(snapshot),
                 revision: AtomicU64::new(0),
@@ -437,6 +539,16 @@ mod tests {
 
     const RELEASE: &str = r#"{"tag_name":"v0.3.0","draft":false,
         "html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0"}"#;
+    /// Matches `Web/public/latest.json` in the workspace. The App repository also builds on its
+    /// own, so the test keeps the shape here instead of reading the sibling repository.
+    const WEBSITE_LATEST_JSON: &str = r#"{
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "url": "https://github.com/desik/slktr/releases/tag/v0.2.0",
+  "published_at": "2026-12-25T00:00:00Z"
+}
+"#;
+    const STATIC_RELEASE: &str = r#"{"version":"0.3.0","tag":"v0.3.0","url":"https://github.com/desik/slktr/releases/tag/v0.3.0","published_at":"2026-12-25T00:00:00Z"}"#;
 
     /// A cache path in its own folder, removed again when the test ends.
     struct TempCache(PathBuf);
@@ -571,6 +683,179 @@ mod tests {
         ] {
             assert_eq!(parse_github_release_json(body), None, "{body:?}");
         }
+    }
+
+    #[test]
+    fn website_latest_json_shape_parses() {
+        let expected = Some((
+            "v0.2.0".to_owned(),
+            "https://github.com/desik/slktr/releases/tag/v0.2.0".to_owned(),
+        ));
+        assert_eq!(parse_latest_json(WEBSITE_LATEST_JSON), expected);
+        assert_eq!(parse_update_json(WEBSITE_LATEST_JSON), expected);
+    }
+
+    #[test]
+    fn static_latest_json_validates_version_tag_and_url() {
+        let url = "https://github.com/desik/slktr/releases/tag/v0.2.0";
+        for (body, version) in [
+            (
+                r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                "0.2.0",
+            ),
+            (
+                r#"{"tag":"v0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                "v0.2.0",
+            ),
+            (
+                r#"{"version":"0.2.0","tag":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                "0.2.0",
+            ),
+            (
+                r#"{"version":"0.2.0","tag":null,"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                "0.2.0",
+            ),
+        ] {
+            assert_eq!(
+                parse_latest_json(body),
+                Some((version.to_owned(), url.to_owned())),
+                "{body}"
+            );
+        }
+        for body in [
+            "",
+            "<html>",
+            "[]",
+            r#"{"version":"0.2.0"}"#,
+            r#"{"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":null,"tag":null,"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":"0.2.0","tag":"v0.3.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":"nightly","tag":"v0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":"0.2.0","tag":"latest","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":"0.2","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":"0.2.0","url":"http://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+            r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/&calc"}"#,
+            r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0","draft":true}"#,
+            r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0","prerelease":true}"#,
+        ] {
+            assert_eq!(parse_latest_json(body), None, "{body}");
+            assert_eq!(parse_update_json(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn github_release_json_still_parses_and_rejects_draft_or_prerelease() {
+        let expected = Some((
+            "v0.3.0".to_owned(),
+            "https://github.com/desik/slktr/releases/tag/v0.3.0".to_owned(),
+        ));
+        assert_eq!(parse_update_json(RELEASE), expected);
+        for body in [
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0","draft":true}"#,
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0","prerelease":true}"#,
+        ] {
+            assert_eq!(parse_github_release_json(body), None, "{body}");
+            assert_eq!(parse_update_json(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn override_url_disables_github_fallback() {
+        assert_eq!(DEFAULT_UPDATE_URL, "https://slktr.app/latest.json");
+        assert_eq!(
+            GITHUB_FALLBACK_UPDATE_URL,
+            "https://api.github.com/repos/desik/slktr/releases/latest"
+        );
+        let default = (
+            DEFAULT_UPDATE_URL.to_owned(),
+            Some(GITHUB_FALLBACK_UPDATE_URL.to_owned()),
+        );
+        assert_eq!(update_targets(None), default);
+        assert_eq!(update_targets(Some(String::new())), default);
+        assert_eq!(
+            update_targets(Some("https://example.com/latest.json".into())),
+            ("https://example.com/latest.json".into(), None)
+        );
+        assert_eq!(
+            update_targets(Some(DEFAULT_UPDATE_URL.into())),
+            (DEFAULT_UPDATE_URL.into(), None),
+            "an override equal to the default still suppresses the fallback"
+        );
+    }
+
+    #[test]
+    fn checker_falls_back_to_github_only_without_an_override() {
+        // An unreachable primary and a malformed primary reply both fall back to GitHub.
+        for primary in [None, Some("<html>".to_owned())] {
+            let temp = TempCache::new("fallback");
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&requested);
+            let checker = UpdateChecker::with_fetcher(
+                "0.2.0",
+                false,
+                temp.path(),
+                DEFAULT_UPDATE_URL.to_owned(),
+                move |url| {
+                    log.lock().unwrap().push(url.to_owned());
+                    if url == DEFAULT_UPDATE_URL {
+                        primary.clone()
+                    } else if url == GITHUB_FALLBACK_UPDATE_URL {
+                        Some(RELEASE.to_owned())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert!(checker.check_now());
+            let found = wait_until_idle(&checker);
+            assert!(found.update_available);
+            assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
+            assert_eq!(
+                *requested.lock().unwrap(),
+                [DEFAULT_UPDATE_URL, GITHUB_FALLBACK_UPDATE_URL]
+            );
+        }
+
+        // A static primary reply wins without calling the fallback.
+        let temp = TempCache::new("primary");
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requested);
+        let checker = UpdateChecker::with_fetcher(
+            "0.2.0",
+            false,
+            temp.path(),
+            DEFAULT_UPDATE_URL.to_owned(),
+            move |url| {
+                log.lock().unwrap().push(url.to_owned());
+                (url == DEFAULT_UPDATE_URL).then(|| STATIC_RELEASE.to_owned())
+            },
+        );
+        assert!(checker.check_now());
+        let found = wait_until_idle(&checker);
+        assert!(found.update_available);
+        assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
+        assert_eq!(*requested.lock().unwrap(), [DEFAULT_UPDATE_URL]);
+
+        // An override that fails is never retried on GitHub.
+        let temp = TempCache::new("override");
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requested);
+        let override_url = "https://example.com/latest.json";
+        let checker = UpdateChecker::with_fetcher(
+            "0.2.0",
+            false,
+            temp.path(),
+            override_url.to_owned(),
+            move |url| {
+                log.lock().unwrap().push(url.to_owned());
+                None
+            },
+        );
+        assert!(checker.check_now());
+        let found = wait_until_idle(&checker);
+        assert!(!found.update_available);
+        assert_eq!(found.latest_version, None);
+        assert_eq!(*requested.lock().unwrap(), [override_url]);
     }
 
     #[test]
