@@ -127,7 +127,7 @@ Your system needs:
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
-**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The learn bar also loads starter presets. The Reloop RP-8000 MK2 preset is provisional, so check it on your hardware first.
+**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The learn bar also loads starter presets.
 
 </details>
 

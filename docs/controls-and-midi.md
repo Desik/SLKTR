@@ -176,7 +176,7 @@ Lights can follow play, cue, loop, FX sends, DVS mode, hot cues, key lock, sync,
 | **Reloop RP-8000 MK2** | Two turntables: Deck A on MIDI channel 1, Deck B on channel 2. 14-bit pitch, hot cues on pads 1–4, and INT, ABS, REL and THRU on pads 5–8. |
 | **Generic 2-Deck Controller** | Deck A on channel 1, Deck B on channel 2 and the mixer on channel 7. |
 
-> **The Reloop RP-8000 MK2 preset is provisional.** Its CC and Note numbers are a starting layout and have not been checked on the hardware. Test every control and light before you play out. Use MIDI Learn for any control that does not respond.
+The Reloop RP-8000 MK2 preset was tested on the real controller. If a control does not respond on yours, map it with MIDI Learn.
 
 ### Save and share presets
 

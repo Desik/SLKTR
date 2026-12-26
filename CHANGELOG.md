@@ -27,7 +27,7 @@ Multi-channel audio routing, opt-in pure-Rust timecode vinyl (DVS) with real-vin
 
 - **Smoother faders and encoders.** Added 14-bit CC pairs, pitch bend and three relative encoder formats. MIDI Learn detects 14-bit pairs by itself. The old 14-bit filter, which could silence unrelated controls, is gone.
 - **Controller lights.** SLKTR sends play, cue, loop, hot cue, DVS mode, sync and other states back to the controller.
-- **Presets.** Load the 8-Fader Console, Reloop RP-8000 MK2 or Generic 2-Deck Controller preset, or save your own as JSON. The RP-8000 MK2 preset is provisional: its CC and Note numbers have not been checked on the hardware.
+- **Presets.** Load the 8-Fader Console, Reloop RP-8000 MK2 or Generic 2-Deck Controller preset, or save your own as JSON. The RP-8000 MK2 preset was tested on the real controller.
 - **Clearer MIDI Learn.** The learn bar shows the current mapping and has preset, `PICKUP` (soft takeover) and `LED` controls. DVS modes can be learned.
 - **Mapping schema 3.** Older mapping files still load. Older versions of SLKTR cannot read files saved by 0.2.0.
 

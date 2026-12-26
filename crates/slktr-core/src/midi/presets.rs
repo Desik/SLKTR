@@ -124,7 +124,7 @@ impl Section<'_> {
 
 /// A pair of turntables, deck A on MIDI channel 1 and deck B on channel 2.
 ///
-/// The note and CC numbers are a starting layout. They have not been checked against the hardware.
+/// The note and CC numbers were checked on the real controller.
 fn rp8000_profile() -> MappingProfile {
     let (mut bindings, mut leds) = (Vec::new(), Vec::new());
     for deck in 0..2 {

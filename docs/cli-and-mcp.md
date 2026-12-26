@@ -223,7 +223,7 @@ slktr-cli midi learn bind param:deck_a_pitch --cc 0 --channel 1 --14bit
 slktr-cli midi learn bind action:dvs_mode:a:rel --note 6 --channel 1
 
 slktr-cli midi preset list
-slktr-cli midi preset load "Reloop RP-8000 MK2"   # provisional: check it on your hardware
+slktr-cli midi preset load "Reloop RP-8000 MK2"
 slktr-cli midi preset save "My Club Setup" --overwrite
 ```
 
