@@ -804,9 +804,10 @@ mod tests {
             state.perform_midi_action(rel, tx);
             assert_eq!(state.dvs_settings(0).mode, CoreDvsMode::Rel);
             assert_eq!(state.last_dvs_file_mode[0], CoreDvsMode::Rel);
+            state.dvs_preview[0] = Some(DvsPreviewSignal::SignalLost);
             state.midi_dvs_mode(1, CoreDvsMode::Thru);
         });
-        // No permanent Row 1 CAL button. Deck A (REL, no lock yet) shows the readout and the
+        // No permanent Row 1 CAL button. Deck A (REL, lost signal) shows the readout and the
         // contextual lost-signal banner; Deck B (THRU) shows neither.
         assert_eq!(
             snapshot(&mut rt),
@@ -1161,15 +1162,19 @@ mod tests {
             "no row-1 DVS platter duplicate"
         );
 
-        // A published velocity advances the live angle.
+        // A published velocity advances the live angle. Retry a few times in case the live audio
+        // thread publishes an idle block in the microsecond between publish() and poll_dvs_platter().
         rt.update(|state, _| {
             let handles = state.engine.dvs_read_handles();
-            handles.telemetry[0].publish(&DvsBlock {
-                velocity: 1.0,
-                ..DvsBlock::default()
-            });
             let before = state.live_dvs_platter_angle[0].get();
-            assert!(state.poll_dvs_platter(0.5));
+            let repainted = (0..16).any(|_| {
+                handles.telemetry[0].publish(&DvsBlock {
+                    velocity: 1.0,
+                    ..DvsBlock::default()
+                });
+                state.poll_dvs_platter(0.5)
+            });
+            assert!(repainted);
             let after = state.live_dvs_platter_angle[0].get();
             assert!(after != before, "{before} -> {after}");
         });
