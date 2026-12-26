@@ -9,6 +9,7 @@ mod deck;
 pub(crate) mod dj_deck;
 mod dj_master;
 pub(crate) mod dvs_scope;
+pub(crate) mod dvs_transport;
 mod exit_modal;
 mod footer;
 mod header;
@@ -177,7 +178,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     // The utility bar and its margin are 6 px taller than the baselines allow for.
     let body_extra_height = ((height - body_baseline).max(0.0) - sampler_extra - 6.0).max(0.0);
-    let top_h = if short { 304.0 } else { 314.0 };
+    // Reclaim ~52 px from the library bay and FX rack for the deck section at 1360x720, while
+    // keeping the taller sampler layout at 860-939 px unchanged so the inline sampler scrolls.
+    let top_h = if short {
+        356.0
+    } else if show_sampler {
+        314.0
+    } else {
+        366.0
+    };
     let rack_extra = 0.;
     let library_active = state.library_visible;
     let top_row = match layout {

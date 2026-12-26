@@ -4,7 +4,7 @@ use super::controls::{
     WheelControl, deck_button_colors, dense_chip, dropdown_trigger, labeled_icon_button,
     labeled_icon_button_trailing, segmented_horizontal_flex, tiny_button,
 };
-use super::icons::{CUE, DECK_RECORD_MARK, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, REWIND};
+use super::icons::{CUE, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, REWIND};
 use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON_SMALL, TYPE_META, label,
@@ -20,9 +20,10 @@ use crate::params::ParamId;
 use crate::track_meta::{HOT_CUE_SLOTS, TrackAnalysis};
 use crate::{DropdownId, LayoutMode, State};
 use rune::{
-    Color, Cursor, Drag, El, Icon, LoopSpec, Phase, Shape, TextStyle, canvas_with,
-    canvas_with_live, col, el, icon, row, text,
+    Color, Cursor, Drag, El, Icon, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col, el,
+    icon, row, text,
 };
+use slktr_core::audio::dvs::{DvsMachineState, DvsMode, LockState};
 use slktr_core::tooltips::TooltipId;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -49,6 +50,8 @@ const HOT_CUE_DIGITS: [[&str; 5]; 4] = [
 /// Shared height of the FILE hot-cue strip and the LIVE quick-preset strip so toggling
 /// modes never shifts the deck layout. Two text lines fit comfortably at 30 pt.
 pub(super) const HOT_CUE_STRIP_H: f32 = 30.0;
+/// Deck transport row height: the 24 pt controls sit centered with extra vertical breathing room.
+pub(super) const DECK_TRANSPORT_ROW_H: f32 = 28.0;
 /// LED bar height inside the LIVE meter dock (slim, fine-cell understated companion meters).
 const LIVE_METER_BAR_H: f32 = 6.5;
 /// UI range for the LIVE GAIN knob; the parameter itself still spans -60..=+12 dB.
@@ -110,37 +113,731 @@ pub(super) fn badge(caption: &'static str, fill: Color, color: Color) -> El {
         .child(label(caption, TYPE_META, 800.0, color))
 }
 
-pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32) -> El {
-    let p = palette(state.settings.theme);
-    let live = state.deck_source_live(deck);
-    let playing = state.deck_playing[deck] && !live;
-    let backspinning = state.deck_backspinning[deck] && !live;
-    let spin_scale = if backspinning {
-        -6.0
-    } else if playing {
+/// What the DVS decoder is doing for a deck whose chosen mode is ABS or REL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DvsSignal {
+    /// Following the record, or the chosen mode does not use timecode.
+    Good,
+    /// Held at zero speed: the record is at rest, or the loss policy stopped the deck.
+    Stopped,
+    /// No usable timecode yet.
+    Acquiring,
+    /// Signal lost while moving; still running at the last speed.
+    Coasting,
+    /// Signal lost; the deck runs on its own pitch fader.
+    Fallback,
+}
+
+impl DvsSignal {
+    /// REL needs only the platter speed, so a missing position lock matters in ABS alone.
+    pub(super) fn classify(
+        wanted: DvsMode,
+        effective: DvsMode,
+        machine: DvsMachineState,
+        lock: LockState,
+    ) -> Self {
+        if !wanted.is_timecode() {
+            return Self::Good;
+        }
+        if !effective.is_timecode() {
+            return Self::Acquiring;
+        }
+        match machine {
+            DvsMachineState::Coasting => Self::Coasting,
+            DvsMachineState::FallbackInt => Self::Fallback,
+            DvsMachineState::Stopped => Self::Stopped,
+            DvsMachineState::Locked if effective == DvsMode::Rel || lock != LockState::Unlocked => {
+                Self::Good
+            }
+            _ => Self::Acquiring,
+        }
+    }
+
+    pub(super) fn of(state: &State, deck: usize) -> Self {
+        let deck = deck.min(1);
+        if let Some(preview) = state.dvs_preview[deck] {
+            return match preview {
+                crate::dvs::DvsPreviewSignal::Locked => Self::Good,
+                crate::dvs::DvsPreviewSignal::Stopped => Self::Stopped,
+                crate::dvs::DvsPreviewSignal::SignalLost => Self::Coasting,
+                crate::dvs::DvsPreviewSignal::FallbackInt => Self::Fallback,
+            };
+        }
+        let handles = state.engine.dvs_read_handles();
+        Self::classify(
+            state.dvs_settings(deck).mode,
+            state.dvs_effective_mode(deck),
+            handles.status[deck].machine_state(),
+            handles.telemetry[deck].snapshot().lock,
+        )
+    }
+
+    /// Extra tooltip note for a platter whose timecode is not currently locked.
+    fn platter_note(self) -> Option<&'static str> {
+        match self {
+            Self::Good => None,
+            Self::Acquiring => Some("Acquiring timecode..."),
+            Self::Stopped => Some("Record stopped, or no signal"),
+            Self::Coasting => Some("Signal lost · running at the last speed"),
+            Self::Fallback => Some("Signal lost · fallback to INT"),
+        }
+    }
+
+    fn platter_status(self) -> &'static str {
+        match self {
+            Self::Good => "timecode locked",
+            Self::Acquiring => "acquiring timecode",
+            Self::Stopped => "stopped or no signal",
+            Self::Coasting => "signal lost, holding last speed",
+            Self::Fallback => "signal lost, fallback to INT",
+        }
+    }
+}
+
+/// Effective DVS decoder state for UI controls, honoring any headless staging preview override.
+pub(super) fn dvs_machine_state_for_ui(state: &State, deck: usize) -> DvsMachineState {
+    let deck = deck.min(1);
+    if let Some(preview) = state.dvs_preview[deck] {
+        return match preview {
+            crate::dvs::DvsPreviewSignal::Locked => DvsMachineState::Locked,
+            crate::dvs::DvsPreviewSignal::Stopped => DvsMachineState::Stopped,
+            crate::dvs::DvsPreviewSignal::SignalLost => DvsMachineState::Coasting,
+            crate::dvs::DvsPreviewSignal::FallbackInt => DvsMachineState::FallbackInt,
+        };
+    }
+    state.engine.dvs_read_handles().status[deck].machine_state()
+}
+
+/// Builds the shared pure DVS presentation inputs for one deck.
+pub(super) fn dvs_deck_inputs(state: &State, deck: usize) -> super::dvs_transport::DvsDeckInputs {
+    let deck = deck.min(1);
+    let is_live = state.deck_source_live(deck);
+    let signal = DvsSignal::of(state, deck);
+    super::dvs_transport::DvsDeckInputs {
+        has_track: state.deck_durations[deck] > 0.0,
+        is_live,
+        is_playing: state.deck_playing[deck] && !is_live,
+        dvs_enabled: state.settings.dvs_enabled,
+        dvs_mode: state.dvs_settings(deck).mode,
+        effective_mode: state.dvs_effective_mode(deck),
+        machine: dvs_machine_state_for_ui(state, deck),
+        signal_present: !matches!(
+            signal,
+            DvsSignal::Acquiring | DvsSignal::Coasting | DvsSignal::Fallback
+        ),
+        rpm_zero: signal == DvsSignal::Stopped,
+    }
+}
+
+/// Classifies the non-redundant five-element DVS presentation for one deck.
+pub(super) fn dvs_presentation(
+    state: &State,
+    deck: usize,
+) -> super::dvs_transport::DeckDvsPresentation {
+    super::dvs_transport::DeckDvsPresentation::classify(dvs_deck_inputs(state, deck))
+}
+
+/// Flat matte-black vinyl disc interior (`#0C0E0E`).
+const PLATTER_DISC: Color = Color {
+    r: 0.003_677,
+    g: 0.004_391,
+    b: 0.004_391,
+    a: 1.0,
+};
+
+/// Classic solid-accent platter opacity while stopped or empty.
+const CLASSIC_PLATTER_IDLE_OPACITY: f32 = 0.52;
+
+#[derive(Clone, Copy)]
+struct PlatterMetrics {
+    size: f32,
+    center: [f32; 2],
+    outer: f32,
+    inner: f32,
+}
+
+fn platter_circle_points(center: [f32; 2], radius: f32, segments: usize) -> Vec<[f32; 2]> {
+    (0..=segments)
+        .map(|index| {
+            let (sin, cos) = (index as f32 / segments as f32 * std::f32::consts::TAU).sin_cos();
+            [center[0] + cos * radius, center[1] + sin * radius]
+        })
+        .collect()
+}
+
+fn platter_metrics(width: f32, height: f32) -> Option<PlatterMetrics> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let size = width.min(height);
+    let outer = (size * 0.5 - 0.5).max(1.0);
+    let ring_w = platter_ring_width(size);
+    Some(PlatterMetrics {
+        size,
+        center: [width * 0.5, height * 0.5],
+        outer,
+        inner: (outer - ring_w).max(1.0),
+    })
+}
+
+fn fill_platter_disc(shape: Shape, center: [f32; 2], radius: f32, color: Color) -> Shape {
+    let radius = radius.max(0.5);
+    shape.rounded_rect(
+        [
+            center[0] - radius,
+            center[1] - radius,
+            radius * 2.0,
+            radius * 2.0,
+        ],
+        radius,
+        color,
+    )
+}
+
+/// Draws one radial cue tick starting at `inner` and ending at `outer` radius around `center`.
+fn draw_radial_cue(
+    shape: Shape,
+    center: [f32; 2],
+    angle: f32,
+    inner: f32,
+    outer: f32,
+    width: f32,
+    color: Color,
+) -> Shape {
+    let raw = if angle.is_finite() { angle } else { 0.0 };
+    let (sin, cos) = (raw - std::f32::consts::FRAC_PI_2).sin_cos();
+    shape.stroke(
+        vec![
+            [center[0] + cos * inner, center[1] + sin * inner],
+            [center[0] + cos * outer, center[1] + sin * outer],
+        ],
+        width,
+        color,
+    )
+}
+
+/// Draws the DVS-off classic platter: solid deck-accent disc, thick black rotating radial cue
+/// and a small black center spindle dot. Zero grooves.
+fn draw_classic_platter_face(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    angle: f32,
+    accent: Color,
+    dimmed: bool,
+) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    let disc = accent.alpha(if dimmed {
+        CLASSIC_PLATTER_IDLE_OPACITY
+    } else {
         1.0
+    });
+    shape = fill_platter_disc(shape, metrics.center, metrics.outer, disc);
+    let cue_width = (metrics.size * 0.09).clamp(1.8, 3.2);
+    shape = draw_radial_cue(
+        shape,
+        metrics.center,
+        angle,
+        metrics.outer * 0.36,
+        metrics.outer * 0.84,
+        cue_width,
+        PLATTER_DISC,
+    );
+    fill_platter_disc(
+        shape,
+        metrics.center,
+        platter_spindle_radius(metrics.size),
+        PLATTER_DISC,
+    )
+}
+
+/// Draws the DVS-on matte-black platter interior: flat matte-black disc, single rotating
+/// deck-accent radial cue and small deck-accent center spindle dot. Zero grooves and no letter.
+fn draw_dvs_platter_face(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    angle: f32,
+    cue_color: Color,
+    accent: Color,
+) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    shape = fill_platter_disc(shape, metrics.center, metrics.inner, PLATTER_DISC);
+    let cue_width = (metrics.size * 0.085).clamp(1.6, 2.8);
+    shape = draw_radial_cue(
+        shape,
+        metrics.center,
+        angle,
+        metrics.inner * 0.38,
+        metrics.inner * 0.88,
+        cue_width,
+        cue_color,
+    );
+    fill_platter_disc(
+        shape,
+        metrics.center,
+        platter_spindle_radius(metrics.size),
+        accent,
+    )
+}
+
+/// Draws the solid outer hardware ring. Always a closed solid stroke, never dashed.
+fn draw_platter_ring(
+    shape: Shape,
+    width: f32,
+    height: f32,
+    color: Color,
+    ring_width: f32,
+) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    let ring_w = ring_width.clamp(1.0, metrics.outer);
+    let ring_radius = (metrics.outer - ring_w * 0.5).max(0.5);
+    shape.stroke(
+        platter_circle_points(metrics.center, ring_radius, 36),
+        ring_w,
+        color,
+    )
+}
+
+/// Outer ring thickness: ~2.0 pt on the wide 52 pt platter, ~1.5 pt on the narrow 24 pt platter.
+fn platter_ring_width(size: f32) -> f32 {
+    (size * 0.04).clamp(1.5, 2.0)
+}
+
+/// Center spindle dot radius (~19% of the platter diameter: ~10 pt wide, ~4.6 pt narrow).
+fn platter_spindle_radius(size: f32) -> f32 {
+    ((size * 0.19).clamp(4.0, 10.0) * 0.5).max(0.75)
+}
+
+/// Sonar center dot radius: ~8 pt diameter on the wide platter, ~4 pt on the narrow platter.
+fn sonar_dot_radius(size: f32) -> f32 {
+    ((size * 0.155).clamp(4.0, 8.0) * 0.5).max(0.75)
+}
+
+fn sonar_ripple_width(size: f32) -> f32 {
+    (size * 0.03).clamp(1.0, 1.6)
+}
+
+fn draw_sonar_disc(mut shape: Shape, width: f32, height: f32) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    shape = fill_platter_disc(shape, metrics.center, metrics.outer, PLATTER_DISC);
+    shape
+}
+
+fn draw_sonar_ripple_ring(
+    shape: Shape,
+    width: f32,
+    height: f32,
+    radius_fraction: f32,
+    color: Color,
+) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    let fraction = if radius_fraction.is_finite() {
+        radius_fraction.clamp(0.0, super::dvs_transport::SONAR_RIPPLE_MAX_FRACTION)
     } else {
         0.0
     };
-    el().key(format!("deck-{deck}-record-marker"))
-        .size(size, size)
+    if fraction <= 0.0 {
+        return shape;
+    }
+    shape.stroke(
+        platter_circle_points(metrics.center, fraction * metrics.inner, 32),
+        sonar_ripple_width(metrics.size),
+        color,
+    )
+}
+
+fn draw_sonar_ripples(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    color: Color,
+    ripples: &[super::dvs_transport::SonarRipple],
+) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    let ripple_width = sonar_ripple_width(metrics.size);
+    for ripple in ripples {
+        let fraction = if ripple.radius_fraction.is_finite() {
+            ripple
+                .radius_fraction
+                .clamp(0.0, super::dvs_transport::SONAR_RIPPLE_MAX_FRACTION)
+        } else {
+            0.0
+        };
+        let alpha = if ripple.alpha.is_finite() {
+            ripple.alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if fraction <= 0.0 || alpha <= 0.0 {
+            continue;
+        }
+        shape = shape.stroke(
+            platter_circle_points(metrics.center, fraction * metrics.inner, 32),
+            ripple_width,
+            color.alpha(alpha),
+        );
+    }
+    shape
+}
+
+fn draw_sonar_core(mut shape: Shape, width: f32, height: f32, color: Color) -> Shape {
+    let Some(metrics) = platter_metrics(width, height) else {
+        return shape;
+    };
+    shape = fill_platter_disc(shape, metrics.center, sonar_dot_radius(metrics.size), color);
+    draw_platter_ring(
+        shape,
+        width,
+        height,
+        color,
+        platter_ring_width(metrics.size),
+    )
+}
+
+/// Deterministic headless sonar snapshot: matte-black disc, two static ripples (phases 0.32
+/// and 0.72), solid center dot and static outer ring.
+fn draw_sonar_snapshot(mut shape: Shape, width: f32, height: f32, color: Color) -> Shape {
+    let ripples = super::dvs_transport::sonar_headless_ripples();
+    shape = draw_sonar_disc(shape, width, height);
+    shape = draw_sonar_ripples(shape, width, height, color, &ripples);
+    draw_sonar_core(shape, width, height, color)
+}
+
+/// Classifies one deck's platter ring from its source, DVS mode and signal state.
+pub(super) fn platter_ring(state: &State, deck: usize) -> super::dvs_transport::PlatterRingState {
+    let deck = deck.min(1);
+    let mut ring = dvs_presentation(state, deck).platter_ring;
+    if !state.dvs_platter_visible(deck)
+        && !state.deck_ui_live(deck)
+        && state.deck_backspinning[deck]
+    {
+        ring = super::dvs_transport::PlatterRingState::SolidDeck;
+    }
+    ring
+}
+
+/// Contextual waveform alert for an ABS/REL deck: static `SIGNAL LOST` or `FALLBACK INT`.
+/// Returns `None` for FILE/INT decks, LIVE/THRU, stopped (`0 RPM`) and healthy locked decks.
+pub(super) fn wave_alert(state: &State, deck: usize) -> super::dvs_transport::WaveformAlertState {
+    dvs_presentation(state, deck).waveform_alert
+}
+
+/// Flat borderless action chip used inside the bottom-edge waveform alert strip.
+fn wave_alert_chip(
+    key: String,
+    caption: &'static str,
+    color: Color,
+    accessible: &'static str,
+    tooltip: TooltipId,
+    note: &'static str,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(accessible)
+        .focusable(true)
+        .press_on_return()
+        .h(16.0)
+        .min_h(16.0)
+        .px(6.0)
         .shrink_by(0.0)
-        .radius(size * 0.5)
-        .fill(accent)
-        .opacity(if live { LIVE_DISABLED_OPACITY } else { 1.0 })
-        .disabled(live)
+        .center()
+        .radius(3.0)
+        .fill(color.alpha(0.20))
+        .hover_fill(color.alpha(0.36))
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| {
-            if !state.deck_source_live(deck) {
-                state.trigger_backspin(deck);
+        .tooltip_with_note(tooltip, note)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(label(caption, 8.5, 850.0, color).nowrap().shrink_by(0.0))
+}
+
+/// Contextual static flat borderless strip docked along the bottom edge of an ABS/REL deck's
+/// waveform between the elapsed and remaining timestamps: `SIGNAL LOST | CAL` on fault, or
+/// `FALLBACK INT | RE-LOCK | INT` on rescue. Never pulses.
+pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<El> {
+    use super::dvs_transport::WaveformAlertState;
+    let alert = wave_alert(state, deck);
+    let (caption, color) = match alert {
+        WaveformAlertState::None => return None,
+        WaveformAlertState::SignalLost => ("SIGNAL LOST", p.red),
+        WaveformAlertState::FallbackInt => ("FALLBACK INT", p.amber),
+    };
+    let strip_fill = PLATTER_DISC.mix(color, 0.16).alpha(0.94);
+    let mut strip = row()
+        .h(20.0)
+        .min_h(20.0)
+        .items_center()
+        .gap(8.0)
+        .px(8.0)
+        .shrink_by(0.0)
+        .radius(3.0)
+        .fill(strip_fill)
+        .child(label(caption, 8.5, 850.0, color).nowrap().shrink_by(0.0));
+    match alert {
+        WaveformAlertState::None => return None,
+        WaveformAlertState::SignalLost => {
+            strip = strip.child(wave_alert_chip(
+                format!("dj-deck-{deck}-wave-alert-cal"),
+                "CAL",
+                color,
+                "Open DVS scope and calibration",
+                TooltipId::DeckDvsCalibrate,
+                "Open the DVS scope and calibration for this deck.",
+                move |state: &mut State| state.open_dvs_calibration_modal(deck),
+            ));
+        }
+        WaveformAlertState::FallbackInt => {
+            strip = strip
+                .child(wave_alert_chip(
+                    format!("dj-deck-{deck}-wave-alert-relock"),
+                    "RE-LOCK",
+                    color,
+                    "Re-lock timecode",
+                    TooltipId::DeckDvsRelock,
+                    "Leave FALLBACK INT and wait for timecode again.",
+                    move |state: &mut State| state.dvs_relock(deck),
+                ))
+                .child(wave_alert_chip(
+                    format!("dj-deck-{deck}-wave-alert-int"),
+                    "INT",
+                    color,
+                    "Switch deck to INT",
+                    TooltipId::DeckDvsInt,
+                    "Use SLKTR's internal transport on this deck.",
+                    move |state: &mut State| state.dvs_force_int(deck),
+                ));
+        }
+    }
+    let letter = if deck == 0 { "A" } else { "B" };
+    Some(
+        row()
+            .key(format!("dj-deck-{deck}-wave-alert"))
+            .role("status")
+            .label(format!("Deck {letter} waveform alert: {caption}"))
+            .pin(Some(60.0), None, Some(60.0), Some(4.0))
+            .justify_center()
+            .items_center()
+            .child(strip),
+    )
+}
+
+/// Subtle muted monospace `0 RPM` readout docked along the bottom-center of an ABS/REL deck's
+/// waveform between the elapsed and remaining timestamps while healthy/locked and stopped.
+/// Always blank while spinning normally and mutually exclusive with [`dvs_wave_alert`].
+pub(super) fn dvs_wave_zero_rpm(state: &State, p: &Palette, deck: usize) -> Option<El> {
+    let presentation = dvs_presentation(state, deck);
+    if !presentation.waveform_zero_rpm || presentation.waveform_alert.is_visible() {
+        return None;
+    }
+    let letter = if deck == 0 { "A" } else { "B" };
+    Some(
+        row()
+            .key(format!("dj-deck-{deck}-wave-zero-rpm"))
+            .role("status")
+            .label(format!("Deck {letter} platter stopped at 0 RPM"))
+            .pin(Some(60.0), None, Some(60.0), Some(4.0))
+            .justify_center()
+            .items_center()
+            .inert()
+            .child(
+                el().px(5.0)
+                    .py(1.5)
+                    .radius(3.0)
+                    .fill(p.bg.alpha(0.82))
+                    .child(
+                        text("0 RPM")
+                            .font(TextStyle::new(9.0, 650.0).mono().features("'tnum' 1"))
+                            .color(p.muted)
+                            .nowrap(),
+                    ),
+            ),
+    )
+}
+
+/// The single unified deck platter marker beside the deck header rows.
+///
+/// DVS off draws the classic solid deck-accent platter; DVS on draws the flat matte-black
+/// platter with its solid state ring, rotating accent cue and accent spindle dot. LIVE input
+/// and vinyl THRU replace the rotating platter, in the same circular footprint, with a
+/// static-ring sonar passthrough marker.
+pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32) -> El {
+    use super::dvs_transport::{
+        PlatterRingState, PlatterVisualMode, SONAR_LIVE_RINGS, classify_platter_visual,
+        resolve_platter_ring_visual,
+    };
+    let deck = deck.min(1);
+    let p = palette(state.settings.theme);
+    let live = state.deck_source_live(deck);
+    let thru = state.dvs_thru_selected(deck);
+    let dvs_timecode = state.dvs_platter_visible(deck);
+    let ring = platter_ring(state, deck);
+    let signal = DvsSignal::of(state, deck);
+    let visual = classify_platter_visual(dvs_deck_inputs(state, deck));
+    let ring_visual = resolve_platter_ring_visual(p, accent, ring);
+    let ring_width = platter_ring_width(size);
+    let stopped = ring == PlatterRingState::DimmedDeck;
+    let angle = state.live_dvs_platter_angle[deck].clone();
+    let mut children: Vec<El> = Vec::with_capacity(4);
+    match visual {
+        PlatterVisualMode::ClassicAccent => {
+            let dimmed = ring != PlatterRingState::SolidDeck;
+            children.push(
+                canvas_with_live(
+                    &state.live_dvs_platter_rev[deck],
+                    move |[width, height], _scale, shape| {
+                        draw_classic_platter_face(shape, width, height, angle.get(), accent, dimmed)
+                    },
+                )
+                .key(format!("deck-{deck}-record-face"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .inert(),
+            );
+        }
+        PlatterVisualMode::MatteBlack => {
+            let cue_color = accent.alpha(if stopped { 0.55 } else { 0.95 });
+            children.push(
+                canvas_with_live(
+                    &state.live_dvs_platter_rev[deck],
+                    move |[width, height], _scale, shape| {
+                        draw_dvs_platter_face(shape, width, height, angle.get(), cue_color, accent)
+                    },
+                )
+                .key(format!("deck-{deck}-record-face"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .inert(),
+            );
+            let ring_color = ring_visual.color;
+            let ring_canvas = canvas_with(move |[width, height], _scale| {
+                draw_platter_ring(Shape::new(), width, height, ring_color, ring_width)
+            })
+            .key(format!("deck-{deck}-record-ring"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .inert();
+            let ring_canvas = if ring_visual.should_pulse {
+                ring_canvas.live_opacity(&state.live_pulse)
+            } else {
+                ring_canvas.opacity(ring_visual.opacity)
+            };
+            children.push(ring_canvas);
+        }
+        PlatterVisualMode::SonarLive | PlatterVisualMode::SonarThru => {
+            let color = match visual {
+                PlatterVisualMode::SonarLive => accent,
+                _ => p.amber,
+            };
+            if rune::is_headless() {
+                children.push(
+                    canvas_with(move |[width, height], _scale| {
+                        draw_sonar_snapshot(Shape::new(), width, height, color)
+                    })
+                    .key(format!("deck-{deck}-record-sonar"))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .inert(),
+                );
+            } else {
+                children.push(
+                    canvas_with(move |[width, height], _scale| {
+                        draw_sonar_disc(Shape::new(), width, height)
+                    })
+                    .key(format!("deck-{deck}-record-sonar-disc"))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .inert(),
+                );
+                for (index, (fraction, alpha)) in SONAR_LIVE_RINGS.iter().enumerate() {
+                    let fraction = *fraction;
+                    let ripple_color = color.alpha(*alpha);
+                    children.push(
+                        canvas_with(move |[width, height], _scale| {
+                            draw_sonar_ripple_ring(
+                                Shape::new(),
+                                width,
+                                height,
+                                fraction,
+                                ripple_color,
+                            )
+                        })
+                        .key(format!("deck-{deck}-record-sonar-ripple-{index}"))
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .inert()
+                        .live_scale(&state.live_pulse),
+                    );
+                }
+                children.push(
+                    canvas_with(move |[width, height], _scale| {
+                        draw_sonar_core(Shape::new(), width, height, color)
+                    })
+                    .key(format!("deck-{deck}-record-sonar-core"))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .inert(),
+                );
             }
-        })
-        .child(
-            icon(&DECK_RECORD_MARK, size)
-                .color(p.bg)
-                .looping(LoopSpec::rotation(1.8))
-                .time_scale(spin_scale),
-        )
+        }
+    }
+    let label_text = if thru {
+        "Deck platter, vinyl THRU".to_owned()
+    } else if live {
+        "Deck platter, LIVE input".to_owned()
+    } else if dvs_timecode {
+        let mode_label = if state.dvs_settings(deck).mode == DvsMode::Rel {
+            "REL"
+        } else {
+            "ABS"
+        };
+        format!("{mode_label} timecode platter: {}", signal.platter_status())
+    } else if state.deck_backspinning[deck] {
+        "Deck platter, backspin".to_owned()
+    } else if state.deck_playing[deck] {
+        "Deck platter, playing".to_owned()
+    } else {
+        "Deck platter".to_owned()
+    };
+    let interactive = !state.deck_ui_live(deck);
+    let mut marker = el()
+        .key(format!("deck-{deck}-record-marker"))
+        .role("img")
+        .label(label_text)
+        .size(size, size)
+        .min_w(size)
+        .min_h(size)
+        .shrink_by(0.0)
+        .opacity(1.0)
+        .disabled(!interactive);
+    for child in children {
+        marker = marker.child(child);
+    }
+    if interactive {
+        marker = marker
+            .cursor(Cursor::Pointer)
+            .on_press(move |state: &mut State| state.trigger_backspin(deck));
+    }
+    if dvs_timecode {
+        let tip = if state.dvs_settings(deck).mode == DvsMode::Rel {
+            TooltipId::DeckDvsRel
+        } else {
+            TooltipId::DeckDvsAbs
+        };
+        match signal.platter_note() {
+            Some(note) => marker.tooltip_with_note(tip, note),
+            None => marker.tooltip(tip),
+        }
+    } else if thru {
+        marker.tooltip(TooltipId::DeckDvsThru)
+    } else {
+        marker
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -855,7 +1552,7 @@ pub(super) fn auto_cue_overview_layer(
 pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let p = palette(state.settings.theme);
-    let live = state.deck_source_live(deck);
+    let live = state.deck_ui_live(deck);
     // Narrow windows keep every transport/loop control on a fixed 24 pt row with the compact
     // square rewind button; wide windows use the labeled REW button and the full-size row.
     let compact = state.window_size()[0] < 1480.0;
@@ -872,6 +1569,8 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     // sourcing LIVE. Always write disabled(live) and opacity explicitly so a node that was
     // disabled in LIVE mode is re-enabled when the deck returns to FILE.
     let playing = state.deck_playing[deck] && !live;
+    let play_state = dvs_presentation(state, deck).play;
+    let play_visual = super::dvs_transport::resolve_play_visual(p, accent, play_state);
     let looping = !live && state.params.get_bool(ParamId::DECK_LOOPS[deck]);
     let ab = !live && state.params.get_bool(ParamId::DECK_LOOP_ABS[deck]);
     let file_only = |button: El| {
@@ -880,23 +1579,54 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             .opacity(if live { LIVE_DISABLED_OPACITY } else { 1.0 })
     };
 
-    let mut play = file_only(
-        labeled_icon_button(
-            p,
-            format!("deck-{deck}-play"),
-            if playing { "PAUSE" } else { "PLAY" },
-            if playing { &PAUSE } else { &PLAY },
-            playing,
-            accent,
-        )
+    let play_caption = if playing { "PAUSE" } else { "PLAY" };
+    let play_glyph = if playing { &PAUSE } else { &PLAY };
+    let mut play = el()
+        .key(format!("deck-{deck}-play"))
+        .role("button")
+        .label(play_caption)
+        .focusable(!play_visual.disabled)
+        .radius(HARDWARE_RADIUS)
+        .fill(play_visual.fill)
+        .border(1.0, play_visual.border)
+        .hover_fill(play_visual.hover_fill)
+        .hover_border(play_visual.hover_border)
         .px(button_px)
-        .border(1.0, if playing { accent } else { accent.alpha(0.55) })
+        .min_h(CONTROL_H_SMALL)
+        .center()
+        .disabled(play_visual.disabled)
+        .cursor(if play_visual.disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .shrink_by(0.0)
+                .child(
+                    icon(play_glyph, ICON_SM)
+                        .color(play_visual.ink)
+                        .shrink_by(0.0),
+                )
+                .child(label(
+                    play_caption,
+                    super::theme::TYPE_BUTTON,
+                    750.0,
+                    play_visual.ink,
+                )),
+        )
         .on_press(move |state: &mut State| {
-            if !state.deck_source_live(deck) {
+            if !state.deck_ui_live(deck) {
                 state.toggle_play(deck);
             }
-        }),
-    );
+        });
+    if play_visual.should_pulse {
+        play = play.live_opacity(&state.live_pulse);
+    } else {
+        play = play.opacity(play_visual.opacity);
+    }
     if !live {
         play = play.learn_press(state, MidiAction::DeckPlayPause(deck));
     }
@@ -913,7 +1643,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         )
         .px(button_px)
         .on_press(move |state: &mut State| {
-            if !state.deck_source_live(deck) {
+            if !state.deck_ui_live(deck) {
                 if state.shift_held {
                     state.set_cue(deck);
                 } else {
@@ -945,7 +1675,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
                 .hover_border(p.control_hover_line)
                 .cursor(Cursor::Pointer)
                 .on_press(move |state: &mut State| {
-                    if !state.deck_source_live(deck) {
+                    if !state.deck_ui_live(deck) {
                         state.seek_fraction(deck, 0.0);
                     }
                 })
@@ -966,7 +1696,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             .grow(1.0)
             .min_w(0.0)
             .on_press(move |state: &mut State| {
-                if !state.deck_source_live(deck) {
+                if !state.deck_ui_live(deck) {
                     state.seek_fraction(deck, 0.0);
                 }
             }),
@@ -988,7 +1718,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         .px(button_px)
         .label("Play previous crate track")
         .on_press(move |state: &mut State| {
-            if !state.deck_source_live(deck) {
+            if !state.deck_ui_live(deck) {
                 state.step_crate_playback(deck, -1);
             }
         }),
@@ -1008,7 +1738,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         .px(button_px)
         .label("Play next crate track")
         .on_press(move |state: &mut State| {
-            if !state.deck_source_live(deck) {
+            if !state.deck_ui_live(deck) {
                 state.step_crate_playback(deck, 1);
             }
         }),
@@ -1155,8 +1885,8 @@ pub(super) fn hot_cue_grid_strip(
     max_width: Option<f32>,
 ) -> El {
     let p = palette(state.settings.theme);
-    let live = state.deck_source_live(deck);
-    // Hot cues are file actions. They are disabled in LIVE mode or when the FILE deck has no
+    let live = state.deck_ui_live(deck);
+    // Hot cues are file actions. They are disabled in LIVE/THRU mode or when the FILE deck has no
     // editable, file-backed track loaded; in ordinary FILE playback they stay interactive.
     let enabled = !live && state.deck_controls_available(deck);
 
@@ -1722,8 +2452,8 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
     row()
         .key(format!("deck-{deck}-live-controls"))
         .w_full()
-        .h(CONTROL_H_SMALL)
-        .min_h(CONTROL_H_SMALL)
+        .h(DECK_TRANSPORT_ROW_H)
+        .min_h(DECK_TRANSPORT_ROW_H)
         .items_center()
         .gap(4.0)
         .child(label("IN", TYPE_META, 800.0, p.dim).shrink_by(0.0))

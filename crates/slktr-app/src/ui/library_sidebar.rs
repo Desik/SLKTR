@@ -115,6 +115,7 @@ fn nav_row(
     selection: LibrarySidebarSelection,
     caption: &str,
     count: usize,
+    tip: Option<TooltipId>,
 ) -> El {
     let selected = state.library_selection == selection;
     let key = sidebar_key(&selection);
@@ -131,8 +132,11 @@ fn nav_row(
             },
         );
     }
+    shell = match tip {
+        Some(tip) => shell.tooltip_with_note(tip, format!("{caption}, {count} tracks")),
+        None => shell.dynamic_tooltip(caption, Some(format!("{count} tracks"))),
+    };
     shell
-        .dynamic_tooltip(caption, Some(format!("{count} tracks")))
         .child(
             label(
                 caption,
@@ -283,6 +287,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
             LibrarySidebarSelection::AllTracks,
             "ALL TRACKS",
             state.library_all_tracks_count(),
+            None,
         ))
         .child(
             nav_row(
@@ -291,6 +296,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
                 LibrarySidebarSelection::Prepare,
                 "PREPARE",
                 state.library_prepare_count(),
+                None,
             )
             .on_press(|state: &mut State| state.library_select_prepare()),
         )
@@ -300,7 +306,14 @@ fn collection_section(state: &State, p: &Palette) -> El {
 /// space below the row. It belongs to the target, so a drag moving between adjacent crates never
 /// crosses a strip that would hand the drop to the sidebar behind them.
 fn crate_drop_row(state: &State, p: &Palette, item: &LibrarySidebarItem, gap: f32) -> El {
-    let mut row = nav_row(state, p, item.selection.clone(), &item.label, item.count);
+    let mut row = nav_row(
+        state,
+        p,
+        item.selection.clone(),
+        &item.label,
+        item.count,
+        Some(TooltipId::LibraryCrateItem),
+    );
     if state.is_user_crate_drag_hovered(&item.label) {
         row = row
             .fill(p.deck_a.alpha(0.22))
@@ -431,7 +444,10 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
             let menu = LibraryMenu::SmartCrate(smart_crate.id.clone());
             section = section.child(
                 sidebar_row_shell(p, key, accessible, selected)
-                    .dynamic_tooltip(smart_crate.name.clone(), Some(format!("{count} tracks")))
+                    .tooltip_with_note(
+                        TooltipId::LibraryCrateItem,
+                        format!("{}, {count} tracks", smart_crate.name),
+                    )
                     .on_press(move |state: &mut State| {
                         state.library_select_sidebar(selection_for_press.clone());
                     })

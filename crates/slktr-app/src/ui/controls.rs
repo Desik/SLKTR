@@ -19,6 +19,7 @@ use crate::SegmentMeter;
 use crate::State;
 use crate::audio::Band;
 use crate::autodj::CrossfadeDirection;
+use crate::midi::mapping::MidiAction;
 use crate::params::{
     GAIN_UNITY_FADER, ParamId, ParamStore, format_gain_db, gain_db_from_fader, gain_db_to_fader,
 };
@@ -28,6 +29,7 @@ use rune::{
     Color, Cursor, Drag, El, Icon, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col,
     el, icon, row, text,
 };
+use slktr_core::audio::dvs::DvsMode;
 use slktr_core::tooltips::{TooltipId, tooltip_for};
 
 static KNOB_SCALE: Icon = Icon {
@@ -1702,6 +1704,34 @@ fn dropdown_width(id: DropdownId) -> f32 {
         DropdownId::SoundPreset => 220.0,
         DropdownId::SampleKit => 160.0,
         DropdownId::ModulePreset(_) => 210.0,
+        DropdownId::DvsMode(_) => 80.0,
+    }
+}
+
+fn dvs_mode_label(mode: DvsMode) -> &'static str {
+    match mode {
+        DvsMode::Int => "INT",
+        DvsMode::Abs => "ABS",
+        DvsMode::Rel => "REL",
+        DvsMode::Thru => "THRU",
+    }
+}
+
+fn dvs_mode_slug(mode: DvsMode) -> &'static str {
+    match mode {
+        DvsMode::Int => "int",
+        DvsMode::Abs => "abs",
+        DvsMode::Rel => "rel",
+        DvsMode::Thru => "thru",
+    }
+}
+
+fn dvs_mode_tooltip(mode: DvsMode) -> TooltipId {
+    match mode {
+        DvsMode::Int => TooltipId::DeckDvsInt,
+        DvsMode::Abs => TooltipId::DeckDvsAbs,
+        DvsMode::Rel => TooltipId::DeckDvsRel,
+        DvsMode::Thru => TooltipId::DeckDvsThru,
     }
 }
 
@@ -1750,8 +1780,8 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
         DropdownId::Output | DropdownId::SoundPreset => p.green,
         DropdownId::PhonesOutput | DropdownId::SampleKit => p.amber,
         DropdownId::Skin | DropdownId::MicInput => p.violet,
-        DropdownId::DeckInput(0) => p.deck_a,
-        DropdownId::DeckInput(_) => p.deck_b,
+        DropdownId::DeckInput(0) | DropdownId::DvsMode(0) => p.deck_a,
+        DropdownId::DeckInput(_) | DropdownId::DvsMode(_) => p.deck_b,
         DropdownId::ModulePreset(module) => module_accent(p, module),
     }
 }
@@ -1770,6 +1800,8 @@ fn dropdown_name(id: DropdownId) -> &'static str {
         DropdownId::ModulePreset(ModuleKind::Echo) => "Tape echo preset",
         DropdownId::ModulePreset(ModuleKind::Reverb) => "Reverb preset",
         DropdownId::ModulePreset(ModuleKind::Filter) => "Dub filter preset",
+        DropdownId::DvsMode(0) => "Deck A DVS mode",
+        DropdownId::DvsMode(_) => "Deck B DVS mode",
     }
 }
 
@@ -1795,6 +1827,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
             }
         }
         DropdownId::ModulePreset(module) => state.module_preset_label(module),
+        DropdownId::DvsMode(deck) => dvs_mode_label(state.dvs_settings(deck).mode).to_owned(),
     }
 }
 
@@ -1973,7 +2006,9 @@ fn dropdown_trigger_impl(
     trigger = match id {
         DropdownId::SoundPreset => trigger.tooltip_with_note(TooltipId::PresetMenu, value.clone()),
         DropdownId::Skin => trigger.tooltip_with_note(TooltipId::ThemeToggle, value.clone()),
-        DropdownId::ModulePreset(_) => trigger.dynamic_tooltip(label, None),
+        DropdownId::ModulePreset(_) | DropdownId::DvsMode(_) => {
+            trigger.dynamic_tooltip(label, None)
+        }
         DropdownId::SampleKit => named_tooltip(trigger, state, label, TooltipId::SamplerBank),
         DropdownId::Output
         | DropdownId::PhonesOutput
@@ -2204,11 +2239,23 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                 }
             }));
         }
+        DropdownId::DvsMode(deck) => {
+            let wanted = state.dvs_settings(deck).mode;
+            options.extend(
+                [DvsMode::Int, DvsMode::Abs, DvsMode::Rel, DvsMode::Thru].map(|mode| MenuOption {
+                    label: dvs_mode_label(mode).to_owned(),
+                    action: DropdownAction::SelectDvsMode { deck, mode },
+                    active: mode == wanted,
+                    swatches: None,
+                }),
+            );
+        }
     }
     options
 }
 
 fn dropdown_row(
+    state: &State,
     p: &Palette,
     accent: Color,
     id: DropdownId,
@@ -2221,6 +2268,12 @@ fn dropdown_row(
         active,
         swatches,
     } = option;
+    let dvs = match (id, action) {
+        (DropdownId::DvsMode(deck), DropdownAction::SelectDvsMode { mode, .. }) => {
+            Some((deck, mode))
+        }
+        _ => None,
+    };
     let marker = match swatches {
         Some(colors) => palette_swatches(p, colors, 10.0, 2.0),
         None => el()
@@ -2229,17 +2282,29 @@ fn dropdown_row(
             .fill(if active { accent } else { p.line })
             .shrink_by(0.0),
     };
-    row()
-        .key(format!("dropdown-row-{}-{index}", id.index()))
+    // DVS mode rows are tighter than other menus so `THRU` plus the active dot fits inside the
+    // compact 80 px popover with room to spare at 1.0x and 1.5x display scale.
+    let (row_px, row_gap) = if dvs.is_some() {
+        (6.0, 5.0)
+    } else {
+        (8.0, 7.0)
+    };
+    let mut built = row()
+        .key(match dvs {
+            Some((deck, mode)) => format!("dj-deck-{deck}-dvs-{}", dvs_mode_slug(mode)),
+            None => format!("dropdown-row-{}-{index}", id.index()),
+        })
         .role("button")
-        .label(label.clone())
-        .dynamic_tooltip(label.clone(), None)
+        .label(match dvs {
+            Some((_, mode)) => format!("DVS mode {}", dvs_mode_label(mode)),
+            None => label.clone(),
+        })
         .focusable(true)
         .w_full()
         .h(DROPDOWN_ROW_H)
         .min_h(DROPDOWN_ROW_H)
-        .px(8.0)
-        .gap(7.0)
+        .px(row_px)
+        .gap(row_gap)
         .items_center()
         .radius(HARDWARE_RADIUS)
         .fill(if active {
@@ -2249,14 +2314,19 @@ fn dropdown_row(
         })
         .hover_fill(p.panel_hi)
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State, tx: &mut rune::Tx| state.select_dropdown(action, tx))
-        .child(marker)
-        .child(
-            super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .on_press(move |state: &mut State, tx: &mut rune::Tx| state.select_dropdown(action, tx));
+    built = match dvs {
+        Some((deck, mode)) => built
+            .tooltip(dvs_mode_tooltip(mode))
+            .learn_press(state, MidiAction::DeckDvsMode { deck, mode }),
+        None => built.dynamic_tooltip(label.clone(), None),
+    };
+    built.child(marker).child(
+        super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    )
 }
 
 /// The open hardware menu, if any. The root overlay owns positioning; this only builds the
@@ -2279,7 +2349,7 @@ pub(crate) fn dropdown_menu(state: &State) -> Option<DropdownMenu> {
             options
                 .into_iter()
                 .enumerate()
-                .map(|(index, option)| dropdown_row(p, accent, id, index, option)),
+                .map(|(index, option)| dropdown_row(state, p, accent, id, index, option)),
         );
 
     let el = col()

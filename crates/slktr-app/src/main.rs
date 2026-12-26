@@ -92,7 +92,7 @@ use rune::{
 use sample_loads::SampleLoads;
 use slktr_core::audio::dvs::DvsMode;
 use slktr_core::audio::routing::HotplugState;
-use slktr_core::tooltips::TooltipMode;
+use slktr_core::tooltips::{Locale, TooltipMode};
 use slktr_core::update_check::{
     UpdateChecker, UpdateSnapshot, open_release_url, update_cache_path,
 };
@@ -264,10 +264,11 @@ pub enum DropdownId {
     MicInput,
     ModulePreset(ModuleKind),
     SampleKit,
+    DvsMode(usize),
 }
 
 impl DropdownId {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 14;
     pub const ALL: [DropdownId; Self::COUNT] = [
         DropdownId::Output,
         DropdownId::PhonesOutput,
@@ -281,6 +282,8 @@ impl DropdownId {
         DropdownId::ModulePreset(ModuleKind::Reverb),
         DropdownId::ModulePreset(ModuleKind::Filter),
         DropdownId::SampleKit,
+        DropdownId::DvsMode(0),
+        DropdownId::DvsMode(1),
     ];
 
     pub fn index(self) -> usize {
@@ -297,6 +300,8 @@ impl DropdownId {
             DropdownId::ModulePreset(ModuleKind::Reverb) => 9,
             DropdownId::ModulePreset(ModuleKind::Filter) => 10,
             DropdownId::SampleKit => 11,
+            DropdownId::DvsMode(0) => 12,
+            DropdownId::DvsMode(_) => 13,
         }
     }
 }
@@ -336,6 +341,7 @@ pub enum DropdownAction {
     SelectSoundPreset(SoundPresetChoice),
     SelectSampleKit(usize),
     SelectModulePreset { module: ModuleKind, index: usize },
+    SelectDvsMode { deck: usize, mode: DvsMode },
 }
 
 /// Popup geometry. Anchors are window-point rects cached by each trigger's layout pass.
@@ -947,6 +953,8 @@ pub struct State {
     /// Momentary controls held by a key, the pointer or MIDI.
     held: HeldControls,
     pub input_devices: Vec<InputDeviceInfo>,
+    /// A user-requested RESCAN DEVICES is waiting for its background enumeration.
+    device_rescan_pending: bool,
     pub deck_input_status: [CaptureState; 2],
     pub deck_input_underruns: [u64; 2],
     pub deck_input_overruns: [u64; 2],
@@ -987,6 +995,17 @@ pub struct State {
     /// Independent per-deck beat phase `[0.0, 1.0)` and pulse brightness for DJ Mode.
     pub live_deck_beat_phase: [Live<f32>; 2],
     pub live_deck_downbeat_pulse: [Live<f32>; 2],
+    /// Rotating platter angle per deck in radians, driven by live velocity telemetry or FILE play.
+    pub live_dvs_platter_angle: [Live<f32>; 2],
+    pub(crate) live_dvs_platter_rev: [LiveRev; 2],
+    /// Live signal quality `0.0..=1.0` per deck for the Row 2 DVS signal readout bar.
+    pub live_dvs_quality: [Live<f32>; 2],
+    /// Smooth ~1 Hz status pulse opacity shared by fault rings and paused/fallback PLAY.
+    pub live_pulse: Live<f32>,
+    /// Last INT/ABS/REL mode chosen per deck so FILE can return from THRU.
+    pub(crate) last_dvs_file_mode: [slktr_core::audio::dvs::DvsMode; 2],
+    /// Debug-only headless preview override per deck; always `None` in normal runs.
+    pub(crate) dvs_preview: [Option<dvs::DvsPreviewSignal>; 2],
     /// Visible span in seconds for the DJ Mode zoomed beatgrid waveforms.
     pub deck_wave_zoom: [f32; 2],
     pub deck_quantize: [bool; 2],
@@ -1041,6 +1060,8 @@ pub struct State {
         slktr_core::audio::dvs::DvsMode,
         slktr_core::audio::dvs::DvsMachineState,
         slktr_core::audio::dvs::LockState,
+        bool,
+        bool,
     ); 2],
     midi_batch: Vec<MidiEvent>,
     live_text_buffer: String,
@@ -1374,6 +1395,15 @@ impl State {
         let initial_side_mode = MasterSideMode::for_console_mode(settings.console_mode);
         let queue_width = f32::from(settings.queue_panel_width);
         let initial_sidebar_width = f32::from(settings.library_sidebar_width);
+        let initial_dvs_file_mode = std::array::from_fn(|deck| {
+            use slktr_core::audio::dvs::DvsMode;
+            let mode = settings.dvs[deck].mode;
+            if mode == DvsMode::Thru {
+                DvsMode::Int
+            } else {
+                mode
+            }
+        });
         let mut state = Self {
             params,
             engine,
@@ -1448,6 +1478,7 @@ impl State {
             deck_track_paths: [None, None],
             drag_hover: DropHover::default(),
             input_devices,
+            device_rescan_pending: false,
             deck_input_status,
             deck_input_underruns: [0; 2],
             deck_input_overruns: [0; 2],
@@ -1475,6 +1506,12 @@ impl State {
             live_downbeat_pulse: Live::new(0.35),
             live_deck_beat_phase: std::array::from_fn(|_| Live::new(0.0)),
             live_deck_downbeat_pulse: std::array::from_fn(|_| Live::new(0.25)),
+            live_dvs_platter_angle: std::array::from_fn(|_| Live::new(0.0)),
+            live_dvs_platter_rev: std::array::from_fn(|_| LiveRev::new()),
+            live_dvs_quality: std::array::from_fn(|_| Live::new(0.0)),
+            live_pulse: Live::new(dvs::LIVE_PULSE_STATIC_OPACITY),
+            last_dvs_file_mode: initial_dvs_file_mode,
+            dvs_preview: [None; 2],
             deck_wave_zoom: [DEFAULT_WAVE_ZOOM_SECS; 2],
             deck_quantize: [false; 2],
             loop_beats: [4; 2],
@@ -1521,6 +1558,8 @@ impl State {
                 slktr_core::audio::dvs::DvsMode::Int,
                 slktr_core::audio::dvs::DvsMachineState::Idle,
                 slktr_core::audio::dvs::LockState::Unlocked,
+                false,
+                false,
             ); 2],
             midi_batch: Vec::with_capacity(128),
             live_text_buffer: String::with_capacity(48),
@@ -1612,6 +1651,7 @@ impl State {
         {
             staging::apply_live_preview_env(&mut state);
             staging::apply_dj_stage_env(&mut state);
+            dvs::apply_dvs_preview_env(&mut state);
             staging::apply_smart_crate_stage_env(&mut state);
             staging::apply_footer_stage_env(&mut state);
         }
@@ -3257,6 +3297,14 @@ impl State {
         }
     }
 
+    pub(crate) fn set_locale(&mut self, locale: Locale) {
+        self.settings.locale = locale;
+        self.tooltip.dismiss();
+        if let Err(error) = preset::save_settings(&self.settings) {
+            self.status = format!("Could not save settings: {error}");
+        }
+    }
+
     pub fn cycle_theme(&mut self) {
         let index = self.settings.theme.index();
         self.set_theme(Theme::ALL[(index + 1) % Theme::ALL.len()]);
@@ -4147,6 +4195,9 @@ impl State {
             DropdownAction::SelectModulePreset { module, index } => {
                 self.apply_module_preset(module, index);
             }
+            DropdownAction::SelectDvsMode { deck, mode } => {
+                self.select_dvs_mode(deck, mode);
+            }
         }
     }
 
@@ -4162,10 +4213,28 @@ impl State {
     }
 
     pub fn refresh_output_devices(&mut self) {
-        self.output_devices = self.engine.output_devices();
-        self.phones_output_devices = self.engine.phones_output_devices();
-        self.main_ch34_available = self.engine.main_supports_ch34();
+        let scanning = self.engine.request_device_scan();
+        self.sync_cached_audio_devices();
+        if scanning {
+            self.device_rescan_pending = true;
+            self.status = "Scanning audio devices…".to_owned();
+        } else {
+            self.device_rescan_pending = false;
+            self.finish_device_scan_status();
+        }
+    }
+
+    fn sync_cached_audio_devices(&mut self) {
+        let (output_devices, phones_output_devices, main_ch34_available) =
+            self.engine.cached_output_catalog();
+        self.output_devices = output_devices;
+        self.phones_output_devices = phones_output_devices;
+        self.main_ch34_available = main_ch34_available;
+        self.input_devices = self.engine.cached_live_input_devices();
         self.output_status = self.engine.output_status();
+    }
+
+    fn finish_device_scan_status(&mut self) {
         self.status = if self.output_devices.is_empty() {
             "No audio output devices; using silent output.".to_owned()
         } else {
@@ -4175,6 +4244,29 @@ impl State {
                 self.phones_output_devices.len()
             )
         };
+    }
+
+    /// Applies a finished background device enumeration. Also refreshes the open Audio I/O
+    /// modal from the same cache without starting another scan.
+    fn poll_device_scan(&mut self) -> bool {
+        if !self.engine.poll_device_scan() {
+            return false;
+        }
+        self.sync_cached_audio_devices();
+        if self.device_rescan_pending {
+            self.device_rescan_pending = false;
+            self.finish_device_scan_status();
+        }
+        if self.audio_settings_editor().is_some() {
+            self.engine.serve_cached_device_refresh();
+            if let Some(mut modal) = self.audio_settings_editor().cloned() {
+                modal.refresh_devices(self);
+                if let Some(open) = self.audio_settings_editor_mut() {
+                    *open = modal;
+                }
+            }
+        }
+        true
     }
 
     /// Follows output devices as they come and go, and returns to the chosen one when it is
@@ -7765,6 +7857,8 @@ impl State {
 
         let midi_health_changed = self.poll_midi_host();
         let dvs_changed = self.poll_dvs();
+        // The platter marker repaints through its own live revision, so it does not rebuild the view.
+        self.poll_dvs_platter(elapsed);
         let crossfader_before_midi = self.params.get(ParamId::CROSSFADER);
         let mut midi_changed = false;
         self.midi.drain_into(&mut self.midi_batch);
@@ -7995,6 +8089,7 @@ impl State {
 
         self.engine.drain_retired_pcm();
         changed |= self.poll_sample_loads();
+        changed |= self.poll_device_scan();
 
         if let Some((failure, selection)) = self.engine.poll_output() {
             // Preserve the user's wanted audio routing in `self.settings` so hot-plug
@@ -8183,6 +8278,9 @@ impl State {
             }
         };
         self.live_autodj_pulse.set(autodj_pulse);
+        let live_pulse =
+            ui::dvs_transport::play_pulse_opacity_for(time as f32, rune::is_headless());
+        self.live_pulse.set(live_pulse);
         if clock.phase_locked != self.last_phase_locked {
             self.last_phase_locked = clock.phase_locked;
             changed = true;

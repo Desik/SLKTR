@@ -52,6 +52,8 @@ pub(crate) struct DvsCalibrationModal {
     pub(crate) deck: usize,
     /// Wheel travel still short of a 0.1 dB step, in tenths of a dB. Touchpads send small moves.
     wheel_rest: f32,
+    /// Result of the last Sticker Lock action, shown below its controls.
+    pub(crate) sticker_note: Option<String>,
 }
 
 impl DvsCalibrationModal {
@@ -59,6 +61,7 @@ impl DvsCalibrationModal {
         Self {
             deck: deck.min(1),
             wheel_rest: 0.0,
+            sticker_note: None,
         }
     }
 }
@@ -165,6 +168,45 @@ fn edit_settings(state: &mut State, deck: usize, edit: impl Fn(&mut DvsDeckSetti
 fn calibrate(state: &mut State, deck: usize, action: DvsCalibrateAction) {
     let id = if deck == 0 { DeckId::A } else { DeckId::B };
     let _ = state.dvs_calibrate(id, action);
+}
+
+/// Raw absolute record position, available only while timecode is locked.
+fn locked_raw_seconds(snap: &DvsTelemetrySnapshot) -> Option<f64> {
+    (snap.lock == LockState::Locked)
+        .then_some(snap.raw_position_seconds)
+        .flatten()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+}
+
+/// Anchors the deck's zero timecode position at the current raw vinyl position.
+fn set_sticker_lock(state: &mut State, deck: usize) {
+    let snap = state.engine.dvs_telemetry_snapshot(deck);
+    let note = match locked_raw_seconds(&snap) {
+        Some(raw) => {
+            let mut next = state.dvs_settings(deck);
+            next.set_lead_in_offset_secs(raw as f32);
+            let applied = next.lead_in_offset_secs();
+            state.apply_dvs_settings(deck, next);
+            format!("Sticker Lock set at {applied:.2} s.")
+        }
+        None => "No locked absolute timecode position to capture.".to_owned(),
+    };
+    if let Some(modal) = state.dvs_calibration_editor_mut() {
+        modal.sticker_note = Some(note.clone());
+    }
+    state.status = format!("{} DVS: {note}", crate::deck_label(deck));
+}
+
+/// Clears the Sticker Lock offset so timecode zero returns to the record start.
+fn reset_sticker_lock(state: &mut State, deck: usize) {
+    let mut next = state.dvs_settings(deck);
+    next.set_lead_in_offset_secs(0.0);
+    state.apply_dvs_settings(deck, next);
+    let note = "Sticker Lock reset to 0.00 s.".to_owned();
+    if let Some(modal) = state.dvs_calibration_editor_mut() {
+        modal.sticker_note = Some(note.clone());
+    }
+    state.status = format!("{} DVS: {note}", crate::deck_label(deck));
 }
 
 // ── Building blocks ──────────────────────────────────────────────────────────────────────────
@@ -870,15 +912,70 @@ fn calibration_box(
         .child(buttons)
 }
 
+fn sticker_lock_row(
+    p: &Palette,
+    deck: usize,
+    settings: &DvsDeckSettings,
+    snap: &DvsTelemetrySnapshot,
+    note: Option<&str>,
+) -> El {
+    let offset = settings.lead_in_offset_secs();
+    let raw = locked_raw_seconds(snap);
+    let hint = match note {
+        Some(note) => note.to_owned(),
+        None if raw.is_some() => format!("Locked raw timecode {:.2} s.", raw.unwrap_or(0.0)),
+        None => "Play timecode and wait for lock.".to_owned(),
+    };
+    let hint_color = if note.is_some() { p.ink } else { p.muted };
+    col()
+        .key("dvs-sticker-lock")
+        .w_full()
+        .gap(3.0)
+        .child(
+            setting_row(p, "STICKER LOCK")
+                .child(readout(p, format!("{offset:.2}s")))
+                .child(
+                    action_chip(
+                        p,
+                        "dvs-sticker-lock-set",
+                        "SET STICKER LOCK",
+                        "Set Sticker Lock to the current locked timecode position",
+                        true,
+                        move |state| set_sticker_lock(state, deck),
+                    )
+                    .tooltip(TooltipId::DvsStickerLockSet),
+                )
+                .child(
+                    action_chip(
+                        p,
+                        "dvs-sticker-lock-reset",
+                        "RESET",
+                        "Reset Sticker Lock offset to zero",
+                        true,
+                        move |state| reset_sticker_lock(state, deck),
+                    )
+                    .tooltip(TooltipId::DvsStickerLockReset),
+                ),
+        )
+        .child(
+            label(&hint, TYPE_META, 600.0, hint_color)
+                .truncate()
+                .w_full()
+                .min_w(0.0)
+                .dynamic_tooltip(hint, None),
+        )
+}
+
 fn controls_column(
     p: &Palette,
     deck: usize,
     settings: &DvsDeckSettings,
     snap: &DvsTelemetrySnapshot,
     calibration: DvsCalibrationState,
+    sticker_note: Option<&str>,
     trace: Color,
-    accent: Color,
 ) -> El {
+    let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let quality = unit(snap.signal_quality);
     let threshold_db = settings.threshold_db();
     let [phase, phase_figures] = phase_rows(p, deck, settings, snap, phase_health(snap));
@@ -970,6 +1067,7 @@ fn controls_column(
             |next| &mut next.threshold_tenths_db,
         ))
         .child(loss)
+        .child(sticker_lock_row(p, deck, settings, snap, sticker_note))
         .child(calibration_box(p, deck, settings, calibration, accent))
 }
 
@@ -996,6 +1094,7 @@ fn header(p: &Palette, deck: usize, lock: LockState, mode: DvsMode) -> El {
                 move |state| {
                     if let Some(modal) = state.dvs_calibration_editor_mut() {
                         modal.deck = index;
+                        modal.sticker_note = None;
                     }
                 },
             )
@@ -1066,6 +1165,7 @@ pub(crate) fn dvs_calibration_modal(state: &State, window_controls: El) -> Optio
     let points = handles.scope[deck].read_points(SCOPE_POINTS);
     let mode = handles.status[deck].effective_mode();
     let calibration = handles.status[deck].calibration();
+    let sticker_note = modal.sticker_note.as_deref();
 
     let trace = match (snap.lock, phase_health(&snap)) {
         (_, PhaseHealth::Reversed | PhaseHealth::Distorted) => p.red,
@@ -1129,8 +1229,8 @@ pub(crate) fn dvs_calibration_modal(state: &State, window_controls: El) -> Optio
                     &settings,
                     &snap,
                     calibration,
+                    sticker_note,
                     trace,
-                    accent,
                 )),
         )
         .child(divider(p))
@@ -1257,6 +1357,83 @@ mod tests {
         assert_eq!(wheel("dvs-threshold", small), [9, -10]);
         assert_eq!(wheel("dvs-threshold", small), [9, -10]);
         assert_eq!(wheel("dvs-threshold", small), [9, -9]);
+    }
+
+    #[test]
+    fn sticker_lock_captures_raw_position_and_resets() {
+        use slktr_core::audio::dvs::DvsBlock;
+
+        const FRAME: f64 = 1.0 / 60.0;
+        let mut rt = crate::app().headless_runtime(crate::MIN_WINDOW_SIZE, rune::Env::default());
+        rt.update(|state, _| {
+            state.set_dvs_enabled(true);
+            let mut settings = state.dvs_settings(0);
+            settings.mode = DvsMode::Abs;
+            state.apply_dvs_settings(0, settings);
+            state.open_dvs_calibration_modal(0);
+        });
+        rt.frame(FRAME);
+        assert!(rt.state.dvs_calibration_editor().is_some());
+
+        // Both buttons sit inside their compact row, side by side, without overflowing the card.
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .map(|element| element.rect)
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let row = rect("dvs-sticker-lock");
+        let set = rect("dvs-sticker-lock-set");
+        let reset = rect("dvs-sticker-lock-reset");
+        let card = rect("dvs-scope-card");
+        assert!(set[0] >= row[0] - 0.01 && set[0] + set[2] <= reset[0] + 0.01);
+        assert!(
+            reset[0] + reset[2] <= row[0] + row[2] + 0.01,
+            "{row:?} {reset:?}"
+        );
+        assert!(set[2] > 0.0 && set[3] > 0.0 && reset[2] > 0.0);
+        assert!(row[0] >= card[0] && row[0] + row[2] <= card[0] + card[2] + 0.01);
+        assert!(card[0] >= 0.0 && card[1] >= 0.0);
+        assert!(card[0] + card[2] <= 1360.0 + 0.01 && card[1] + card[3] <= 720.0 + 0.01);
+
+        // Without a locked timecode position, SET gives feedback and changes nothing.
+        rt.try_click("dvs-sticker-lock-set").unwrap();
+        rt.frame(FRAME);
+        assert_eq!(rt.state.dvs_settings(0).lead_in_offset_secs, 0.0);
+        let note = rt
+            .state
+            .dvs_calibration_editor()
+            .and_then(|modal| modal.sticker_note.clone())
+            .unwrap_or_default();
+        assert!(note.contains("No locked"), "{note}");
+
+        // Capture the exact raw record position, not the offset effective position.
+        // Publish and capture inside one update so the live audio thread cannot overwrite the
+        // synthetic telemetry snapshot between calls.
+        rt.update(|state, _| {
+            let handles = state.engine.dvs_read_handles();
+            handles.telemetry[0].publish(&DvsBlock {
+                lock: LockState::Locked,
+                position_seconds: Some(15.0),
+                raw_position_seconds: Some(25.25),
+                ..DvsBlock::default()
+            });
+            set_sticker_lock(state, 0);
+        });
+        rt.frame(FRAME);
+        assert_eq!(rt.state.dvs_settings(0).lead_in_offset_secs, 25.25);
+        let note = rt
+            .state
+            .dvs_calibration_editor()
+            .and_then(|modal| modal.sticker_note.clone())
+            .unwrap_or_default();
+        assert!(note.contains("25.25"), "{note}");
+
+        rt.try_click("dvs-sticker-lock-reset").unwrap();
+        rt.frame(FRAME);
+        assert_eq!(rt.state.dvs_settings(0).lead_in_offset_secs, 0.0);
     }
 
     #[test]

@@ -35,12 +35,13 @@ const CARD_HEADER_H: f32 = 32.0;
 const CARD_TITLE_H: f32 = 21.0;
 const CARD_ROW_H: f32 = 58.0;
 const CARD_GAP: f32 = 2.0;
-const CARD_BOTTOM_PAD: f32 = 2.0;
+const CARD_BOTTOM_PAD: f32 = 1.0;
 const CARD_KNOB: f32 = 26.0;
 /// Allow for rack gutters so the name alone spans at least 40% of the module.
 const CARD_PRESET_FRACTION: f32 = 0.425;
-/// The dual rack keeps one 58 pt control row per card at the minimum height.
-const RACK_H: f32 = 172.0;
+/// The dual rack keeps one 58 pt control row per card at the minimum height: header 32 + gap 2 +
+/// two 58 pt rows + bottom pad 1 + rack vertical padding 6 = 157, with 1 pt slack at 158.
+const RACK_H: f32 = 158.0;
 
 /// Dub Siren's right-hand action strip mirrors the AUX PUNCH column width; the meter takes a
 /// narrow gutter beyond it.
@@ -1334,7 +1335,8 @@ pub(crate) fn effects_rack_horizontal(state: &State, extra_width: f32, extra_hei
         .w_full()
         .h(RACK_H + extra_height)
         .min_h(RACK_H)
-        .padding(6.0)
+        .px(6.0)
+        .py(3.0)
         .child(
             row()
                 .w_full()

@@ -10,7 +10,7 @@ use super::icons::{CLOSE, MENU, RECORD, STOP, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, 
 use super::learn::LearnControl;
 use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
-    TYPE_BUTTON, TYPE_META, label, mono, palette, panel_col,
+    TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::overlays::HamburgerPane;
@@ -18,7 +18,7 @@ use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::tooltips::{Locale, TooltipId};
 
 static SLKTR_MARK: Icon = Icon::svg(
     "slktr-mark",
@@ -168,6 +168,45 @@ fn accent_keycap(
     }
     if glyph.is_none() || width > 30.0 {
         button = button.child(label(caption, 9.0, 750.0, text_color));
+    }
+    button
+}
+
+/// Shared hardware toggle for the top-right workspace row (`LIBRARY`, `CONSOLE`, `MIC`, `SAMPLER`).
+/// Every toggle uses the same `22 px` box, radius, padding and layout: inactive sits in a dark
+/// `p.well` recess with a full-perimeter `1 px` accent border plus accent icon and label; active
+/// fills solid `accent` with dark `p.bg` icon and label for high contrast.
+fn workspace_toggle(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    glyph: &'static Icon,
+    active: bool,
+    accent: Color,
+    width: f32,
+) -> El {
+    let ink = if active { p.bg } else { accent };
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .checked(active)
+        .focusable(true)
+        .size(width, HEADER_CONTROL_H)
+        .min_h(HEADER_CONTROL_H)
+        .shrink_by(0.0)
+        .center()
+        .px(4.0)
+        .gap(3.0)
+        .radius(HARDWARE_RADIUS)
+        .cursor(Cursor::Pointer)
+        .fill(if active { accent } else { p.well })
+        .border(1.0, if active { accent } else { accent.alpha(0.62) })
+        .hover_fill(if active { accent } else { p.panel_hi })
+        .hover_border(accent);
+    button = button.child(icon(glyph, ICON_LG).color(ink));
+    if width > 30.0 {
+        button = button.child(label(caption, 9.0, 750.0, ink));
     }
     button
 }
@@ -599,15 +638,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         state.sampler_visible()
     };
     let workspace_key = |id, name, glyph, active, accent, w| {
-        accent_keycap(
-            p,
-            id,
-            name,
-            Some(glyph),
-            active,
-            accent,
-            if c { 26.0 } else { w },
-        )
+        workspace_toggle(p, id, name, glyph, active, accent, if c { 26.0 } else { w })
     };
     let workspace = row()
         .items_center()
@@ -887,6 +918,53 @@ fn reset_library_confirm_row(p: &Palette) -> El {
         )
 }
 
+/// `LANGUAGE  EN | ES`, for the General section of the main menu.
+fn language_row(state: &State, p: &Palette) -> El {
+    let current = state.settings.locale;
+    let pills = [Locale::En, Locale::Es].map(|locale| {
+        let active = locale == current;
+        let (key, name, caption) = match locale {
+            Locale::En => ("hamburger-language-en", "English", "EN"),
+            Locale::Es => ("hamburger-language-es", "Spanish", "ES"),
+        };
+        row()
+            .key(key)
+            .role("button")
+            .label(name)
+            .checked(active)
+            .focusable(true)
+            .h(20.0)
+            .px(7.0)
+            .items_center()
+            .justify_center()
+            .radius(HARDWARE_RADIUS)
+            .fill(if active { p.green.alpha(0.16) } else { p.well })
+            .border(1.0, if active { p.green } else { p.line })
+            .cursor(Cursor::Pointer)
+            .on_press(move |state: &mut State| state.set_locale(locale))
+            .child(label(
+                caption,
+                TYPE_META,
+                800.0,
+                if active { p.ink } else { p.muted },
+            ))
+            .tooltip(TooltipId::LanguageSelector)
+    });
+    row()
+        .key("hamburger-language-row")
+        .w_full()
+        .h(26.0)
+        .min_h(26.0)
+        .gap(4.0)
+        .items_center()
+        .child(
+            label("LANGUAGE", TYPE_BUTTON_SMALL, 700.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(pills)
+}
+
 /// Hamburger audio/routing & general settings popover anchored beneath `[ ☰ ]`.
 pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Option<El> {
     let pane = state.hamburger_pane()?;
@@ -949,6 +1027,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         .child(super::controls::popover_section_header(p, "GENERAL"))
         .child(super::autodj_popover::curve_controls(state))
         .child(super::tooltip::tooltip_mode_row(state, p))
+        .child(language_row(state, p))
         .child(
             menu_action_row(
                 p,

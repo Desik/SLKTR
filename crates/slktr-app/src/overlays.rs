@@ -486,6 +486,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dvs_mode_dropdown_keeps_one_popover_and_closes_on_escape() {
+        let mut state = State::new();
+        state.toggle_header_popover(HeaderPopover::Auto);
+        state.toggle_dropdown(DropdownId::DvsMode(0));
+        assert_eq!(
+            state.popover,
+            Some(Popover::Dropdown(DropdownId::DvsMode(0)))
+        );
+        assert!(!state.is_header_popover_open(HeaderPopover::Auto));
+        state.toggle_hamburger();
+        assert!(state.hamburger_pane().is_some());
+        assert_eq!(state.dropdown_open(), None);
+        state.toggle_dropdown(DropdownId::DvsMode(1));
+        assert_eq!(state.dropdown_open(), Some(DropdownId::DvsMode(1)));
+        assert_eq!(state.hamburger_pane(), None);
+        assert!(press(&mut state, Key::Escape));
+        assert_eq!(state.popover, None);
+        // Re-tapping the same trigger closes it and leaves no other popover behind.
+        state.toggle_dropdown(DropdownId::DvsMode(0));
+        state.toggle_dropdown(DropdownId::DvsMode(0));
+        assert_eq!(state.popover, None);
+    }
+
     /// The group once had zero width in single-deck mode, so none of its buttons showed.
     #[test]
     fn header_buttons_are_reachable_in_both_layouts() {

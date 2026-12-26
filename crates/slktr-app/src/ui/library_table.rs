@@ -51,6 +51,9 @@ const ARTIST_MIN_W: f32 = 110.0;
 const TABLE_CHROME_W: f32 = 2.0 * (1.0 + 14.0 + TABLE_PX);
 /// Compact row action button height.
 const ACTION_H: f32 = 18.0;
+/// Trimmed vertical panel inset so the Library keeps visible, cleanly scrollable rows while the
+/// deck bay above grows; horizontal padding keeps the shared `TABLE_CHROME_W` width math.
+const TABLE_PY: f32 = 8.0;
 
 /// Context menu geometry (shared with the hit-testing anchor clamp in `library_menu`).
 const MENU_W: f32 = 196.0;
@@ -1089,8 +1092,8 @@ fn empty_action_button(
         .role("button")
         .label(accessible)
         .focusable(true)
-        .h(28.0)
-        .min_h(28.0)
+        .h(24.0)
+        .min_h(24.0)
         .px(12.0)
         .gap(5.0)
         .center()
@@ -1117,7 +1120,7 @@ fn first_run_empty_state(p: &Palette) -> El {
         .min_h(0.0)
         .items_center()
         .justify_center()
-        .gap(8.0)
+        .gap(4.0)
         .px(16.0)
         .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
         .child(label(
@@ -1249,6 +1252,8 @@ pub(crate) fn library_table(state: &State) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
+        .px(14.0)
+        .py(TABLE_PY)
         .gap(0.0)
         .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
             paths.iter().any(|path| accepts_folder_or_audio(path))

@@ -6,38 +6,38 @@ use super::controls::{
     WheelControl, custom_stacked_compact_knob, deck_button_colors, deck_state_button,
     stacked_compact_knob, tiny_button, wheel_moved,
 };
-use super::deck::{self, ResolvedGrid};
+use super::deck::{self, DvsSignal, ResolvedGrid};
+use super::dvs_transport::{SIGNAL_METER_BAR_COUNT, SignalSlotState, signal_meter_lit_bars};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
-    TYPE_TRACK, label, mono, palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META,
+    TYPE_PANEL_TITLE, TYPE_TRACK, label, mono, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
 use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
 use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
-use crate::midi::mapping::MidiAction;
-use crate::{LayoutMode, State};
+use crate::{DropdownId, LayoutMode, State};
 use slktr_core::tooltips::TooltipId;
 
 use crate::params::ParamId;
 use rune::{
-    Color, Cursor, Drag, El, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col, el, row,
-    text,
+    Align, Color, Cursor, Drag, El, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col,
+    el, row, text,
 };
-use slktr_core::audio::dvs::{DvsMachineState, DvsMode, LockState, PhonoEq};
+use slktr_core::audio::dvs::DvsMode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Compact header row height (source switches, deck tag and track title).
-const HEADER_ROW_H: f32 = 22.0;
-/// Metadata row height (artist/time pair, BPM/key, beat pulse and sync controls).
-const META_ROW_H: f32 = 22.0;
+/// Compact header row height (source switches, track title and the 54 pt platter rail).
+const HEADER_ROW_H: f32 = 26.0;
+/// Metadata row height (artist/time pair, DVS mode, BPM/key, beat pulse and toggles).
+const META_ROW_H: f32 = 26.0;
 /// Zoomed scrolling beatgrid waveform well.
-const ZOOM_WAVE_H: f32 = 74.0;
+const ZOOM_WAVE_H: f32 = 92.0;
 /// Slim full-overview waveform well.
-const OVERVIEW_WAVE_H: f32 = 38.0;
+const OVERVIEW_WAVE_H: f32 = 42.0;
 /// Top/bottom indicator bands that keep overview bars crisp and centered.
 const OVERVIEW_BAND: f32 = 4.0;
 /// Overview hardware columns (three of the engine's 384 buckets each).
@@ -46,16 +46,51 @@ const OVERVIEW_COLUMNS: usize = 128;
 const HEADER_BUTTON_W: f32 = 44.0;
 const HEADER_BUTTON_H: f32 = 20.0;
 const HEADER_BUTTON_GAP: f32 = 4.0;
-/// Narrower FILE / LIVE switches while the header row also holds the DVS scope button.
-const HEADER_BUTTON_NARROW_W: f32 = 33.0;
-/// DVS mode pills (`THRU` is the widest word) and the scope button beside them.
-const DVS_PILL_W: f32 = 26.0;
-const DVS_THRU_W: f32 = 30.0;
-const DVS_SCOPE_W: f32 = 26.0;
-const DVS_PILL_GAP: f32 = 1.0;
-const DVS_TEXT: f32 = 9.0;
-/// Below this window width, two-deck panels cannot fit the artist, the DVS pills and the sync
-/// buttons on one row. The artist then follows the title.
+/// Narrower FILE / LIVE / DVS mode switches in dual-deck view (< 1700 px).
+const HEADER_BUTTON_NARROW_W: f32 = 42.0;
+/// Compact signal readout beside the Row 2 beat pulse and BPM.
+const DVS_SIGNAL_W: f32 = 42.0;
+const DVS_TEXT: f32 = 8.5;
+/// Recessed 5-bar DVS signal quality meter geometry and palette: dark well `#090B0C`, muted
+/// full-perimeter `#22282C` border and `#1C2226` unlit bars.
+const DVS_METER_WELL: Color = Color {
+    r: 0.002_732,
+    g: 0.003_347,
+    b: 0.003_677,
+    a: 1.0,
+};
+const DVS_METER_BORDER: Color = Color {
+    r: 0.015_996,
+    g: 0.021_219,
+    b: 0.025_187,
+    a: 1.0,
+};
+const DVS_METER_HOVER: Color = Color {
+    r: 0.005_182,
+    g: 0.006_995,
+    b: 0.008_023,
+    a: 1.0,
+};
+const DVS_METER_UNLIT: Color = Color {
+    r: 0.011_612,
+    g: 0.015_996,
+    b: 0.019_382,
+    a: 1.0,
+};
+const DVS_METER_BAR_W: f32 = 3.0;
+const DVS_METER_BAR_GAP: f32 = 2.0;
+const DVS_METER_BAR_HEIGHTS: [f32; SIGNAL_METER_BAR_COUNT] = [4.0, 6.0, 8.0, 10.0, 12.0];
+const DVS_METER_BAR_HEIGHT_MAX: f32 = 12.0;
+const DVS_METER_W: f32 = DVS_METER_BAR_W * SIGNAL_METER_BAR_COUNT as f32
+    + DVS_METER_BAR_GAP * (SIGNAL_METER_BAR_COUNT - 1) as f32;
+/// Live-lit bar overlay span; the 3 px bar slot clips it so the bound quality crosses each
+/// bar's threshold in the same left-to-right order as `signal_meter_lit_bars`.
+const DVS_METER_LIVE_SPAN: f32 = 1000.0;
+/// Fixed width for the Row 2 musical key slot so 1-char (`C`), 2-char (`Am`) and 3-char
+/// (`F#m`, `12A`, `12m`) keys never shift the BPM or beat pulse beside them.
+const KEY_READOUT_W: f32 = 28.0;
+/// Below this window width, two-deck panels cannot fit the artist, the DVS mode control and the
+/// toggles on one row. The artist then follows the title.
 const NARROW_DUAL_W: f32 = 1700.0;
 /// Wider gap separating the FILE / LIVE / Instant Double group from the handoff / swap cluster.
 const HEADER_CLUSTER_GAP: f32 = 10.0;
@@ -67,7 +102,10 @@ const HEADER_DOUBLE_W: f32 = HEADER_HANDOFF_W;
 /// Shared right-hand vertical control column.
 const RIGHT_COLUMN_W: f32 = 60.0;
 const RIGHT_KNOB_SLOT_W: f32 = 56.0;
-const RIGHT_DIAL_SIZE: f32 = 28.0;
+/// Fixed right-column dial sizes: GAIN matches the mixer channel knobs and ZOOM stays a visibly
+/// smaller secondary dial.
+const GAIN_DIAL_SIZE: f32 = 28.0;
+const ZOOM_DIAL_SIZE: f32 = 20.0;
 /// Slim beat-phase micro-meter track width.
 const PULSE_TRACK_W: f32 = 24.0;
 const DECK_GAP: f32 = 4.0;
@@ -80,12 +118,14 @@ const DECK_DROP_BUTTON_H: f32 = 30.0;
 const TITLE_MARQUEE_HOLD_SECS: f32 = 1.8;
 const TITLE_MARQUEE_SPEED: f32 = 30.0;
 const TITLE_MARQUEE_GAP: f32 = 48.0;
-/// Compact two-row deck identity rail: bold letter on row 1, rotating vinyl platter on row 2.
-const DECK_RAIL_W: f32 = 24.0;
-const DECK_RECORD_SIZE: f32 = 22.0;
-/// Wide-window full-size rotating vinyl platter spanning both header rows.
-const WIDE_PLATTER_BOX: f32 = 38.0;
-const WIDE_RECORD_SIZE: f32 = 34.0;
+/// Unified rotating vinyl platter spanning both header rows in compact and wide windows.
+/// The 54 pt box matches `HEADER_ROW_H + HEADER_STACK_GAP + META_ROW_H`.
+const WIDE_PLATTER_BOX: f32 = 54.0;
+const WIDE_RECORD_SIZE: f32 = 52.0;
+/// Below 1480 px the identity rail narrows to stack the deck letter above a compact platter.
+const NARROW_IDENTITY_W: f32 = 30.0;
+const NARROW_PLATTER_BOX: f32 = 26.0;
+const NARROW_RECORD_SIZE: f32 = 24.0;
 /// Shared row gap inside the deck header stack so row 1/row 2 align across both columns.
 const HEADER_STACK_GAP: f32 = 2.0;
 
@@ -210,18 +250,31 @@ fn title_text_style() -> TextStyle {
     TextStyle::new(TYPE_TRACK, 650.0)
 }
 
-/// Whether the two-deck header is too narrow for the artist and the DVS pills to share row 2.
+/// Single-line Row 1 / Row 2 readout in a fixed `cell_h` cell. Every label uses the same
+/// text-metric vertical centering (`align_y`) so mixed sizes share the row centerline.
+fn row_text(value: &str, size: f32, weight: f32, color: Color, cell_h: f32) -> El {
+    text(value.to_owned())
+        .font(TextStyle::new(size, weight))
+        .color(color)
+        .h(cell_h)
+        .min_h(cell_h)
+        .align_y(Align::Center)
+}
+
+/// Whether the two-deck header is too narrow for the artist and the DVS mode control to share row 2.
 fn narrow_dual(state: &State) -> bool {
     state.settings.dvs_enabled
         && state.settings.layout == LayoutMode::DualDeck
         && state.window_size()[0] < NARROW_DUAL_W
 }
 
-/// Current Row 1 title text for a deck (LIVE input identity or loaded file name). Narrow two-deck
-/// panels append the artist, whose place on row 2 goes to the DVS pills.
+/// Current Row 1 title text for a deck: VINYL THRU or LIVE input hardware readout, or the loaded
+/// file name. Narrow two-deck panels append the artist, whose place on row 2 goes to the DVS control.
 pub(crate) fn deck_header_title(state: &State, deck: usize) -> String {
-    if state.deck_source_live(deck) {
-        state.live_input_identity(deck)
+    if state.dvs_thru_selected(deck) {
+        state.dvs_thru_title(deck)
+    } else if state.deck_source_live(deck) {
+        state.live_input_title(deck)
     } else {
         let name = deck::deck_name(state, deck);
         let artist = state.deck_artist(deck);
@@ -322,7 +375,7 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
             row()
                 .w_full()
                 .h_full()
-                .gap(6.0)
+                .gap(8.0)
                 .items_stretch()
                 .child(
                     col()
@@ -334,66 +387,7 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                                 .w_full()
                                 .gap(if compact { 4.0 } else { 5.0 })
                                 .items_start()
-                                .child(if compact {
-                                    col()
-                                        .key(format!("dj-deck-{deck}-identity-rail"))
-                                        .w(DECK_RAIL_W)
-                                        .shrink_by(0.0)
-                                        .gap(HEADER_STACK_GAP)
-                                        .child(
-                                            row()
-                                                .key(format!("dj-deck-{deck}-rail-letter"))
-                                                .w_full()
-                                                .h(HEADER_ROW_H)
-                                                .min_h(HEADER_ROW_H)
-                                                .center()
-                                                .child(
-                                                    label(
-                                                        if deck == 0 { "A" } else { "B" },
-                                                        TYPE_TRACK,
-                                                        850.0,
-                                                        accent,
-                                                    )
-                                                    .shrink_by(0.0),
-                                                ),
-                                        )
-                                        .child(
-                                            row()
-                                                .key(format!("dj-deck-{deck}-rail-record"))
-                                                .w_full()
-                                                .h(META_ROW_H)
-                                                .min_h(META_ROW_H)
-                                                .center()
-                                                .child(deck::record_marker(
-                                                    state,
-                                                    deck,
-                                                    accent,
-                                                    DECK_RECORD_SIZE,
-                                                )),
-                                        )
-                                } else {
-                                    col()
-                                        .key(format!("dj-deck-{deck}-identity-rail"))
-                                        .w(WIDE_PLATTER_BOX)
-                                        .h(HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP)
-                                        .min_h(HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP)
-                                        .shrink_by(0.0)
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            row()
-                                                .key(format!("dj-deck-{deck}-platter-box"))
-                                                .size(WIDE_PLATTER_BOX, WIDE_PLATTER_BOX)
-                                                .shrink_by(0.0)
-                                                .center()
-                                                .child(deck::record_marker(
-                                                    state,
-                                                    deck,
-                                                    accent,
-                                                    WIDE_RECORD_SIZE,
-                                                )),
-                                        )
-                                })
+                                .child(dj_identity_rail(state, deck, accent, compact))
                                 .child(
                                     col()
                                         .key(format!("dj-deck-{deck}-header-content"))
@@ -430,12 +424,85 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
     )
 }
 
-/// Row 1: deck identity label (wide), clipped scrolling track title, badges and FILE / LIVE /
-/// NEXT source switches.
+/// Left deck-identity rail spanning both header rows. Wide panels center the 52 pt platter in a
+/// 54 pt rail beside the inline `DECK A` / `DECK B` label; narrow panels divide the same 54 pt
+/// rail into exact `26 + 2 + 26` cells: a 26 pt letter cell aligned with Row 1, the 2 pt stack
+/// gap, and a 26 pt platter cell aligned with Row 2. Both modes depend only on window width, so
+/// toggling DVS never shifts the header.
+fn dj_identity_rail(state: &State, deck: usize, accent: Color, compact: bool) -> El {
+    let rail_h = HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP;
+    if compact {
+        let letter_cell = row()
+            .key(format!("dj-deck-{deck}-letter-cell"))
+            .w(NARROW_IDENTITY_W)
+            .min_w(NARROW_IDENTITY_W)
+            .h(HEADER_ROW_H)
+            .min_h(HEADER_ROW_H)
+            .shrink_by(0.0)
+            .center()
+            .child(
+                row_text(
+                    if deck == 0 { "A" } else { "B" },
+                    TYPE_TRACK,
+                    850.0,
+                    accent,
+                    HEADER_ROW_H,
+                )
+                .key(format!("dj-deck-{deck}-narrow-letter"))
+                .nowrap()
+                .shrink_by(0.0),
+            );
+        let platter_cell = row()
+            .key(format!("dj-deck-{deck}-platter-cell"))
+            .w(NARROW_IDENTITY_W)
+            .min_w(NARROW_IDENTITY_W)
+            .h(META_ROW_H)
+            .min_h(META_ROW_H)
+            .shrink_by(0.0)
+            .center()
+            .child(
+                row()
+                    .key(format!("dj-deck-{deck}-platter-box"))
+                    .size(NARROW_PLATTER_BOX, NARROW_PLATTER_BOX)
+                    .shrink_by(0.0)
+                    .center()
+                    .child(deck::record_marker(state, deck, accent, NARROW_RECORD_SIZE)),
+            );
+        col()
+            .key(format!("dj-deck-{deck}-identity-rail"))
+            .w(NARROW_IDENTITY_W)
+            .h(rail_h)
+            .min_h(rail_h)
+            .shrink_by(0.0)
+            .items_center()
+            .gap(HEADER_STACK_GAP)
+            .child(letter_cell)
+            .child(platter_cell)
+    } else {
+        col()
+            .key(format!("dj-deck-{deck}-identity-rail"))
+            .w(WIDE_PLATTER_BOX)
+            .h(rail_h)
+            .min_h(rail_h)
+            .shrink_by(0.0)
+            .items_center()
+            .justify_center()
+            .child(
+                row()
+                    .key(format!("dj-deck-{deck}-platter-box"))
+                    .size(WIDE_PLATTER_BOX, WIDE_PLATTER_BOX)
+                    .shrink_by(0.0)
+                    .center()
+                    .child(deck::record_marker(state, deck, accent, WIDE_RECORD_SIZE)),
+            )
+    }
+}
+
+/// Row 1: clipped scrolling track title, badges and FILE / LIVE / handoff / swap controls.
 fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
     let empty_name =
         state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
-    let live = state.deck_source_live(deck);
+    let live = state.deck_ui_live(deck);
     let title_color = if !live && empty_name { p.dim } else { p.ink };
     let title_text = deck_header_title(state, deck);
     let scrolling = state.deck_title_marquees[deck].offset(rune::is_headless()) > 0.0;
@@ -473,13 +540,14 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
         .items_center()
         .gap(5.0)
         .children((!compact).then(|| {
-            label(
+            row_text(
                 if deck == 0 { "DECK A" } else { "DECK B" },
                 TYPE_TRACK,
                 850.0,
                 accent,
+                HEADER_ROW_H,
             )
-            .key(format!("dj-deck-{deck}-label"))
+            .key(format!("dj-deck-{deck}-wide-label"))
             .nowrap()
             .shrink_by(0.0)
         }))
@@ -499,12 +567,6 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
                 .map(|active_beat| deck_countdown_pill(p, deck, active_beat)),
         )
         .children(single_mix.map(|mix| single_deck_mix_badge(p, deck, mix)))
-        .children(
-            state
-                .settings
-                .dvs_enabled
-                .then(|| dvs_scope_button(state, p, deck, accent)),
-        )
         .child(dj_header_controls(state, p, deck, accent))
 }
 
@@ -519,13 +581,13 @@ fn dj_title_marquee(
     scrolling: bool,
 ) -> El {
     if !scrolling {
-        return label(title_text, TYPE_TRACK, 650.0, title_color)
+        return row_text(title_text, TYPE_TRACK, 650.0, title_color, HEADER_ROW_H)
             .key(format!("dj-deck-{deck}-title"))
             .truncate()
             .min_w(0.0);
     }
     let title_label = |suffix: &'static str| {
-        label(title_text, TYPE_TRACK, 650.0, title_color)
+        row_text(title_text, TYPE_TRACK, 650.0, title_color, HEADER_ROW_H)
             .key(format!("dj-deck-{deck}-title-{suffix}"))
             .nowrap()
             .shrink_by(0.0)
@@ -618,7 +680,7 @@ fn single_deck_mix_badge(p: &Palette, deck: usize, mix: &SingleDeckMixState) -> 
 /// Double, a 1×12 hairline buffer, directional deck handoff (`→●` / `●←`) and standby-swap (`↻`).
 /// DJ Mode drops the LOAD button completely.
 fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    let live = state.deck_source_live(deck);
+    let live = state.deck_ui_live(deck);
     let handoff = state.cached_autodj_visual().handoff[deck.min(1)];
     let mixing = handoff.arm_state == NextArmState::Mixing;
     let interactive = handoff.enabled && !mixing;
@@ -801,43 +863,59 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
     double_button =
         double_button.child(rune::icon(&super::icons::DOUBLE_DISCS, 20.0).color(double_colors.ink));
 
-    // FILE / LIVE form one tight segmented source switch on the left of the header controls.
+    // When DVS is enabled on this deck, the colored Row 1 DVS mode dropdown replaces `[FILE | LIVE]`
+    // so it is the sole source selector and track titles recover ~85–90 px of horizontal width.
+    // When DVS is disabled on this deck, keep `[FILE | LIVE]` visible as normal.
     let source_w = if narrow_dual(state) {
         HEADER_BUTTON_NARROW_W
     } else {
         HEADER_BUTTON_W
     };
-    let source_group = row().gap(2.0).items_center().shrink_by(0.0).children(
-        [
-            deck_state_button(
-                p,
-                format!("dj-deck-{deck}-source-file"),
-                "FILE",
-                !live,
-                false,
-                accent,
-                move |state| state.request_deck_source(deck, false),
-            )
-            .tooltip(TooltipId::DeckSourceFile),
-            deck_state_button(
-                p,
-                format!("dj-deck-{deck}-source-live"),
-                "LIVE",
-                live,
-                false,
-                accent,
-                move |state| state.request_deck_source(deck, true),
-            )
-            .tooltip(TooltipId::DeckSourceLive),
-        ]
-        .map(|button| {
-            button
-                .size(source_w, HEADER_BUTTON_H)
-                .px(0.0)
-                .py(0.0)
-                .center()
-        }),
-    );
+    let source_cluster =
+        if let Some(dvs_dropdown) = dvs_mode_dropdown(state, p, deck, accent, source_w) {
+            row()
+                .gap(4.0)
+                .items_center()
+                .shrink_by(0.0)
+                .child(dvs_dropdown)
+        } else {
+            let source_group = row().gap(2.0).items_center().shrink_by(0.0).children(
+                [
+                    deck_state_button(
+                        p,
+                        format!("dj-deck-{deck}-source-file"),
+                        "FILE",
+                        !live,
+                        false,
+                        accent,
+                        move |state| state.deck_file_source_press(deck),
+                    )
+                    .tooltip(TooltipId::DeckSourceFile),
+                    deck_state_button(
+                        p,
+                        format!("dj-deck-{deck}-source-live"),
+                        "LIVE",
+                        live,
+                        false,
+                        accent,
+                        move |state| state.deck_live_source_press(deck),
+                    )
+                    .tooltip(TooltipId::DeckSourceLive),
+                ]
+                .map(|button| {
+                    button
+                        .size(source_w, HEADER_BUTTON_H)
+                        .px(0.0)
+                        .py(0.0)
+                        .center()
+                }),
+            );
+            row()
+                .gap(4.0)
+                .items_center()
+                .shrink_by(0.0)
+                .child(source_group)
+        };
     // Cross-deck actions sit after a clear spacer gap: Instant Double, a slim visual hairline
     // buffer, then Handoff + Swap, so reaching for Instant Double cannot hit Handoff or Swap.
     let handoff_group = row()
@@ -861,63 +939,11 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .gap(HEADER_CLUSTER_GAP)
         .items_center()
         .shrink_by(0.0)
-        .child(source_group)
+        .child(source_cluster)
         .child(action_group)
 }
 
-/// What the DVS decoder is doing for a deck whose chosen mode is ABS or REL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DvsSignal {
-    /// Following the record, or the chosen mode does not use timecode.
-    Good,
-    /// Held at zero speed: the record is at rest, or the loss policy stopped the deck.
-    Stopped,
-    /// No usable timecode yet.
-    Acquiring,
-    /// Signal lost while moving; still running at the last speed.
-    Coasting,
-    /// Signal lost; the deck runs on its own pitch fader.
-    Fallback,
-}
-
-impl DvsSignal {
-    /// REL needs only the platter speed, so a missing position lock matters in ABS alone.
-    fn classify(
-        wanted: DvsMode,
-        effective: DvsMode,
-        machine: DvsMachineState,
-        lock: LockState,
-    ) -> Self {
-        if !wanted.is_timecode() {
-            return Self::Good;
-        }
-        if !effective.is_timecode() {
-            return Self::Acquiring;
-        }
-        match machine {
-            DvsMachineState::Coasting => Self::Coasting,
-            DvsMachineState::FallbackInt => Self::Fallback,
-            DvsMachineState::Stopped => Self::Stopped,
-            DvsMachineState::Locked if effective == DvsMode::Rel || lock != LockState::Unlocked => {
-                Self::Good
-            }
-            _ => Self::Acquiring,
-        }
-    }
-
-    fn of(state: &State, deck: usize) -> Self {
-        let deck = deck.min(1);
-        let handles = state.engine.dvs_read_handles();
-        Self::classify(
-            state.dvs_settings(deck).mode,
-            state.dvs_effective_mode(deck),
-            handles.status[deck].machine_state(),
-            handles.telemetry[deck].snapshot().lock,
-        )
-    }
-}
-
-/// How one mode pill is drawn.
+/// How the selected mode's signal state reads to the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DvsPill {
     Off,
@@ -969,127 +995,165 @@ fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> &'static st
     }
 }
 
-/// `INT` / `ABS` / `REL` / `THRU` mode switch for one deck.
-fn dvs_mode_pills(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+/// Compact `INT ▾` / `ABS ▾` / `REL ▾` / `THRU ▾` dropdown trigger for one deck. It wears the
+/// active mode's color (deck accent for ABS/REL, amber for THRU, lit neutral for INT) and stays
+/// strictly static: never pulses and never takes a fault tint. Opens the shared floating menu.
+fn dvs_mode_dropdown(
+    state: &State,
+    p: &Palette,
+    deck: usize,
+    accent: Color,
+    width: f32,
+) -> Option<El> {
+    if !state.dvs_deck_enabled(deck) {
+        return None;
+    }
     let wanted = state.dvs_settings(deck).mode;
     let effective = state.dvs_effective_mode(deck);
     let signal = DvsSignal::of(state, deck);
-    row()
-        .key(format!("dj-deck-{deck}-dvs-modes"))
-        .gap(DVS_PILL_GAP)
-        .items_center()
-        .shrink_by(0.0)
-        .children(
-            [
-                (DvsMode::Int, "INT", "int"),
-                (DvsMode::Abs, "ABS", "abs"),
-                (DvsMode::Rel, "REL", "rel"),
-                (DvsMode::Thru, "THRU", "thru"),
-            ]
-            .map(|(mode, caption, key)| {
-                let pill = DvsPill::classify(mode, wanted, effective, signal);
-                let lamp = if mode == DvsMode::Thru {
-                    p.amber
-                } else {
-                    accent
-                };
-                let (fill, border, ink) = match pill {
-                    DvsPill::Off => (p.panel_hi, p.line, p.muted),
-                    DvsPill::Active => (lamp, lamp, p.bg),
-                    DvsPill::SwitchedFrom => (p.panel_hi, lamp, lamp),
-                    DvsPill::SwitchedTo | DvsPill::Stopped => (lamp.alpha(0.25), lamp, p.ink),
-                    DvsPill::Acquiring => (p.amber.alpha(0.16), p.amber, p.amber),
-                    DvsPill::Lost => (p.red.alpha(0.20), p.red, p.red),
-                };
-                let help = dvs_pill_help(mode, pill, signal);
-                let off = pill == DvsPill::Off;
-                let tip = match mode {
-                    DvsMode::Int => TooltipId::DeckDvsInt,
-                    DvsMode::Abs => TooltipId::DeckDvsAbs,
-                    DvsMode::Rel => TooltipId::DeckDvsRel,
-                    DvsMode::Thru => TooltipId::DeckDvsThru,
-                };
-                let button = el()
-                    .key(format!("dj-deck-{deck}-dvs-{key}"))
-                    .role("button")
-                    .label(format!("DVS mode {caption}. {help}"))
-                    .checked(mode == wanted)
-                    .focusable(true)
-                    .size(
-                        if mode == DvsMode::Thru {
-                            DVS_THRU_W
-                        } else {
-                            DVS_PILL_W
-                        },
-                        HEADER_BUTTON_H,
-                    )
-                    .shrink_by(0.0)
-                    .center()
-                    .radius(HARDWARE_RADIUS)
-                    .fill(fill)
-                    .border(1.0, border)
-                    .hover_fill(if off { p.control_hover } else { fill })
-                    .hover_border(if off { p.control_hover_line } else { border })
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |state: &mut State| {
-                        let mut next = state.dvs_settings(deck);
-                        next.mode = mode;
-                        state.apply_dvs_settings(deck, next);
-                    })
-                    .child(label(caption, DVS_TEXT, 800.0, ink).nowrap().shrink_by(0.0))
-                    .learn_press(state, MidiAction::DeckDvsMode { deck, mode });
-                // Only a signal state adds anything to what the mode itself already says.
-                if matches!(pill, DvsPill::Off | DvsPill::Active) {
-                    button.tooltip(tip)
-                } else {
-                    button.tooltip_with_note(tip, help)
-                }
-            }),
-        )
-}
-
-/// Opens the deck's scope and calibration window. Always on row 1 before FILE / LIVE, in every
-/// layout, so choosing a mode never moves the controls beside it; lit once DVS or the phono preamp curve is in use.
-fn dvs_scope_button(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    let settings = state.dvs_settings(deck);
-    let in_use = settings.mode != DvsMode::Int || settings.riaa == PhonoEq::Riaa;
-    let help = "DVS scope and calibration";
-    el().key(format!("dj-deck-{deck}-dvs-scope"))
+    let pill = DvsPill::classify(wanted, wanted, effective, signal);
+    let help = dvs_pill_help(wanted, pill, signal);
+    let caption = super::dvs_transport::dvs_mode_caption(wanted);
+    let tip = super::dvs_transport::mode_dropdown_tooltip();
+    let id = DropdownId::DvsMode(deck);
+    let open = state.dropdown_is_open(id);
+    let visual = super::dvs_transport::resolve_dvs_mode_trigger_visual(p, accent, wanted, open);
+    let mut trigger = el()
+        .key(format!("dj-deck-{deck}-dvs-mode"))
         .role("button")
-        .label(help)
+        .label(format!("DVS mode {caption}. {help}"))
         .focusable(true)
-        .size(DVS_SCOPE_W, HEADER_BUTTON_H)
+        .h(HEADER_BUTTON_H)
+        .min_h(HEADER_BUTTON_H)
+        .w(width)
+        .min_w(width)
+        .px(0.0)
+        .py(0.0)
         .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, if in_use { accent.alpha(0.65) } else { p.line })
-        .hover_fill(p.control_hover)
-        .hover_border(if in_use { accent } else { p.control_hover_line })
+        .fill(visual.fill)
+        .border(1.0, visual.border)
+        .hover_fill(visual.hover_fill)
+        .hover_border(visual.hover_border)
         .cursor(Cursor::Pointer)
-        .tooltip(TooltipId::DeckDvsCalibrate)
-        .on_press(move |state: &mut State| state.open_dvs_calibration_modal(deck))
+        .on_press(move |state: &mut State| state.toggle_dropdown(id))
+        .on_layout(move |state: &mut State, rect: [f32; 4]| {
+            state.set_dropdown_anchor(id, rect);
+        })
         .child(
-            label(
-                "CAL",
-                DVS_TEXT,
-                800.0,
-                if in_use { accent } else { p.muted },
-            )
-            .nowrap()
-            .shrink_by(0.0),
-        )
+            label(&format!("{caption} ▾"), DVS_TEXT, 800.0, visual.ink)
+                .nowrap()
+                .shrink_by(0.0),
+        );
+    // Only a signal state adds anything to what the mode itself already says.
+    trigger = if matches!(pill, DvsPill::Off | DvsPill::Active) {
+        trigger.tooltip(tip)
+    } else {
+        trigger.tooltip_with_note(tip, help)
+    };
+    Some(
+        row()
+            .key(format!("dj-deck-{deck}-dvs-modes"))
+            .items_center()
+            .shrink_by(0.0)
+            .child(trigger),
+    )
 }
 
-/// The mode pills, or nothing while DVS is turned off.
-fn dvs_pills(state: &State, p: &Palette, deck: usize, accent: Color) -> Option<El> {
-    state
-        .settings
-        .dvs_enabled
-        .then(|| dvs_mode_pills(state, p, deck, accent))
+/// Five ascending vertical bars (`3 px` wide, `4/6/8/10/12 px` tall, `2 px` gaps) bottom-aligned
+/// inside the recessed DVS signal well. Unlit bars stay `#1C2226`; in `QualityBar` each bar has a
+/// live deck-accent overlay bound to the live timecode quality so bars light left to right.
+fn dvs_signal_meter(state: &State, deck: usize, slot_state: SignalSlotState, accent: Color) -> El {
+    let mut meter = row()
+        .key(format!("dj-deck-{deck}-dvs-meter"))
+        .w(DVS_METER_W)
+        .h(DVS_METER_BAR_HEIGHT_MAX)
+        .shrink_by(0.0)
+        .items_end()
+        .gap(DVS_METER_BAR_GAP);
+    for (index, height) in DVS_METER_BAR_HEIGHTS.iter().copied().enumerate() {
+        let mut bar = el()
+            .key(format!("dj-deck-{deck}-dvs-bar-{index}"))
+            .w(DVS_METER_BAR_W)
+            .h(height)
+            .shrink_by(0.0)
+            .fill(DVS_METER_UNLIT)
+            .clip_x();
+        if slot_state == SignalSlotState::QualityBar {
+            let threshold = index as f32 / SIGNAL_METER_BAR_COUNT as f32;
+            bar = bar.child(
+                el().key(format!("dj-deck-{deck}-dvs-meter-lit-{index}"))
+                    .absolute(-threshold * DVS_METER_LIVE_SPAN, 0.0)
+                    .w(DVS_METER_LIVE_SPAN)
+                    .h(height)
+                    .shrink_by(0.0)
+                    .fill(accent)
+                    .origin(0.0, 0.5)
+                    .live_w_frac(&state.live_dvs_quality[deck]),
+            );
+        }
+        meter = meter.child(bar);
+    }
+    meter
 }
 
-/// Artist, DVS modes, then phase, tempo, key and Q / KEY / SYNC / MASTER.
+/// Compact clickable Row 2 signal meter. Meter-only: shows a live five-bar quality meter when
+/// locked and spinning, or all five bars unlit in `INT` (idle), when stopped (`0 RPM`), on signal
+/// loss, or in `FALLBACK INT` (never text badges like `0 RPM` or `NO SIG`). Hidden in `THRU`,
+/// `LIVE`, or when DVS is off. Clicking it opens that deck's DVS Scope & Calibration modal at any
+/// time.
+fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
+    let slot_state = deck::dvs_presentation(state, deck).signal_slot;
+    if !slot_state.is_visible() {
+        return None;
+    }
+    let signal = DvsSignal::of(state, deck);
+    let lit_bars = signal_meter_lit_bars(slot_state, state.live_dvs_quality[deck].get());
+    let accessible = match slot_state {
+        SignalSlotState::QualityBar => {
+            format!("Timecode signal locked, {lit_bars} of {SIGNAL_METER_BAR_COUNT} bars lit")
+        }
+        SignalSlotState::UnlitBar => {
+            if signal == DvsSignal::Fallback {
+                "Timecode signal meter unlit, fallback to internal control".to_owned()
+            } else if signal == DvsSignal::Stopped {
+                "Timecode signal meter unlit, record stopped".to_owned()
+            } else {
+                "Timecode signal meter unlit".to_owned()
+            }
+        }
+        SignalSlotState::Hidden => return None,
+    };
+    let tight = narrow_dual(state);
+    let slot_w = if tight { 36.0 } else { DVS_SIGNAL_W };
+    Some(
+        el().key(format!("dj-deck-{deck}-dvs-signal"))
+            .role("button")
+            .label(format!("{accessible}. Open DVS scope and calibration."))
+            .focusable(true)
+            .h(HEADER_BUTTON_H)
+            .min_h(HEADER_BUTTON_H)
+            .w(slot_w)
+            .min_w(slot_w)
+            .shrink_by(0.0)
+            .px(0.0)
+            .pb(2.0)
+            .justify_center()
+            .items_end()
+            .radius(HARDWARE_RADIUS)
+            .fill(DVS_METER_WELL)
+            .border(1.0, DVS_METER_BORDER)
+            .hover_fill(DVS_METER_HOVER)
+            .hover_border(DVS_METER_BORDER)
+            .cursor(Cursor::Pointer)
+            .tooltip(TooltipId::DeckDvsSignal)
+            .on_press(move |state: &mut State| state.open_dvs_calibration_modal(deck))
+            .child(dvs_signal_meter(state, deck, slot_state, accent)),
+    )
+}
+
+/// Artist, DVS mode, then phase, tempo, key and the shared Q / SYNC / MASTER toggle strip.
 fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
     if state.deck_source_live(deck) {
         let name = state.live_preset_active[deck].map_or_else(
@@ -1104,6 +1168,8 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
         let summary = format!("{name} · {values}");
         let live_on = state.deck_live_is_on(deck);
         let mut left = row()
+            .h(META_ROW_H)
+            .min_h(META_ROW_H)
             .min_w(0.0)
             .shrink_by(1.0)
             .clip_x()
@@ -1125,11 +1191,12 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             );
         }
         left = left.child(
-            label(
+            row_text(
                 &summary,
                 TYPE_META,
                 650.,
                 if live_on { p.muted } else { p.dim },
+                META_ROW_H,
             )
             .truncate()
             .min_w(0.),
@@ -1137,14 +1204,18 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
         return row()
             .w_full()
             .h(META_ROW_H)
+            .min_h(META_ROW_H)
             .items_center()
             .gap(5.)
             .child(left.grow(1.0))
-            .children(dvs_pills(state, p, deck, accent))
+            .children(dvs_signal_readout(state, deck, accent))
             .child(
                 text(state.live_input_stats[deck].get().to_string())
                     .font(TextStyle::new(9., 600.).mono())
                     .color(p.dim)
+                    .h(META_ROW_H)
+                    .min_h(META_ROW_H)
+                    .align_y(Align::Center)
                     .live_text(&state.live_input_stats[deck])
                     .min_w(60.0)
                     .shrink_by(0.0)
@@ -1157,139 +1228,123 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
     let locked = clock.phase_locked[index];
 
     let artist = state.deck_artist(deck);
-    let mut left = row().grow(1.0).min_w(0.0).clip_x().items_center().gap(5.0);
+    let mut left = row()
+        .h(META_ROW_H)
+        .min_h(META_ROW_H)
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_x()
+        .items_center()
+        .gap(5.0);
     if !artist.is_empty() && !narrow_dual(state) {
         left = left.child(
             row()
+                .h(META_ROW_H)
+                .min_h(META_ROW_H)
                 .min_w(0.0)
                 .shrink_by(1.0)
                 .clip_x()
-                .child(label(artist, 9.0, 600.0, p.muted).truncate().min_w(0.0)),
+                .items_center()
+                .child(
+                    row_text(artist, 9.0, 600.0, p.muted, META_ROW_H)
+                        .truncate()
+                        .min_w(0.0),
+                ),
         );
     }
 
     // Read-only musical key is plain bold silkscreen beside the BPM, never a pill button, so
-    // static metadata stays visually distinct from the interactive Q / KEY / SYNC / MASTER keys.
-    let key_readout = match state.deck_analysis(deck).and_then(|analysis| analysis.key) {
+    // static metadata stays visually distinct from the interactive Q / SYNC / MASTER keys.
+    // A fixed-width slot keeps BPM and neighbors stationary across 1-, 2- and 3-char keys.
+    let key_label = match state.deck_analysis(deck).and_then(|analysis| analysis.key) {
         Some(key) => {
             let notation = key.notation(state.settings.key_notation);
-            label(&notation, TYPE_META, 800.0, p.amber).shrink_by(0.0)
+            row_text(&notation, TYPE_META, 800.0, p.amber, META_ROW_H)
+                .nowrap()
+                .shrink_by(0.0)
         }
-        None => label("--", TYPE_META, 700.0, p.dim).shrink_by(0.0),
+        None => row_text("--", TYPE_META, 700.0, p.dim, META_ROW_H)
+            .nowrap()
+            .shrink_by(0.0),
     };
+    let key_readout = el()
+        .key(format!("dj-deck-{deck}-key"))
+        .h(META_ROW_H)
+        .min_h(META_ROW_H)
+        .w(KEY_READOUT_W)
+        .min_w(KEY_READOUT_W)
+        .shrink_by(0.0)
+        .center()
+        .child(key_label);
 
     let bpm = text(state.live_clock_bpm[deck].get().to_string())
         .key(format!("dj-deck-{deck}-bpm"))
         .font(TextStyle::new(TYPE_META, 700.0).mono().features("'tnum' 1"))
         .color(if is_master { accent } else { p.muted })
+        .h(META_ROW_H)
+        .min_h(META_ROW_H)
+        .align_y(Align::Center)
         .live_text(&state.live_clock_bpm[deck])
         .shrink_by(0.0);
 
+    let tight = narrow_dual(state);
+    let cluster_gap = if tight {
+        6.0
+    } else if compact {
+        7.0
+    } else {
+        8.0
+    };
     let readouts = row()
+        .h(META_ROW_H)
+        .min_h(META_ROW_H)
         .items_center()
-        .gap(5.)
+        .gap(cluster_gap)
         .shrink_by(0.0)
-        .child(dj_beat_pulse_indicator(state, p, deck, accent, &clock))
+        .children(dj_beat_pulse_indicator(state, p, deck, accent, &clock))
         .child(
             row()
+                .h(META_ROW_H)
+                .min_h(META_ROW_H)
                 .items_center()
-                .gap(6.0)
+                .gap(if tight { 4.0 } else { 6.0 })
                 .shrink_by(0.0)
                 .child(bpm)
                 .child(key_readout),
         );
 
-    let button_pad = if compact { 5.0 } else { 7.0 };
     let sync = state.params.get_bool(ParamId::DECK_SYNCS[deck]);
-    let key_lock = state.params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
     let master = state.params.get_bool(ParamId::DECK_MASTERS[deck]);
-    let buttons = row()
-        .items_center()
-        .gap(if compact { 4.0 } else { 5.0 })
-        .shrink_by(0.0)
-        .child(
-            deck_state_button(
-                p,
-                format!("dj-deck-{deck}-quantize"),
-                "Q",
-                state.deck_quantize[deck],
-                state.deck_source_live(deck),
-                p.amber,
-                move |state| {
-                    if state.shift_held {
-                        state.set_deck_downbeat(deck);
-                    } else {
-                        state.deck_quantize[deck] = !state.deck_quantize[deck];
-                    }
-                },
-            )
-            .size(if compact { 24.0 } else { 32.0 }, 20.0)
-            .px(0.0)
-            .py(0.0)
-            .center()
-            .label("Quantize cues and loops (Shift: set downbeat)")
-            .tooltip_with_note(TooltipId::DeckQuantize, "Shift: set the downbeat."),
-        )
-        .child(
-            deck_state_button(
-                p,
-                format!("dj-deck-{deck}-key-lock"),
-                "KEY",
-                key_lock,
-                false,
-                p.amber,
-                move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
-            )
-            .px(button_pad)
-            .py(0.0)
-            .h(20.0)
-            .min_h(20.0)
-            .center()
-            .label("Key lock")
-            .learn_press(state, ParamId::DECK_KEY_LOCKS[deck])
-            .tooltip(TooltipId::DeckKeyLock),
-        )
-        .child(
-            deck_state_button(
-                p,
-                format!("dj-deck-{deck}-sync"),
-                "SYNC",
-                sync,
-                false,
-                if locked { p.green } else { accent },
-                move |state| state.toggle_param(ParamId::DECK_SYNCS[deck]),
-            )
-            .px(button_pad)
-            .py(0.0)
-            .h(20.0)
-            .min_h(20.0)
-            .center()
-            .label("Tempo and phase sync")
-            .learn_press(state, ParamId::DECK_SYNCS[deck])
-            .tooltip(TooltipId::DeckSync),
-        )
-        .child(
-            deck_state_button(
-                p,
-                format!("dj-deck-{deck}-master"),
-                "MASTER",
-                master,
-                false,
-                accent,
-                move |state| state.toggle_deck_master(deck),
-            )
-            .px(button_pad)
-            .py(0.0)
-            .h(20.0)
-            .min_h(20.0)
-            .center()
-            .label("Master clock")
-            .learn_press(state, ParamId::DECK_MASTERS[deck])
-            .dynamic_tooltip(
-                "Tempo master",
-                Some("Make this deck set the tempo that synced decks follow.".to_owned()),
-            ),
-        );
+    // Q, SYNC and MASTER are genuinely unavailable on an empty deck, while a LIVE or THRU deck
+    // is hardware-fed and its transport lives outside the file controls.
+    let empty_name =
+        state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
+    let unavailable = empty_name || state.deck_ui_live(deck);
+    // A timecode deck follows the record, so SYNC disables while hardware owns transport (unless
+    // this deck is the master clock or rescued into FALLBACK INT).
+    let effective_control = super::dvs_transport::effective_control_mode(
+        state.dvs_effective_mode(deck),
+        deck::dvs_machine_state_for_ui(state, deck),
+    );
+    let sync_overridden = super::dvs_transport::is_sync_overridden(
+        state.settings.dvs_enabled,
+        state.dvs_settings(deck).mode,
+        effective_control,
+        master,
+        state.deck_source_live(deck),
+    );
+    let toggles = dj_row2_toggles(
+        state,
+        p,
+        deck,
+        accent,
+        sync,
+        master,
+        locked,
+        sync_overridden,
+        unavailable,
+        tight,
+    );
 
     row()
         .key(format!("dj-deck-{deck}-metadata"))
@@ -1298,125 +1353,326 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
         .min_h(META_ROW_H)
         .items_center()
         .justify_between()
-        .gap(5.)
+        .gap(6.0)
         .child(left)
         .child(
             row()
+                .h(META_ROW_H)
+                .min_h(META_ROW_H)
                 .items_center()
-                .gap(5.)
+                .gap(cluster_gap)
                 .shrink_by(0.0)
-                .children(dvs_pills(state, p, deck, accent))
+                .children(dvs_signal_readout(state, deck, accent))
                 .child(readouts)
-                .child(buttons),
+                .child(toggles),
         )
 }
 
+/// One independent three-state Row 2 button (`Q`, `SYNC`, `MASTER`) with a full-perimeter
+/// border: available keys show their accent outline and text, active keys fill with the accent,
+/// and genuinely unavailable keys fall back to muted dark grey.
+fn dj_row2_toggle(
+    p: &Palette,
+    key: String,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    disabled: bool,
+    pad: f32,
+) -> El {
+    let colors = deck_button_colors(p, accent, active, disabled);
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .checked(active)
+        .focusable(true)
+        .h(20.0)
+        .min_h(20.0)
+        .px(pad)
+        .py(0.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(colors.fill)
+        .border(1.0, colors.border)
+        .hover_fill(colors.hover_fill)
+        .hover_border(colors.hover_border)
+        .disabled(disabled)
+        .child(label(caption, TYPE_BUTTON_SMALL, 750.0, colors.ink));
+    if !disabled {
+        button = button.cursor(Cursor::Pointer);
+    }
+    button
+}
+
+/// Three individual Row 2 toggles (`Q`, `SYNC`, `MASTER`) with accent borders. `KEY` lives in the
+/// right-hand pitch column below the pitch readout.
+#[allow(clippy::too_many_arguments)]
+fn dj_row2_toggles(
+    state: &State,
+    p: &Palette,
+    deck: usize,
+    accent: Color,
+    sync: bool,
+    master: bool,
+    locked: bool,
+    sync_overridden: bool,
+    unavailable: bool,
+    tight: bool,
+) -> El {
+    let pad = if tight { 5.0 } else { 7.0 };
+    let quantize = dj_row2_toggle(
+        p,
+        format!("dj-deck-{deck}-quantize"),
+        "Q",
+        state.deck_quantize[deck],
+        p.amber,
+        unavailable,
+        pad,
+    )
+    .label("Quantize cues and loops (Shift: set downbeat)")
+    .tooltip_with_note(TooltipId::DeckQuantize, "Shift: set the downbeat.")
+    .on_press(move |state: &mut State| {
+        if state.shift_held {
+            state.set_deck_downbeat(deck);
+        } else {
+            state.deck_quantize[deck] = !state.deck_quantize[deck];
+        }
+    });
+    let sync_button = dj_row2_toggle(
+        p,
+        format!("dj-deck-{deck}-sync"),
+        "SYNC",
+        sync,
+        if locked { p.green } else { accent },
+        unavailable || sync_overridden,
+        pad,
+    )
+    .label("Tempo and phase sync")
+    .on_press(move |state: &mut State| state.toggle_param(ParamId::DECK_SYNCS[deck]))
+    .learn_press(state, ParamId::DECK_SYNCS[deck])
+    .tooltip(TooltipId::DeckSync)
+    .opacity(if sync_overridden {
+        super::dvs_transport::DVS_OVERRIDE_OPACITY
+    } else {
+        1.0
+    });
+    let master_button = dj_row2_toggle(
+        p,
+        format!("dj-deck-{deck}-master"),
+        "MASTER",
+        master,
+        accent,
+        unavailable,
+        pad,
+    )
+    .label("Master clock")
+    .on_press(move |state: &mut State| state.toggle_deck_master(deck))
+    .learn_press(state, ParamId::DECK_MASTERS[deck])
+    .dynamic_tooltip(
+        "Tempo master",
+        Some("Make this deck set the tempo that synced decks follow.".to_owned()),
+    );
+    row()
+        .key(format!("dj-deck-{deck}-toggles"))
+        .h(20.0)
+        .min_h(20.0)
+        .items_center()
+        .shrink_by(0.0)
+        .gap(3.0)
+        .child(quantize)
+        .child(sync_button)
+        .child(master_button)
+}
+
 /// Flat hardware micro-meter: downbeat pulse dot, slim beat-phase sweep track and lock lamp.
+/// Returned only when beat phase is actually available and the deck is not in vinyl THRU, so no
+/// phantom empty box sits beside `-- BPM`.
 fn dj_beat_pulse_indicator(
     state: &State,
     p: &Palette,
     deck: usize,
     accent: Color,
     clock: &ClockFrame,
-) -> El {
+) -> Option<El> {
     let index = deck.min(1);
-    let available = clock.deck_phase_available[index];
+    if !clock.deck_phase_available[index] || state.dvs_thru_selected(deck) {
+        return None;
+    }
     let locked = clock.phase_locked[index];
     let is_master = clock.active_master == index as u8;
-    let bar_color = if !available {
-        p.dim
-    } else if locked {
+    let bar_color = if locked {
         p.green
     } else if is_master {
         accent
     } else {
         p.muted
     };
-    let dot_color = if !available {
-        p.dim
-    } else if is_master {
-        accent
-    } else {
-        p.amber
-    };
-    let lamp_color = if !available {
-        p.line
-    } else if locked {
+    let dot_color = if is_master { accent } else { p.amber };
+    let lamp_color = if locked {
         p.green
     } else if is_master {
         accent
     } else {
         p.dim
     };
-    let description = if !available {
-        "Beat phase inactive"
-    } else if locked {
+    let description = if locked {
         "Beat phase locked"
     } else if is_master {
         "Master beat phase"
     } else {
         "Beat phase"
     };
-    row()
-        .key(format!("dj-deck-{deck}-beat-pulse"))
-        .role("img")
-        .label(description)
-        .h(20.0)
-        .min_h(20.0)
-        .shrink_by(0.0)
-        .px(2.0)
-        .gap(2.0)
-        .items_center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(
-            1.0,
-            if available && locked {
-                p.green.alpha(0.7)
-            } else {
-                p.line
-            },
-        )
-        .opacity(if available { 1.0 } else { 0.55 })
-        .child(
-            el().size(3.5, 3.5)
-                .shrink_by(0.0)
-                .radius(1.75)
-                .fill(dot_color)
-                .live_opacity(&state.live_deck_downbeat_pulse[deck]),
-        )
-        .child(
-            el().w(PULSE_TRACK_W)
-                .h(4.0)
-                .shrink_by(0.0)
-                .radius(1.0)
-                .fill(p.line.alpha(0.6))
-                .child(
-                    el().w_full()
-                        .h_full()
-                        .radius(1.0)
-                        .fill(bar_color)
-                        .origin(0.0, 0.5)
-                        .live_w_frac(&state.live_deck_beat_phase[deck]),
-                ),
-        )
-        .child(
-            el().w(2.5)
-                .h(8.0)
-                .shrink_by(0.0)
-                .radius(1.25)
-                .fill(lamp_color),
-        )
+    Some(
+        row()
+            .key(format!("dj-deck-{deck}-beat-pulse"))
+            .role("img")
+            .label(description)
+            .h(20.0)
+            .min_h(20.0)
+            .shrink_by(0.0)
+            .px(2.0)
+            .gap(2.0)
+            .items_center()
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, if locked { p.green.alpha(0.7) } else { p.line })
+            .child(
+                el().size(3.5, 3.5)
+                    .shrink_by(0.0)
+                    .radius(1.75)
+                    .fill(dot_color)
+                    .live_opacity(&state.live_deck_downbeat_pulse[deck]),
+            )
+            .child(
+                el().w(PULSE_TRACK_W)
+                    .h(4.0)
+                    .shrink_by(0.0)
+                    .radius(1.0)
+                    .fill(p.line.alpha(0.6))
+                    .child(
+                        el().w_full()
+                            .h_full()
+                            .radius(1.0)
+                            .fill(bar_color)
+                            .origin(0.0, 0.5)
+                            .live_w_frac(&state.live_deck_beat_phase[deck]),
+                    ),
+            )
+            .child(
+                el().w(2.5)
+                    .h(8.0)
+                    .shrink_by(0.0)
+                    .radius(1.25)
+                    .fill(lamp_color),
+            ),
+    )
 }
 
-/// Left main column: FILE gets the zoomed waveform, transport, slim overview and hot cues;
-/// LIVE shares the waveform, transport, overview and pad slots with FILE.
+/// Left main column: THRU shows the vinyl passthrough indicator; LIVE shows the live input strip;
+/// FILE gets the zoomed waveform, transport, slim overview and hot cues.
 fn dj_main_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    if state.deck_source_live(deck) {
+    if state.dvs_thru_selected(deck) {
+        dj_thru_column(state, p, deck, accent)
+    } else if state.deck_source_live(deck) {
         dj_live_column(state, deck, accent)
     } else {
         dj_file_column(state, p, deck, accent)
     }
+}
+
+/// DVS THRU column: the same geometry as the FILE column, with the waveform and overview wells
+/// replaced by clear vinyl passthrough indicators and the file transport/hot cues dimmed.
+fn dj_thru_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
+    let letter = if deck == 0 { "A" } else { "B" };
+    let detail = state.dvs_thru_detail(deck);
+    col()
+        .key(format!("dj-deck-{deck}-thru-column"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(DECK_GAP)
+        .child(
+            el().key(format!("dj-deck-{deck}-zoom-wave"))
+                .role("img")
+                .label(format!("Deck {letter} vinyl passthrough"))
+                .w_full()
+                .grow(2.0)
+                .min_h(ZOOM_WAVE_H)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.well)
+                .border(1.0, p.amber.alpha(0.45))
+                .clip_x()
+                .clip_y()
+                .center()
+                .child(
+                    col()
+                        .key(format!("dj-deck-{deck}-thru-indicator"))
+                        .items_center()
+                        .gap(3.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    rune::icon(&super::icons::DECK_RECORD_MARK, 18.0)
+                                        .color(accent)
+                                        .shrink_by(0.0),
+                                )
+                                .child(
+                                    label("VINYL THRU", TYPE_TRACK, 850.0, accent)
+                                        .nowrap()
+                                        .shrink_by(0.0),
+                                ),
+                        )
+                        .child(
+                            label(
+                                &format!("PASSTHROUGH · {detail}"),
+                                TYPE_META,
+                                650.0,
+                                p.muted,
+                            )
+                            .nowrap()
+                            .shrink_by(0.0),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(deck::DECK_TRANSPORT_ROW_H)
+                .min_h(deck::DECK_TRANSPORT_ROW_H)
+                .min_w(0.0)
+                .clip_y()
+                .items_center()
+                .child(deck::transport_buttons(state, deck, accent)),
+        )
+        .child(
+            el().key(format!("dj-deck-{deck}-overview"))
+                .role("img")
+                .label(format!("Deck {letter} vinyl passthrough overview"))
+                .w_full()
+                .grow(1.0)
+                .min_h(OVERVIEW_WAVE_H)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.well)
+                .border(1.0, p.line)
+                .clip_x()
+                .clip_y()
+                .center()
+                .child(
+                    label(
+                        "DIRECT TO MIXER · DECK TRANSPORT BYPASSED",
+                        9.0,
+                        700.0,
+                        p.muted,
+                    )
+                    .nowrap(),
+                ),
+        )
+        .child(deck::hot_cue_grid_strip(state, deck, accent, None))
 }
 
 fn dj_file_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
@@ -1431,8 +1687,8 @@ fn dj_file_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
         .child(
             row()
                 .w_full()
-                .h(CONTROL_H_SMALL)
-                .min_h(CONTROL_H_SMALL)
+                .h(deck::DECK_TRANSPORT_ROW_H)
+                .min_h(deck::DECK_TRANSPORT_ROW_H)
                 .min_w(0.0)
                 .clip_y()
                 .items_center()
@@ -1570,7 +1826,12 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
                         .live_opacity(&state.live_time_warning[deck]),
                 ),
         );
-    if duration <= 0.0 && !state.deck_loading(deck) {
+    if let Some(alert) = deck::dvs_wave_alert(state, p, deck) {
+        well = well.child(alert);
+    } else if let Some(zero_rpm) = deck::dvs_wave_zero_rpm(state, p, deck) {
+        well = well.child(zero_rpm);
+    }
+    if duration <= 0.0 && !state.deck_loading(deck) && !deck::wave_alert(state, deck).is_visible() {
         well = well.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
@@ -2091,6 +2352,22 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     let id = ParamId::DECK_PITCHES[deck];
     let pitch = state.param(id);
     let wide = state.wide_pitch[deck] || pitch.abs() > 8.;
+    let key_lock = state.params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
+    let effective_control = super::dvs_transport::effective_control_mode(
+        state.dvs_effective_mode(deck),
+        deck::dvs_machine_state_for_ui(state, deck),
+    );
+    let pitch_overridden = super::dvs_transport::is_pitch_overridden(
+        state.settings.dvs_enabled,
+        state.dvs_settings(deck).mode,
+        effective_control,
+        state.deck_source_live(deck),
+    );
+    let pitch_opacity = if pitch_overridden {
+        super::dvs_transport::DVS_OVERRIDE_OPACITY
+    } else {
+        1.0
+    };
     let step = |direction: i8| {
         let up = direction > 0;
         super::controls::icon_momentary_button(
@@ -2111,9 +2388,13 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
             move |s, down| s.pitch_press(deck, direction, down),
         )
         .size(26., 26.)
-        .dynamic_tooltip(
-            if up { "Pitch up" } else { "Pitch down" },
-            Some("Step 0.1% · Hold to repeat · Shift + hold to bend".to_owned()),
+        .tooltip_with_note(
+            if up {
+                TooltipId::DeckNudgeForward
+            } else {
+                TooltipId::DeckNudgeBack
+            },
+            "Click: step pitch 0.1% · Hold: repeat · Shift+hold: nudge",
         )
     };
     let reset = tiny_button(
@@ -2156,7 +2437,7 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         format!("{:.1}s", state.deck_wave_zoom(deck)),
         state.deck_wave_zoom_fraction(deck),
         accent,
-        RIGHT_DIAL_SIZE,
+        ZOOM_DIAL_SIZE,
         RIGHT_KNOB_SLOT_W,
         move |s: &mut State, f| s.set_deck_wave_zoom_fraction(deck, f),
         move |s: &mut State| s.reset_deck_wave_zoom(deck),
@@ -2168,16 +2449,22 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     .dynamic_tooltip(
         "Waveform zoom",
         Some("Set how much of the track the large waveform shows.".to_owned()),
-    );
+    )
+    .shrink_by(0.0);
+    // The full right column must fit inside the 264 pt content height used when the inline
+    // Sample Player is visible at 1600x960, while GAIN (54 pt) and ZOOM (intrinsic ~44 pt) never
+    // stretch with window height: only the pitch fader row and pitch readout / KEY column grow.
+    let gain_container_h = HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP;
     col()
         .w(RIGHT_COLUMN_W)
         .shrink_by(0.)
         .h_full()
         .items_center()
-        .gap(DECK_GAP)
+        .gap(3.0)
         .child(
             col()
-                .h(HEADER_ROW_H + META_ROW_H + 2.)
+                .h(gain_container_h)
+                .min_h(gain_container_h)
                 .shrink_by(0.)
                 .items_center()
                 .child(stacked_compact_knob(
@@ -2186,17 +2473,19 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                     "GAIN",
                     ParamId::DECK_GAINS[deck],
                     accent,
-                    24.,
+                    GAIN_DIAL_SIZE,
                     RIGHT_KNOB_SLOT_W,
                 )),
         )
         .child(
+            // Fits the three 26 pt nudge / reset keys with their 6 pt gaps without shrinking.
             row()
                 .grow(2.)
-                .min_h(ZOOM_WAVE_H)
+                .min_h(90.0)
                 .w_full()
                 .items_center()
                 .justify_between()
+                .opacity(pitch_opacity)
                 .child(pitch_fader(state, p, deck))
                 .child(
                     col()
@@ -2207,27 +2496,44 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                         .child(step(-1)),
                 ),
         )
-        .child(range)
+        .child(range.opacity(pitch_opacity))
         .child(
+            // Pitch readout (15 pt line) + 4 pt gap + 20 pt KEY button.
             col()
                 .grow(1.)
-                .min_h(OVERVIEW_WAVE_H)
+                .min_h(39.0)
+                .w_full()
                 .items_center()
-                .child(super::theme::mono(
-                    format!("{pitch:+.1}%"),
-                    12.,
-                    700.,
-                    accent,
-                )),
+                .justify_center()
+                .gap(4.0)
+                .child(
+                    super::theme::mono(format!("{pitch:+.1}%"), 12., 700., accent)
+                        .opacity(pitch_opacity),
+                )
+                .child(
+                    deck_state_button(
+                        p,
+                        format!("dj-deck-{deck}-key-lock"),
+                        "KEY",
+                        key_lock,
+                        false,
+                        p.amber,
+                        move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
+                    )
+                    .w(44.0)
+                    .h(20.0)
+                    .min_h(20.0)
+                    .px(0.0)
+                    .py(0.0)
+                    .center()
+                    .label("Key lock")
+                    .learn_press(state, ParamId::DECK_KEY_LOCKS[deck])
+                    .tooltip(TooltipId::DeckKeyLock),
+                ),
         )
-        .child(
-            el().h(deck::HOT_CUE_STRIP_H).w_full().child(
-                col()
-                    .pin(Some(0.), None, Some(0.), Some(0.))
-                    .items_center()
-                    .child(zoom),
-            ),
-        )
+        // The zoom stack keeps its intrinsic height so it never stretches or climbs into the
+        // pitch readout / KEY column above it.
+        .child(zoom)
 }
 
 /// Pitch moves by percentage rather than fader travel: one notch is one press of the +/- buttons.
@@ -2540,6 +2846,7 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slktr_core::audio::dvs::{DvsMachineState, LockState};
 
     const EPS: f32 = 1.0e-3;
 

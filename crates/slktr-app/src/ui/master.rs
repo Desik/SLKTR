@@ -11,6 +11,7 @@ use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
     TYPE_VALUE, divider, label, mono, palette, panel_col,
 };
+use super::tooltip::TooltipExt;
 use crate::SegmentMeter;
 use crate::State;
 use crate::held::HeldControl;
@@ -18,6 +19,7 @@ use crate::midi::mapping::MidiAction;
 use crate::params::{GAIN_UNITY_FADER, ParamId, gain_db_from_fader, gain_db_to_fader};
 use crate::preset::LayoutMode;
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
+use slktr_core::tooltips::TooltipId;
 
 /// Width of one segmented stereo ladder.
 const METER_BAR_WIDTH: f32 = 12.0;
@@ -280,6 +282,10 @@ fn deck_fx(state: &State, p: &Palette, deck: usize, knob: f32, echo_gap: f32) ->
                         enabled,
                         accent,
                         move |state| state.toggle_param(ParamId::DECK_FX_ENABLED[deck]),
+                    )
+                    .tooltip_with_note(
+                        TooltipId::FxDeckAssign,
+                        format!("Deck {} FX on or off.", if deck == 0 { "A" } else { "B" }),
                     )
                     .learn_press(state, ParamId::DECK_FX_ENABLED[deck]),
                 )
