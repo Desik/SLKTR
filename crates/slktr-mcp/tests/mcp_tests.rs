@@ -9,15 +9,16 @@ use slktr_core::track_meta::{
     BeatGrid, BpmMultiplier, FileFingerprint, MusicalKey, TrackAnalysis, path_cache_key,
 };
 use slktr_ipc::protocol::{
-    APP_CLOSING, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusParams,
-    AudioStatusResult, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
-    DeckStatusResult, DvsCalibrateAction, DvsCalibrateParams, DvsDeckStatus, DvsMode, DvsSetParams,
-    DvsStatusResult, DvsTelemetryParams, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair,
-    FxSendsStatus, FxSetParams, FxStatusResult, InstantDoubleParams, MicCaptureKind, MicSetParams,
-    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
-    MidiPortsParams, MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams,
-    MidiPresetSaveParams, MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams,
-    MidiStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
+    APP_CLOSING, AppSettingsResult, AudioDevicesParams, AudioDevicesResult, AudioSetParams,
+    AudioStatusParams, AudioStatusResult, BeatJumpParams, Command as AppCommand, DeckId,
+    DeckLoadParams, DeckParams, DeckStatusResult, DvsCalibrateAction, DvsCalibrateParams,
+    DvsDeckStatus, DvsMode, DvsSetParams, DvsStatusResult, DvsTelemetryParams, EchoDivision,
+    EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult,
+    InstantDoubleParams, Locale, MicCaptureKind, MicSetParams, MicStatusResult,
+    MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult, MidiPortsParams,
+    MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams,
+    MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams, MidiStatusResult, NoParams,
+    REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -408,6 +409,7 @@ fn dvs_deck(deck: DeckId) -> DvsDeckStatus {
     serde_json::from_value(json!({
         "deck": deck, "mode": "abs", "effective_mode": "rel", "format": "traktor_mk2",
         "riaa": false, "input_gain_db": 0.0, "threshold_db": -42.0, "lead_in_seconds": 0.0,
+        "lead_in_offset_secs": 0.0,
         "swap_channels": false, "on_signal_loss": "fallback_int", "hold_ms": 250,
         "auto_relock": true, "lock": "locked", "signal_quality": 0.5, "calibration": "idle"
     }))
@@ -468,6 +470,14 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
             }))
             .unwrap(),
         )),
+        AppCommand::AppSettings(_) => Reply::AppSettings(AppSettingsResult {
+            tooltip_mode: TooltipMode::Detailed,
+            locale: Locale::En,
+        }),
+        AppCommand::AppSet(params) => Reply::AppSettings(AppSettingsResult {
+            tooltip_mode: params.tooltip_mode.unwrap_or(TooltipMode::Detailed),
+            locale: params.locale.unwrap_or(Locale::En),
+        }),
         AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
         AppCommand::MicStatus(_) | AppCommand::MicSet(_) => {
             Reply::MicStatus(Box::new(mic_status()))
@@ -511,6 +521,7 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
                 "deck": params.deck, "sequence": 9, "effective_mode": "rel", "lock": "locked",
                 "signal_quality": 0.5, "level_left_db": -12.0, "level_right_db": -12.5,
                 "rpm": 33.5, "rate": 1.0, "pitch_percent": 0.0, "timecode_seconds": null,
+                "raw_timecode_seconds": null,
                 "phase_radians": 0.0, "phase_error": 0.0, "dropped_frames": 0, "relocks": 0,
                 "scope": vec![[0.5, -0.5]; usize::from(params.scope_points)]
             }))
@@ -632,6 +643,8 @@ fn handshake_and_catalog() {
     assert_eq!(
         names,
         [
+            "slktr_app_set",
+            "slktr_app_settings",
             "slktr_audio_devices",
             "slktr_audio_set",
             "slktr_audio_status",
@@ -1030,6 +1043,25 @@ fn live_tools_reach_the_app() {
     );
     assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
     assert_eq!(
+        mcp.ok("slktr_app_settings", json!({})),
+        json!({"tooltip_mode": "detailed", "locale": "en"})
+    );
+    assert_eq!(take(&seen), [AppCommand::AppSettings(NoParams {})]);
+    assert_eq!(
+        mcp.ok(
+            "slktr_app_set",
+            json!({"tooltip_mode": "simple", "locale": "es"})
+        ),
+        json!({"tooltip_mode": "simple", "locale": "es"})
+    );
+    assert_eq!(
+        take(&seen),
+        [AppCommand::AppSet(slktr_ipc::protocol::AppSetParams {
+            tooltip_mode: Some(TooltipMode::Simple),
+            locale: Some(Locale::Es),
+        })]
+    );
+    assert_eq!(
         mcp.ok("slktr_deck_status", json!({"deck": "b"}))["title"],
         "Dub One"
     );
@@ -1173,9 +1205,10 @@ fn live_tools_reach_the_app() {
     let dvs = mcp.ok("slktr_dvs_status", json!({}));
     assert_eq!(dvs["deck_b"]["effective_mode"], "rel");
     assert_eq!(dvs["dvs_enabled"], true);
+    assert_eq!(dvs["deck_b"]["lead_in_offset_secs"], 0.0);
     let set = mcp.ok(
         "slktr_dvs_set",
-        json!({"deck": "b", "dvs_enabled": true, "mode": "abs", "threshold_db": -42}),
+        json!({"deck": "b", "dvs_enabled": true, "mode": "abs", "threshold_db": -42, "lead_in_offset_secs": 12.5}),
     );
     assert_eq!(set["deck"], "b");
     let calibration = mcp.ok("slktr_dvs_calibrate", json!({"deck": "a"}));
@@ -1193,6 +1226,7 @@ fn live_tools_reach_the_app() {
                 dvs_enabled: Some(true),
                 mode: Some(DvsMode::Abs),
                 threshold_db: Some(-42.0),
+                lead_in_offset_secs: Some(12.5),
                 ..DvsSetParams::new(DeckId::B)
             }),
             AppCommand::DvsCalibrate(DvsCalibrateParams {

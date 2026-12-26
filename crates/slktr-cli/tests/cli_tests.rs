@@ -12,13 +12,14 @@ use slktr_core::track_meta::{
     BpmMultiplier, FileFingerprint, MusicalKey, TrackAnalysis, path_cache_key,
 };
 use slktr_ipc::protocol::{
-    APP_TIMEOUT, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams, DeckParams,
-    DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus,
-    FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, MicCaptureKind, MicSetParams,
-    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
-    MidiPortsParams, MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams,
-    MidiPresetSaveParams, MidiPresetSaveResult, MidiSetParams, MidiStatusResult, NoParams,
-    PingResult, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
+    APP_TIMEOUT, AppSettingsResult, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams,
+    DeckParams, DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair,
+    FxSendsStatus, FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, Locale,
+    MicCaptureKind, MicSetParams, MicStatusResult, MidiLearnBindParams, MidiLearnStartParams,
+    MidiLearnStatusResult, MidiPortsParams, MidiPortsResult, MidiPresetListResult,
+    MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult, MidiSetParams,
+    MidiStatusResult, NoParams, PingResult, REJECTED, ReloadResult, Reply, ReverbKind,
+    ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::Read;
@@ -354,6 +355,14 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
             }))
             .unwrap(),
         )),
+        AppCommand::AppSettings(_) => Reply::AppSettings(AppSettingsResult {
+            tooltip_mode: TooltipMode::Detailed,
+            locale: Locale::En,
+        }),
+        AppCommand::AppSet(params) => Reply::AppSettings(AppSettingsResult {
+            tooltip_mode: params.tooltip_mode.unwrap_or(TooltipMode::Detailed),
+            locale: params.locale.unwrap_or(Locale::En),
+        }),
         AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
         AppCommand::MicStatus(_) | AppCommand::MicSet(_) => {
             Reply::MicStatus(Box::new(mic_status()))
@@ -844,6 +853,28 @@ fn live_commands_reach_the_app() {
         (&json!(4242), &json!("b"))
     );
     assert_eq!(command, AppCommand::AppStatus(NoParams {}));
+    let (settings, command) = sent(&["settings", "status"]);
+    assert_eq!(
+        settings,
+        json!({"tooltip_mode": "detailed", "locale": "en"})
+    );
+    assert_eq!(command, AppCommand::AppSettings(NoParams {}));
+    let (changed, command) = sent(&[
+        "settings",
+        "set",
+        "--tooltip-mode",
+        "simple",
+        "--locale",
+        "es",
+    ]);
+    assert_eq!(changed, json!({"tooltip_mode": "simple", "locale": "es"}));
+    assert_eq!(
+        command,
+        AppCommand::AppSet(slktr_ipc::protocol::AppSetParams {
+            tooltip_mode: Some(TooltipMode::Simple),
+            locale: Some(Locale::Es),
+        })
+    );
     let (deck, command) = sent(&["deck", "status", "a"]);
     assert_eq!(deck["title"], "Dub One");
     assert_eq!(command, AppCommand::DeckStatus(on(a)));
@@ -889,6 +920,9 @@ fn live_commands_reach_the_app() {
         &["deck", "double", "a", "a"][..],
         &["deck", "jump", "a", "0"],
         &["deck", "play", "c"],
+        &["settings", "set"],
+        &["settings", "set", "--tooltip-mode", "loud"],
+        &["settings", "set", "--locale", "fr"],
     ] {
         let mut args = bad.to_vec();
         args.push("--json");
@@ -1099,7 +1133,15 @@ fn mic_fx_and_midi_commands_reach_the_app() {
     assert!(take(&seen).is_empty());
 
     for (line, expected) in [
-        ("status", &["Mic\n", "FX Rack\n"][..]),
+        ("status", &["Mic\n", "FX Rack\n", "tooltip mode"][..]),
+        (
+            "settings status",
+            &["tooltip mode", "detailed", "language", "en"],
+        ),
+        (
+            "settings set --locale es",
+            &["tooltip mode", "language", "es"],
+        ),
         ("mic status", &["USB Mic"]),
         ("fx status", &["Tape Echo", "FX Sends"]),
         ("midi ports", &["Inputs\n  Mixer\n"]),

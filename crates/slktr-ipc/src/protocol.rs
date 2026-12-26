@@ -149,6 +149,10 @@ methods! {
     /// Answered without involving the UI thread, so it works while the app is busy.
     AppPing = "app.ping" (NoParams) -> PingResult;
     AppStatus = "app.status" (NoParams) -> AppStatusResult;
+    /// Reads the app's tooltip mode and locale.
+    AppSettings = "app.settings" (NoParams) -> AppSettingsResult;
+    /// Updates the tooltip mode and/or locale and returns the resulting settings.
+    AppSet = "app.set" (AppSetParams) -> AppSettingsResult;
     /// Reads the last known result of the update check.
     UpdateStatus = "update.status" (NoParams) -> UpdateStatusResult;
     /// Starts an update check and returns at once; follow it with `update.status`.
@@ -251,6 +255,22 @@ impl DeckId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
+
+/// Partial update of the app's tooltip mode and locale. Give at least one field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip_mode: Option<TooltipMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<Locale>,
+}
+
+impl AppSetParams {
+    pub fn is_empty(&self) -> bool {
+        self.tooltip_mode.is_none() && self.locale.is_none()
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -670,6 +690,10 @@ pub struct DvsSetParams {
     /// Timecode position that plays the start of the track; `0.0..=120.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_in_seconds: Option<f32>,
+    /// Sticker Lock: raw absolute timecode position that plays the start of the track;
+    /// `0.0..=3600.0`, clamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in_offset_secs: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_channels: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,6 +717,7 @@ impl DvsSetParams {
             input_gain_db: None,
             threshold_db: None,
             lead_in_seconds: None,
+            lead_in_offset_secs: None,
             swap_channels: None,
             on_signal_loss: None,
             hold_ms: None,
@@ -853,12 +878,42 @@ pub struct PingResult {
     pub pid: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TooltipMode {
+    #[default]
+    Detailed,
+    Simple,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Locale {
+    #[default]
+    En,
+    Es,
+}
+
+/// The app's tooltip mode and locale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettingsResult {
+    pub tooltip_mode: TooltipMode,
+    pub locale: Locale,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppStatusResult {
     pub version: String,
     /// Process ID, to tell which SLKTR answered.
     pub pid: u32,
     pub mode: AppMode,
+    /// How much tooltip text the app shows.
+    #[serde(default)]
+    pub tooltip_mode: TooltipMode,
+    /// Language of tooltip text.
+    #[serde(default)]
+    pub locale: Locale,
     /// True while an output stream is rendering audio.
     pub audio_running: bool,
     /// The deck driving the clock, if any.
@@ -1094,6 +1149,9 @@ pub struct DvsDeckStatus {
     pub input_gain_db: f32,
     pub threshold_db: f32,
     pub lead_in_seconds: f32,
+    /// Sticker Lock offset in seconds (`0.0..=3600.0`).
+    #[serde(default)]
+    pub lead_in_offset_secs: f32,
     pub swap_channels: bool,
     pub on_signal_loss: DvsSignalLossPolicy,
     pub hold_ms: u16,
@@ -1141,8 +1199,12 @@ pub struct DvsTelemetryResult {
     /// Signed; `1.0` is nominal speed forwards.
     pub rate: f64,
     pub pitch_percent: f64,
+    /// Effective absolute position after lead-in and Sticker Lock offsets.
     /// `None` without an absolute position.
     pub timecode_seconds: Option<f64>,
+    /// Raw absolute record position before offsets. `None` without an absolute position.
+    #[serde(default)]
+    pub raw_timecode_seconds: Option<f64>,
     pub phase_radians: f32,
     pub phase_error: f32,
     pub dropped_frames: u64,
@@ -1321,6 +1383,8 @@ pub enum Reply {
     Ack(Ack),
     Ping(PingResult),
     AppStatus(Box<AppStatusResult>),
+    /// Answers `app.settings` and `app.set`.
+    AppSettings(AppSettingsResult),
     /// Answers `update.status` and `update.check`.
     Update(UpdateStatusResult),
     DeckStatus(Box<DeckStatusResult>),

@@ -97,6 +97,7 @@ pub fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, ToolEr
         .ok_or(ToolError::UnknownTool)?;
     let arguments = args::check(&tool.input_schema, arguments)?;
     if name.starts_with("slktr_deck_")
+        || name.starts_with("slktr_app_")
         || name.starts_with("slktr_mic_")
         || name.starts_with("slktr_fx_")
         || name.starts_with("slktr_audio_")

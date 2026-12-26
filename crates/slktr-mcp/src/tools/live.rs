@@ -7,16 +7,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slktr_core::ops::catalog::absolute;
 use slktr_ipc::protocol::{
-    AppStatus, AppStatusResult, AudioDevices, AudioDevicesParams, AudioSet, AudioSetParams,
-    AudioStatus, AudioStatusParams, BeatJumpParams, DeckBeatJump, DeckCue, DeckId,
-    DeckInstantDouble, DeckLoad, DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus,
-    DeckTogglePlay, DvsCalibrate, DvsCalibrateParams, DvsSet, DvsSetParams, DvsStatus,
-    DvsTelemetry, DvsTelemetryParams, FxSet, FxSetParams, FxStatus, InstantDoubleParams,
-    LibraryReload, MAX_DVS_SCOPE_POINTS, Method, MicSet, MicSetParams, MicStatus, MidiLearnBind,
-    MidiLearnBindParams, MidiLearnCancel, MidiLearnStart, MidiLearnStartParams, MidiLearnStatus,
-    MidiPorts, MidiPortsParams, MidiPresetList, MidiPresetLoad, MidiPresetLoadParams,
-    MidiPresetSave, MidiPresetSaveParams, MidiSet, MidiSetParams, MidiStatus, NoParams,
-    UpdateCheck, UpdateStatus,
+    AppSet, AppSetParams, AppSettings, AppStatus, AppStatusResult, AudioDevices,
+    AudioDevicesParams, AudioSet, AudioSetParams, AudioStatus, AudioStatusParams, BeatJumpParams,
+    DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad, DeckLoadParams, DeckParams,
+    DeckPause, DeckPlay, DeckStatus, DeckTogglePlay, DvsCalibrate, DvsCalibrateParams, DvsSet,
+    DvsSetParams, DvsStatus, DvsTelemetry, DvsTelemetryParams, FxSet, FxSetParams, FxStatus,
+    InstantDoubleParams, LibraryReload, MAX_DVS_SCOPE_POINTS, Method, MicSet, MicSetParams,
+    MicStatus, MidiLearnBind, MidiLearnBindParams, MidiLearnCancel, MidiLearnStart,
+    MidiLearnStartParams, MidiLearnStatus, MidiPorts, MidiPortsParams, MidiPresetList,
+    MidiPresetLoad, MidiPresetLoadParams, MidiPresetSave, MidiPresetSaveParams, MidiSet,
+    MidiSetParams, MidiStatus, NoParams, UpdateCheck, UpdateStatus,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -204,6 +204,19 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
         "slktr_status" => {
             args::decode::<NoArgs>(arguments)?;
             to_value(&status(ctx)?)
+        }
+        "slktr_app_settings" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<AppSettings>(ctx, &NoParams {})?)
+        }
+        "slktr_app_set" => {
+            let params: AppSetParams = args::decode(arguments)?;
+            if params.is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "at least one of `tooltip_mode` and `locale` must be provided".into(),
+                ));
+            }
+            to_value(&request::<AppSet>(ctx, &params)?)
         }
         "slktr_deck_status" => {
             let DeckArgs { deck } = args::decode(arguments)?;
@@ -427,12 +440,38 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             "SLKTR status",
             Effect::Read,
             true,
-            "State of the running SLKTR DJ app: version, pid (process ID), mode, whether audio is \
-             running, master deck, crossfader (-1 is Deck A, 1 is Deck B), both decks, and Mic \
-             Channel and Sound System FX Rack summaries. Fails with kind not_running when SLKTR is \
-             closed or still starting (right after launch, retry for a few seconds); the library \
-             tools still work then.",
+            "State of the running SLKTR DJ app: version, pid (process ID), mode, tooltip mode \
+             (detailed, simple or off), language (en or es), whether audio is running, master \
+             deck, crossfader (-1 is Deck A, 1 is Deck B), both decks, and Mic Channel and Sound \
+             System FX Rack summaries. Fails with kind not_running when SLKTR is closed or still \
+             starting (right after launch, retry for a few seconds); the library tools still work \
+             then.",
             object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_app_settings",
+            "App tooltip settings",
+            Effect::Read,
+            true,
+            "Reads the running app's tooltip mode and language: how much tooltip text the app \
+             shows (detailed, simple or off) and the language of the tooltip text (en or es).",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_app_set",
+            "Update tooltip settings",
+            Effect::Change,
+            true,
+            "Updates the running app's tooltip mode and/or language and returns the resulting \
+             settings. Give `tooltip_mode`, `locale`, or both; the change is saved and takes \
+             effect at once.",
+            object(
+                json!({
+                    "tooltip_mode": {"type": "string", "enum": ["detailed", "simple", "off"], "description": "How much tooltip text the app shows: detailed (title, text and shortcut), simple (title and shortcut only), or off."},
+                    "locale": {"type": "string", "enum": ["en", "es"], "description": "Language of tooltip text: English or Spanish."},
+                }),
+                &[],
+            ),
         ),
         tool(
             "slktr_deck_status",
@@ -656,8 +695,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             Effect::Read,
             true,
             "Reads whether DVS (timecode vinyl) is on, and the state of both decks: chosen and effective mode, timecode \
-             format, input settings, signal-loss behavior, lock state, signal quality (0 to 1) and \
-             calibration state.",
+             format, input settings including the Sticker Lock offset (lead_in_offset_secs), signal-loss behavior, \
+             lock state, signal quality (0 to 1) and calibration state.",
             object(json!({}), &[]),
         ),
         tool(
@@ -679,6 +718,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "input_gain_db": num(-24.0, 48.0, "Input gain in dB (-24 to 48)."),
                     "threshold_db": num(-72.0, -12.0, "Quieter input counts as no signal, in dB (-72 to -12)."),
                     "lead_in_seconds": num(0.0, 120.0, "Timecode position that plays the start of the track, in seconds (0 to 120)."),
+                    "lead_in_offset_secs": num(0.0, 3600.0, "Sticker Lock: raw absolute timecode position that plays the start of the track in ABS mode, in seconds (0 to 3600), clamped."),
                     "swap_channels": flag("Swap the left and right input."),
                     "on_signal_loss": {"type": "string", "enum": ["fallback_int", "hold", "stop"], "description": "What a moving deck does when the signal is lost for longer than hold_ms. fallback_int: keep playing at the pitch fader speed; hold: stop until the signal returns; stop: pause the deck."},
                     "hold_ms": count(0, 2000, "How long a lost signal is bridged first, in ms (0 to 2000)."),
@@ -709,8 +749,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             Effect::Read,
             true,
             "Reads one snapshot of a deck's live timecode signal: lock, quality, input levels, RPM, \
-             rate, pitch, timecode position, phase, dropped frames and relocks, and optionally scope \
-             points as [left, right] pairs.",
+             rate, pitch, effective and raw timecode positions, phase, dropped frames and relocks, \
+             and optionally scope points as [left, right] pairs.",
             object(
                 json!({
                     "deck": which(),

@@ -4,7 +4,7 @@ use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use slktr_ipc::protocol::{
     DeckId, DvsCalibrateAction, DvsMode, DvsSignalLossPolicy, DvsTimecodeFormat, EchoDivision,
-    MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind,
+    Locale, MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind, TooltipMode,
 };
 use std::path::PathBuf;
 
@@ -76,6 +76,9 @@ pub enum Command {
     Ping,
     /// Show the app and both decks
     Status,
+    /// Read or change the tooltip mode and language of the running app
+    #[command(subcommand)]
+    Settings(SettingsCommand),
     /// Show whether a newer SLKTR release exists
     Update {
         /// Ask GitHub now instead of showing the last known result
@@ -111,6 +114,62 @@ pub enum Command {
     /// Show rule-based crates and what they match
     #[command(subcommand)]
     SmartCrates(SmartCratesCommand),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum TooltipModeArg {
+    Detailed,
+    Simple,
+    Off,
+}
+
+impl From<TooltipModeArg> for TooltipMode {
+    fn from(value: TooltipModeArg) -> Self {
+        match value {
+            TooltipModeArg::Detailed => Self::Detailed,
+            TooltipModeArg::Simple => Self::Simple,
+            TooltipModeArg::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum LocaleArg {
+    En,
+    Es,
+}
+
+impl From<LocaleArg> for Locale {
+    fn from(value: LocaleArg) -> Self {
+        match value {
+            LocaleArg::En => Self::En,
+            LocaleArg::Es => Self::Es,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SettingsCommand {
+    /// Show the tooltip mode and language
+    Status,
+    /// Update the tooltip mode and/or language
+    Set(SettingsSetArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("settings_edit").required(true).multiple(true).args([
+    "tooltip_mode",
+    "locale",
+]))]
+pub struct SettingsSetArgs {
+    /// How much tooltip text the app shows
+    #[arg(long = "tooltip-mode", ignore_case = true)]
+    pub tooltip_mode: Option<TooltipModeArg>,
+    /// Language of tooltip text
+    #[arg(long, ignore_case = true)]
+    pub locale: Option<LocaleArg>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -597,6 +656,7 @@ pub enum DvsCommand {
     "input_gain_db",
     "threshold_db",
     "lead_in_seconds",
+    "lead_in_offset_secs",
     "swap_channels",
     "on_signal_loss",
     "hold_ms",
@@ -626,6 +686,13 @@ pub struct DvsSetArgs {
     /// Timecode position that plays the start of the track (0..=120)
     #[arg(long, value_name = "SECONDS")]
     pub lead_in_seconds: Option<f32>,
+    /// Sticker Lock: raw timecode position that plays the start of the track (0..=3600), clamped
+    #[arg(
+        long = "lead-in-offset",
+        value_name = "SECS",
+        allow_negative_numbers = true
+    )]
+    pub lead_in_offset_secs: Option<f32>,
     /// Swap the left and right input (`true` or `false`)
     #[arg(long, value_name = "BOOL")]
     pub swap_channels: Option<bool>,
@@ -903,5 +970,7 @@ mod tests {
         same::<DvsSignalLossArg, DvsSignalLossPolicy>();
         same::<DvsCalibrateArg, DvsCalibrateAction>();
         same::<MidiRelativeArg, MidiRelativeEncoding>();
+        same::<TooltipModeArg, TooltipMode>();
+        same::<LocaleArg, Locale>();
     }
 }

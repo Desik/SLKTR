@@ -20,7 +20,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use cli::{Cli, Command};
-use commands::{Context, audio, dvs, library, live, midi};
+use commands::{Context, audio, dvs, library, live, midi, settings};
 use error::{CliError, CliResult, EXIT_ERROR, EXIT_USAGE};
 use output::Output;
 use slktr_ipc::{ENDPOINT_ENV, Redactor, TCP_ENV, TOKEN_ENV, TargetError, TargetSettings};
@@ -54,6 +54,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
         command,
         Command::Ping
             | Command::Status
+            | Command::Settings(_)
             | Command::Update { .. }
             | Command::Reload
             | Command::Deck(_)
@@ -89,6 +90,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
     match &command {
         Command::Ping => live::ping(&ctx),
         Command::Status => live::status(&ctx),
+        Command::Settings(command) => settings::settings(&ctx, command),
         Command::Update { check } => live::update(&ctx, *check),
         Command::Reload => live::reload(&ctx),
         Command::Deck(command) => live::deck(&ctx, command),

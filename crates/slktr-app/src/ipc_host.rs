@@ -27,14 +27,16 @@ use slktr_core::audio::routing::{
     ChannelPair, DeviceRef, HotplugState as CoreHotplugState, InputMode, OutputAssignment,
 };
 use slktr_core::audio::track::ENGINE_RATE;
+use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode};
 use slktr_ipc::protocol::{
-    APP_CLOSING, APP_TIMEOUT, AppMode, AppStatusResult, AudioDevice, AudioDevicesParams,
-    AudioDevicesResult, AudioSetParams, AudioStatusResult, Command, ConsoleKind, DeckId,
-    DeckSource, DeckStatusResult, DvsCalibrateAction, DvsMode, DvsSetParams, EchoDivision,
-    EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult, FxSummary,
-    HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute, LayoutKind, MAX_DVS_SCOPE_POINTS,
-    MicCaptureKind, MicSetParams, MicStatusResult, MicSummary, OutputRoute, PingResult,
-    ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, UpdateStatusResult,
+    APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
+    AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
+    Command, ConsoleKind, DeckId, DeckSource, DeckStatusResult, DvsCalibrateAction, DvsMode,
+    DvsSetParams, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams,
+    FxStatusResult, FxSummary, HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute,
+    LayoutKind, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams, MicStatusResult,
+    MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
+    TooltipMode, UpdateStatusResult,
 };
 use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
 use std::net::SocketAddr;
@@ -357,6 +359,36 @@ fn finite_f32(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+fn ipc_tooltip_mode(mode: CoreTooltipMode) -> TooltipMode {
+    match mode {
+        CoreTooltipMode::Detailed => TooltipMode::Detailed,
+        CoreTooltipMode::Simple => TooltipMode::Simple,
+        CoreTooltipMode::Off => TooltipMode::Off,
+    }
+}
+
+fn core_tooltip_mode(mode: TooltipMode) -> CoreTooltipMode {
+    match mode {
+        TooltipMode::Detailed => CoreTooltipMode::Detailed,
+        TooltipMode::Simple => CoreTooltipMode::Simple,
+        TooltipMode::Off => CoreTooltipMode::Off,
+    }
+}
+
+fn ipc_locale(locale: CoreLocale) -> Locale {
+    match locale {
+        CoreLocale::En => Locale::En,
+        CoreLocale::Es => Locale::Es,
+    }
+}
+
+fn core_locale(locale: Locale) -> CoreLocale {
+    match locale {
+        Locale::En => CoreLocale::En,
+        Locale::Es => CoreLocale::Es,
+    }
+}
+
 fn validate_param(field: &str, id: ParamId, value: f32) -> Result<f32, RpcError> {
     let spec = id.spec();
     if !value.is_finite() || value < spec.min || value > spec.max {
@@ -639,6 +671,8 @@ impl State {
     fn ipc_command(&mut self, command: Command, changed: &mut bool) -> Result<Reply, RpcError> {
         match command {
             Command::AppStatus(_) => Ok(Reply::AppStatus(Box::new(self.ipc_app_status()))),
+            Command::AppSettings(_) => Ok(Reply::AppSettings(self.ipc_app_settings())),
+            Command::AppSet(params) => self.ipc_app_set(params, changed).map(Reply::AppSettings),
             Command::UpdateStatus(_) => Ok(Reply::Update(self.ipc_update_status())),
             Command::UpdateCheck(_) => {
                 self.check_updates_now();
@@ -918,6 +952,9 @@ impl State {
         if let Some(lead_in) = params.lead_in_seconds {
             next.set_lead_in_seconds(lead_in);
         }
+        if let Some(offset) = params.lead_in_offset_secs {
+            next.set_lead_in_offset_secs(offset);
+        }
         if let Some(swap) = params.swap_channels {
             next.swap_channels = swap;
         }
@@ -1057,6 +1094,8 @@ impl State {
                     LayoutMode::DualDeck => LayoutKind::DualDeck,
                 },
             },
+            tooltip_mode: ipc_tooltip_mode(self.settings.tooltip_mode),
+            locale: ipc_locale(self.settings.locale),
             audio_running: audible
                 && self
                     .ipc
@@ -1075,6 +1114,42 @@ impl State {
             audio: Some(self.ipc_audio_status()),
             update: Some(self.ipc_update_status()),
         }
+    }
+
+    fn ipc_app_settings(&self) -> AppSettingsResult {
+        AppSettingsResult {
+            tooltip_mode: ipc_tooltip_mode(self.settings.tooltip_mode),
+            locale: ipc_locale(self.settings.locale),
+        }
+    }
+
+    /// Applies every given setting before saving, and returns the resulting tooltip settings.
+    fn ipc_app_set(
+        &mut self,
+        params: AppSetParams,
+        changed: &mut bool,
+    ) -> Result<AppSettingsResult, RpcError> {
+        if params.is_empty() {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "app.set requires at least one field to update",
+            ));
+        }
+        if let Some(mode) = params.tooltip_mode {
+            self.set_tooltip_mode(core_tooltip_mode(mode));
+        }
+        if let Some(locale) = params.locale {
+            let locale = core_locale(locale);
+            if self.settings.locale != locale {
+                self.settings.locale = locale;
+                self.tooltip.dismiss();
+                if let Err(error) = crate::preset::save_settings(&self.settings) {
+                    self.status = format!("Could not save settings: {error}");
+                }
+            }
+        }
+        *changed = true;
+        Ok(self.ipc_app_settings())
     }
 
     pub(crate) fn ipc_audio_devices(&self, params: AudioDevicesParams) -> AudioDevicesResult {

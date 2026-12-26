@@ -116,6 +116,7 @@ fn bad_arguments_are_refused_before_anything_happens() {
         ("slktr_deck_status", json!({"deck": "c"})),
         ("slktr_deck_beat_jump", json!({"deck": "a", "beats": 0})),
         ("slktr_mic_set", json!({})),
+        ("slktr_app_set", json!({})),
         ("slktr_mic_set", json!({"hpf_hz": 10.0})),
         ("slktr_fx_set", json!({})),
         ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),

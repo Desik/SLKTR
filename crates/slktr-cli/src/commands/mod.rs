@@ -3,6 +3,7 @@ pub mod dvs;
 pub mod library;
 pub mod live;
 pub mod midi;
+pub mod settings;
 
 use crate::cli::Global;
 use crate::error::{CliError, CliResult};

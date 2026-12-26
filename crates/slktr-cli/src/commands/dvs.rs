@@ -77,6 +77,7 @@ fn set_params(args: &DvsSetArgs) -> DvsSetParams {
         input_gain_db: args.input_gain_db,
         threshold_db: args.threshold_db,
         lead_in_seconds: args.lead_in_seconds,
+        lead_in_offset_secs: args.lead_in_offset_secs,
         swap_channels: args.swap_channels,
         on_signal_loss: args.on_signal_loss.map(Into::into),
         hold_ms: args.hold_ms,
@@ -116,7 +117,7 @@ mod tests {
     #[test]
     fn every_set_option_reaches_its_own_field() {
         let line = "set B --dvs-enabled true --mode abs --format serato_vinyl_b --riaa true --input-gain-db -3.5 \
-                    --threshold-db -48 --lead-in-seconds 2.5 --swap-channels false \
+                    --threshold-db -48 --lead-in-seconds 2.5 --lead-in-offset 12.5 --swap-channels false \
                     --on-signal-loss fallback_int --hold-ms 250 --auto-relock true";
         let DvsCommand::Set(args) = parse(line).unwrap() else {
             panic!("not set");
@@ -126,6 +127,7 @@ mod tests {
             json!({
                 "deck": "b", "dvs_enabled": true, "mode": "abs", "format": "serato_vinyl_b", "riaa": true,
                 "input_gain_db": -3.5, "threshold_db": -48.0, "lead_in_seconds": 2.5,
+                "lead_in_offset_secs": 12.5,
                 "swap_channels": false, "on_signal_loss": "fallback_int", "hold_ms": 250,
                 "auto_relock": true,
             })

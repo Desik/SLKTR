@@ -10,11 +10,12 @@ use slktr_core::smart_crate::{MatchMode, SmartCrateRule, TextMatchOp};
 use slktr_core::track_meta::MusicalKey;
 use slktr_ipc::Redactor;
 use slktr_ipc::protocol::{
-    AppStatusResult, AudioDevicesResult, AudioStatusResult, ConsoleKind, DeckId, DeckSource,
-    DeckStatusResult, DvsCalibrateResult, DvsCalibrationState, DvsDeckStatus, DvsLockState,
-    DvsMode, DvsSignalLossPolicy, DvsStatusResult, DvsTelemetryResult, DvsTimecodeFormat,
-    EchoDivision, FxStatusResult, HotplugState, LayoutKind, MicCaptureKind, MicStatusResult,
-    PingResult, ReloadResult, ReverbKind, UpdateStatusResult,
+    AppSettingsResult, AppStatusResult, AudioDevicesResult, AudioStatusResult, ConsoleKind, DeckId,
+    DeckSource, DeckStatusResult, DvsCalibrateResult, DvsCalibrationState, DvsDeckStatus,
+    DvsLockState, DvsMode, DvsSignalLossPolicy, DvsStatusResult, DvsTelemetryResult,
+    DvsTimecodeFormat, EchoDivision, FxStatusResult, HotplugState, LayoutKind, Locale,
+    MicCaptureKind, MicStatusResult, PingResult, ReloadResult, ReverbKind, TooltipMode,
+    UpdateStatusResult,
 };
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -779,6 +780,34 @@ impl Render for UpdateStatusResult {
     }
 }
 
+fn tooltip_mode_label(mode: TooltipMode) -> &'static str {
+    match mode {
+        TooltipMode::Detailed => "detailed",
+        TooltipMode::Simple => "simple",
+        TooltipMode::Off => "off",
+    }
+}
+
+fn locale_label(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En => "en",
+        Locale::Es => "es",
+    }
+}
+
+impl Render for AppSettingsResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        record(
+            out,
+            "",
+            &[
+                ("tooltip mode", tooltip_mode_label(self.tooltip_mode).into()),
+                ("language", locale_label(self.locale).into()),
+            ],
+        )
+    }
+}
+
 impl Render for AppStatusResult {
     fn render(&self, out: &mut dyn Write) -> io::Result<()> {
         let console = match self.mode.console {
@@ -809,6 +838,8 @@ impl Render for AppStatusResult {
                 ("version", self.version.clone()),
                 ("pid", self.pid.to_string()),
                 ("mode", format!("{console}, {layout}")),
+                ("tooltip mode", tooltip_mode_label(self.tooltip_mode).into()),
+                ("language", locale_label(self.locale).into()),
                 ("audio", audio.into()),
                 (
                     "master deck",
@@ -1303,6 +1334,7 @@ impl Render for DvsDeckStatus {
                 ("input gain", format!("{:+.1} dB", self.input_gain_db)),
                 ("threshold", format!("{:.1} dB", self.threshold_db)),
                 ("lead-in", format!("{:.1} s", self.lead_in_seconds)),
+                ("sticker lock", format!("{:.2} s", self.lead_in_offset_secs)),
                 ("swap channels", on_off(self.swap_channels)),
                 (
                     "signal loss",
@@ -1376,6 +1408,7 @@ impl Render for DvsTelemetryResult {
                 ),
             ),
             ("timecode", timecode(self.timecode_seconds)),
+            ("raw timecode", timecode(self.raw_timecode_seconds)),
             (
                 "phase",
                 format!(
@@ -1437,6 +1470,7 @@ mod tests {
             rate: -1.005,
             pitch_percent: 0.5,
             timecode_seconds: None,
+            raw_timecode_seconds: None,
             phase_radians: 1.5,
             phase_error: 0.0,
             dropped_frames: 0,
@@ -1461,6 +1495,33 @@ mod tests {
             serde_json::to_string(&line).unwrap(),
             serde_json::to_string(&telemetry()).unwrap()
         );
+    }
+
+    #[test]
+    fn dvs_status_text_shows_the_sticker_lock_offset() {
+        let status = DvsDeckStatus {
+            deck: DeckId::A,
+            mode: DvsMode::Abs,
+            effective_mode: DvsMode::Abs,
+            format: DvsTimecodeFormat::SeratoVinylA,
+            riaa: false,
+            input_gain_db: 0.0,
+            threshold_db: -42.0,
+            lead_in_seconds: 0.0,
+            lead_in_offset_secs: 12.5,
+            swap_channels: false,
+            on_signal_loss: DvsSignalLossPolicy::FallbackInt,
+            hold_ms: 300,
+            auto_relock: true,
+            lock: DvsLockState::Locked,
+            signal_quality: 1.0,
+            calibration: DvsCalibrationState::Idle,
+        };
+        let mut out = Vec::new();
+        status.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("sticker lock"), "{text}");
+        assert!(text.contains("12.50 s"), "{text}");
     }
 
     #[test]

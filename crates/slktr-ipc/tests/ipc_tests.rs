@@ -287,6 +287,7 @@ fn dvs_deck(deck: DeckId) -> DvsDeckStatus {
         input_gain_db: 12.5,
         threshold_db: -48.0,
         lead_in_seconds: 2.5,
+        lead_in_offset_secs: 12.5,
         swap_channels: true,
         on_signal_loss: DvsSignalLossPolicy::FallbackInt,
         hold_ms: 250,
@@ -329,6 +330,7 @@ fn dvs_telemetry(params: DvsTelemetryParams) -> DvsTelemetryResult {
         rate: -1.005,
         pitch_percent: 0.5,
         timecode_seconds: Some(61.125),
+        raw_timecode_seconds: Some(73.625),
         phase_radians: 1.5,
         phase_error: -0.01,
         dropped_frames: 3,
@@ -380,6 +382,13 @@ fn update_status() -> UpdateStatusResult {
     }
 }
 
+fn app_settings() -> AppSettingsResult {
+    AppSettingsResult {
+        tooltip_mode: TooltipMode::Simple,
+        locale: Locale::Es,
+    }
+}
+
 fn app_status() -> AppStatusResult {
     AppStatusResult {
         pid: 4242,
@@ -388,6 +397,8 @@ fn app_status() -> AppStatusResult {
             console: ConsoleKind::Dj,
             layout: LayoutKind::DualDeck,
         },
+        tooltip_mode: TooltipMode::Simple,
+        locale: Locale::Es,
         audio_running: true,
         master_deck: Some(DeckId::B),
         crossfader: -0.25,
@@ -429,6 +440,7 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             Command::AppPing(_) => pong("9.9.9"),
             Command::UpdateStatus(_) | Command::UpdateCheck(_) => Reply::Update(update_status()),
             Command::AppStatus(_) => Reply::AppStatus(Box::new(app_status())),
+            Command::AppSettings(_) | Command::AppSet(_) => Reply::AppSettings(app_settings()),
             Command::DeckStatus(p) => Reply::DeckStatus(Box::new(status(p.deck))),
             Command::MicStatus(_) | Command::MicSet(_) => Reply::MicStatus(Box::new(mic_status())),
             Command::FxStatus(_) | Command::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
@@ -473,6 +485,19 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
     assert_eq!(
         client.call::<AppStatus>(&NoParams {}).unwrap(),
         app_status()
+    );
+    assert_eq!(
+        client.call::<AppSettings>(&NoParams {}).unwrap(),
+        app_settings()
+    );
+    assert_eq!(
+        client
+            .call::<AppSet>(&AppSetParams {
+                tooltip_mode: Some(TooltipMode::Simple),
+                locale: Some(Locale::Es),
+            })
+            .unwrap(),
+        app_settings()
     );
     for deck in [DeckId::A, DeckId::B] {
         let params = DeckParams { deck };
@@ -628,6 +653,19 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         ("app.ping", json!({}), Command::AppPing(NoParams {})),
         ("app.status", Value::Null, Command::AppStatus(NoParams {})),
         (
+            "app.settings",
+            Value::Null,
+            Command::AppSettings(NoParams {}),
+        ),
+        (
+            "app.set",
+            json!({"tooltip_mode": "simple", "locale": "es"}),
+            Command::AppSet(AppSetParams {
+                tooltip_mode: Some(TooltipMode::Simple),
+                locale: Some(Locale::Es),
+            }),
+        ),
+        (
             "update.status",
             Value::Null,
             Command::UpdateStatus(NoParams {}),
@@ -717,13 +755,14 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             "dvs.set",
             json!({
                 "deck": "b", "dvs_enabled": true, "mode": "thru", "format": "serato_cd",
-                "on_signal_loss": "stop",
+                "on_signal_loss": "stop", "lead_in_offset_secs": 12.5,
             }),
             Command::DvsSet(DvsSetParams {
                 dvs_enabled: Some(true),
                 mode: Some(DvsMode::Thru),
                 format: Some(DvsTimecodeFormat::SeratoCd),
                 on_signal_loss: Some(DvsSignalLossPolicy::Stop),
+                lead_in_offset_secs: Some(12.5),
                 ..DvsSetParams::new(DeckId::B)
             }),
         ),
@@ -818,7 +857,7 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             }),
         ),
     ];
-    assert_eq!(Command::METHODS.len(), 34);
+    assert_eq!(Command::METHODS.len(), 36);
     for method in Command::METHODS {
         assert!(
             calls.iter().any(|call| call.0 == *method),
@@ -904,9 +943,15 @@ fn partial_updates_carry_each_setting_alone() {
         json!({"deck": "b"}),
         json!({
             "dvs_enabled": false, "mode": "int", "format": "mixvibes_vinyl", "riaa": false, "input_gain_db": 0.0,
-            "threshold_db": -48.0, "lead_in_seconds": 0.0, "swap_channels": false,
+            "threshold_db": -48.0, "lead_in_seconds": 0.0, "lead_in_offset_secs": 12.5,
+            "swap_channels": false,
             "on_signal_loss": "fallback_int", "hold_ms": 0, "auto_relock": false,
         }),
+    );
+    check(
+        AppSetParams::is_empty,
+        json!({}),
+        json!({"tooltip_mode": "simple", "locale": "es"}),
     );
 }
 
@@ -932,6 +977,11 @@ fn names_on_the_wire() {
         ),
         (json!(MidiRelativeEncoding::BinaryOffset), "binary_offset"),
         (json!(MidiRelativeEncoding::SignMagnitude), "sign_magnitude"),
+        (json!(TooltipMode::Detailed), "detailed"),
+        (json!(TooltipMode::Simple), "simple"),
+        (json!(TooltipMode::Off), "off"),
+        (json!(Locale::En), "en"),
+        (json!(Locale::Es), "es"),
     ] {
         assert_eq!(value, name);
     }
@@ -949,6 +999,18 @@ fn replies_from_an_older_app_still_load() {
     }
     check(&status(DeckId::A), "dvs");
     check(&app_status(), "audio");
+}
+
+/// An app from before tooltip settings were exposed still answers `app.status`.
+#[test]
+fn app_status_from_an_older_app_defaults_tooltip_mode_and_locale() {
+    let mut old = serde_json::to_value(app_status()).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    assert!(fields.remove("tooltip_mode").is_some());
+    assert!(fields.remove("locale").is_some());
+    let parsed: AppStatusResult = serde_json::from_value(old).unwrap();
+    assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
+    assert_eq!(parsed.locale, Locale::En);
 }
 
 #[test]
@@ -1062,6 +1124,7 @@ fn protocol_errors_leave_the_same_connection_usable() {
             ("dvs.set", r#"{"deck":"a","mode":"absolute"}"#),
             ("dvs.set", r#"{"deck":"a","gain_db":3}"#),
             ("dvs.set", r#"{"deck":"a","hold_ms":-1}"#),
+            ("dvs.set", r#"{"deck":"a","lead_in_offset_secs":"fast"}"#),
             ("dvs.calibrate", r#"{"deck":"a","action":"stop"}"#),
             ("dvs.calibrate", r#"{"deck":"a","extra":1}"#),
             ("dvs.telemetry", r#"{"deck":"a","scope":1}"#),
