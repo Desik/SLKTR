@@ -1,6 +1,6 @@
 ---
 title: Controls, MIDI and Presets
-description: Keyboard shortcuts, mouse wheel tuning, momentary HeldControls safety, MIDI Learn, controller presets and lights, and FX-scoped preset recall.
+description: Keyboard shortcuts, mouse wheel tuning, tooltips and language, momentary HeldControls safety, MIDI Learn, controller presets and lights, and FX-scoped preset recall.
 order: 3
 ---
 
@@ -40,6 +40,26 @@ SLKTR is built for live hands-on control across keyboard, mouse wheel, pointer, 
 
 Shortcuts are automatically ignored while you type in search boxes, Smart Crate editors, or tag dialogs.
 
+## Tooltips and language
+
+Hover over a control for 400 ms to show its tooltip. Tooltips close at once when you click, drag, scroll or press a key. Each tooltip can show the control's name, a short explanation and its shortcut.
+
+Open the top-left menu (`☰`) and use these rows under **GENERAL**:
+
+- **TOOLTIPS** chooses the detail level: **DETAILED** (name, explanation and shortcut), **SIMPLE** (name and shortcut only), or **OFF**.
+- **LANGUAGE** chooses the tooltip language: **EN** (English) or **ES** (Spanish).
+
+Both choices are saved in `settings.json` and take effect at once. Only tooltip text is translated; the rest of the interface and hardware faceplate labels stay in English, and shortcuts keep the same keys in both languages.
+
+From a terminal or an AI assistant, use the same settings:
+
+```powershell
+slktr-cli settings status
+slktr-cli settings set --tooltip-mode detailed --locale es
+```
+
+The JSON-RPC methods are `app.settings` and `app.set`, and the MCP tools are `slktr_app_settings` and `slktr_app_set`. `app.status` and `slktr_status` report `tooltip_mode` and `locale` too.
+
 ## Mouse wheel control
 
 Every knob and fader—including the crossfader, isolator faders, Mic strip controls, and Sound System FX Rack knobs—supports mouse wheel adjustment:
@@ -47,7 +67,7 @@ Every knob and fader—including the crossfader, isolator faders, Mic strip cont
 - **Normal scroll:** moves `2%` of full travel per notch.
 - **Fine scroll (`Shift` + wheel):** moves `0.2%` per notch.
 - **Mic HPF special step:** scrolling up from `OFF` (`0 Hz`) steps straight to `20 Hz`, and scrolling down below `20 Hz` snaps cleanly back to `OFF`.
-- **Event safety:** wheel events are consumed by the control under the cursor, clamped to its valid range, and ignored while a modal is open, `RESET LIBRARY` is armed, or **MIDI LEARN** is active.
+- **Event safety:** wheel events are consumed by the control under the cursor, kept within its valid range, and ignored while a modal is open, `RESET LIBRARY` is armed, or **MIDI LEARN** is active.
 
 ## Momentary controls (`HeldControls`)
 

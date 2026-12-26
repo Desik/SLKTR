@@ -6,7 +6,7 @@ order: 2
 
 # Signal Flow and FX
 
-SLKTR processes audio in one real-time stereo graph with zero audio-thread heap allocations. Every parameter change is smoothed at block or sample boundaries to prevent clicks and zipper noise.
+SLKTR processes audio in one real-time stereo graph with zero audio-thread heap allocations. Every parameter change is smoothed at block or sample boundaries to prevent clicks and zipper noise. When you apply audio settings or switch output devices, active outputs fade out over 8 ms before the streams change, and new streams fade in over 8 ms, so the main outputs do not click.
 
 ## Full signal path
 

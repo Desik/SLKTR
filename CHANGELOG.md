@@ -14,11 +14,12 @@
 ### Timecode vinyl (DVS)
 
 - **Timecode decoder.** Written in Rust, with settings for Serato vinyl and CD, Traktor vinyl and MixVibes vinyl. Traktor MK2 vinyl works for speed only (REL).
-- **Opt-in DVS feature gate.** DVS is off by default (`ENABLE DVS` in the General menu, or `slktr-cli dvs set a --dvs-enabled true`). While off, deck mode pills and `CAL` stay hidden and both decks remain in `INT`; turning DVS off returns both decks to `INT` and closes the scope.
+- **Opt-in DVS feature gate.** DVS is off by default (`ENABLE DVS` in the General menu, or `slktr-cli dvs set a --dvs-enabled true`). While off, Row 1 keeps `[FILE | LIVE]`, the DVS mode dropdown, Row 2 signal meter and `CAL` stay hidden, and both decks remain in `INT`; turning DVS off returns both decks to `INT` and closes the scope.
 - **Scope and calibration.** Open **CAL** on a deck to see the live Lissajous scope, levels, phase, RPM and pitch. A two-second calibration recommends the input gain and threshold.
 - **Software RIAA.** Correct the tone of a turntable connected to a line input without a phono preamp, with `-24` to `+48 dB` of input gain.
 - **Deck modes.** Choose `INT`, `ABS`, `REL` or `THRU` for each deck. `ABS` and `REL` play the loaded track from the record, and `THRU` plays the record itself through the deck's channel. The deck stays on **FILE**, and saved modes open their inputs when SLKTR starts.
 - **Signal loss.** Choose fallback, hold or stop for when the signal is lost.
+- **Sticker Lock.** In the scope window, `SET STICKER LOCK` anchors `ABS` timecode to the record position under the needle, and `RESET` returns the anchor to the start of the record. Set it from a script with `--lead-in-offset` (`0` to `3600` seconds). `REL` is not affected.
 
 ### MIDI controllers
 
@@ -30,26 +31,31 @@
 
 ### Control from outside the app (`slktr-cli` and `slktr-mcp`)
 
-- **Audio, DVS, MIDI and update commands.** Added `slktr-cli audio`, `slktr-cli dvs`, `slktr-cli midi` and `slktr-cli update [--check]`, 19 matching JSON-RPC methods and 19 MCP tools, for 38 tools in total.
+- **Audio, DVS, MIDI, settings and update commands.** Added `slktr-cli audio`, `slktr-cli dvs`, `slktr-cli midi`, `slktr-cli settings status|set` and `slktr-cli update [--check]`, 21 new JSON-RPC methods (36 in total) and 21 new MCP tools (40 in total).
+- **Tooltip settings from outside the app.** `app.settings` and `app.set`, `slktr-cli settings` and the `slktr_app_settings` and `slktr_app_set` MCP tools read and change the tooltip detail level and tooltip language (`en` or `es`). `app.status` and `slktr_status` also report both settings.
 - **Protection while playing.** `slktr-cli audio set` and `slktr_audio_set` refuse routing changes that would interrupt a playing deck unless you add `--force` or `force: true`. A change to the booth gain alone always applies.
-- **Live timecode readings.** `slktr-cli dvs telemetry <a|b> --watch` prints about ten lines a second.
-- **Fuller status.** App status now includes audio and cached update availability, and deck status includes the DVS mode and lock state.
+- **Live timecode readings.** `slktr-cli dvs telemetry <a|b> --watch` prints about ten lines a second. Telemetry reports the raw record position and the position after lead-in and Sticker Lock offsets.
+- **Fuller status.** App status now includes the tooltip mode and language, audio routing and cached update availability, and deck status includes the DVS mode and lock state.
 
 ### Interface, drag-and-drop and updates
 
-- **Background update checker.** Checks GitHub Releases on a background thread with a 24-hour local cache and silent offline failure. Shows a compact header pill when a newer release is available, with **CHECK FOR UPDATES** and **CHECK NOW** in the General menu.
+- **Background update checker.** Checks the website's static `latest.json` file first and falls back to the GitHub Releases API if that file cannot be fetched or read. Checks run on a background thread with a 24-hour local cache and silent offline failure. Shows a compact header pill when a newer release is available, with **CHECK FOR UPDATES**, **CHECK NOW** and **VIEW** in the General menu.
+- **Quieter audio changes.** Applying audio settings or switching devices fades active outputs out over 8 ms before streams change, and new streams fade in over 8 ms, so live speakers do not get a click.
+- **Audio devices scan without freezing the window.** Device lists load on a background thread and update when the scan finishes. Asking for another scan while one is running shares the scan already in progress.
 - **Audio I/O & DVS modal polish.** Opaque modal cards without open/close bleed-through, channel pairs disabled beyond each device's actual channel count, unified live engine status badge, single `RESCAN DEVICES` button, and ellipsis truncation on long deck titles.
 - **OS file-explorer drag-and-drop.** Drag audio files onto Deck A/B to load immediately, or drop files and folders onto the library table, crates, or queue with full-perimeter drop highlights and no splitter dead zones.
-- **Hover tooltips (Detailed / Simple / Off).** Hover over any control for 400 ms to see a viewport-clamped dark tooltip card with its name, plain-language description, and keyboard shortcut. Tooltips dismiss immediately on click, drag, scroll wheel, or key press so they stay out of your way while mixing. Switch between **DETAILED**, **SIMPLE**, and **OFF** under **TOOLTIPS** in the General menu (saved in `settings.json`, backed by a centralized locale-ready registry in `slktr-core`; hardware faceplate labels stay in universal English).
+- **Hardware-faithful deck header and transport.** Responsive deck identity keeps a locked `26 + 2 + 26 px` (`54 px`) two-row header footprint with DVS off or on: wide windows (`>= 1480 px`) show a `52×52` rotating platter plus baseline-aligned bold `DECK A` / `DECK B` beside the title; narrow windows (`< 1480 px`) split the left rail into exact `26 px` `A`/`B` and `26 px` `24×24` platter cells aligned with Row 1 and Row 2. DVS-off `FILE` decks use a classic solid deck-accent platter, DVS-on decks use a flat matte-black state-ring platter, and `LIVE` / `THRU` decks show a matte-black sonar dot indicator (deck accent for `LIVE`, amber for `THRU`). While DVS is on, Row 1 replaces `[FILE | LIVE]` with a compact colored DVS mode dropdown (`INT ▾` / `ABS ▾` / `REL ▾` / `THRU ▾`, 80 px popover) that never pulses or turns fault red or amber; Row 2 vertically centers metadata, the recessed five-bar signal meter, and colored-border `Q`, `SYNC`, and `MASTER` buttons with no phantom beat-pulse box when inactive; the right column locks `GAIN` (`28 px`) larger than `ZOOM` (`20 px`) and puts `KEY` below `+0.0%`; and the top-right `MIC` button matches `LIBRARY`, `CONSOLE`, and `SAMPLER` with purple border/fill parity.
+- **Non-redundant DVS cues (one job per element, one pulse max).** The solid platter ring shows locked (deck colour), stopped/idle/LIVE/THRU (dimmed), signal lost (pulsing solid red, the only pulse on a fault) and `FALLBACK INT` (static amber). Row 2's clickable recessed five-bar signal meter is visible in `INT`, `ABS` and `REL` (hidden in `THRU`, `LIVE`, and when DVS is off) and stays meter-only: 1–5 deck-accent bars lit by quality while locked, or all five bars unlit when idle, stopped or lost. The waveform bottom-center slot between the timestamps shows muted `0 RPM` when stopped in `ABS`/`REL`, stays blank while spinning, and switches to a flat borderless static alert strip (`SIGNAL LOST | CAL` or `FALLBACK INT | RE-LOCK | INT`) on fault or rescue. PLAY pulses calmly only when loaded and paused in `FILE` / `INT` (amber when paused in `FALLBACK INT`), stays solid when playing, and dims when overridden; overridden pitch and `SYNC` controls dim.
+- **Hover tooltips (Detailed / Simple / Off) in English and Spanish.** Hover over any control for 400 ms to see a dark tooltip card, kept inside the window, with its name, plain-language description, and keyboard shortcut. Tooltips dismiss immediately on click, drag, scroll wheel, or key press so they stay out of your way while mixing. Switch between **DETAILED**, **SIMPLE**, and **OFF** under **TOOLTIPS**, and choose **EN** or **ES** under **LANGUAGE**, in the General menu (saved in `settings.json`). Every control has Spanish text; shortcuts stay the same, and hardware faceplate labels stay in universal English.
 
 ### Known issues
 
-- **Not yet tested on real equipment.** Timecode and multi-channel audio were tested with simulated audio, not physical turntables or interfaces.
+- **Not yet tested on real equipment.** Timecode, Sticker Lock and multi-channel audio were tested with simulated audio, not physical turntables or interfaces.
 - **A lost turntable input does not come back by itself.** Reconnect it, then set the deck's DVS mode to `INT` and back.
 
 ### Documentation
 
-- **New guide.** Added [Hardware I/O and DVS](docs/hardware-io-and-dvs.md), and updated the MIDI, CLI and MCP guides.
+- **New guide.** Added [Hardware I/O and DVS](docs/hardware-io-and-dvs.md), and updated the Getting Started, Controls and MIDI, CLI and MCP guides and the README.
 
 ## 0.1.9 - 2026-12-24
 

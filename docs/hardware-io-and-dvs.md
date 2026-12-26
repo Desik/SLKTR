@@ -1,6 +1,6 @@
 ---
 title: Hardware I/O and DVS
-description: Route Master, Cue, Booth and deck inputs across audio interfaces, set up software RIAA, and calibrate timecode vinyl.
+description: Route Master, Cue, Booth and deck inputs across audio interfaces, set up software RIAA, and calibrate timecode vinyl with Sticker Lock.
 order: 5
 ---
 
@@ -12,7 +12,9 @@ This guide covers audio interfaces with more than two channels, turntables and t
 
 ## Open the audio settings
 
-Open the menu in the top bar and choose **AUDIO I/O & CHANNEL MATRIX**. Your edits do nothing until you press **APPLY**. If a setting cannot work, **APPLY** is dimmed and the reason is shown. **APPLY** works even while a deck is playing, and can interrupt the sound.
+Open the menu in the top bar and choose **AUDIO I/O & CHANNEL MATRIX**. Your edits do nothing until you press **APPLY**. If a setting cannot work, **APPLY** is dimmed and the reason is shown. **APPLY** works even while a deck is playing, and can interrupt the sound. To prevent clicks, SLKTR fades the active outputs out over 8 ms before it changes them, and new streams fade in over 8 ms.
+
+Device lists load in the background, so the window stays responsive while SLKTR asks your system about audio devices. If you ask for another scan while one is running, SLKTR shares the scan already in progress. Press **RESCAN DEVICES** in the window or the menu to ask for a fresh list. A finished scan updates the window and the dropdown lists.
 
 Click a device button for the next device. Right-click it for the previous one.
 
@@ -128,8 +130,8 @@ Connect the turntable's ground wire if you hear hum.
 DVS is **off by default** so DJs who do not use turntables keep a clean deck header.
 
 - Open the top-left menu and turn on **ENABLE DVS** in the General section (or run `slktr-cli dvs set a --dvs-enabled true`).
-- While DVS is off, the deck `INT / ABS / REL / THRU` pills and `CAL` button are hidden, **DVS SCOPE & CALIBRATION** is dimmed in the menu, and both decks stay in `INT`.
-- Turning **ENABLE DVS** off returns both decks to `INT`, stops any running calibration, and closes the scope window.
+- While DVS is off, Row 1 keeps `[FILE | LIVE]`, the DVS mode dropdown (`INT ▾` / `ABS ▾` / `REL ▾` / `THRU ▾`) and Row 2 signal meter are hidden, **DVS SCOPE & CALIBRATION** is dimmed in the menu, and both decks stay in `INT`.
+- Turning **ENABLE DVS** off returns both decks to `INT`, stops any running calibration, restores `[FILE | LIVE]` on Row 1, and closes the scope window.
 
 ### Supported formats
 
@@ -147,7 +149,7 @@ Choose the setting for the side you are playing. Normal speed means 33⅓ RPM.
 
 ### Calibrate
 
-1. Open **CAL** in the deck header, or **DVS SCOPE & CALIBRATION** in the menu. Choose the deck.
+1. Click the clickable Row 2 five-bar signal meter on the deck (ascending deck-accent bars while locked, or five unlit bars when idle, stopped or the signal is lost), press the contextual **CAL** button in the bottom-center waveform alert strip when the signal is lost, or choose **DVS SCOPE & CALIBRATION** in the menu. Choose the deck.
 2. Choose the timecode format, and **LINE** or **RIAA**.
 3. Leave the deck on **FILE** and choose **ABS** or **REL**. SLKTR opens the turntable input for you. You cannot calibrate in **INT**.
 4. Play the record at normal speed.
@@ -173,7 +175,7 @@ The window also shows **RPM**, **PITCH**, **TIMECODE**, **DROPPED FRAMES** and *
 
 ## Deck modes
 
-Each deck has four mode buttons. You can also map them to a controller with MIDI Learn.
+Each deck has four DVS modes in a compact Row 1 dropdown (`INT ▾` / `ABS ▾` / `REL ▾` / `THRU ▾`) that replaces `[FILE | LIVE]` while DVS is enabled. You can also map them to a controller with MIDI Learn.
 
 Keep the deck on **FILE** for all four modes. When you choose ABS, REL or THRU, SLKTR opens the deck's input without pausing the deck or switching it to **LIVE**. On **LIVE**, the loaded track does not play.
 
@@ -185,11 +187,71 @@ Keep the deck on **FILE** for all four modes. When you choose ABS, REL or THRU, 
 | **THRU** | The deck plays the record itself, like a normal vinyl channel. |
 
 - **After a restart:** SLKTR remembers each deck's mode and opens the turntable inputs it needs.
-- **Waiting for a signal:** after you choose ABS or REL, the deck stays under SLKTR's control until the timecode locks. The button is amber meanwhile.
+- **Waiting for a signal:** after you choose ABS or REL, the deck stays under SLKTR's control until the timecode locks. The mode label stays calm; the platter ring, signal meter and waveform alert show the timecode state.
 - **Jumps in ABS:** a cue, hot cue or beat jump switches the deck to REL, so the needle does not undo the jump. Press **ABS** to return to the needle position.
 - **Stopping the record:** the deck stops with it. This does not count as a lost signal.
 - **Lead-in:** `--lead-in-seconds` (`0` to `120`) sets the timecode position that plays the start of the track.
+- **Sticker Lock:** in `ABS`, `SET STICKER LOCK` anchors the start of the track to the record position under the needle. See [Sticker Lock](#sticker-lock).
+- **Deck header and platter:** the platter, linked source and mode dropdown, signal alerts and overridden controls work the same in every layout. See [Deck header and platter](#deck-header-and-platter).
 - **Remote control:** the CLI and MCP refuse play, pause and toggle unless the deck is in INT. They also refuse cue and beat jump in THRU.
+
+### Deck header and platter
+
+Every deck uses the same two-row header in compact and wide windows, on **FILE** and with DVS on.
+
+- **Vinyl platter and responsive deck identity:** wide windows (`>= 1480 px`) show a full `52×52` platter on the left rail with a bold deck-colored `DECK A` / `DECK B` label beside the track title on Row 1; narrow windows (`< 1480 px`) stack the bold `A` / `B` letter above a compact `24×24` platter on the left rail so track titles keep full width. The footprint stays identical whether DVS is on or off:
+  - **DVS off (`FILE`):** classic solid deck-accent platter (green for A, blue for B) with a black center spindle dot and thick black rotating radial marker.
+  - **DVS on (`INT`, `ABS`, `REL`, `SIGNAL LOST`, `FALLBACK INT`):** flat matte-black platter (`#0c0e0e`, zero grooves) with a solid outer state ring, rotating deck-accent cue marker, and small deck-accent center dot.
+  - **`LIVE` (DVS off) and `THRU` (DVS on):** a matte-black sonar indicator inside the same circular footprint, with a static outer ring (deck accent for `LIVE`, amber for `THRU`) and a centered dot radiating two compact sonar ripples.
+- **Row 1 source control (`[FILE | LIVE]` vs. DVS dropdown):** while DVS is off on a deck, Row 1 shows `[FILE | LIVE]`. While DVS is on, Row 1 replaces `[FILE | LIVE]` with the compact colored DVS mode dropdown (`INT ▾`, `ABS ▾`, `REL ▾`, `THRU ▾`) as the sole source selector, recovering ~85 px of horizontal width for track titles. Choosing `THRU` shows the connected hardware input identity (`VINYL THRU · Ch X/Y`) and the passthrough panel; choosing `INT`, `ABS` or `REL` returns cleanly to track view.
+- **Right-hand pitch column:** `KEY` (Key Lock) sits below the pitch readout (`+0.0%`) in the right-hand pitch column, beside the pitch controls.
+- **One job per element, one pulse max:** each DVS element shows one thing, and at most one element pulses at a time. In `SIGNAL LOST`, only the platter ring pulses. In `FALLBACK INT` while playing, nothing pulses; while paused, only `PLAY` pulses.
+- **Platter ring:** a solid ring around the platter (never dashed) shows the timecode state:
+
+  | Ring | What it means |
+  | --- | --- |
+  | Solid deck colour | Timecode is locked and the platter turns with the record, or a loaded `FILE` / `INT` deck is playing. |
+  | Dimmed deck colour | The record is stopped at `0 RPM` and the platter holds still, the deck is idle, or the deck is in `LIVE` or `THRU`. |
+  | Pulsing solid red | Timecode signal is lost. This is the only element that pulses during a fault. |
+  | Static solid amber | The deck is in `FALLBACK INT`, running on its own pitch fader. It never pulses. |
+
+- **DVS mode dropdown:** the Row 1 mode dropdown wears the active mode's color (deck accent for `ABS`/`REL`, amber for `THRU`, lit neutral for `INT`). It never pulses and never turns fault red or amber; the platter ring, signal slot and waveform alert show those states.
+- **Clickable Row 2 signal meter (recessed 5-bar well):** Row 2 beside the beat pulse, BPM, fixed-width key and `Q | SYNC | MASTER` strip holds a recessed dark-well clickable signal meter with five ascending vertical bars. It is visible in `INT`, `ABS` and `REL` while DVS is on so you can check lock or open **DVS SCOPE & CALIBRATION** before engaging vinyl control, and hidden in `THRU`, `LIVE` or when DVS is off. It never pulses and shows no text badge:
+  - Locked and spinning: 1 to 5 deck-accent bars lit left to right by live signal quality.
+  - Idle (`INT`), stopped (`0 RPM`), signal lost or `FALLBACK INT`: all five bars unlit.
+- **Waveform bottom-center slot (`0 RPM` and static alert strip):** the space along the bottom edge of the main waveform between the elapsed and remaining timestamps holds one calm status at a time (never overlapping, never pulsing):
+  - `ABS` or `REL` spinning normally, or `INT`, `THRU`, `LIVE` or DVS off: blank.
+  - `ABS` or `REL` healthy and stopped: a subtle muted monospace `0 RPM` label.
+  - Timecode fault: flat borderless static `SIGNAL LOST | CAL` strip (`CAL` opens **DVS SCOPE & CALIBRATION**).
+  - `FALLBACK INT`: flat borderless static `FALLBACK INT | RE-LOCK | INT` strip (`RE-LOCK` returns to timecode, `INT` switches the deck to internal control).
+- **PLAY button:** the PLAY button shows who owns the transport:
+
+  | Deck state | PLAY button |
+  | --- | --- |
+  | No track loaded, `LIVE`, or `THRU` | Dimmed and inactive |
+  | `ABS` or `REL`, spinning, stopped at `0 RPM`, or `SIGNAL LOST`, and not in `FALLBACK INT` | Dimmed and inactive, with no pulse |
+  | `FILE` / `INT` playing | Solid deck colour |
+  | `FILE` / `INT` paused or cued | Calm ~1 Hz deck-colour pulse (only when a track is loaded) |
+  | `FALLBACK INT` playing | Solid amber |
+  | `FALLBACK INT` paused | Pulsing amber (~1 Hz) |
+
+- **Overridden controls:** while DVS hardware owns a deck in `ABS`, `REL` or `THRU` and the deck is not in `FALLBACK INT`, the pitch fader, `0%` reset, `±8%` / `±12%` pitch range and nudge `+/-` buttons are dimmed, because the record or player sets the speed. `SYNC` is dimmed too while that timecode deck follows the other deck as master; `SYNC` stays lit when the timecode deck is the master. In `FALLBACK INT`, internal control returns, so `PLAY`, pitch and `SYNC` light up again.
+- **Tooltips:** hover these controls for a tooltip. All 145 `TooltipId` entries have English and Spanish text, including the mode dropdown, signal slot, `CAL` and `RE-LOCK`.
+
+### Sticker Lock
+
+Sticker Lock lets you choose where the track starts on an `ABS` record. It is useful when the timecode position at the start of the track does not match the record's printed zero point.
+
+Open **DVS SCOPE & CALIBRATION** from the menu, the Row 2 signal slot, or the contextual `CAL` alert, and find the **STICKER LOCK** row:
+
+- The readout shows the current offset in seconds, such as `0.00s`.
+- Play the timecode record in `ABS` and wait for the lock.
+- Press **SET STICKER LOCK**. SLKTR captures the current locked raw record position as the new zero point. The hint line shows the locked raw timecode position, or a message if there is no locked position to capture.
+- Press **RESET** to return the zero point to the start of the record (`0.00s`).
+
+In `ABS`, SLKTR subtracts both the lead-in and the Sticker Lock offset from the raw record position, and stops at the start of the track if the needle is behind the anchor. `REL` ignores both position offsets and follows only the record's speed.
+
+You can set the offset from a terminal with `--lead-in-offset` (`0` to `3600` seconds; values outside that range are limited to 0 or 3600). `dvs status` reports it as `lead_in_offset_secs`. Live telemetry includes both the raw record position (`raw_timecode_seconds`) and the position after offsets (`timecode_seconds`).
 
 ### If the signal is lost
 
@@ -202,6 +264,8 @@ When the signal disappears while the record is moving, the deck first keeps its 
 | **STOP** | Pauses. |
 
 The deck follows the record again when the signal returns. To stop that after a fallback or a pause, use `--auto-relock false`. Set the hold time with `--hold-ms` (`0` to `2000`).
+
+While the deck is in `FALLBACK INT`, the platter ring is static amber, the signal slot shows an unlit bar, and the waveform alert pill shows `FALLBACK INT | RE-LOCK | INT`. Press **RE-LOCK** to return to timecode control at once, or wait for the signal to return when auto-relock is on. When the signal is lost, the ring pulses red (the only pulsing element), the Row 2 signal slot shows an unlit bar, and the waveform alert pill shows `SIGNAL LOST | CAL`.
 
 ### Play real vinyl with THRU
 
@@ -217,17 +281,19 @@ slktr-cli audio set --output "My Interface" --master 1/2 --cue 3/4 --booth 5/6
 slktr-cli audio set --deck-a-in-device "My Interface" --deck-a-in 1/2
 
 slktr-cli dvs set a --mode rel --format serato_vinyl_a --riaa true
+slktr-cli dvs set a --lead-in-offset 12.5
+slktr-cli dvs set a --lead-in-seconds 2.5
 slktr-cli dvs calibrate a
 slktr-cli dvs telemetry a --watch
 ```
 
-While a deck is playing, `audio set` refuses changes that would interrupt it. Add `--force` to apply them anyway. A change to the booth level alone always applies.
+While a deck is playing, `audio set` refuses changes that would interrupt it. Add `--force` to apply them anyway. A change to the booth level alone always applies. Applying a new routing fades the active outputs out over 8 ms first, and new streams fade in over 8 ms.
 
-`dvs calibrate` returns at once. Follow it with `slktr-cli dvs status`, and apply the result in the app. See the [CLI and MCP Reference](cli-and-mcp.md) for every option.
+`dvs calibrate` returns at once. Follow it with `slktr-cli dvs status`, and apply the result in the app. See the [CLI and MCP Reference](cli-and-mcp.md) for every option, including `settings` and `update`.
 
 ## Known limits in 0.2.0
 
-- **Not yet tested on real equipment.** Tests used simulated audio, not physical turntables or multi-channel interfaces. Check every input, output and deck mode on your own equipment first.
+- **Not yet tested on real equipment.** Tests used simulated audio, not physical turntables or multi-channel interfaces. This includes Sticker Lock. Check every input, output and deck mode on your own equipment first.
 - **A lost turntable input does not come back by itself.** After you reconnect it, set DVS to **INT** and back. See [Reconnect a turntable input](#reconnect-a-turntable-input).
 - **The engine runs at 48 kHz only.** Your main output device must support it.
 - **ABS does not work with Traktor MK2 vinyl.** Use REL.

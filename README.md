@@ -30,7 +30,8 @@
 - **Use every output on your interface.** Send the main mix, headphones and booth to their own stereo outputs, and choose the inputs for each deck and the Mic.
 - **Your controller lights up.** Buttons follow what SLKTR is doing, pitch faders move more smoothly, and you can save a preset for each controller.
 - **Play your tracks from timecode vinyl.** Control a deck with a Serato, Traktor or MixVibes record, or play real vinyl through the deck with THRU. A live scope helps you calibrate. This has not been tested on physical turntables yet, so [check your setup first](docs/hardware-io-and-dvs.md#known-limits-in-020).
-- **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` can now read and change audio routing, timecode and MIDI settings.
+- **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` can now read and change audio routing, timecode, MIDI and tooltip settings, and check for updates. There are 36 JSON-RPC methods and 40 MCP tools.
+- **Tooltips in English or Spanish, and smoother audio changes.** Pick **EN** or **ES** under **LANGUAGE** in the General menu. Device lists load in the background, and applying audio settings fades cleanly so your speakers do not click.
 
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -40,9 +41,9 @@
 
 - [Getting Started](docs/getting-started.md) — install, audio outputs, LIVE deck inputs, Mic setup, crates, and first dub workflow
 - [Signal Flow and FX](docs/signal-flow-and-fx.md) — full routing diagram, Mic Channel DSP and Talkover rules, and Sound System FX Rack
-- [Controls, MIDI and Presets](docs/controls-and-midi.md) — keyboard shortcuts, mouse wheel tuning, `HeldControls`, MIDI Learn, 14-bit faders, encoders, controller lights, and presets
-- [Hardware I/O and DVS](docs/hardware-io-and-dvs.md) — multi-channel audio routing, software RIAA, timecode calibration, deck modes, and known limits
-- [CLI and MCP Reference](docs/cli-and-mcp.md) — `slktr-cli` commands (`deck`, `mic`, `fx`, `audio`, `dvs`, `midi`, `library`, `crates`), exit codes, TCP IPC, and all 36 `slktr-mcp` tools
+- [Controls, MIDI and Presets](docs/controls-and-midi.md) — keyboard shortcuts, mouse wheel tuning, tooltips and language, `HeldControls`, MIDI Learn, 14-bit faders, encoders, controller lights, and presets
+- [Hardware I/O and DVS](docs/hardware-io-and-dvs.md) — multi-channel audio routing, software RIAA, timecode calibration, Sticker Lock, deck modes, and known limits
+- [CLI and MCP Reference](docs/cli-and-mcp.md) — all 14 `slktr-cli` commands (`ping`, `status`, `settings`, `update`, `reload`, `deck`, `mic`, `fx`, `audio`, `dvs`, `midi`, `library`, `crates`, `smart-crates`), exit codes, all 36 JSON-RPC methods, TCP IPC, and all 40 `slktr-mcp` tools
 
 ## Downloads
 
@@ -163,11 +164,14 @@ Your system needs:
 <details>
 <summary><strong>Command line control · slktr-cli</strong></summary>
 
-`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS and MIDI commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
+`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS, MIDI, settings and update commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
 
 ```powershell
 .\slktr-cli ping                      # is SLKTR running?
 .\slktr-cli status                    # the app and both decks
+.\slktr-cli settings status           # tooltip mode and language
+.\slktr-cli settings set --tooltip-mode simple --locale es
+.\slktr-cli update --check            # check for a newer release now
 
 .\slktr-cli library scan "D:\Music"
 .\slktr-cli library analyze           # new and changed tracks
@@ -186,12 +190,13 @@ Your system needs:
 .\slktr-cli audio devices
 .\slktr-cli audio set --master 1/2 --cue 3/4 --booth 5/6
 .\slktr-cli dvs status
+.\slktr-cli dvs set a --lead-in-offset 12.5
 .\slktr-cli dvs calibrate a
 .\slktr-cli midi preset list
 .\slktr-cli midi learn start param:deck_a_pitch
 ```
 
-`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [CLI and MCP Reference](docs/cli-and-mcp.md) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, crates and Smart Crates.
+`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [CLI and MCP Reference](docs/cli-and-mcp.md) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, settings, updates, crates and Smart Crates.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -247,7 +252,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings, and MIDI ports, mappings and presets; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, and MIDI tools need SLKTR to be open. Library tools work without it. See [CLI and MCP Reference](docs/cli-and-mcp.md) for all 36 tools and resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; check for updates; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [CLI and MCP Reference](docs/cli-and-mcp.md) for all 40 tools and 3 resources.
 
 It comes with some safeguards:
 
@@ -256,6 +261,8 @@ It comes with some safeguards:
 - Misspelled or unknown arguments are refused, and long result lists are capped.
 - SLKTR refuses to load onto a playing deck or change a **LIVE** deck.
 - SLKTR refuses audio routing changes that would interrupt a playing deck, unless the assistant sends `force: true`.
+- Tooltip changes through `slktr_app_set` need at least one of `tooltip_mode` and `locale`, and save to `settings.json` at once.
+- Updates only show status or start a background check. Neither tool downloads or installs anything.
 
 An assistant with these tools can still start and stop audio, so think twice before connecting one during a live set.
 
