@@ -11,7 +11,8 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use slktr_core::audio::dvs::{
     DEFAULT_SCOPE_CAPACITY, DcBlocker, DvsBlock, DvsCalibrationState, DvsCalibrator, DvsConfig,
     DvsDeckSettings, DvsDecoder, DvsDriveAction, DvsMachine, DvsMachineState, DvsMode,
-    DvsStepInput, DvsTelemetryBus, LfsrTable, RiaaEq, TimecodeFormat, TimecodeId, scope_ring,
+    DvsStepInput, DvsTelemetryBus, LfsrTable, RiaaEq, TimecodeFormat, TimecodeId,
+    sanitize_lead_in_offset_secs, scope_ring,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
@@ -347,6 +348,8 @@ pub(crate) enum DvsCalibrateCmd {
 pub(crate) struct DvsSlotStatusBus {
     effective_mode: AtomicU8,
     machine_state: AtomicU8,
+    /// Sticker Lock offset, stored as `f32` bits for lock-free reads.
+    lead_in_offset_bits: AtomicU32,
     cal_seq: AtomicU64,
     cal_kind: AtomicU8,
     cal_a: AtomicU32,
@@ -360,6 +363,7 @@ impl DvsSlotStatusBus {
         Self {
             effective_mode: AtomicU8::new(encode_mode(DvsMode::Int)),
             machine_state: AtomicU8::new(encode_machine_state(DvsMachineState::Idle)),
+            lead_in_offset_bits: AtomicU32::new(0.0_f32.to_bits()),
             cal_seq: AtomicU64::new(0),
             cal_kind: AtomicU8::new(0),
             cal_a: AtomicU32::new(0),
@@ -374,6 +378,18 @@ impl DvsSlotStatusBus {
             .store(encode_mode(effective_mode), Ordering::Release);
         self.machine_state
             .store(encode_machine_state(state), Ordering::Release);
+    }
+
+    fn publish_lead_in_offset(&self, seconds: f32) {
+        let seconds = sanitize_lead_in_offset_secs(seconds);
+        self.lead_in_offset_bits
+            .store(seconds.to_bits(), Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn lead_in_offset_secs(&self) -> f32 {
+        let seconds = f32::from_bits(self.lead_in_offset_bits.load(Ordering::Acquire));
+        if seconds.is_finite() { seconds } else { 0.0 }
     }
 
     fn publish_calibration(&self, state: DvsCalibrationState) {
@@ -643,6 +659,8 @@ impl DvsDeckSlot {
                 }
                 self.status
                     .publish_machine(self.machine.effective_mode(), self.machine.state());
+                self.status
+                    .publish_lead_in_offset(sanitized.lead_in_offset_secs());
             }
             DvsAudioCommand::TransportJump => {
                 self.machine.on_transport_jump();
@@ -1496,6 +1514,25 @@ mod tests {
         drop(other);
         assert_eq!(kinds(&mut control), "cdtsdts");
         assert_eq!(Arc::strong_count(&table), decoders);
+    }
+
+    #[test]
+    fn configure_machine_publishes_the_clamped_sticker_lock_offset() {
+        let ([mut slot, _other], mut control) = dvs_bus();
+        let mut settings = DvsDeckSettings {
+            mode: DvsMode::Abs,
+            ..DvsDeckSettings::default()
+        };
+        for (sent_offset, expected) in [(-4.0, 0.0), (12.5, 12.5), (99_999.0, 3_600.0)] {
+            settings.lead_in_offset_secs = sent_offset;
+            sent(control.configure_machine(0, settings));
+            slot.drain_commands();
+            assert_eq!(
+                control.read_handles().status[0].lead_in_offset_secs(),
+                expected,
+                "{sent_offset}"
+            );
+        }
     }
 
     #[test]

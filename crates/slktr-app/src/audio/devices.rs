@@ -11,6 +11,8 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{SupportedBufferSize, SupportedStreamConfigRange};
 use slktr_core::audio::routing::{DeviceCapabilities, DeviceRef};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::mpsc;
 
 /// Rates offered to the user when a device supports a continuous range.
 const COMMON_RATES: [u32; 8] = [
@@ -143,6 +145,97 @@ pub(crate) fn enumerate(scope: Scope) -> Vec<DeviceCapabilities> {
         )
     });
     found
+}
+
+/// One host enumeration, run off the UI thread.
+pub(crate) type DeviceLister = Arc<dyn Fn() -> Vec<DeviceCapabilities> + Send + Sync>;
+
+/// Runs host device enumeration on a background thread and keeps the newest completed result.
+///
+/// `request` and `poll` only touch the channel and cache, so callers never wait for `cpal`.
+/// While a scan is running, further requests are coalesced into it instead of starting more
+/// host enumerations.
+pub(crate) struct DeviceScan {
+    list: Option<DeviceLister>,
+    running: Option<mpsc::Receiver<Vec<DeviceCapabilities>>>,
+    devices: Vec<DeviceCapabilities>,
+    generation: u64,
+}
+
+impl DeviceScan {
+    pub(crate) fn new(list: Option<DeviceLister>) -> Self {
+        Self {
+            list,
+            running: None,
+            devices: Vec::new(),
+            generation: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seeded(devices: Vec<DeviceCapabilities>) -> Self {
+        Self {
+            list: None,
+            running: None,
+            devices,
+            generation: 1,
+        }
+    }
+
+    pub(crate) fn devices(&self) -> &[DeviceCapabilities] {
+        &self.devices
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Starts a background enumeration when idle. Returns whether a new worker was started.
+    pub(crate) fn request(&mut self) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let Some(list) = self.list.clone() else {
+            return false;
+        };
+        let (send, receive) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("slktr-device-scan".into())
+            .spawn(move || {
+                let devices = list();
+                let _ = send.send(devices);
+            }) {
+            Ok(_) => {
+                self.running = Some(receive);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Checks for a finished scan without waiting. Returns true when the cache was replaced.
+    pub(crate) fn poll(&mut self) -> bool {
+        let Some(running) = self.running.as_ref() else {
+            return false;
+        };
+        match running.try_recv() {
+            Ok(devices) => {
+                self.running = None;
+                self.devices = devices;
+                self.generation = self.generation.saturating_add(1);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.running = None;
+                false
+            }
+        }
+    }
 }
 
 fn describe(host: &cpal::Host, device: &cpal::Device, scope: Scope) -> Option<DeviceCapabilities> {
@@ -288,5 +381,63 @@ mod tests {
                 assert_eq!(device_id(&found), Some(device.id));
             }
         }
+    }
+
+    #[test]
+    fn background_scan_requests_are_non_blocking_coalesced_and_update_the_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let scan_calls = calls.clone();
+        let list: DeviceLister = Arc::new(move || {
+            scan_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(Duration::from_secs(2));
+            vec![endpoint("scanned", "Scanned Interface", 2, 4)]
+        });
+        let mut scan = DeviceScan::new(Some(list));
+
+        let requested = Instant::now();
+        assert!(scan.request(), "the first request starts a worker");
+        assert!(
+            requested.elapsed() < Duration::from_millis(250),
+            "request blocked on host enumeration"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker did not start");
+
+        // Requests that overlap the blocked scan are folded into the one in flight.
+        assert!(!scan.request());
+        assert!(!scan.request());
+        let polled = Instant::now();
+        assert!(!scan.poll(), "poll must not wait for the running scan");
+        assert!(polled.elapsed() < Duration::from_millis(50));
+        assert!(scan.devices().is_empty());
+        assert_eq!(scan.generation(), 0);
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "overlapping requests started more than one scan"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !scan.poll() {
+            assert!(Instant::now() < deadline, "background scan did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(scan.generation(), 1);
+        assert_eq!(scan.devices().len(), 1);
+        assert_eq!(scan.devices()[0].name, "Scanned Interface");
     }
 }

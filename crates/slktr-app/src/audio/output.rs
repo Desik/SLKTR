@@ -44,6 +44,16 @@ const BLOCK_FRAMES: usize = 1_024;
 /// A shorter run means the device fails on opening, and retrying would loop.
 const STABLE_RUN: Duration = Duration::from_secs(5);
 
+/// Length of the linear fade-in and fade-out applied when an output stream starts or stops.
+const OUTPUT_RAMP_MS: u64 = 8;
+
+/// Longest the control thread waits for active streams to finish a fade-out before an APPLY
+/// rebuild. A dead or disconnected stream can never hold the UI longer than this.
+const FADE_OUT_WAIT: Duration = Duration::from_millis(30);
+
+/// Sleep between polls of the fade-out completion flag.
+const FADE_OUT_POLL: Duration = Duration::from_millis(1);
+
 const PHONES_OFF: &str = "PHONES OFF / SPLIT";
 const STALLED: &str = "the audio device has stopped responding";
 
@@ -424,6 +434,169 @@ fn recover_core(retire: &DspReturn) -> Option<Box<RenderCore>> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Click-free stream ramps
+
+/// Frames in the linear start/stop ramp at `sample_rate`: 8 ms, clamped to at least one frame.
+fn ramp_frames(sample_rate: u32) -> u32 {
+    ((u64::from(sample_rate) * OUTPUT_RAMP_MS) / 1_000).max(1) as u32
+}
+
+/// Lock-free fade-out request and completion flag shared by one stream's audio callback and
+/// the controller. The callback only reads `fade_out` and writes `done`; the control thread only
+/// writes `fade_out` and reads `done`. No lock is ever taken on the audio thread.
+struct RampControl {
+    fade_out: AtomicBool,
+    done: AtomicBool,
+}
+
+impl RampControl {
+    fn new() -> Self {
+        Self {
+            fade_out: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    /// Asks the callback to fade to silence. Returns `true` while the stream has not yet
+    /// confirmed silence, so the caller knows whether waiting can help.
+    fn request_fade_out(&self) -> bool {
+        self.fade_out.store(true, Ordering::Release);
+        !self.done.load(Ordering::Acquire)
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+/// Audio-thread-only linear gain ramp owned by one stream callback. It allocates nothing, takes
+/// no lock and never blocks. A new stream starts at 0.0 and reaches 1.0 over 8 ms (fade-in). A
+/// fade-out request ramps from the current gain down to 0.0, sets the completion flag and holds
+/// silence until the stream is torn down.
+///
+/// The mutable state sits in relaxed atomics only so the Rune callback can implement `Fn` like
+/// its API requires. Only the stream's single audio thread ever reads or writes that state.
+struct OutputRamp {
+    gain: AtomicU32,
+    step: AtomicU32,
+    inv_frames: f32,
+    frames: u32,
+    remaining: AtomicU32,
+    fading_out: AtomicBool,
+    silent: AtomicBool,
+}
+
+impl OutputRamp {
+    fn new(sample_rate: u32) -> Self {
+        let frames = ramp_frames(sample_rate);
+        let inv_frames = 1.0 / frames as f32;
+        Self {
+            gain: AtomicU32::new(0.0_f32.to_bits()),
+            step: AtomicU32::new(inv_frames.to_bits()),
+            inv_frames,
+            frames,
+            remaining: AtomicU32::new(frames),
+            fading_out: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+        }
+    }
+
+    fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::Relaxed)
+    }
+
+    /// Applies the ramp gain to a rendered interleaved block and advances one frame per frame.
+    /// On a fade-out request the ramp turns around from its current gain, so stopping during
+    /// fade-in still glides to zero without a jump. Once silent, every later block is zeros and
+    /// the completion flag is set for the control thread.
+    fn apply(&self, output: &mut [f32], channels: usize, control: &RampControl) {
+        if self.is_silent() {
+            output.fill(0.0);
+            return;
+        }
+        let mut gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
+        let mut step = f32::from_bits(self.step.load(Ordering::Relaxed));
+        let mut remaining = self.remaining.load(Ordering::Relaxed);
+        let mut fading_out = self.fading_out.load(Ordering::Relaxed);
+        let mut silent = false;
+        if !fading_out && control.fade_out.load(Ordering::Acquire) {
+            fading_out = true;
+            if gain > 0.0 {
+                step = gain * self.inv_frames;
+                remaining = self.frames;
+            } else {
+                gain = 0.0;
+                silent = true;
+                control.mark_done();
+            }
+        }
+        let channels = channels.max(1);
+        for frame in output.chunks_mut(channels) {
+            if silent {
+                frame.fill(0.0);
+                continue;
+            }
+            for sample in frame {
+                *sample *= gain;
+            }
+            if remaining == 0 {
+                continue;
+            }
+            remaining -= 1;
+            if fading_out {
+                if remaining == 0 {
+                    gain = 0.0;
+                    silent = true;
+                    control.mark_done();
+                } else {
+                    gain = (gain - step).max(0.0);
+                }
+            } else if remaining == 0 {
+                gain = 1.0;
+            } else {
+                gain = (gain + step).min(1.0);
+            }
+        }
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.step.store(step.to_bits(), Ordering::Relaxed);
+        self.remaining.store(remaining, Ordering::Relaxed);
+        if fading_out {
+            self.fading_out.store(true, Ordering::Relaxed);
+        }
+        if silent {
+            self.silent.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Triggers the fade-out on every control in `controls` and waits, bounded by `timeout`, for
+/// each stream to confirm silence. The wait polls with short sleeps and returns at once when
+/// every stream is already silent, so a dead or disconnected stream can never hang the caller.
+fn wait_for_ramp_out(controls: &[Option<&RampControl>], timeout: Duration) {
+    let mut pending = false;
+    for control in controls.iter().flatten() {
+        pending |= control.request_fade_out();
+    }
+    if !pending {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    for control in controls.iter().flatten() {
+        while !control.is_done() {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            std::thread::sleep((deadline - now).min(FADE_OUT_POLL));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Opening streams
 
 enum Backend {
@@ -431,17 +604,29 @@ enum Backend {
     Cpal(cpal::Stream),
 }
 
-/// Opens and starts an output stream. `render` fills interleaved `f32` blocks; devices that need
-/// another sample format get a conversion through a buffer allocated here.
+/// Opens and starts an output stream. `mix` fills interleaved `f32` blocks; devices that need
+/// another sample format get a conversion through a buffer allocated here. Every stream plays
+/// through an [`OutputRamp`]: it fades in on start and fades out to silence when `ramp` asks.
 fn start_stream(
     endpoint: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
     generation: u64,
     health: Arc<StreamHealth>,
-    mut render: impl FnMut(&mut [f32]) + Send + 'static,
+    ramp: Arc<RampControl>,
+    mut mix: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<cpal::Stream, String> {
     let on_error = move |error: cpal::Error| health.record(generation, classify(error.kind()));
+    let channels = usize::from(config.channels).max(1);
+    let output_ramp = OutputRamp::new(config.sample_rate);
+    let mut render = move |output: &mut [f32]| {
+        if output_ramp.is_silent() {
+            output.fill(0.0);
+            return;
+        }
+        mix(output);
+        output_ramp.apply(output, channels, &ramp);
+    };
     let stream = match format {
         SampleFormat::F32 => endpoint.build_output_stream::<f32, _, _>(
             config,
@@ -496,16 +681,26 @@ fn rune_spec() -> AudioOutputSpec {
     AudioOutputSpec::new(rune::SampleFormat::F32, ENGINE_RATE, 2)
 }
 
-fn rune_render_spec(shared: Arc<Shared>, core: Box<RenderCore>) -> (AudioOutputSpec, DspReturn) {
+fn rune_render_spec(
+    shared: Arc<Shared>,
+    core: Box<RenderCore>,
+    control: Arc<RampControl>,
+) -> (AudioOutputSpec, DspReturn) {
     let (lease, retire) = RenderLease::new(StreamDsp { shared, core });
     // Rune asks for a shared callback. Only its one render thread ever locks this, so the lock
     // always succeeds and never waits.
     let lease = Mutex::new(lease);
+    let output_ramp = OutputRamp::new(ENGINE_RATE);
     let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
         let channels = usize::from(info.channels()).max(1);
-        match lease.try_lock() {
-            Ok(mut lease) => lease.render(output, channels),
-            Err(_) => output.fill(0.0),
+        if output_ramp.is_silent() {
+            output.fill(0.0);
+        } else {
+            match lease.try_lock() {
+                Ok(mut lease) => lease.render(output, channels),
+                Err(_) => output.fill(0.0),
+            }
+            output_ramp.apply(output, channels, &control);
         }
         output.len() / channels
     };
@@ -517,8 +712,12 @@ fn rune_render_spec(shared: Arc<Shared>, core: Box<RenderCore>) -> (AudioOutputS
     (spec, retire)
 }
 
-fn open_rune_default(shared: Arc<Shared>, core: Box<RenderCore>) -> RuneOpened {
-    let (spec, retire) = rune_render_spec(shared.clone(), core);
+fn open_rune_default(
+    shared: Arc<Shared>,
+    core: Box<RenderCore>,
+    ramp: Arc<RampControl>,
+) -> RuneOpened {
+    let (spec, retire) = rune_render_spec(shared.clone(), core, Arc::clone(&ramp));
     let error = match AudioOutput::open(spec) {
         Ok(output) => {
             output.play();
@@ -536,7 +735,7 @@ fn open_rune_default(shared: Arc<Shared>, core: Box<RenderCore>) -> RuneOpened {
     let mut idle = None;
     if let Some(core) = recover_core(&retire) {
         // Keep the mixer running on a silent clock, so the app still works without a device.
-        let (spec, retire) = rune_render_spec(shared, core);
+        let (spec, retire) = rune_render_spec(shared, core, ramp);
         match AudioOutput::open_silent(spec) {
             Ok(output) => {
                 output.play();
@@ -669,6 +868,8 @@ struct MainStream {
     backend: Backend,
     generation: u64,
     health: Arc<StreamHealth>,
+    /// Lock-free fade-out handshake with the running stream callback.
+    ramp: Arc<RampControl>,
     /// The named device in use; `None` for System Default.
     selected: Option<DeviceRef>,
     /// The real device behind `selected`, when known.
@@ -683,6 +884,8 @@ struct SeparateStream {
     _backend: Backend,
     generation: u64,
     health: Arc<StreamHealth>,
+    /// Lock-free fade-out handshake with the running stream callback.
+    ramp: Arc<RampControl>,
     device: DeviceRef,
     pair: ChannelPair,
     opened: Instant,
@@ -958,6 +1161,7 @@ impl OutputController {
 
         let generation = self.issue_generation();
         let health = Arc::new(StreamHealth::default());
+        let ramp = Arc::new(RampControl::new());
         let channels = usize::from(config.channels);
         let stream = loop {
             let core = self
@@ -974,6 +1178,7 @@ impl OutputController {
                 format,
                 generation,
                 health.clone(),
+                Arc::clone(&ramp),
                 move |output| lease.render(output, channels),
             );
             match started {
@@ -1003,6 +1208,7 @@ impl OutputController {
             backend: Backend::Cpal(stream),
             generation,
             health,
+            ramp,
             selected: device.clone().filter(|_| named),
             endpoint: device,
             silent: false,
@@ -1021,7 +1227,8 @@ impl OutputController {
             self.note = "Audio unavailable: previous output stream is still retiring".to_owned();
             return;
         };
-        let opened = open_rune_default(shared.clone(), core);
+        let ramp = Arc::new(RampControl::new());
+        let opened = open_rune_default(shared.clone(), core, Arc::clone(&ramp));
         self.main_retire = opened.retire;
         self.idle = opened.idle;
         self.note = opened.note;
@@ -1029,6 +1236,7 @@ impl OutputController {
             backend: Backend::Rune(opened.output),
             generation,
             health: Arc::default(),
+            ramp,
             selected: None,
             endpoint,
             silent: opened.silent,
@@ -1154,6 +1362,7 @@ impl OutputController {
         }
         let generation = self.issue_generation();
         let health = Arc::new(StreamHealth::default());
+        let ramp = Arc::new(RampControl::new());
         let (producer, consumer) = cue_ring();
         let mut receiver = CueReceiver::with_pair(consumer, ENGINE_RATE, config.sample_rate, pair);
         let channels = usize::from(config.channels);
@@ -1163,6 +1372,7 @@ impl OutputController {
             format,
             generation,
             health.clone(),
+            Arc::clone(&ramp),
             move |output| receiver.render(output, channels),
         )?;
         // When another device is replaced, its route stays dedicated until here, so cue never
@@ -1178,6 +1388,7 @@ impl OutputController {
             _backend: Backend::Cpal(stream),
             generation,
             health,
+            ramp,
             device,
             pair,
             opened: Instant::now(),
@@ -1399,6 +1610,25 @@ impl OutputController {
     reason = "called once engine.rs and main.rs adopt AudioRoutingConfig"
 )]
 impl OutputController {
+    /// Starts the fade-out ramp on every active stream and waits, bounded, for their audio
+    /// threads to reach silence. Called before an APPLY rebuild drops output devices, so the cut
+    /// never clicks. A stalled or disconnected stream costs at most [`FADE_OUT_WAIT`].
+    fn fade_out_outputs(&mut self) {
+        let main = self.main.as_ref().map(|main| main.ramp.as_ref());
+        let cue = self.cue.as_ref().map(|stream| stream.ramp.as_ref());
+        let booth = self.booth.as_ref().map(|stream| stream.ramp.as_ref());
+        wait_for_ramp_out(&[main, cue, booth], FADE_OUT_WAIT);
+    }
+
+    /// The same bounded fade-out for one separate bus before APPLY changes its route.
+    fn fade_out_separate(&mut self, role: Role) {
+        let control = self
+            .separate(role)
+            .as_ref()
+            .map(|stream| stream.ramp.as_ref());
+        wait_for_ramp_out(&[control], FADE_OUT_WAIT);
+    }
+
     /// Applies a complete routing. Invalid settings are refused before any stream is touched.
     /// Missing devices are not an error: they fall back, and [`Self::hotplug`] says so.
     ///
@@ -1418,14 +1648,20 @@ impl OutputController {
         let old = std::mem::replace(&mut self.wanted, config);
         self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
         if restarts_main {
+            // APPLY replaces the main device or layout, and with it every stream. Fade all live
+            // streams to silence first; the audio threads run the ramp lock-free and the wait is
+            // bounded so a stalled or dead device cannot hang the UI.
+            self.fade_out_outputs();
             self.automatic_fallback = false;
             self.open_wanted(&shared);
             return Ok(());
         }
         if old.cue != self.wanted.cue || !self.role_satisfied(Role::Cue) {
+            self.fade_out_separate(Role::Cue);
             self.refresh_role(Role::Cue);
         }
         if old.booth != self.wanted.booth || !self.role_satisfied(Role::Booth) {
+            self.fade_out_separate(Role::Booth);
             self.refresh_role(Role::Booth);
         }
         self.update_state();
@@ -1716,6 +1952,7 @@ mod tests {
             ),
             generation: 7,
             health: health.clone(),
+            ramp: Arc::new(RampControl::new()),
             device: DeviceRef::from_name("phones"),
             pair: ChannelPair::CH_1_2,
             opened: Instant::now(),
@@ -1867,5 +2104,197 @@ mod tests {
                 "System Default is already open as the main stereo endpoint"
             );
         }
+    }
+
+    #[test]
+    fn output_ramp_fades_in_from_zero_to_unity_within_ten_ms() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let frames = ramp_frames(rate) as usize;
+            let millis = frames as f64 / f64::from(rate) * 1_000.0;
+            assert!(
+                (5.0..=10.0).contains(&millis),
+                "{rate} Hz: ramp lasts {millis:.2} ms, expected 5-10 ms"
+            );
+
+            let control = RampControl::new();
+            let ramp = OutputRamp::new(rate);
+            let channels = 2usize;
+            let block_frames = 128usize;
+            let mut gains = Vec::with_capacity(frames + block_frames * 2);
+            while gains.len() < frames + block_frames {
+                let mut block = vec![1.0f32; block_frames * channels];
+                ramp.apply(&mut block, channels, &control);
+                gains.extend(block.chunks_exact(channels).map(|frame| frame[0]));
+            }
+
+            assert_eq!(gains[0], 0.0, "{rate} Hz: fade-in must start at 0.0");
+            assert!(
+                gains
+                    .iter()
+                    .all(|gain| gain.is_finite() && (0.0..=1.0).contains(gain)),
+                "{rate} Hz: gain left 0..=1 or became non-finite"
+            );
+            for pair in gains.windows(2) {
+                assert!(
+                    pair[1] >= pair[0],
+                    "{rate} Hz: fade-in went backwards from {} to {}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            let reached = gains
+                .iter()
+                .position(|gain| *gain == 1.0)
+                .expect("fade-in never reached 1.0");
+            let reached_ms = reached as f64 / f64::from(rate) * 1_000.0;
+            assert!(
+                (5.0..=10.0).contains(&reached_ms),
+                "{rate} Hz: reached 1.0 after {reached_ms:.2} ms"
+            );
+            assert!(
+                gains[reached..].iter().all(|gain| *gain == 1.0),
+                "{rate} Hz: gain did not stay at 1.0 after the ramp"
+            );
+            let first_step = gains[1] - gains[0];
+            assert!(
+                (first_step - 1.0 / frames as f32).abs() < 1.0e-6,
+                "{rate} Hz: fade-in is not linear: first step {first_step}"
+            );
+            assert!(!control.is_done(), "fade-in must not mark fade-out done");
+        }
+    }
+
+    #[test]
+    fn output_ramp_fades_out_smoothly_sets_done_and_holds_silence() {
+        let rate = 48_000;
+        let frames = ramp_frames(rate) as usize;
+        let channels = 6usize;
+        let control = RampControl::new();
+        let ramp = OutputRamp::new(rate);
+
+        // Run out the fade-in, then check the next block passes through at full gain.
+        let mut block = vec![1.0f32; 512 * channels];
+        ramp.apply(&mut block, channels, &control);
+        let mut block = vec![0.75f32; 128 * channels];
+        ramp.apply(&mut block, channels, &control);
+        assert!(block.iter().all(|sample| *sample == 0.75));
+        assert!(!control.is_done());
+
+        assert!(control.request_fade_out(), "the stream was not yet silent");
+        let block_frames = 64usize;
+        assert_eq!(frames % block_frames, 0);
+        let mut levels = Vec::with_capacity(frames + block_frames * 2);
+        for block_index in 0..(frames / block_frames + 2) {
+            let mut block = vec![1.0f32; block_frames * channels];
+            ramp.apply(&mut block, channels, &control);
+            for frame in block.chunks_exact(channels) {
+                assert!(
+                    frame.iter().all(|sample| *sample == frame[0]),
+                    "fade-out must apply the same gain to every channel"
+                );
+                levels.push(frame[0]);
+            }
+            if block_index < frames / block_frames - 1 {
+                assert!(
+                    !control.is_done(),
+                    "fade-out reported done after {} frames",
+                    (block_index + 1) * block_frames
+                );
+            }
+            if block_index == frames / block_frames - 1 {
+                assert!(
+                    control.is_done(),
+                    "fade-out did not report done after {frames} frames"
+                );
+            }
+        }
+
+        assert_eq!(
+            levels[0], 1.0,
+            "fade-out must start from the current full gain"
+        );
+        for pair in levels[..frames].windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "fade-out did not fall smoothly from {} to {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(
+            (0.0..=1.0 / frames as f32).contains(&levels[frames - 1]),
+            "last ramp frame was {}",
+            levels[frames - 1]
+        );
+        assert!(
+            levels[frames..].iter().all(|level| *level == 0.0),
+            "the stream did not hold silence after the fade-out"
+        );
+        // Further callbacks stay silent.
+        let mut block = vec![1.0f32; 128 * channels];
+        ramp.apply(&mut block, channels, &control);
+        assert!(block.iter().all(|sample| *sample == 0.0));
+        assert!(ramp.is_silent() && control.is_done());
+
+        // A fade-out requested during fade-in turns around from the current gain with no jump.
+        let control = RampControl::new();
+        let ramp = OutputRamp::new(rate);
+        let mut block = vec![1.0f32; block_frames * 2];
+        ramp.apply(&mut block, 2, &control);
+        let last_before = block.as_chunks::<2>().0.last().unwrap()[0];
+        assert!(last_before > 0.0 && last_before < 0.2);
+        assert!(control.request_fade_out());
+        let mut levels = Vec::new();
+        for _ in 0..(frames / block_frames + 2) {
+            let mut block = vec![1.0f32; block_frames * 2];
+            ramp.apply(&mut block, 2, &control);
+            levels.extend(block.as_chunks::<2>().0.iter().map(|frame| frame[0]));
+        }
+        let step = 1.0 / frames as f32;
+        assert!(
+            levels[0] >= last_before && levels[0] - last_before <= step + 1.0e-6,
+            "fade-out jumped from {last_before} to {}",
+            levels[0]
+        );
+        for pair in levels[..frames].windows(2) {
+            assert!(pair[1] < pair[0], "mid fade-in turn-around went up");
+        }
+        assert!(control.is_done(), "mid fade-in turn-around never finished");
+        assert!(levels[frames..].iter().all(|level| *level == 0.0));
+    }
+
+    #[test]
+    fn fade_out_wait_is_bounded_and_returns_at_once_when_already_silent() {
+        // A stream whose callback never fires again must not hold the caller past the timeout.
+        let stalled = RampControl::new();
+        let started = Instant::now();
+        wait_for_ramp_out(&[Some(&stalled)], Duration::from_millis(25));
+        let elapsed = started.elapsed();
+        assert!(stalled.fade_out.load(Ordering::Acquire));
+        assert!(!stalled.is_done());
+        assert!(
+            elapsed >= Duration::from_millis(20),
+            "wait returned before the timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "wait was not bounded: {elapsed:?}"
+        );
+
+        // Once the callback has finished the ramp, the same wait returns promptly.
+        let control = RampControl::new();
+        let ramp = OutputRamp::new(48_000);
+        let mut block = vec![1.0f32; 512 * 2];
+        ramp.apply(&mut block, 2, &control);
+        assert!(control.request_fade_out());
+        let mut block = vec![1.0f32; ramp_frames(48_000) as usize * 2];
+        ramp.apply(&mut block, 2, &control);
+        assert!(control.is_done());
+        let started = Instant::now();
+        wait_for_ramp_out(&[Some(&control)], Duration::from_millis(30));
+        assert!(
+            started.elapsed() < Duration::from_millis(10),
+            "waited on a stream that was already silent"
+        );
     }
 }

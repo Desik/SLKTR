@@ -12,6 +12,7 @@ use super::clock::{ClockBus, ClockFrame, DeckClockInput, MasterClock};
 use super::deck::{Deck, DeckDrive};
 use super::deck_load::{DeckLoad, DeckLoadSlot, LandedDeckLoad};
 use super::demo;
+use super::devices::{DeviceLister, DeviceScan};
 use super::dvs_bus::{
     DVS_DECKS, DvsBusControl, DvsCalibrateCmd, DvsDeckSlot, DvsReadHandles, dvs_bus,
 };
@@ -1030,7 +1031,13 @@ pub struct Engine {
     input: Arc<Mutex<LiveInputController>>,
     dvs: Mutex<DvsBusControl>,
     dvs_handles: DvsReadHandles,
-    devices_cache: Mutex<(u64, Vec<DeviceCapabilities>)>,
+    /// Background enumeration shared by every UI list, modal and IPC snapshot.
+    device_scan: Mutex<DeviceScan>,
+    /// Input list handed to the capture controller without touching `cpal` on the UI thread.
+    input_device_cache: Arc<Mutex<Vec<InputDeviceInfo>>>,
+    /// Set while a finished cache is being delivered to the audio modal, so that refresh does
+    /// not start another scan from inside the poll handler.
+    defer_next_device_refresh: AtomicBool,
     output_scan: Mutex<OutputScan>,
 }
 
@@ -1081,6 +1088,129 @@ impl OutputScan {
     }
 }
 
+// The direct host helpers stay available for diagnostics and tests. UI paths read the cache.
+const _: fn() -> Vec<super::output::OutputDevice> = super::output::output_devices;
+const _: fn(Option<&str>) -> Vec<super::output::OutputDevice> =
+    super::output::phones_output_devices;
+const _: fn(Option<&str>, bool) -> bool = super::output::supports_main_ch34;
+
+fn output_devices_from(devices: &[DeviceCapabilities]) -> Vec<super::output::OutputDevice> {
+    devices
+        .iter()
+        .filter(|device| device.output_channels > 0)
+        .map(|device| super::output::OutputDevice {
+            id: (!device.id.is_empty()).then(|| device.id.clone()),
+            name: device.name.clone(),
+            is_default: device.default_output,
+            channels: device.output_channels,
+        })
+        .collect()
+}
+
+fn phones_output_devices_from(
+    main_device: Option<&str>,
+    devices: &[DeviceCapabilities],
+) -> Vec<super::output::OutputDevice> {
+    let excluded = main_device.map(str::to_owned).or_else(|| {
+        devices
+            .iter()
+            .find(|device| device.default_output)
+            .map(|device| device.name.clone())
+    });
+    let mut outputs = output_devices_from(devices);
+    if let Some(excluded) = excluded {
+        outputs.retain(|device| device.name != excluded);
+    }
+    outputs
+}
+
+fn main_supports_ch34_from(
+    device_name: Option<&str>,
+    headless: bool,
+    devices: &[DeviceCapabilities],
+) -> bool {
+    if headless {
+        return false;
+    }
+    let endpoint = match device_name {
+        Some(name) => devices
+            .iter()
+            .find(|device| device.output_channels > 0 && device.name == name),
+        None => devices
+            .iter()
+            .find(|device| device.output_channels > 0 && device.default_output),
+    };
+    endpoint.is_some_and(|device| {
+        device.output_channels >= 4 && device.sample_rates.contains(&ENGINE_RATE)
+    })
+}
+
+fn output_catalog_from(
+    selected: Option<&str>,
+    endpoint_name: Option<&str>,
+    headless: bool,
+    devices: &[DeviceCapabilities],
+) -> (
+    Vec<super::output::OutputDevice>,
+    Vec<super::output::OutputDevice>,
+    bool,
+) {
+    let outputs = output_devices_from(devices);
+    let excluded = selected.or(endpoint_name);
+    let phones = outputs
+        .iter()
+        .filter(|device| excluded.is_none_or(|name| device.name != name))
+        .cloned()
+        .collect();
+    let main_has_four = match selected {
+        Some(name) => outputs
+            .iter()
+            .find(|device| device.name == name)
+            .is_some_and(|device| device.channels >= 4),
+        None => outputs
+            .iter()
+            .find(|device| device.is_default)
+            .is_some_and(|device| device.channels >= 4),
+    };
+    let main_ch34 = main_has_four && main_supports_ch34_from(selected, headless, devices);
+    (outputs, phones, main_ch34)
+}
+
+/// Derives the capture controller's list from the same enumeration as the audio matrix.
+fn input_devices_from(devices: &[DeviceCapabilities]) -> Vec<InputDeviceInfo> {
+    devices
+        .iter()
+        .filter(|device| device.input_channels > 0)
+        .map(|device| InputDeviceInfo {
+            name: device.name.clone(),
+            is_default: device.default_input,
+            id: (!device.id.is_empty()).then(|| device.id.clone()),
+            channels: device.input_channels.min(32),
+            sample_rate: if device.sample_rates.contains(&ENGINE_RATE) {
+                ENGINE_RATE
+            } else {
+                device.sample_rates.first().copied().unwrap_or(ENGINE_RATE)
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn test_device_capabilities() -> DeviceCapabilities {
+    DeviceCapabilities {
+        id: "test-default".to_owned(),
+        name: "Test Audio Device".to_owned(),
+        host: "test".to_owned(),
+        input_channels: 4,
+        output_channels: 6,
+        default_input: true,
+        default_output: true,
+        sample_rates: vec![44_100, 48_000],
+        buffer_frames_min: Some(64),
+        buffer_frames_max: Some(4096),
+    }
+}
+
 /// The capture mode that gives a deck what its DVS mode needs.
 pub(crate) fn input_mode_for(mode: DvsMode) -> InputMode {
     match mode {
@@ -1112,10 +1242,25 @@ impl Engine {
         let stats_a = Arc::new(super::input::InputStats::default());
         let stats_b = Arc::new(super::input::InputStats::default());
         let stats_mic = Arc::new(super::input::InputStats::default());
+        // The controller reads its device list from a cache after the first boot read. Later
+        // scans replace the cache on the background worker and refresh the controller without
+        // asking `cpal` again on a UI or poll path.
+        let mut capture_host = CaptureHost::system();
+        let initial_inputs = (capture_host.list)();
+        let input_device_cache = Arc::new(Mutex::new(initial_inputs));
+        {
+            let cache = input_device_cache.clone();
+            capture_host.list = Box::new(move || {
+                cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+        }
         let input = Arc::new(Mutex::new(LiveInputController::new(
             [producer_a, producer_b, producer_mic],
             [stats_a.clone(), stats_b.clone(), stats_mic.clone()],
-            CaptureHost::system(),
+            capture_host,
         )));
         let (dvs_slots, dvs_control) = dvs_bus();
         let dvs_handles = dvs_control.read_handles();
@@ -1132,6 +1277,15 @@ impl Engine {
         let selection = Self::output_selection(&controller);
         let output = Mutex::new(controller);
 
+        #[cfg(test)]
+        let device_scan = DeviceScan::seeded(vec![test_device_capabilities()]);
+        #[cfg(not(test))]
+        let device_scan = {
+            let list: DeviceLister =
+                Arc::new(|| super::devices::enumerate(super::devices::Scope::All));
+            DeviceScan::new(Some(list))
+        };
+
         let engine = Self {
             shared,
             writing: AtomicBool::new(false),
@@ -1139,12 +1293,17 @@ impl Engine {
             input,
             dvs: Mutex::new(dvs_control),
             dvs_handles,
-            devices_cache: Mutex::new((0, Vec::new())),
+            device_scan: Mutex::new(device_scan),
+            input_device_cache,
+            defer_next_device_refresh: AtomicBool::new(false),
             output_scan: Mutex::new(OutputScan::new(
                 (!headless && !cfg!(test))
                     .then_some(|| super::devices::enumerate(super::devices::Scope::Outputs)),
             )),
         };
+        // Kick off the initial catalog scan so the first menu or modal open already has a
+        // cache and never waits for a host enumeration on the UI thread.
+        engine.request_device_scan();
         // The caller decides whether optional demo synthesis is needed after the persisted
         // session has been inspected, so a real library can skip it during startup.
         eprintln!("slktr audio: {}", engine.output_note());
@@ -1537,10 +1696,17 @@ impl Engine {
         }
     }
 
+    /// Cached output endpoints for menus. Returns at once and schedules a background refresh.
     pub fn output_devices(&self) -> Vec<super::output::OutputDevice> {
-        super::output::output_devices()
+        let mut scan = self
+            .device_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scan.request();
+        output_devices_from(scan.devices())
     }
 
+    /// Cached headphone endpoints for menus. Returns at once and schedules a background refresh.
     pub fn phones_output_devices(&self) -> Vec<super::output::OutputDevice> {
         let main = self
             .output
@@ -1548,16 +1714,30 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .endpoint_name()
             .map(str::to_owned);
-        super::output::phones_output_devices(main.as_deref())
-    }
-
-    /// Whether the active main OUT can supply channels 3/4 on the same clock.
-    pub fn main_supports_ch34(&self) -> bool {
-        let output = self
-            .output
+        let mut scan = self
+            .device_scan
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        super::output::supports_main_ch34(output.selected(), output.headless())
+        scan.request();
+        phones_output_devices_from(main.as_deref(), scan.devices())
+    }
+
+    /// Whether the active main OUT can supply channels 3/4 on the same clock. Uses the cached
+    /// device list, so opening a menu never queries the host.
+    pub fn main_supports_ch34(&self) -> bool {
+        let (selected, headless) = {
+            let output = self
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (output.selected().map(str::to_owned), output.headless())
+        };
+        let mut scan = self
+            .device_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scan.request();
+        main_supports_ch34_from(selected.as_deref(), headless, scan.devices())
     }
 
     /// The open main stream's channel count.
@@ -1619,6 +1799,7 @@ impl Engine {
     /// leaving `MainCh34` rebuilds the main stream because its channel count changes. A phone
     /// device that fails to open leaves the main stream running and falls back to `Off`.
     pub fn switch_phones_output(&self, phones: PhonesOutput) -> OutputSelection {
+        let main_ch34_supported = phones != PhonesOutput::MainCh34 || self.main_supports_ch34();
         let mut output = self
             .output
             .lock()
@@ -1626,9 +1807,7 @@ impl Engine {
         if output.phones_output() == phones && phones != PhonesOutput::Off {
             return Self::output_selection(&output);
         }
-        if phones == PhonesOutput::MainCh34
-            && !super::output::supports_main_ch34(output.selected(), output.headless())
-        {
+        if phones == PhonesOutput::MainCh34 && !main_ch34_supported {
             output.fall_back_phones(
                 "PHONES OUT MAIN CH 3/4 unavailable (main OUT has fewer than 4 channels); using OFF / SPLIT"
                     .to_owned(),
@@ -1646,8 +1825,8 @@ impl Engine {
         Self::output_selection(&output)
     }
 
-    /// Single-pass output catalog for boot: enumerates OS output endpoints once and derives the
-    /// phones list and Main Ch 3/4 availability from the same snapshot.
+    /// Cached output catalog for boot: derives the outputs, phones list and Main Ch 3/4
+    /// availability from the background snapshot. Never enumerates on the caller thread.
     pub fn output_catalog(
         &self,
     ) -> (
@@ -1655,77 +1834,108 @@ impl Engine {
         Vec<super::output::OutputDevice>,
         bool,
     ) {
-        let (selected, endpoint_name, headless) = {
-            let output = self
-                .output
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                output.selected().map(str::to_owned),
-                output.endpoint_name().map(str::to_owned),
-                output.headless(),
-            )
-        };
-        let outputs = super::output::output_devices();
-        let excluded = selected.as_deref().or(endpoint_name.as_deref());
-        let phones = outputs
-            .iter()
-            .filter(|device| excluded.is_none_or(|name| device.name != name))
-            .cloned()
-            .collect();
-        let main_has_four = match selected.as_deref() {
-            Some(name) => outputs
-                .iter()
-                .find(|device| device.name == name)
-                .is_some_and(|device| device.channels >= 4),
-            None => outputs
-                .iter()
-                .find(|device| device.is_default)
-                .is_some_and(|device| device.channels >= 4),
-        };
-        let main_ch34 =
-            main_has_four && super::output::supports_main_ch34(selected.as_deref(), headless);
-        (outputs, phones, main_ch34)
-    }
-
-    /// Enumerates host audio devices (inputs, outputs, and full-duplex capabilities).
-    /// When `refresh` is false and a cached snapshot exists, returns the cached list and generation.
-    pub fn audio_devices_capabilities(
-        &self,
-        refresh: bool,
-    ) -> (u64, Vec<slktr_core::audio::routing::DeviceCapabilities>) {
-        let mut cache = self
-            .devices_cache
+        let (selected, endpoint_name, headless) = self.output_route_names();
+        let mut scan = self
+            .device_scan
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if refresh || cache.0 == 0 {
-            let devices = if cfg!(test) {
-                vec![slktr_core::audio::routing::DeviceCapabilities {
-                    id: "test-default".to_owned(),
-                    name: "Test Audio Device".to_owned(),
-                    host: "test".to_owned(),
-                    input_channels: 4,
-                    output_channels: 6,
-                    default_input: true,
-                    default_output: true,
-                    sample_rates: vec![44_100, 48_000],
-                    buffer_frames_min: Some(64),
-                    buffer_frames_max: Some(4096),
-                }]
-            } else {
-                super::devices::enumerate(super::devices::Scope::All)
-            };
-            cache.0 = cache.0.saturating_add(1);
-            cache.1 = devices;
+        scan.request();
+        output_catalog_from(
+            selected.as_deref(),
+            endpoint_name.as_deref(),
+            headless,
+            scan.devices(),
+        )
+    }
+
+    /// The same catalog as [`Self::output_catalog`], without scheduling a new scan.
+    pub(crate) fn cached_output_catalog(
+        &self,
+    ) -> (
+        Vec<super::output::OutputDevice>,
+        Vec<super::output::OutputDevice>,
+        bool,
+    ) {
+        let (selected, endpoint_name, headless) = self.output_route_names();
+        let scan = self
+            .device_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        output_catalog_from(
+            selected.as_deref(),
+            endpoint_name.as_deref(),
+            headless,
+            scan.devices(),
+        )
+    }
+
+    fn output_route_names(&self) -> (Option<String>, Option<String>, bool) {
+        let output = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            output.selected().map(str::to_owned),
+            output.endpoint_name().map(str::to_owned),
+            output.headless(),
+        )
+    }
+
+    /// Returns the cached host audio devices (inputs, outputs and full-duplex capabilities).
+    /// `refresh` schedules a background scan; the call returns immediately and never waits.
+    pub fn audio_devices_capabilities(&self, refresh: bool) -> (u64, Vec<DeviceCapabilities>) {
+        let mut scan = self
+            .device_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if refresh && !self.defer_next_device_refresh.swap(false, Ordering::AcqRel) {
+            scan.request();
         }
-        (cache.0, cache.1.clone())
+        (scan.generation(), scan.devices().to_vec())
+    }
+
+    /// Starts a background catalog scan when idle. True while a scan is running.
+    pub fn request_device_scan(&self) -> bool {
+        let mut scan = self
+            .device_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scan.request();
+        scan.is_running()
+    }
+
+    /// Checks for a finished background scan without blocking. New devices also update the
+    /// capture controller's list so a device picked from a menu resolves on the next sync.
+    pub fn poll_device_scan(&self) -> bool {
+        let devices = {
+            let mut scan = self
+                .device_scan
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !scan.poll() {
+                return false;
+            }
+            scan.devices().to_vec()
+        };
+        *self
+            .input_device_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = input_devices_from(&devices);
+        self.lock_input().refresh_devices();
+        true
+    }
+
+    /// Lets the next explicit refresh return the finished cache without starting another scan.
+    pub(crate) fn serve_cached_device_refresh(&self) {
+        self.defer_next_device_refresh
+            .store(true, Ordering::Release);
     }
 
     pub fn audio_device_generation(&self) -> u64 {
-        self.devices_cache
+        self.device_scan
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .0
+            .generation()
     }
 
     /// Applies a full multi-channel audio routing configuration to outputs and capture slots.
@@ -1840,6 +2050,16 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn list_outputs_with(&self, list: fn() -> Vec<DeviceCapabilities>) {
         *self.output_scan.lock().unwrap() = OutputScan::new(Some(list));
+    }
+
+    /// Replaces the background device scanner and clears both caches, for deterministic tests.
+    #[cfg(test)]
+    pub(crate) fn set_device_scan_for_test(&self, list: DeviceLister) {
+        *self.device_scan.lock().unwrap() = DeviceScan::new(Some(list));
+        self.defer_next_device_refresh
+            .store(false, Ordering::Release);
+        self.input_device_cache.lock().unwrap().clear();
+        self.lock_input().refresh_devices();
     }
 
     #[cfg(test)]
@@ -2005,13 +2225,10 @@ impl Engine {
         input.devices()
     }
 
+    /// Cached input endpoints for menus. Returns at once and schedules a background refresh.
     pub fn live_input_devices(&self) -> Vec<InputDeviceInfo> {
-        let mut input = self
-            .input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        input.refresh_devices();
-        input.devices()
+        self.request_device_scan();
+        self.cached_live_input_devices()
     }
 
     pub fn set_deck_input_device(
@@ -4379,6 +4596,92 @@ mod tests {
             pcm.push(sample);
         }
         Track::from_pcm("cue-target", ENGINE_RATE, 2, &pcm).unwrap()
+    }
+
+    #[test]
+    fn device_lists_answer_from_cache_while_background_enumeration_is_blocked() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let params = Arc::new(ParamStore::new());
+        let (engine, _) = Engine::new_with_output(params, None, PhonesOutput::Off, true);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let scan_calls = calls.clone();
+        let list: DeviceLister = Arc::new(move || {
+            scan_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(Duration::from_secs(2));
+            vec![DeviceCapabilities {
+                id: "slow-1".to_owned(),
+                name: "Slow Interface".to_owned(),
+                host: "test".to_owned(),
+                input_channels: 2,
+                output_channels: 4,
+                default_input: true,
+                default_output: true,
+                sample_rates: vec![48_000],
+                buffer_frames_min: None,
+                buffer_frames_max: None,
+            }]
+        });
+        engine.set_device_scan_for_test(list);
+
+        // Opening the hamburger calls these four getters. All must return from the cache
+        // while the single background scan is still blocked inside the lister.
+        let opened = Instant::now();
+        assert!(engine.output_devices().is_empty());
+        assert!(engine.phones_output_devices().is_empty());
+        assert!(!engine.main_supports_ch34());
+        assert!(engine.live_input_devices().is_empty());
+        let (_, cached) = engine.audio_devices_capabilities(false);
+        assert!(cached.is_empty());
+        assert!(
+            opened.elapsed() < Duration::from_millis(250),
+            "device lists waited for the host enumeration"
+        );
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("scan worker did not start");
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "overlapping list requests started extra scans"
+        );
+
+        // A RESCAN request while the scan is running is coalesced and returns at once.
+        let rescan = Instant::now();
+        engine.audio_devices_capabilities(true);
+        assert!(rescan.elapsed() < Duration::from_millis(100));
+        assert!(!engine.poll_device_scan());
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine.poll_device_scan() {
+            assert!(Instant::now() < deadline, "background scan did not finish");
+            std::thread::yield_now();
+        }
+
+        let (outputs, phones, main_ch34) = engine.cached_output_catalog();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].name, "Slow Interface");
+        assert_eq!(outputs[0].channels, 4);
+        assert_eq!(phones.len(), 1);
+        assert!(!main_ch34, "headless runs have no Main Ch 3/4 route");
+        let inputs = engine.cached_live_input_devices();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].name, "Slow Interface");
+        assert_eq!(inputs[0].channels, 2);
+        assert_eq!(inputs[0].id.as_deref(), Some("slow-1"));
+        let (generation, cached) = engine.audio_devices_capabilities(false);
+        assert_eq!(generation, 1);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].name, "Slow Interface");
     }
 
     #[test]
