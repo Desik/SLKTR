@@ -27,12 +27,14 @@
 
 ## What’s new in 0.2.0
 
-- **Use every output on your interface.** Send the main mix, headphones and booth to their own stereo outputs, and choose the inputs for each deck and the Mic.
-- **Your controller lights up.** Buttons follow what SLKTR is doing, pitch faders move more smoothly, and you can save a preset for each controller.
-- **Play your tracks from timecode vinyl.** Control a deck with a Serato, Traktor or MixVibes record, or play real vinyl through the deck with THRU. A live scope helps you calibrate. This has not been tested on physical turntables yet, so [check your setup first](docs/hardware-io-and-dvs.md#known-limits-in-020).
-- **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` can now read and change audio routing, timecode, MIDI and tooltip settings, and check for updates. There are 36 JSON-RPC methods and 40 MCP tools.
-- **Tooltips in English or Spanish, and smoother audio changes.** Pick **EN** or **ES** under **LANGUAGE** in the General menu. Device lists load in the background, and applying audio settings fades cleanly so your speakers do not click.
+- **Multi-channel audio routing.** Send your main mix, headphones and booth to their own stereo outputs, and pick separate inputs for Deck A, Deck B and the Mic. Switching devices fades cleanly over 8 ms so live speakers never click.
+- **Timecode vinyl (DVS) and real vinyl THRU.** Turn on **ENABLE DVS** in the menu to control digital tracks with Serato, Traktor or MixVibes timecode vinyl, calibrate with a live Lissajous scope, Sticker Lock and software RIAA, or pass real records straight through the isolator and dub FX in **THRU** mode.
+- **Bidirectional MIDI feedback and controller presets.** Controller LEDs now follow SLKTR, 14-bit pitch faders and relative encoders track smoothly, and you can load or save JSON presets with soft-takeover pickup.
+- **OS drag-and-drop, English/Spanish tooltips and update checks.** Drop audio files or folders straight from your file manager onto decks, crates or the queue; hover any control for Detailed or Simple tooltips in **EN** or **ES**; and get a subtle header notice when a new version ships.
+- **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` now read and change audio routing, DVS, MIDI and tooltip/language settings, and check for updates (36 JSON-RPC methods and 40 MCP tools).
 
+> **Note on DVS hardware testing:** Timecode, Sticker Lock and multi-channel routing were verified with simulated audio and have not yet been tested on physical turntables. [Check known limits before your first gig](docs/hardware-io-and-dvs.md#known-limits-in-020).
+>
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
 [Read the full changelog](CHANGELOG.md).

@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.0 - 2026-12-25
+## 0.2.0 - 2026-12-26
+
+Multi-channel audio routing, opt-in pure-Rust timecode vinyl (DVS) with real-vinyl `THRU`, bidirectional MIDI controller feedback, OS drag-and-drop, English/Spanish hover tooltips, and hardware-faithful deck polish.
 
 ### Multi-channel audio
 
