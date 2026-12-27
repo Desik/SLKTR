@@ -1116,7 +1116,7 @@ struct MenuOption {
     swatches: Option<[Color; 5]>,
 }
 
-fn dropdown_width(id: DropdownId) -> f32 {
+fn dropdown_width(state: &State, id: DropdownId) -> f32 {
     match id {
         DropdownId::Output | DropdownId::PhonesOutput => 250.0,
         DropdownId::DeckInput(_) | DropdownId::MicInput => 230.0,
@@ -1126,6 +1126,7 @@ fn dropdown_width(id: DropdownId) -> f32 {
         DropdownId::ModulePreset(_) => 210.0,
         DropdownId::DvsMode(_) => 80.0,
         DropdownId::MidiPreset => 170.0,
+        DropdownId::AudioMatrix(_) => state.dropdown_anchor(id)[2].max(270.0),
     }
 }
 
@@ -1184,6 +1185,7 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
         DropdownId::DeckInput(_) | DropdownId::DvsMode(_) => p.deck_b,
         DropdownId::ModulePreset(module) => module_accent(p, module),
         DropdownId::MidiPreset => p.learn,
+        DropdownId::AudioMatrix(_) => p.deck_a,
     }
 }
 
@@ -1204,6 +1206,7 @@ fn dropdown_name(id: DropdownId) -> &'static str {
         DropdownId::DvsMode(0) => "Deck A DVS mode",
         DropdownId::DvsMode(_) => "Deck B DVS mode",
         DropdownId::MidiPreset => "MIDI preset",
+        DropdownId::AudioMatrix(slot) => slot.caption(),
     }
 }
 
@@ -1231,6 +1234,9 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::ModulePreset(module) => state.module_preset_label(module),
         DropdownId::DvsMode(deck) => dvs_mode_label(state.dvs_settings(deck).mode).to_owned(),
         DropdownId::MidiPreset => state.midi_host.active_preset.clone(),
+        DropdownId::AudioMatrix(slot) => state
+            .audio_settings_editor()
+            .map_or_else(String::new, |modal| modal.device_caption(slot)),
     }
 }
 
@@ -1322,7 +1328,8 @@ fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, acce
         DropdownId::Output
         | DropdownId::PhonesOutput
         | DropdownId::DeckInput(_)
-        | DropdownId::MicInput => {
+        | DropdownId::MicInput
+        | DropdownId::AudioMatrix(_) => {
             named_tooltip(trigger, state, label, TooltipId::AudioSettingsDevice)
         }
     };
@@ -1559,6 +1566,18 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                     }),
             );
         }
+        DropdownId::AudioMatrix(slot) => {
+            if let Some(modal) = state.audio_settings_editor() {
+                options.extend(modal.dropdown_options(slot).into_iter().enumerate().map(
+                    |(index, (label, active))| MenuOption {
+                        label,
+                        action: DropdownAction::SelectAudioMatrixDevice { slot, index },
+                        active,
+                        swatches: None,
+                    },
+                ));
+            }
+        }
     }
     options
 }
@@ -1721,7 +1740,7 @@ pub(crate) fn dropdown_menu(state: &State) -> Option<DropdownMenu> {
     let p = super::theme::palette(state.settings.theme);
     let accent = dropdown_accent(p, id);
     let options = dropdown_options(state, id);
-    let width = dropdown_width(id);
+    let width = dropdown_width(state, id);
     let height = dropdown_height(options.len());
 
     let list = col()

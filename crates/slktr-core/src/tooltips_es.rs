@@ -562,6 +562,18 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Guía de configuración de ASIO",
             "Abre la guía de configuración de audio de SLKTR en tu navegador.",
         )),
+        Id::AudioBackendWasapi => Some(tip(
+            "Motor de audio WASAPI",
+            "Usa Windows Audio (WASAPI) para los dispositivos de salida.",
+        )),
+        Id::AudioBackendAsio => Some(tip(
+            "Motor de audio ASIO",
+            "Cambia los dispositivos de salida a ASIO para audio de baja latencia cuando esta compilación lo admite.",
+        )),
+        Id::AudioBackendAsioLocked => Some(tip(
+            "ASIO no disponible en esta compilación",
+            "Este binario solo usa WASAPI y requiere una compilación con ASIO activado para cambiar a ASIO.",
+        )),
         Id::DvsScopeDeckSelect => Some(tip(
             "Plato del timecode",
             "Elige la señal de timecode de qué plato quieres ver.",

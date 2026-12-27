@@ -114,6 +114,12 @@ impl State {
     }
 
     pub(crate) fn close_editor(&mut self) {
+        if self
+            .dropdown_open()
+            .is_some_and(DropdownId::is_audio_matrix)
+        {
+            self.close_dropdown();
+        }
         match &mut self.modal {
             Some(Modal::Confirm { over, .. }) => *over = None,
             modal => *modal = None,
@@ -588,6 +594,18 @@ mod tests {
             rt.frame(FRAME);
             if edit {
                 rt.try_click("audio-settings-cue-device").unwrap();
+                rt.frame(FRAME);
+                assert_eq!(
+                    rt.state.dropdown_open(),
+                    Some(DropdownId::AudioMatrix(AudioMatrixSlot::Cue))
+                );
+                let row_key = format!(
+                    "dropdown-row-{}-1",
+                    DropdownId::AudioMatrix(AudioMatrixSlot::Cue).index()
+                );
+                rt.try_click(&row_key).unwrap();
+                rt.frame(FRAME);
+                assert_eq!(rt.state.dropdown_open(), None);
             }
             let (x, y) = check_card(&mut rt, "audio-settings-card");
             click(&mut rt, x, y);
@@ -619,5 +637,69 @@ mod tests {
         rt.frame(FRAME);
         click(&mut rt, x, y);
         assert!(rt.state.modal.is_none(), "the backdrop closes calibration");
+    }
+
+    #[test]
+    fn audio_matrix_dropdown_opens_above_modal_selects_and_closes_on_escape() {
+        let mut rt = app().headless_runtime(MIN_WINDOW_SIZE, rune::Env::default());
+        rt.update(|state, _| state.open_audio_settings_modal());
+        rt.frame(FRAME);
+        rt.frame(FRAME);
+
+        // Clicking a matrix device selector opens its dropdown popover instead of cycling.
+        let before_caption = rt
+            .state
+            .audio_settings_editor()
+            .unwrap()
+            .device_caption(AudioMatrixSlot::Cue);
+        rt.try_click("audio-settings-cue-device").unwrap();
+        rt.frame(FRAME);
+        assert_eq!(
+            rt.state.dropdown_open(),
+            Some(DropdownId::AudioMatrix(AudioMatrixSlot::Cue))
+        );
+        assert_eq!(
+            rt.state
+                .audio_settings_editor()
+                .unwrap()
+                .device_caption(AudioMatrixSlot::Cue),
+            before_caption,
+            "opening the popover must not blindly cycle the device"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("audio-matrix-dropdown-overlay")),
+            "audio matrix dropdown must render in the modal overlay"
+        );
+
+        // Escape closes only the dropdown, keeping the Audio Matrix modal open.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(FRAME);
+        assert_eq!(rt.state.dropdown_open(), None);
+        assert!(rt.state.audio_settings_editor().is_some());
+
+        // Reopen, click a row to select it, and verify the draft updates while the modal stays open.
+        rt.try_click("audio-settings-cue-device").unwrap();
+        rt.frame(FRAME);
+        let row_key = format!(
+            "dropdown-row-{}-1",
+            DropdownId::AudioMatrix(AudioMatrixSlot::Cue).index()
+        );
+        rt.try_click(&row_key).unwrap();
+        rt.frame(FRAME);
+        assert_eq!(rt.state.dropdown_open(), None);
+        assert!(rt.state.audio_settings_editor().is_some());
+        assert_ne!(
+            rt.state
+                .audio_settings_editor()
+                .unwrap()
+                .device_caption(AudioMatrixSlot::Cue),
+            before_caption,
+            "selecting a dropdown row must update the draft selection"
+        );
     }
 }

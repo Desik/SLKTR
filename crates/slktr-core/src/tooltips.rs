@@ -103,6 +103,7 @@ tooltip_ids! {
     AudioSettingsDevice, AudioSettingsSampleRate, AudioSettingsBufferSize,
     AudioSettingsChannelPair, AudioSettingsApply, AudioSettingsCancel, AudioSettingsRefresh,
     AudioAsioRescan, AudioAsioFlexAsio, AudioAsioAsio4All, AudioAsioGuide,
+    AudioBackendWasapi, AudioBackendAsio, AudioBackendAsioLocked,
     DvsScopeDeckSelect, DvsScopeFormatSelect, DvsScopeRiaaToggle, DvsScopeGainTrim,
     DvsScopeNoiseThreshold, DvsScopeCalibrate, DvsStickerLockSet, DvsStickerLockReset,
     DvsScopeClose, MidiLearnPresetPicker,
@@ -569,6 +570,18 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::AudioAsioGuide => tip(
             "ASIO setup guide",
             "Open the SLKTR audio setup guide in your browser.",
+        ),
+        Id::AudioBackendWasapi => tip(
+            "WASAPI audio backend",
+            "Use Windows Audio (WASAPI) for output devices.",
+        ),
+        Id::AudioBackendAsio => tip(
+            "ASIO audio backend",
+            "Switch output devices to ASIO for low-latency audio when supported by this build.",
+        ),
+        Id::AudioBackendAsioLocked => tip(
+            "ASIO unavailable in this build",
+            "This binary is WASAPI-only and requires an ASIO-enabled build to switch to ASIO.",
         ),
         Id::DvsScopeDeckSelect => tip("Scope deck", "Choose which deck's timecode signal to view."),
         Id::DvsScopeFormatSelect => tip(

@@ -50,8 +50,11 @@ fn dropdown_position(
 }
 
 fn dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
-    let menu = controls::dropdown_menu(state)?;
     let id = state.dropdown_open()?;
+    if id.is_audio_matrix() {
+        return None;
+    }
+    let menu = controls::dropdown_menu(state)?;
     let mut anchor = state.dropdown_anchor(id);
     // The hamburger menu's MIC INPUT selector shares this anchor slot, and an `on_layout`
     // callback only fires when a trigger's rect moves. When the MIC strip itself owns the menu,
@@ -72,6 +75,32 @@ fn dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
         .on_background_press(|state: &mut State| state.close_dropdown());
     Some(
         el().key("dropdown-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .child(scrim)
+            .child(menu.el.absolute(menu_x, menu_y)),
+    )
+}
+
+/// Floating dropdown rendered inside the Audio Matrix modal layer so it draws above the modal card
+/// and receives pointer events inside the modal's input trap.
+pub(super) fn modal_dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
+    let id = state.dropdown_open()?;
+    let DropdownId::AudioMatrix(slot) = id else {
+        return None;
+    };
+    let menu = controls::dropdown_menu(state)?;
+    let trigger_key = format!("audio-settings-{}-device", slot.id());
+    let anchor = cx
+        .window_layout(&trigger_key)
+        .unwrap_or_else(|| state.dropdown_anchor(id));
+    let [menu_x, menu_y] =
+        dropdown_position(anchor, [menu.width, menu.height], state.window_size());
+    let scrim = el()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::TRANSPARENT)
+        .on_background_press(|state: &mut State| state.close_dropdown());
+    Some(
+        el().key("audio-matrix-dropdown-overlay")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .child(scrim)
             .child(menu.el.absolute(menu_x, menu_y)),
@@ -442,7 +471,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(modal) = smart_crate_modal::track_tag_modal(state, window_controls()) {
         root = root.child(modal);
     }
-    if let Some(modal) = audio_settings::audio_settings_modal(state, window_controls()) {
+    if let Some(modal) = audio_settings::audio_settings_modal(state, cx, window_controls()) {
         root = root.child(modal);
     }
     if let Some(modal) = dvs_scope::dvs_calibration_modal(state, window_controls()) {

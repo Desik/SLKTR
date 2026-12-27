@@ -12,10 +12,10 @@ use super::theme::{
     divider, label, mono, palette,
 };
 use super::tooltip::TooltipExt;
-use crate::State;
 use crate::ipc_host::AudioEngineState;
-use rune::{Anim, Color, Cursor, El, PointerPress, ScrollSpec, Tx, col, el, icon, row};
-use slktr_core::asio_detect::{ASIO4ALL_URL, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL};
+use crate::{DropdownId, State};
+use rune::{Anim, Color, Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, icon, row};
+use slktr_core::asio_detect::{ASIO4ALL_URL, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL, asio_status_copy};
 use slktr_core::audio::routing::{AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment};
 use slktr_core::audio::track::ENGINE_RATE;
 use slktr_core::tooltips::TooltipId;
@@ -39,7 +39,7 @@ const BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
 
 /// One row of the matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Slot {
+pub enum AudioMatrixSlot {
     Master,
     Cue,
     Booth,
@@ -48,12 +48,32 @@ enum Slot {
     Mic,
 }
 
-impl Slot {
+impl AudioMatrixSlot {
+    #[cfg(test)]
+    const ALL: [Self; 6] = [
+        Self::Master,
+        Self::Cue,
+        Self::Booth,
+        Self::DeckA,
+        Self::DeckB,
+        Self::Mic,
+    ];
     const OUTPUTS: [Self; 3] = [Self::Master, Self::Cue, Self::Booth];
     const INPUTS: [Self; 3] = [Self::DeckA, Self::DeckB, Self::Mic];
 
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Master => 0,
+            Self::Cue => 1,
+            Self::Booth => 2,
+            Self::DeckA => 3,
+            Self::DeckB => 4,
+            Self::Mic => 5,
+        }
+    }
+
     /// Matches `InputRoute::slot` for the capture slots.
-    const fn id(self) -> &'static str {
+    pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Master => "master",
             Self::Cue => "cue",
@@ -64,7 +84,7 @@ impl Slot {
         }
     }
 
-    const fn caption(self) -> &'static str {
+    pub(crate) const fn caption(self) -> &'static str {
         match self {
             Self::Master => "MASTER",
             Self::Cue => "CUE",
@@ -78,6 +98,15 @@ impl Slot {
     const fn is_input(self) -> bool {
         matches!(self, Self::DeckA | Self::DeckB | Self::Mic)
     }
+}
+
+type Slot = AudioMatrixSlot;
+
+/// Which Windows audio backend the master output uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputBackend {
+    Wasapi,
+    Asio,
 }
 
 /// What a slot's device selector can be set to.
@@ -98,6 +127,8 @@ pub(crate) struct AudioSettingsModal {
     devices: AudioDevicesResult,
     /// Slots moved off a pair that their device does not have: the old pair, then the new one.
     clamped: Vec<(Slot, ChannelPair, ChannelPair)>,
+    /// Windows audio backend for the master output.
+    backend: OutputBackend,
     pub(crate) error: Option<String>,
     pub(crate) notice: Option<String>,
 }
@@ -152,11 +183,21 @@ impl AudioSettingsModal {
             baseline: routing,
             devices,
             clamped: Vec::new(),
+            backend: OutputBackend::Wasapi,
             error: None,
             notice: None,
         };
+        modal.backend = if modal.device(Slot::Master).is_some_and(Self::is_asio_host) {
+            OutputBackend::Asio
+        } else {
+            OutputBackend::Wasapi
+        };
         modal.clamp_pairs();
         modal
+    }
+
+    fn is_asio_host(device: &AudioDevice) -> bool {
+        device.host.eq_ignore_ascii_case("asio")
     }
 
     /// Moves every slot whose connected device lacks the chosen pair to one it has. A bus with no
@@ -313,6 +354,21 @@ impl AudioSettingsModal {
             })
     }
 
+    /// The connected device the system picks for a slot that uses the system default.
+    fn default_device(&self, slot: Slot) -> Option<&AudioDevice> {
+        self.devices
+            .devices
+            .iter()
+            .filter(|device| Self::channels_of(device, slot) > 0)
+            .find(|device| {
+                if slot.is_input() {
+                    device.default_input
+                } else {
+                    device.default_output
+                }
+            })
+    }
+
     const fn channels_of(device: &AudioDevice, slot: Slot) -> u16 {
         if slot.is_input() {
             device.input_channels
@@ -345,15 +401,91 @@ impl AudioSettingsModal {
             options.push(DeviceChoice::Off);
         }
         options.push(DeviceChoice::Default);
-        options.extend(
-            self.devices
-                .devices
+        let mut candidates: Vec<&AudioDevice> = self
+            .devices
+            .devices
+            .iter()
+            .filter(|device| Self::channels_of(device, slot) > 0)
+            .filter(|device| !(follows_master && master == Some(*device)))
+            .collect();
+        if slot == Slot::Master {
+            let asio = self.backend == OutputBackend::Asio;
+            let matching: Vec<&AudioDevice> = candidates
                 .iter()
-                .filter(|device| Self::channels_of(device, slot) > 0)
-                .filter(|device| !(follows_master && master == Some(*device)))
+                .copied()
+                .filter(|device| Self::is_asio_host(device) == asio)
+                .collect();
+            // A WASAPI-only machine still lists its devices rather than offering none.
+            if !matching.is_empty() || asio {
+                candidates = matching;
+            }
+        }
+        options.extend(
+            candidates
+                .into_iter()
                 .map(|device| DeviceChoice::Device(device_ref(device))),
         );
         options
+    }
+
+    /// Dropdown rows for a slot: each label in option order, and whether it is the active choice.
+    // TODO(Phase 9 integration): called by the matrix dropdown once `DropdownId::AudioMatrix`
+    // is wired in `controls.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn dropdown_options(&self, slot: AudioMatrixSlot) -> Vec<(String, bool)> {
+        let current = Self::route(&self.draft, slot);
+        self.device_options(slot)
+            .into_iter()
+            .map(|choice| match choice {
+                DeviceChoice::Off => ("Off".to_owned(), current.is_none()),
+                DeviceChoice::Default => {
+                    let label = if matches!(slot, Slot::Cue | Slot::Booth) {
+                        "Same as Master".to_owned()
+                    } else {
+                        match self.default_device(slot) {
+                            Some(device) => format!(
+                                "System Default: {} · {} ch",
+                                device.name,
+                                Self::channels_of(device, slot)
+                            ),
+                            None => "System Default".to_owned(),
+                        }
+                    };
+                    (label, matches!(current, Some((None, _))))
+                }
+                DeviceChoice::Device(device) => {
+                    let connected = self
+                        .devices
+                        .devices
+                        .iter()
+                        .find(|known| device.matches(Some(&known.id), &known.name));
+                    let label = match connected {
+                        Some(known) => {
+                            format!("{} · {} ch", device.name, Self::channels_of(known, slot))
+                        }
+                        None => device.name.clone(),
+                    };
+                    let active = matches!(
+                        current,
+                        Some((Some(selected), _))
+                            if same_device(Some(&device), Some(selected))
+                    );
+                    (label, active)
+                }
+            })
+            .collect()
+    }
+
+    /// Chooses one dropdown row by its position in `device_options`.
+    // TODO(Phase 9 integration): called by the matrix dropdown once `DropdownId::AudioMatrix`
+    // is wired in `controls.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn select_device_option(&mut self, slot: AudioMatrixSlot, index: usize) {
+        if let Some(choice) = self.device_options(slot).get(index).cloned() {
+            self.set_device(slot, choice);
+        }
+        self.error = None;
+        self.notice = None;
     }
 
     /// The draft with System Default replaced by the device it means today, so a bus that names
@@ -499,6 +631,41 @@ impl AudioSettingsModal {
 
     // ── Editing the draft ───────────────────────────────────────────────────────────────
 
+    /// Switches the master output between WASAPI and ASIO, moving the master device when the
+    /// current one does not belong to the chosen backend.
+    pub(crate) fn set_backend(&mut self, backend: OutputBackend) {
+        if self.backend == backend {
+            self.error = None;
+            self.notice = None;
+            return;
+        }
+        let current_is_asio = self.device(Slot::Master).is_some_and(Self::is_asio_host);
+        self.backend = backend;
+        self.error = None;
+        self.notice = None;
+        match backend {
+            OutputBackend::Asio => {
+                if current_is_asio {
+                    return;
+                }
+                let first_asio = self
+                    .devices
+                    .devices
+                    .iter()
+                    .filter(|device| Self::channels_of(device, Slot::Master) > 0)
+                    .find(|device| Self::is_asio_host(device))
+                    .map(device_ref);
+                let choice = first_asio.map_or(DeviceChoice::Default, DeviceChoice::Device);
+                self.set_device(Slot::Master, choice);
+            }
+            OutputBackend::Wasapi => {
+                if current_is_asio {
+                    self.set_device(Slot::Master, DeviceChoice::Default);
+                }
+            }
+        }
+    }
+
     fn set_route(&mut self, slot: Slot, device: Option<DeviceRef>, pair: ChannelPair) {
         let draft = &mut self.draft;
         match slot {
@@ -567,22 +734,6 @@ impl AudioSettingsModal {
         self.set_pair(slot, ChannelPair::CH_1_2);
     }
 
-    fn cycle_device(&mut self, slot: Slot, back: bool) {
-        let options = self.device_options(slot);
-        let current = Self::route(&self.draft, slot);
-        let position = options.iter().position(|option| match (option, current) {
-            (DeviceChoice::Off, None) => true,
-            (DeviceChoice::Default, Some((None, _))) => true,
-            (DeviceChoice::Device(option), Some((Some(device), _))) => {
-                same_device(Some(option), Some(device))
-            }
-            _ => false,
-        });
-        // A disconnected device is not in the list; leaving it starts at the first option.
-        let next = position.map_or(0, |index| step(index, options.len(), back));
-        self.set_device(slot, options[next].clone());
-    }
-
     fn cycle_pair(&mut self, slot: Slot, back: bool) {
         let options = self.pair_options(slot);
         if let Some((_, pair)) = Self::route(&self.draft, slot)
@@ -594,13 +745,12 @@ impl AudioSettingsModal {
 
     // ── Captions ────────────────────────────────────────────────────────────────────────
 
-    fn device_caption(&self, slot: Slot) -> String {
+    pub(crate) fn device_caption(&self, slot: Slot) -> String {
         let Some((wanted, _)) = Self::route(&self.draft, slot) else {
             return "Off".to_owned();
         };
-        let device = self.device(slot);
         if let Some(wanted) = wanted {
-            return match device {
+            return match self.device(slot) {
                 Some(device) => {
                     format!("{} · {} ch", device.name, Self::channels_of(device, slot))
                 }
@@ -610,7 +760,7 @@ impl AudioSettingsModal {
         if matches!(slot, Slot::Cue | Slot::Booth) {
             return "Same as Master".to_owned();
         }
-        match device {
+        match self.default_device(slot) {
             Some(device) => format!(
                 "System Default: {} · {} ch",
                 device.name,
@@ -686,7 +836,7 @@ impl State {
         }
     }
 
-    fn edit_audio_settings(&mut self, edit: impl FnOnce(&mut AudioSettingsModal)) {
+    pub(crate) fn edit_audio_settings(&mut self, edit: impl FnOnce(&mut AudioSettingsModal)) {
         if let Some(modal) = self.audio_settings_editor_mut() {
             modal.error = None;
             modal.notice = None;
@@ -881,18 +1031,48 @@ fn section_title(p: &Palette, title: &str, hint: &str) -> El {
         .child(label(hint, TYPE_META, 550.0, p.dim).truncate().min_w(0.0))
 }
 
-fn device_button(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
+fn device_button(state: &State, p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
+    let id = DropdownId::AudioMatrix(slot);
+    let open = state.dropdown_is_open(id);
     let caption = modal.device_caption(slot);
     let off = AudioSettingsModal::route(&modal.draft, slot).is_none();
-    cycle_button(
-        p,
-        format!("audio-settings-{}-device", slot.id()),
-        &caption,
-        format!("{} device: {caption}, click to cycle", slot.caption()),
-        if off { p.dim } else { p.ink },
-        TooltipId::AudioSettingsDevice,
-        move |modal, back| modal.cycle_device(slot, back),
-    )
+    let ink = if off { p.dim } else { p.ink };
+    row()
+        .key(format!("audio-settings-{}-device", slot.id()))
+        .role("button")
+        .label(format!("{} device: {caption}", slot.caption()))
+        .tooltip_with_note(TooltipId::AudioSettingsDevice, caption.clone())
+        .focusable(true)
+        .press_on_return()
+        .h(FIELD_H)
+        .min_h(FIELD_H)
+        .items_center()
+        .justify_between()
+        .gap(4.0)
+        .px(8.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, if open { p.deck_a } else { p.line })
+        .hover_fill(p.control_hover)
+        .hover_border(if open { p.deck_a } else { p.control_hover_line })
+        .press_fill(p.well)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| {
+            state.toggle_dropdown(id);
+        })
+        .on_layout(move |state: &mut State, rect: [f32; 4]| {
+            state.set_dropdown_anchor(id, rect);
+        })
+        .child(
+            label(&caption, TYPE_BUTTON_SMALL, 650.0, ink)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(
+            icon(&CHEVRON_DOWN, ICON_SM)
+                .color(if open { p.deck_a } else { p.dim })
+                .shrink_by(0.0),
+        )
 }
 
 fn pair_selector(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
@@ -931,12 +1111,12 @@ fn pair_selector(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
     }))
 }
 
-fn matrix_row(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
+fn matrix_row(state: &State, p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
     let mut matrix = setting_row(p, slot.caption());
     // The master's device has its own row above the matrix.
     if slot != Slot::Master {
         matrix = matrix.child(
-            device_button(p, modal, slot)
+            device_button(state, p, modal, slot)
                 .w(DEVICE_W)
                 .min_w(DEVICE_W)
                 .shrink_by(0.0),
@@ -1052,13 +1232,111 @@ fn banner(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -
     )
 }
 
-fn engine_section(p: &Palette, modal: &AudioSettingsModal) -> El {
-    let device = modal.device(Slot::Master);
-    let mut output =
-        setting_row(p, "OUTPUT").child(device_button(p, modal, Slot::Master).grow(1.0).min_w(0.0));
-    if let Some(device) = device {
-        output = output.child(badge(p, device.host.to_uppercase(), p.muted));
+/// One segment of the `WASAPI | ASIO` backend switch. A locked segment says why in its tooltip.
+#[allow(clippy::too_many_arguments)]
+fn backend_segment(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    accessible: &'static str,
+    active: bool,
+    tooltip: TooltipId,
+    locked: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let segment = el()
+        .key(key)
+        .role("button")
+        .label(accessible)
+        .checked(active)
+        .h(20.0)
+        .min_h(20.0)
+        .px(7.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { p.deck_a } else { p.panel_hi })
+        .border(1.0, if active { p.deck_a } else { p.line })
+        .child(mono(
+            caption.to_owned(),
+            TYPE_META,
+            750.0,
+            if active { p.bg } else { p.muted },
+        ));
+    if locked {
+        return segment.opacity(0.45).disabled(true).tooltip(tooltip);
     }
+    segment
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(if active { p.deck_a } else { p.control_hover })
+        .hover_border(if active {
+            p.deck_a
+        } else {
+            p.control_hover_line
+        })
+        .press_fill(if active { p.deck_a.alpha(0.82) } else { p.well })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .tooltip(tooltip)
+}
+
+/// Compact `WASAPI | ASIO` switch on the OUTPUT row. ASIO is locked in WASAPI-only builds.
+fn backend_switcher(p: &Palette, modal: &AudioSettingsModal, build_enabled: bool) -> El {
+    let wasapi = backend_segment(
+        p,
+        "audio-settings-backend-wasapi",
+        "WASAPI",
+        "WASAPI audio backend",
+        modal.backend == OutputBackend::Wasapi,
+        TooltipId::AudioBackendWasapi,
+        false,
+        |state| state.edit_audio_settings(|modal| modal.set_backend(OutputBackend::Wasapi)),
+    );
+    let asio = backend_segment(
+        p,
+        "audio-settings-backend-asio",
+        "ASIO",
+        if build_enabled {
+            "ASIO audio backend"
+        } else {
+            "ASIO audio backend, unavailable in this build"
+        },
+        modal.backend == OutputBackend::Asio,
+        if build_enabled {
+            TooltipId::AudioBackendAsio
+        } else {
+            TooltipId::AudioBackendAsioLocked
+        },
+        !build_enabled,
+        |state| state.edit_audio_settings(|modal| modal.set_backend(OutputBackend::Asio)),
+    );
+    row()
+        .key("audio-settings-backend")
+        .shrink_by(0.0)
+        .items_center()
+        .gap(2.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(wasapi)
+        .child(asio)
+}
+
+fn engine_section(p: &Palette, modal: &AudioSettingsModal, state: &State) -> El {
+    let device = modal.device(Slot::Master);
+    let build_enabled = state
+        .asio_probe()
+        .is_some_and(|snapshot| snapshot.build_enabled);
+    let output = setting_row(p, "OUTPUT")
+        .child(
+            device_button(state, p, modal, Slot::Master)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(backend_switcher(p, modal, build_enabled));
 
     let rate = modal.draft.sample_rate.unwrap_or(ENGINE_RATE);
     let supported = |candidate: &u32| {
@@ -1125,7 +1403,7 @@ fn engine_section(p: &Palette, modal: &AudioSettingsModal) -> El {
         .child(buffers)
 }
 
-fn output_section(p: &Palette, modal: &AudioSettingsModal) -> El {
+fn output_section(state: &State, p: &Palette, modal: &AudioSettingsModal) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
@@ -1138,11 +1416,16 @@ fn output_section(p: &Palette, modal: &AudioSettingsModal) -> El {
         .children(
             Slot::OUTPUTS
                 .into_iter()
-                .map(|slot| matrix_row(p, modal, slot)),
+                .map(|slot| matrix_row(state, p, modal, slot)),
         )
 }
 
-fn input_section(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -> El {
+fn input_section(
+    state: &State,
+    p: &Palette,
+    modal: &AudioSettingsModal,
+    status: &AudioStatusResult,
+) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
@@ -1153,7 +1436,7 @@ fn input_section(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusRe
             "Decks and Mic can share one device.",
         ))
         .children(Slot::INPUTS.into_iter().map(|slot| {
-            let mut input = matrix_row(p, modal, slot).child(el().grow(1.0).min_w(0.0));
+            let mut input = matrix_row(state, p, modal, slot).child(el().grow(1.0).min_w(0.0));
             if let Some(badge) = input_badge(p, status, slot) {
                 input = input.child(badge);
             }
@@ -1164,24 +1447,17 @@ fn input_section(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusRe
 fn asio_section(p: &Palette, state: &State) -> El {
     let probe = state.asio_probe();
     let probing = state.asio_probing();
-    let platform_supported = probe.map_or(cfg!(windows), |snapshot| snapshot.platform_supported);
-    let build_enabled = probe.is_some_and(|snapshot| snapshot.build_enabled);
     let drivers: &[String] = probe.map_or(&[], |snapshot| snapshot.drivers.as_slice());
-
-    let (status, status_ink) = if !platform_supported {
-        ("WINDOWS ONLY", p.dim)
-    } else if build_enabled {
-        ("ASIO READY", p.green)
-    } else {
-        ("WASAPI MODE", p.amber)
+    let copy = asio_status_copy(probe, probing);
+    let status = copy.badge;
+    let status_hint = copy.summary;
+    let status_ink = match copy.badge {
+        "WINDOWS ONLY" => p.dim,
+        "SCANNING" => p.muted,
+        "ASIO READY" => p.green,
+        _ => p.amber,
     };
-    let status_hint = if !platform_supported {
-        "ASIO audio is available in Windows builds only."
-    } else if build_enabled {
-        "This build can use installed ASIO drivers."
-    } else {
-        "This build uses Windows Audio (WASAPI)."
-    };
+    let show_install_links = copy.show_driver_links;
 
     let drivers_text = if probing || probe.is_none() {
         "Scanning...".to_owned()
@@ -1239,6 +1515,43 @@ fn asio_section(p: &Palette, state: &State) -> El {
             ))
     };
 
+    let mut actions = row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(6.0)
+        .child(asio_chip(
+            "audio-settings-asio-rescan",
+            "RESCAN ASIO",
+            !probing,
+            TooltipId::AudioAsioRescan,
+            |state: &mut State| state.trigger_asio_rescan(),
+        ));
+    if show_install_links {
+        actions = actions
+            .child(asio_chip(
+                "audio-settings-asio-flexasio",
+                "FLEXASIO",
+                true,
+                TooltipId::AudioAsioFlexAsio,
+                |state: &mut State| state.open_external_url(FLEXASIO_URL),
+            ))
+            .child(asio_chip(
+                "audio-settings-asio-asio4all",
+                "ASIO4ALL",
+                true,
+                TooltipId::AudioAsioAsio4All,
+                |state: &mut State| state.open_external_url(ASIO4ALL_URL),
+            ));
+    }
+    actions = actions.child(asio_chip(
+        "audio-settings-asio-guide",
+        "ASIO GUIDE",
+        true,
+        TooltipId::AudioAsioGuide,
+        |state: &mut State| state.open_external_url(SLKTR_ASIO_GUIDE_URL),
+    ));
+
     col()
         .key("audio-settings-asio")
         .w_full()
@@ -1257,40 +1570,13 @@ fn asio_section(p: &Palette, state: &State) -> El {
                 .gap(6.0)
                 .child(badge(p, status.to_owned(), status_ink).key("audio-settings-asio-status"))
                 .child(
-                    label(status_hint, TYPE_META, 550.0, p.dim)
-                        .truncate()
+                    label(&status_hint, TYPE_META, 550.0, p.dim)
+                        .wrap()
                         .grow(1.0)
                         .min_w(0.0),
-                )
-                .child(asio_chip(
-                    "audio-settings-asio-rescan",
-                    "RESCAN ASIO",
-                    !probing,
-                    TooltipId::AudioAsioRescan,
-                    |state: &mut State| state.trigger_asio_rescan(),
-                ))
-                .child(asio_chip(
-                    "audio-settings-asio-flexasio",
-                    "FLEXASIO",
-                    true,
-                    TooltipId::AudioAsioFlexAsio,
-                    |state: &mut State| state.open_external_url(FLEXASIO_URL),
-                ))
-                .child(asio_chip(
-                    "audio-settings-asio-asio4all",
-                    "ASIO4ALL",
-                    true,
-                    TooltipId::AudioAsioAsio4All,
-                    |state: &mut State| state.open_external_url(ASIO4ALL_URL),
-                ))
-                .child(asio_chip(
-                    "audio-settings-asio-guide",
-                    "ASIO GUIDE",
-                    true,
-                    TooltipId::AudioAsioGuide,
-                    |state: &mut State| state.open_external_url(SLKTR_ASIO_GUIDE_URL),
-                )),
+                ),
         )
+        .child(actions)
         .child(
             col()
                 .key("audio-settings-asio-drivers")
@@ -1311,7 +1597,11 @@ fn asio_section(p: &Palette, state: &State) -> El {
         )
 }
 
-pub(crate) fn audio_settings_modal(state: &State, window_controls: El) -> Option<El> {
+pub(crate) fn audio_settings_modal(
+    state: &State,
+    cx: &Cx<State>,
+    window_controls: El,
+) -> Option<El> {
     let modal = state.audio_settings_editor()?;
     let p = palette(state.settings.theme);
     let status = state.ipc_audio_status();
@@ -1357,11 +1647,11 @@ pub(crate) fn audio_settings_modal(state: &State, window_controls: El) -> Option
         .shrink_by(1.0)
         .gap(8.0)
         .scroll(ScrollSpec::default())
-        .child(engine_section(p, modal))
+        .child(engine_section(p, modal, state))
         .child(divider(p).shrink_by(0.0))
-        .child(output_section(p, modal))
+        .child(output_section(state, p, modal))
         .child(divider(p).shrink_by(0.0))
-        .child(input_section(p, modal, &status))
+        .child(input_section(state, p, modal, &status))
         .child(divider(p).shrink_by(0.0))
         .child(asio_section(p, state));
 
@@ -1449,30 +1739,33 @@ pub(crate) fn audio_settings_modal(state: &State, window_controls: El) -> Option
 
     // The backdrop is the modal, not the card, so the window buttons can sit inside it. They
     // cover the ones in the header and stay usable while the editor blocks everything else.
-    Some(
-        el().key("audio-settings-overlay")
-            .role("dialog")
-            .label(title)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .w_full()
-            .h_full()
-            .center()
-            .px(24.0)
-            .py(24.0)
-            .fill(Color::BLACK.alpha(0.72))
-            // A fade would show the decks through the card while it opens or closes.
-            .transition_motion(Anim::INSTANT, Anim::INSTANT)
-            .instant_entrances()
-            .modal(false, |state: &mut State| state.close_editor())
-            .on_background_press(State::press_audio_settings_backdrop)
-            .child(card)
-            .child(window_controls.pin(
-                None,
-                Some(super::WINDOW_CONTROLS_TOP),
-                Some(super::WINDOW_CONTROLS_RIGHT),
-                None,
-            )),
-    )
+    let mut overlay = el()
+        .key("audio-settings-overlay")
+        .role("dialog")
+        .label(title)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .center()
+        .px(24.0)
+        .py(24.0)
+        .fill(Color::BLACK.alpha(0.72))
+        // A fade would show the decks through the card while it opens or closes.
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
+        .instant_entrances()
+        .modal(false, |state: &mut State| state.close_editor())
+        .on_background_press(State::press_audio_settings_backdrop)
+        .child(card)
+        .child(window_controls.pin(
+            None,
+            Some(super::WINDOW_CONTROLS_TOP),
+            Some(super::WINDOW_CONTROLS_RIGHT),
+            None,
+        ));
+    if let Some(dropdown) = super::modal_dropdown_overlay(state, cx) {
+        overlay = overlay.child(dropdown);
+    }
+    Some(overlay)
 }
 
 #[cfg(test)]
@@ -1708,5 +2001,145 @@ mod tests {
         state.apply_audio_settings_modal();
         assert!(state.audio_settings_editor().is_none(), "still open");
         assert_eq!(state.settings.audio_routing.buffer_frames, Some(1024));
+    }
+
+    fn hosted_device(id: &str, name: &str, host: &str, inputs: u16, outputs: u16) -> AudioDevice {
+        let mut device = device(id, name, inputs, outputs);
+        device.host = host.to_owned();
+        device
+    }
+
+    #[test]
+    fn every_matrix_slot_marks_exactly_one_dropdown_option_active() {
+        let modal = modal(AudioRoutingConfig::default());
+        for slot in AudioMatrixSlot::ALL {
+            let options = modal.dropdown_options(slot);
+            assert!(!options.is_empty(), "{slot:?} has no options");
+            assert_eq!(
+                options.iter().filter(|(_, active)| *active).count(),
+                1,
+                "{slot:?} should mark one choice active: {options:?}"
+            );
+            assert_eq!(AudioMatrixSlot::ALL[slot.index()], slot);
+        }
+    }
+
+    #[test]
+    fn master_dropdown_follows_backend_and_selects_options_by_index() {
+        let mut modal = AudioSettingsModal::new(
+            AudioRoutingConfig::default(),
+            AudioDevicesResult {
+                generation: 1,
+                devices: vec![
+                    hosted_device("main", "Speakers", "WASAPI", 0, 2),
+                    hosted_device("asio-1", "Studio ASIO", "ASIO", 0, 8),
+                    hosted_device("asio-2", "Laptop ASIO", "asio", 0, 4),
+                ],
+            },
+        );
+        assert_eq!(modal.backend, OutputBackend::Wasapi);
+        assert_eq!(
+            modal.dropdown_options(AudioMatrixSlot::Master),
+            vec![
+                ("System Default: Speakers · 2 ch".to_owned(), true),
+                ("Speakers · 2 ch".to_owned(), false),
+            ],
+            "WASAPI lists non-ASIO devices and marks the system default"
+        );
+        assert_eq!(
+            modal.dropdown_options(AudioMatrixSlot::Cue),
+            vec![
+                ("Off".to_owned(), true),
+                ("Same as Master".to_owned(), false),
+                ("Studio ASIO · 8 ch".to_owned(), false),
+                ("Laptop ASIO · 4 ch".to_owned(), false),
+            ],
+            "Cue keeps every output device regardless of the master backend"
+        );
+
+        modal.error = Some("old error".to_owned());
+        modal.notice = Some("old notice".to_owned());
+        modal.select_device_option(AudioMatrixSlot::Cue, 1);
+        assert_eq!(modal.error, None);
+        assert_eq!(modal.notice, None);
+        assert_eq!(modal.draft.cue.as_ref().unwrap().device, None);
+
+        modal.set_backend(OutputBackend::Asio);
+        assert_eq!(modal.backend, OutputBackend::Asio);
+        assert_eq!(
+            modal.draft.master.device,
+            Some(DeviceRef::with_id("asio-1", "Studio ASIO")),
+            "switching to ASIO picks the first ASIO output device"
+        );
+        assert_eq!(
+            modal.dropdown_options(AudioMatrixSlot::Master),
+            vec![
+                ("System Default: Speakers · 2 ch".to_owned(), false),
+                ("Studio ASIO · 8 ch".to_owned(), true),
+                ("Laptop ASIO · 4 ch".to_owned(), false),
+            ]
+        );
+
+        modal.select_device_option(AudioMatrixSlot::Master, 2);
+        assert_eq!(
+            modal.draft.master.device,
+            Some(DeviceRef::with_id("asio-2", "Laptop ASIO"))
+        );
+
+        modal.set_backend(OutputBackend::Wasapi);
+        assert_eq!(
+            modal.draft.master.device, None,
+            "leaving ASIO resets an ASIO master to Default"
+        );
+        assert!(modal.dropdown_options(AudioMatrixSlot::Master)[0].1);
+
+        modal.select_device_option(AudioMatrixSlot::Master, 1);
+        assert_eq!(
+            modal.draft.master.device,
+            Some(DeviceRef::with_id("main", "Speakers"))
+        );
+    }
+
+    #[test]
+    fn switching_to_asio_without_asio_devices_keeps_default() {
+        let mut modal = modal(AudioRoutingConfig::default());
+        modal.set_backend(OutputBackend::Asio);
+        assert_eq!(modal.backend, OutputBackend::Asio);
+        assert_eq!(modal.draft.master.device, None);
+        assert_eq!(
+            modal.dropdown_options(AudioMatrixSlot::Master),
+            vec![("System Default: Interface · 6 ch".to_owned(), true)]
+        );
+        modal.select_device_option(AudioMatrixSlot::Master, 0);
+        assert_eq!(modal.draft.master.device, None);
+    }
+
+    #[test]
+    fn initial_backend_follows_the_master_device_host() {
+        let routing = AudioRoutingConfig {
+            master: OutputAssignment {
+                device: Some(DeviceRef::with_id("asio", "Studio ASIO")),
+                pair: ChannelPair::CH_1_2,
+            },
+            ..Default::default()
+        };
+        let modal = AudioSettingsModal::new(
+            routing,
+            AudioDevicesResult {
+                generation: 1,
+                devices: vec![
+                    hosted_device("main", "Speakers", "WASAPI", 0, 2),
+                    hosted_device("asio", "Studio ASIO", "ASIO", 0, 8),
+                ],
+            },
+        );
+        assert_eq!(modal.backend, OutputBackend::Asio);
+        assert_eq!(
+            modal.dropdown_options(AudioMatrixSlot::Master),
+            vec![
+                ("System Default: Speakers · 2 ch".to_owned(), false),
+                ("Studio ASIO · 8 ch".to_owned(), true),
+            ]
+        );
     }
 }

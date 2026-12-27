@@ -254,6 +254,8 @@ impl AutoCrossfade {
     }
 }
 
+pub use ui::audio_settings::AudioMatrixSlot;
+
 /// One floating hardware menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownId {
@@ -267,10 +269,11 @@ pub enum DropdownId {
     SampleKit,
     DvsMode(usize),
     MidiPreset,
+    AudioMatrix(AudioMatrixSlot),
 }
 
 impl DropdownId {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 21;
     pub const ALL: [DropdownId; Self::COUNT] = [
         DropdownId::Output,
         DropdownId::PhonesOutput,
@@ -287,7 +290,17 @@ impl DropdownId {
         DropdownId::DvsMode(0),
         DropdownId::DvsMode(1),
         DropdownId::MidiPreset,
+        DropdownId::AudioMatrix(AudioMatrixSlot::Master),
+        DropdownId::AudioMatrix(AudioMatrixSlot::Cue),
+        DropdownId::AudioMatrix(AudioMatrixSlot::Booth),
+        DropdownId::AudioMatrix(AudioMatrixSlot::DeckA),
+        DropdownId::AudioMatrix(AudioMatrixSlot::DeckB),
+        DropdownId::AudioMatrix(AudioMatrixSlot::Mic),
     ];
+
+    pub const fn is_audio_matrix(self) -> bool {
+        matches!(self, Self::AudioMatrix(_))
+    }
 
     pub fn index(self) -> usize {
         match self {
@@ -306,6 +319,7 @@ impl DropdownId {
             DropdownId::DvsMode(0) => 12,
             DropdownId::DvsMode(_) => 13,
             DropdownId::MidiPreset => 14,
+            DropdownId::AudioMatrix(slot) => 15 + slot.index(),
         }
     }
 }
@@ -347,6 +361,7 @@ pub enum DropdownAction {
     SelectModulePreset { module: ModuleKind, index: usize },
     SelectDvsMode { deck: usize, mode: DvsMode },
     SelectMidiPreset(usize),
+    SelectAudioMatrixDevice { slot: AudioMatrixSlot, index: usize },
 }
 
 /// Popup geometry. Anchors are window-point rects cached by each trigger's layout pass.
@@ -4391,6 +4406,9 @@ impl State {
                 {
                     self.status = format!("Could not load MIDI preset: {}", error.message);
                 }
+            }
+            DropdownAction::SelectAudioMatrixDevice { slot, index } => {
+                self.edit_audio_settings(|modal| modal.select_device_option(slot, index));
             }
         }
     }
@@ -9549,6 +9567,9 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if state.modal.is_some() {
         if matches!(&event.key, Key::Escape) {
+            if state.close_top_popover() {
+                return true;
+            }
             state.close_editor();
             tx.blur();
             return true;
@@ -9689,6 +9710,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if state.modal.is_some() {
         if matches!(&event.key, Key::Escape) {
+            if state.close_top_popover() {
+                return true;
+            }
             state.close_editor();
             tx.blur();
             return true;

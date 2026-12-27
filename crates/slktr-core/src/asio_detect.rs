@@ -20,6 +20,63 @@ pub struct AsioProbeSnapshot {
     pub platform_supported: bool,
 }
 
+/// Status badge and explanation for the ASIO section of the audio settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsioStatusCopy {
+    pub badge: &'static str,
+    pub summary: String,
+    pub show_driver_links: bool,
+}
+
+/// Builds the ASIO status badge, summary and whether to offer driver install links.
+pub fn asio_status_copy(snapshot: Option<&AsioProbeSnapshot>, probing: bool) -> AsioStatusCopy {
+    if snapshot.is_some_and(|s| !s.platform_supported) || (snapshot.is_none() && !cfg!(windows)) {
+        return AsioStatusCopy {
+            badge: "WINDOWS ONLY",
+            summary: "ASIO audio is available in Windows builds only.".to_owned(),
+            show_driver_links: false,
+        };
+    }
+    if probing || snapshot.is_none() {
+        return AsioStatusCopy {
+            badge: "SCANNING",
+            summary: "Scanning Windows for installed ASIO drivers...".to_owned(),
+            show_driver_links: false,
+        };
+    }
+
+    let s = snapshot.unwrap();
+    let count = s.drivers.len();
+    let plural = if count == 1 { "driver" } else { "drivers" };
+    match (s.build_enabled, count > 0) {
+        (false, true) => AsioStatusCopy {
+            badge: "WASAPI MODE",
+            summary: format!(
+                "{count} ASIO {plural} found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them."
+            ),
+            show_driver_links: false,
+        },
+        (false, false) => AsioStatusCopy {
+            badge: "WASAPI MODE",
+            summary: "No ASIO drivers found on Windows, and this build is WASAPI-only.".to_owned(),
+            show_driver_links: true,
+        },
+        (true, true) => AsioStatusCopy {
+            badge: "ASIO READY",
+            summary: format!(
+                "{count} ASIO {plural} ready. Switch to ASIO in the OUTPUT row above to use them."
+            ),
+            show_driver_links: false,
+        },
+        (true, false) => AsioStatusCopy {
+            badge: "ASIO READY",
+            summary: "ASIO is enabled in this build, but no Windows ASIO drivers were detected."
+                .to_owned(),
+            show_driver_links: true,
+        },
+    }
+}
+
 /// Looks for installed ASIO drivers.
 ///
 /// Outside Windows this returns an empty list with `platform_supported: false`, so callers stay
@@ -256,5 +313,150 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(lowered.len(), unique.len());
+    }
+
+    fn windows_snapshot(build_enabled: bool, drivers: &[&str]) -> AsioProbeSnapshot {
+        AsioProbeSnapshot {
+            drivers: drivers.iter().map(|name| (*name).to_owned()).collect(),
+            build_enabled,
+            platform_supported: true,
+        }
+    }
+
+    fn assert_copy(actual: AsioStatusCopy, badge: &str, summary: &str, show_driver_links: bool) {
+        assert_eq!(actual.badge, badge);
+        assert_eq!(actual.summary, summary);
+        assert_eq!(actual.show_driver_links, show_driver_links);
+    }
+
+    #[test]
+    fn wasapi_only_build_with_drivers_hides_install_links() {
+        let one = windows_snapshot(false, &["FlexASIO"]);
+        assert_copy(
+            asio_status_copy(Some(&one), false),
+            "WASAPI MODE",
+            "1 ASIO driver found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them.",
+            false,
+        );
+
+        let two = windows_snapshot(false, &["ASIO4ALL v2", "FlexASIO"]);
+        assert_copy(
+            asio_status_copy(Some(&two), false),
+            "WASAPI MODE",
+            "2 ASIO drivers found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them.",
+            false,
+        );
+    }
+
+    #[test]
+    fn wasapi_only_build_without_drivers_offers_install_links() {
+        let empty = windows_snapshot(false, &[]);
+        assert_copy(
+            asio_status_copy(Some(&empty), false),
+            "WASAPI MODE",
+            "No ASIO drivers found on Windows, and this build is WASAPI-only.",
+            true,
+        );
+    }
+
+    #[test]
+    fn asio_build_with_drivers_is_ready_and_hides_install_links() {
+        let one = windows_snapshot(true, &["FlexASIO"]);
+        assert_copy(
+            asio_status_copy(Some(&one), false),
+            "ASIO READY",
+            "1 ASIO driver ready. Switch to ASIO in the OUTPUT row above to use them.",
+            false,
+        );
+
+        let two = windows_snapshot(true, &["ASIO4ALL v2", "FlexASIO"]);
+        assert_copy(
+            asio_status_copy(Some(&two), false),
+            "ASIO READY",
+            "2 ASIO drivers ready. Switch to ASIO in the OUTPUT row above to use them.",
+            false,
+        );
+    }
+
+    #[test]
+    fn asio_build_without_drivers_is_ready_and_offers_install_links() {
+        let empty = windows_snapshot(true, &[]);
+        assert_copy(
+            asio_status_copy(Some(&empty), false),
+            "ASIO READY",
+            "ASIO is enabled in this build, but no Windows ASIO drivers were detected.",
+            true,
+        );
+    }
+
+    #[test]
+    fn probing_shows_scanning_state_even_with_a_windows_snapshot() {
+        let snapshot = windows_snapshot(true, &["FlexASIO"]);
+        assert_copy(
+            asio_status_copy(Some(&snapshot), true),
+            "SCANNING",
+            "Scanning Windows for installed ASIO drivers...",
+            false,
+        );
+        if cfg!(windows) {
+            assert_copy(
+                asio_status_copy(None, true),
+                "SCANNING",
+                "Scanning Windows for installed ASIO drivers...",
+                false,
+            );
+        } else {
+            assert_copy(
+                asio_status_copy(None, true),
+                "WINDOWS ONLY",
+                "ASIO audio is available in Windows builds only.",
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn missing_snapshot_on_windows_shows_scanning_state() {
+        let none = asio_status_copy(None, false);
+        if cfg!(windows) {
+            assert_copy(
+                none,
+                "SCANNING",
+                "Scanning Windows for installed ASIO drivers...",
+                false,
+            );
+        } else {
+            assert_copy(
+                none,
+                "WINDOWS ONLY",
+                "ASIO audio is available in Windows builds only.",
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_platform_reports_windows_only() {
+        let unsupported = AsioProbeSnapshot {
+            drivers: vec!["Not A Real Driver".to_owned()],
+            build_enabled: true,
+            platform_supported: false,
+        };
+        for probing in [false, true] {
+            assert_copy(
+                asio_status_copy(Some(&unsupported), probing),
+                "WINDOWS ONLY",
+                "ASIO audio is available in Windows builds only.",
+                false,
+            );
+        }
+
+        let probed = probe_asio(true);
+        let expected_badge = if cfg!(windows) {
+            "ASIO READY"
+        } else {
+            "WINDOWS ONLY"
+        };
+        assert_eq!(asio_status_copy(Some(&probed), false).badge, expected_badge);
     }
 }
