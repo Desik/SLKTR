@@ -15,7 +15,6 @@ use super::theme::{
 };
 use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
-use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
 use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use crate::{DropdownId, LayoutMode, State};
@@ -27,6 +26,11 @@ use rune::{
     el, row, text,
 };
 use slktr_core::audio::dvs::DvsMode;
+use slktr_core::waveform::{WaveformCache, WaveformPeakCol};
+use slktr_ui::waveform::{
+    WaveformColumn, WaveformMode, WaveformSpec, WaveformStyle, draw_waveform,
+};
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -303,7 +307,13 @@ struct ZoomCue {
 struct ZoomWave {
     duration: f64,
     zoom_secs: f64,
-    peaks: Option<Arc<[f32]>>,
+    cache: Option<Arc<WaveformCache>>,
+    mode: WaveformMode,
+    style: WaveformStyle,
+    band_gains: [f32; 4],
+    band_muted: [bool; 4],
+    raw_scratch: RefCell<Vec<WaveformPeakCol>>,
+    col_scratch: RefCell<Vec<WaveformColumn>>,
     grid: Arc<ResolvedGrid>,
     cues: Vec<ZoomCue>,
     cue_bounds: Option<crate::autodj::AutoCueBounds>,
@@ -1744,10 +1754,37 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         }
         None => (Arc::new(ResolvedGrid::default()), Vec::new()),
     };
+    let mode = state.waveform_mode;
+    let (band_gains, band_muted) = if mode == WaveformMode::Freq3Band {
+        let kill = |band: usize| {
+            state.params.get_bool(ParamId::BAND_KILLS[deck][band])
+                || state
+                    .params
+                    .get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band])
+        };
+        let sub_kill = kill(0);
+        let bass_kill = kill(1);
+        let mids_kill = kill(2);
+        let tops_kill = kill(3);
+        let low_muted = sub_kill && bass_kill;
+        let low_gain = if sub_kill ^ bass_kill { 0.45 } else { 1.0 };
+        (
+            [low_gain, 1.0, 1.0, 1.0],
+            [low_muted, mids_kill, tops_kill, false],
+        )
+    } else {
+        ([1.0; 4], [false; 4])
+    };
     let data = ZoomWave {
         duration,
         zoom_secs: f64::from(zoom_secs),
-        peaks: state.deck_zoom_peaks(deck),
+        cache: state.deck_waveform_cache(deck),
+        mode,
+        style: state.waveform_style,
+        band_gains,
+        band_muted,
+        raw_scratch: RefCell::new(Vec::new()),
+        col_scratch: RefCell::new(Vec::new()),
         grid,
         cues,
         cue_bounds: state.cached_autodj_visual().cue_bounds[deck.min(1)],
@@ -1874,54 +1911,43 @@ fn draw_zoom_wave(mut shape: Shape, width: f32, height: f32, data: &ZoomWave) ->
     let to_x = |seconds: f64| -> f32 { (((seconds - t0) / zoom_secs) as f32) * width };
     let loop_x = data.loop_range.map(|(start, end)| (to_x(start), to_x(end)));
 
-    // Crisp hardware bars sampled from the 128-frame zoom peak envelope. Played bars sit dimmer
-    // to the left of center; the upcoming region stays crisp in the deck accent.
-    if let Some(peaks) = data.peaks.as_deref()
-        && !peaks.is_empty()
+    // Fixed-grid sub-pixel scrolling waveform via `slktr_ui::waveform`. Samples are anchored to
+    // track time so column heights never boil as the playhead moves; only `subpixel_offset`
+    // advances smoothly between grid steps.
+    if let Some(cache) = data.cache.as_deref()
+        && !cache.is_empty()
         && duration > 0.0
     {
-        let bucket_secs = ZOOM_PEAK_STRIDE_FRAMES as f64 / f64::from(ENGINE_RATE);
-        let pitch = 3.0_f32;
-        let bar_w = 2.0_f32;
-        let count = ((width + (pitch - bar_w)) / pitch).floor().max(1.0) as usize;
-        let used = count as f32 * pitch - (pitch - bar_w);
-        let x0 = ((width - used) * 0.5).max(0.0);
-        let center = height * 0.5;
-        let max_half = (height * 0.5 - 4.0).max(1.0);
-        let played_color = data.accent.alpha(0.34);
-        let future_color = data.accent.alpha(0.92);
-        for bar in 0..count {
-            let x = x0 + bar as f32 * pitch;
-            let time_start = t0 + f64::from(x / width) * zoom_secs;
-            let time_end = t0 + f64::from((x + bar_w) / width) * zoom_secs;
-            if time_end <= 0.0 || time_start >= duration {
-                continue;
-            }
-            let start_secs = time_start.max(0.0);
-            let end_secs = time_end.min(duration).max(start_secs);
-            let first = ((start_secs / bucket_secs).floor() as usize).min(peaks.len());
-            let last = (((end_secs / bucket_secs).ceil() as usize).max(first + 1)).min(peaks.len());
-            if first >= last {
-                continue;
-            }
-            let peak = peaks[first..last]
-                .iter()
-                .copied()
-                .filter(|sample| sample.is_finite())
-                .fold(0.0_f32, f32::max)
-                .clamp(0.0, 1.0);
-            if peak <= 0.001 {
-                continue;
-            }
-            let half = (peak.sqrt() * max_half).max(0.8);
-            let center_time = t0 + f64::from((x + bar_w * 0.5) / width) * zoom_secs;
-            let color = if center_time < playhead {
-                played_color
-            } else {
-                future_color
-            };
-            shape = shape.rect([x, center - half, bar_w, half * 2.0], color);
-        }
+        let target_cols = match data.style {
+            WaveformStyle::Continuous => (width * 0.5).round().clamp(64.0, 480.0) as usize,
+            WaveformStyle::Bars => (width / 3.0).floor().clamp(32.0, 320.0) as usize,
+        };
+        let mut raw = data.raw_scratch.borrow_mut();
+        let (subpixel_offset, visible_columns) =
+            cache.sample_window(playhead, zoom_secs, target_cols, &mut raw);
+        let mut cols = data.col_scratch.borrow_mut();
+        cols.clear();
+        cols.extend(raw.iter().map(|c| WaveformColumn {
+            peaks: c.peaks,
+            rms: c.rms,
+        }));
+        let spec = WaveformSpec {
+            columns: &cols,
+            subpixel_offset,
+            visible_columns,
+            playhead_fraction: Some(0.5),
+            mode: data.mode,
+            style: data.style,
+            gains: data.band_gains,
+            muted: data.band_muted,
+            ghost_muted: true,
+            accent: data.accent,
+            layers: data.palette.layers,
+            ink: data.ink,
+            well: data.palette.well,
+            line: data.palette.line,
+        };
+        shape = draw_waveform(shape, width, height, &spec);
     }
 
     // Beat and downbeat phrase lines across the visible zoomed window.
@@ -2190,19 +2216,6 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 .child(el().w_full().h(1.0).fill(p.line.alpha(0.8))),
         );
 
-    if duration <= 0.0 && !state.deck_loading(deck) {
-        return well.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .inert()
-                .child(el().px(10.0).py(3.0).fill(p.well).child(label(
-                    "DROP AUDIO HERE",
-                    TYPE_META,
-                    650.0,
-                    p.dim,
-                ))),
-        );
-    }
     if duration > 0.0 && state.params.get_bool(ParamId::DECK_LOOP_ABS[deck]) {
         let cue = f64::from(state.param(ParamId::DECK_CUE_POINTS[deck]));
         if cue > 0.05 {

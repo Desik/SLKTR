@@ -387,6 +387,31 @@ pub(super) fn knob(
     )
 }
 
+/// Returns `(KnobArc, center_detent)` for a parameter dial.
+///
+/// Centered controls (trim gain, cue mix, bipolar LP/HP filters, tone, mic EQ, pitch) use a
+/// bipolar arc with a 12 o'clock center detent. All other continuous dials use a unipolar arc
+/// starting from 7:30 so live values read at a glance on the colored ring.
+pub(crate) fn knob_arc_for_param(id: ParamId) -> (KnobArc, bool) {
+    if ParamId::DECK_GAINS.contains(&id)
+        || ParamId::DECK_FILTERS.contains(&id)
+        || matches!(
+            id,
+            ParamId::CUE_MIX
+                | ParamId::COLOR_FILTER_SWEEP
+                | ParamId::ECHO_TONE
+                | ParamId::REVERB_TONE
+                | ParamId::MIC_EQ_LOW_DB
+                | ParamId::MIC_EQ_HIGH_DB
+                | ParamId::CROSSFADER
+        )
+    {
+        (KnobArc::Bipolar, true)
+    } else {
+        (KnobArc::Unipolar, false)
+    }
+}
+
 /// A knob whose readout is formatted by the caller instead of the parameter's own unit. The
 /// formatter runs once while the view is built, so it can read live state (such as a pad's
 /// sample length) without storing a closure in the element tree.
@@ -408,16 +433,13 @@ where
     let spec = id.spec();
     let value = state.param(id);
     let fraction = spec.normalize(value);
-    let learning = state.learn.is_selected(id);
+    let (arc, center_detent) = knob_arc_for_param(id);
     let dial = knob_dial::<State>(
         p,
         KnobSpec {
-            fraction,
-            accent,
-            size,
-            arc: KnobArc::None,
-            center_detent: false,
-            learning,
+            arc,
+            center_detent,
+            ..KnobSpec::new(fraction, accent, size)
         },
     );
 
@@ -596,7 +618,14 @@ pub(super) fn custom_stacked_compact_knob(
     on_reset: impl Fn(&mut State) + 'static,
 ) -> El {
     let fraction = fraction.clamp(0.0, 1.0);
-    let dial = knob_dial::<State>(p, KnobSpec::new(fraction, accent, dial_size));
+    let dial = knob_dial::<State>(
+        p,
+        KnobSpec {
+            arc: KnobArc::Unipolar,
+            center_detent: false,
+            ..KnobSpec::new(fraction, accent, dial_size)
+        },
+    );
     stacked_compact_stack::<State>(p, dial, caption, value_text.into(), slot_width)
         .key(key)
         .role("slider")
@@ -1476,6 +1505,18 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
     options
 }
 
+static STAR_OUTLINE: rune::Icon = rune::Icon {
+    name: "slktr-star-outline",
+    view: 16.0,
+    body: r#"<path d="M8 1.7l1.85 3.75 4.15.6-3 2.92.71 4.13L8 11.15 4.29 13.1 5 8.97 2 6.05l4.15-.6L8 1.7z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
+};
+
+static STAR_FILLED: rune::Icon = rune::Icon {
+    name: "slktr-star-filled",
+    view: 16.0,
+    body: r#"<path d="M8 1.7l1.85 3.75 4.15.6-3 2.92.71 4.13L8 11.15 4.29 13.1 5 8.97 2 6.05l4.15-.6L8 1.7z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>"#,
+};
+
 fn dropdown_row(
     state: &State,
     p: &Palette,
@@ -1494,6 +1535,16 @@ fn dropdown_row(
         (DropdownId::DvsMode(deck), DropdownAction::SelectDvsMode { mode, .. }) => {
             Some((deck, mode))
         }
+        _ => None,
+    };
+    let module_preset = match (id, action) {
+        (
+            DropdownId::ModulePreset(module),
+            DropdownAction::SelectModulePreset {
+                index: preset_index,
+                ..
+            },
+        ) => Some((module, preset_index)),
         _ => None,
     };
     let marker = match swatches {
@@ -1522,7 +1573,6 @@ fn dropdown_row(
             None => label.clone(),
         })
         .focusable(true)
-        .w_full()
         .h(DROPDOWN_ROW_H)
         .min_h(DROPDOWN_ROW_H)
         .px(row_px)
@@ -1543,12 +1593,69 @@ fn dropdown_row(
             .learn_press(state, MidiAction::DeckDvsMode { deck, mode }),
         None => built.dynamic_tooltip(label.clone(), None),
     };
-    built.child(marker).child(
+    let select_row = built.child(marker).child(
         super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)
             .truncate()
             .grow(1.0)
             .min_w(0.0),
-    )
+    );
+    let Some((module, preset_index)) = module_preset else {
+        return select_row.w_full();
+    };
+    let starred = state.is_fx_preset_favorite(module, preset_index);
+    let fav_count = state.fx_preset_favorites(module).len();
+    let max_favs = module.max_favorites();
+    let can_star = starred || fav_count < max_favs;
+    let star_color = if starred {
+        accent
+    } else if can_star {
+        p.muted
+    } else {
+        p.dim.alpha(0.45)
+    };
+    let star_title = if starred {
+        "Remove favorite"
+    } else if can_star {
+        "Star as favorite"
+    } else {
+        "Favorite slots full"
+    };
+    let star_detail = if starred {
+        "Remove this preset from the module header quick-recall pills.".to_owned()
+    } else if can_star {
+        format!("Pin this preset to the module header (up to {max_favs} quick-recall pills).")
+    } else {
+        format!("Maximum {max_favs} starred favorites reached. Unstar one to add another.")
+    };
+    let star_btn = el()
+        .key(format!("dropdown-star-{}-{preset_index}", module.key()))
+        .role("button")
+        .label(star_title)
+        .dynamic_tooltip(star_title, Some(star_detail))
+        .focusable(true)
+        .size(22.0, DROPDOWN_ROW_H)
+        .min_w(22.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .hover_fill(p.control_hover)
+        .cursor(if can_star {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .on_press(move |state: &mut State| {
+            state.toggle_fx_preset_favorite(module, preset_index);
+        })
+        .child(icon(if starred { &STAR_FILLED } else { &STAR_OUTLINE }, ICON_SM).color(star_color));
+    row()
+        .w_full()
+        .h(DROPDOWN_ROW_H)
+        .min_h(DROPDOWN_ROW_H)
+        .items_center()
+        .gap(2.0)
+        .child(select_row.grow(1.0).min_w(0.0))
+        .child(star_btn)
 }
 
 /// The open hardware menu, if any. The root overlay owns positioning; this only builds the

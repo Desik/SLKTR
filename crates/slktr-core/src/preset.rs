@@ -487,6 +487,10 @@ pub struct AppSettings {
     /// Tooltip language. Older settings without this field load as English.
     #[serde(default)]
     pub locale: Locale,
+    /// Starred FX preset names per module (`module.key()` -> ordered list of preset names).
+    /// Empty by default so header favorite pills stay hidden until the user stars a preset.
+    #[serde(default)]
+    pub fx_preset_favorites: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for AppSettings {
@@ -512,11 +516,64 @@ impl Default for AppSettings {
             queue_panel_width: default_queue_width(),
             tooltip_mode: TooltipMode::default(),
             locale: Locale::default(),
+            fx_preset_favorites: BTreeMap::new(),
         }
     }
 }
 
 impl AppSettings {
+    /// Ordered indices of valid starred presets for `module`, capped to [`ModuleKind::max_favorites`].
+    pub fn fx_favorite_indices(&self, module: ModuleKind) -> Vec<usize> {
+        let Some(names) = self.fx_preset_favorites.get(module.key()) else {
+            return Vec::new();
+        };
+        let presets = module.presets();
+        let cap = module.max_favorites();
+        let mut out = Vec::with_capacity(names.len().min(cap));
+        for name in names {
+            if out.len() >= cap {
+                break;
+            }
+            if let Some(index) = presets.iter().position(|p| p.name == name)
+                && !out.contains(&index)
+            {
+                out.push(index);
+            }
+        }
+        out
+    }
+
+    /// Returns whether `index` is currently starred for `module`.
+    pub fn is_fx_favorite(&self, module: ModuleKind, index: usize) -> bool {
+        self.fx_favorite_indices(module).contains(&index)
+    }
+
+    /// Stars or unstars `index` for `module`. Returns `true` if the preset is now starred, or
+    /// `false` if it was removed, out of range, or the module is already at its favorite cap.
+    pub fn toggle_fx_favorite(&mut self, module: ModuleKind, index: usize) -> bool {
+        let Some(preset) = module.presets().get(index) else {
+            return false;
+        };
+        let name = preset.name.to_owned();
+        let key = module.key().to_owned();
+        let cap = module.max_favorites();
+        let list = self.fx_preset_favorites.entry(key.clone()).or_default();
+        if let Some(pos) = list.iter().position(|entry| entry == &name) {
+            list.remove(pos);
+            if list.is_empty() {
+                self.fx_preset_favorites.remove(&key);
+            }
+            return false;
+        }
+        // Compact any stale names before enforcing the slot cap.
+        let presets = module.presets();
+        list.retain(|entry| presets.iter().any(|p| p.name == entry));
+        if list.len() >= cap {
+            return false;
+        }
+        list.push(name);
+        true
+    }
     /// Brings an older settings file forward. v1 stored an output-device choice; the next launch
     /// deliberately starts on System Default once. Theme, layout and input choices are kept.
     fn migrate(&mut self) -> Result<bool, String> {
@@ -646,6 +703,15 @@ impl ModuleKind {
             Self::Echo => &ECHO_PRESETS,
             Self::Reverb => &REVERB_PRESETS,
             Self::Filter => &FILTER_PRESETS,
+        }
+    }
+
+    /// Maximum number of starred quick-recall pills shown in this module's header.
+    /// Tape Echo reserves slot 4 for `CLK`, leaving 3 favorite slots; other modules allow 4.
+    pub fn max_favorites(self) -> usize {
+        match self {
+            Self::Echo => 3,
+            Self::Siren | Self::Reverb | Self::Filter => 4,
         }
     }
 }
@@ -3014,5 +3080,63 @@ mod tests {
         assert!(load_midi_preset_from(&dir, "../midi/Zed").is_err());
         assert!(load_midi_preset_from(&dir, "Missing").is_err());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn fx_preset_favorites_ordering_compaction_and_slot_caps() {
+        let mut settings = AppSettings::default();
+        assert!(settings.fx_preset_favorites.is_empty());
+        assert!(settings.fx_favorite_indices(ModuleKind::Echo).is_empty());
+
+        // Tape Echo caps at 3 slots (slot 4 is reserved for CLK).
+        assert_eq!(ModuleKind::Echo.max_favorites(), 3);
+        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 2));
+        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 0));
+        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 1));
+        assert!(!settings.toggle_fx_favorite(ModuleKind::Echo, 3)); // 4th rejected
+        assert_eq!(
+            settings.fx_favorite_indices(ModuleKind::Echo),
+            vec![2, 0, 1]
+        );
+
+        // Unstarring compacts remaining slots in order and frees capacity.
+        assert!(!settings.toggle_fx_favorite(ModuleKind::Echo, 0));
+        assert_eq!(settings.fx_favorite_indices(ModuleKind::Echo), vec![2, 1]);
+        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 3));
+        assert_eq!(
+            settings.fx_favorite_indices(ModuleKind::Echo),
+            vec![2, 1, 3]
+        );
+
+        // Other modules (e.g., Reverb) cap at 4 slots.
+        assert_eq!(ModuleKind::Reverb.max_favorites(), 4);
+        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 0));
+        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 1));
+        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 2));
+        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 3));
+        if ModuleKind::Reverb.presets().len() > 4 {
+            assert!(!settings.toggle_fx_favorite(ModuleKind::Reverb, 4));
+        }
+        assert_eq!(
+            settings.fx_favorite_indices(ModuleKind::Reverb),
+            vec![0, 1, 2, 3]
+        );
+
+        // Backward-compatible serde round-trip and missing-field default.
+        let json = serde_json::to_string(&settings).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.fx_favorite_indices(ModuleKind::Echo), vec![2, 1, 3]);
+        assert_eq!(
+            parsed.fx_favorite_indices(ModuleKind::Reverb),
+            vec![0, 1, 2, 3]
+        );
+
+        let legacy = serde_json::json!({
+            "schema_version": SETTINGS_SCHEMA_VERSION,
+            "theme": "matte",
+            "layout": "dual_deck"
+        });
+        let legacy_parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_parsed.fx_preset_favorites.is_empty());
     }
 }

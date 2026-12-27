@@ -94,7 +94,8 @@ use slktr_core::audio::dvs::DvsMode;
 use slktr_core::audio::routing::HotplugState;
 use slktr_core::tooltips::{Locale, TooltipMode};
 use slktr_core::update_check::{
-    UpdateChecker, UpdateSnapshot, open_release_url, update_cache_path,
+    UpdateChecker, UpdateSnapshot, open_local_manual, open_release_url, resolve_manual_path,
+    update_cache_path,
 };
 use smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -979,6 +980,14 @@ pub struct State {
     pub(crate) dvs_preview: [Option<dvs::DvsPreviewSignal>; 2],
     /// Visible span in seconds for the DJ Mode zoomed beatgrid waveforms.
     pub deck_wave_zoom: [f32; 2],
+    /// Fixed-grid 3-band peak/RMS waveform cache per deck, built off the audio thread on load.
+    pub(crate) deck_waveform_cache: [Option<Arc<slktr_core::waveform::WaveformCache>>; 2],
+    /// UI-thread playhead smoother per deck driven by `AtomicDeckTransport` snapshots.
+    pub(crate) deck_visual_playhead: [slktr_core::waveform::VisualPlayhead; 2],
+    /// Active waveform color mode (`Mono` or `Freq3Band`).
+    pub waveform_mode: slktr_ui::waveform::WaveformMode,
+    /// Active waveform drawing style (`Continuous` default or `Bars`).
+    pub waveform_style: slktr_ui::waveform::WaveformStyle,
     pub deck_quantize: [bool; 2],
     pub loop_beats: [u8; 2],
     /// Armed beat-jump size per deck (4, 8 or 16 beats).
@@ -1196,6 +1205,18 @@ impl State {
         }
     }
 
+    pub fn open_manual(&mut self) {
+        let local_opened = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(resolve_manual_path))
+            .flatten()
+            .is_some_and(|path| open_local_manual(&path));
+        if local_opened || open_release_url("https://slktr.app/docs/") {
+            return;
+        }
+        self.status = "Could not open the SLKTR manual.".to_owned();
+    }
+
     /// `target` is the library database file, or `None` for a private in-memory one.
     fn with_library(target: Option<PathBuf>) -> Self {
         let params = Arc::new(ParamStore::new());
@@ -1292,6 +1313,28 @@ impl State {
         let deck_durations = std::array::from_fn(|deck| engine.duration_deck_seconds(deck));
         let deck_generations = std::array::from_fn(|deck| engine.deck_load_generation(deck));
         let deck_positions = std::array::from_fn(|deck| engine.position_deck_seconds(deck));
+        let deck_visual_playhead = std::array::from_fn(|deck| {
+            slktr_core::waveform::VisualPlayhead::new(deck_positions[deck])
+        });
+        let deck_waveform_cache = std::array::from_fn(|deck| {
+            engine
+                .track_deck_samples(deck)
+                .map(|samples| {
+                    Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
+                        &samples,
+                        audio::track::ENGINE_RATE,
+                    ))
+                })
+                .or_else(|| {
+                    engine.track_deck_zoom_peaks(deck).map(|peaks| {
+                        Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
+                            &peaks,
+                            audio::track::ZOOM_PEAK_STRIDE_FRAMES,
+                            audio::track::ENGINE_RATE,
+                        ))
+                    })
+                })
+        });
         let live_playhead_seconds =
             std::array::from_fn(|deck| Arc::new(AtomicU64::new(deck_positions[deck].to_bits())));
         let last_zoom_position = deck_positions;
@@ -1484,6 +1527,10 @@ impl State {
             last_dvs_file_mode: initial_dvs_file_mode,
             dvs_preview: [None; 2],
             deck_wave_zoom: [DEFAULT_WAVE_ZOOM_SECS; 2],
+            deck_waveform_cache,
+            deck_visual_playhead,
+            waveform_mode: slktr_ui::waveform::WaveformMode::Mono,
+            waveform_style: slktr_ui::waveform::WaveformStyle::Continuous,
             deck_quantize: [false; 2],
             loop_beats: [4; 2],
             beat_jump_size: [4, 4],
@@ -3216,6 +3263,51 @@ impl State {
         self.engine.track_deck_zoom_peaks(deck)
     }
 
+    /// Fixed-grid 3-band peak/RMS waveform cache for `deck`, built off the audio thread.
+    pub(crate) fn deck_waveform_cache(
+        &self,
+        deck: usize,
+    ) -> Option<Arc<slktr_core::waveform::WaveformCache>> {
+        self.deck_waveform_cache[deck.min(1)].clone()
+    }
+
+    /// Rebuilds the off-audio-thread fixed-grid 3-band peak/RMS cache for `deck`.
+    fn rebuild_deck_waveform_cache(&mut self, deck: usize) {
+        let deck = deck.min(1);
+        self.deck_waveform_cache[deck] = self
+            .engine
+            .track_deck_samples(deck)
+            .map(|samples| {
+                Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
+                    &samples,
+                    audio::track::ENGINE_RATE,
+                ))
+            })
+            .or_else(|| {
+                self.engine.track_deck_zoom_peaks(deck).map(|peaks| {
+                    Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
+                        &peaks,
+                        audio::track::ZOOM_PEAK_STRIDE_FRAMES,
+                        audio::track::ENGINE_RATE,
+                    ))
+                })
+            });
+    }
+
+    /// Sets the deck waveform color mode (`Mono` or `Freq3Band`) and repaints both decks.
+    pub fn set_waveform_mode(&mut self, mode: slktr_ui::waveform::WaveformMode) {
+        self.waveform_mode = mode;
+        self.live_zoom_wave_rev[0].bump();
+        self.live_zoom_wave_rev[1].bump();
+    }
+
+    /// Sets the deck waveform drawing style (`Continuous` or `Bars`) and repaints both decks.
+    pub fn set_waveform_style(&mut self, style: slktr_ui::waveform::WaveformStyle) {
+        self.waveform_style = style;
+        self.live_zoom_wave_rev[0].bump();
+        self.live_zoom_wave_rev[1].bump();
+    }
+
     pub fn deck_wave_zoom(&self, deck: usize) -> f32 {
         self.deck_wave_zoom[deck.min(1)]
     }
@@ -3552,6 +3644,8 @@ impl State {
         let cue = self.params.get(ParamId::DECK_CUE_POINTS[source_deck]);
         self.params.set(ParamId::DECK_CUE_POINTS[target], cue);
         self.deck_positions[target] = self.deck_positions[source_deck];
+        self.deck_visual_playhead[target].reset(self.deck_positions[target]);
+        self.deck_waveform_cache[target] = self.deck_waveform_cache[source_deck].clone();
         self.live_playhead_seconds[target]
             .store(self.deck_positions[target].to_bits(), Ordering::Relaxed);
         self.last_zoom_position[target] = self.deck_positions[target];
@@ -3695,6 +3789,7 @@ impl State {
         self.engine.seek_deck_seconds(deck, cue);
         self.deck_positions[deck] = cue;
         let d = deck.min(1);
+        self.deck_visual_playhead[d].reset(cue);
         self.live_playhead_seconds[d].store(cue.to_bits(), Ordering::Relaxed);
         self.last_zoom_position[d] = cue;
         self.live_zoom_wave_rev[d].bump();
@@ -4753,6 +4848,7 @@ impl State {
         self.deck_positions[deck] = f64::from(fraction) * duration;
         self.deck_time_warning[deck] = false;
         let d = deck.min(1);
+        self.deck_visual_playhead[d].reset(self.deck_positions[d]);
         self.live_playhead_seconds[d].store(self.deck_positions[d].to_bits(), Ordering::Relaxed);
         self.last_zoom_position[d] = self.deck_positions[d];
         self.live_zoom_wave_rev[d].bump();
@@ -5087,6 +5183,21 @@ impl State {
             None => count - 1,
         };
         self.apply_module_preset(module, next);
+    }
+
+    pub fn fx_preset_favorites(&self, module: ModuleKind) -> Vec<usize> {
+        self.settings.fx_favorite_indices(module)
+    }
+
+    pub fn is_fx_preset_favorite(&self, module: ModuleKind, index: usize) -> bool {
+        self.settings.is_fx_favorite(module, index)
+    }
+
+    pub fn toggle_fx_preset_favorite(&mut self, module: ModuleKind, index: usize) {
+        self.settings.toggle_fx_favorite(module, index);
+        if let Err(error) = preset::save_settings(&self.settings) {
+            self.status = format!("Could not save settings: {error}");
+        }
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -5830,6 +5941,11 @@ impl State {
         let target = position.clamp(0.0, duration);
         if self.engine.seek_deck_smoothed(deck, target) {
             self.deck_positions[deck] = target;
+            let d = deck.min(1);
+            self.deck_visual_playhead[d].reset(target);
+            self.live_playhead_seconds[d].store(target.to_bits(), Ordering::Relaxed);
+            self.last_zoom_position[d] = target;
+            self.live_zoom_wave_rev[d].bump();
             self.status = format!(
                 "{} hot cue {} at {}{}.",
                 deck_label(deck),
@@ -7678,6 +7794,8 @@ impl State {
                 self.params.set(ParamId::DECK_LOOP_STARTS[deck], 0.0);
                 self.params.set(ParamId::DECK_LOOP_ENDS[deck], 0.0);
                 self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
+                self.deck_visual_playhead[deck].reset(self.deck_positions[deck]);
+                self.rebuild_deck_waveform_cache(deck);
                 self.live_playhead_seconds[deck]
                     .store(self.deck_positions[deck].to_bits(), Ordering::Relaxed);
                 self.last_zoom_position[deck] = self.deck_positions[deck];
@@ -8416,11 +8534,18 @@ impl State {
         for deck in 0..2 {
             let position = self.engine.position_deck_seconds(deck);
             let duration = self.engine.duration_deck_seconds(deck);
+            let snapshot = self.engine.deck_transport_snapshot(deck);
+            let visual_position = self.deck_visual_playhead[deck].update(
+                time,
+                snapshot,
+                audio::track::ENGINE_RATE,
+                duration,
+            );
             self.deck_positions[deck] = position;
             self.deck_durations[deck] = duration;
-            self.live_playhead_seconds[deck].store(position.to_bits(), Ordering::Relaxed);
-            if (position - self.last_zoom_position[deck]).abs() > 1.0e-5 {
-                self.last_zoom_position[deck] = position;
+            self.live_playhead_seconds[deck].store(visual_position.to_bits(), Ordering::Relaxed);
+            if (visual_position - self.last_zoom_position[deck]).abs() > 1.0e-5 {
+                self.last_zoom_position[deck] = visual_position;
                 self.live_zoom_wave_rev[deck].bump();
             }
             let progress = if duration > 0.0 {

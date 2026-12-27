@@ -965,6 +965,64 @@ fn language_row(state: &State, p: &Palette) -> El {
         .children(pills)
 }
 
+/// Compact one-row waveform color mode (`MONO` / `3-BAND`) and drawing style (`CONT` / `BARS`)
+/// selector inside the hamburger menu's GENERAL section.
+fn waveform_row(state: &State, p: &Palette) -> El {
+    use slktr_ui::waveform::{WaveformMode, WaveformStyle};
+    let mode_pills = [
+        (WaveformMode::Mono, "MONO", "hamburger-wave-mode-mono"),
+        (
+            WaveformMode::Freq3Band,
+            "3-BAND",
+            "hamburger-wave-mode-3band",
+        ),
+    ]
+    .into_iter()
+    .map(|(mode, caption, key)| {
+        super::controls::popover_segmented_button(
+            p,
+            key,
+            caption,
+            state.waveform_mode == mode,
+            p.green,
+            move |state: &mut State| state.set_waveform_mode(mode),
+        )
+        .tooltip(TooltipId::WaveformMode)
+    });
+    let style_pills = [
+        (
+            WaveformStyle::Continuous,
+            "CONT",
+            "hamburger-wave-style-cont",
+        ),
+        (WaveformStyle::Bars, "BARS", "hamburger-wave-style-bars"),
+    ]
+    .into_iter()
+    .map(|(style, caption, key)| {
+        super::controls::popover_segmented_button(
+            p,
+            key,
+            caption,
+            state.waveform_style == style,
+            p.amber,
+            move |state: &mut State| state.set_waveform_style(style),
+        )
+        .tooltip(TooltipId::WaveformStyle)
+    });
+    row()
+        .key("hamburger-waveform-row")
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .child(
+            label("WAVEFORM", TYPE_BUTTON_SMALL, 700.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(mode_pills)
+        .children(style_pills)
+}
+
 /// Hamburger audio/routing & general settings popover anchored beneath `[ ☰ ]`.
 pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Option<El> {
     let pane = state.hamburger_pane()?;
@@ -1028,6 +1086,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         .child(super::autodj_popover::curve_controls(state))
         .child(super::tooltip::tooltip_mode_row(state, p))
         .child(language_row(state, p))
+        .child(waveform_row(state, p))
         .child(
             menu_action_row(
                 p,
@@ -1109,7 +1168,20 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             state.update.checking,
             state.update.latest_version.as_deref(),
             state.update.update_available,
-        ));
+        ))
+        .child(
+            menu_action_row(
+                p,
+                "hamburger-help-manual",
+                "HELP / MANUAL",
+                None,
+                |state, _| {
+                    state.open_manual();
+                    state.close_hamburger();
+                },
+            )
+            .tooltip(TooltipId::HelpManual),
+        );
 
     let library_section = col()
         .w_full()

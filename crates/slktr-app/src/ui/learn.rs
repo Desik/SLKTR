@@ -75,8 +75,7 @@ pub(super) trait LearnControl {
 
 impl LearnControl for El {
     fn learn_area(self, color: Option<Color>) -> El {
-        let Some(color) = color else { return self };
-        corners(self.fill(color.alpha(0.11)), color, 0.)
+        slktr_ui::learn::learn_overlay_opt(self, color)
     }
 
     fn learn_region(self, state: &State, target: impl Into<LearnTarget>) -> El {
