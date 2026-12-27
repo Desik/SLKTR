@@ -45,6 +45,16 @@ impl LibraryStore {
         self.baseline = next;
         Ok(())
     }
+
+    /// Persists one track's duration directly on the worker thread and updates the baseline so
+    /// future full saves stay in sync without cloning the whole library on the UI thread.
+    fn set_duration(&mut self, path: &Path, seconds: f64) -> Result<(), String> {
+        let _ = self.db.set_duration(path, seconds)?;
+        self.baseline.library.set_duration(path, seconds);
+        self.baseline.decks[0].set_duration(path, seconds);
+        self.baseline.decks[1].set_duration(path, seconds);
+        Ok(())
+    }
 }
 
 /// Lent to the worker, but owned by the UI side so that it outlives a crashed one. The baseline
@@ -74,11 +84,14 @@ pub(crate) fn open_library(
         None => LibraryDb::open_in_memory()?,
     };
     let snapshot = db.load()?;
+    snapshot.decks[0].warm_path_index();
+    snapshot.decks[1].warm_path_index();
     Ok((db, snapshot))
 }
 
 pub(crate) enum LibraryJob {
     Loaded(usize, u64, PathBuf),
+    SetDuration(PathBuf, f64),
     Validate(ValidationBatch),
     Save(u64, Box<LibrarySnapshot>),
     /// Save this state, then re-read the database. The result stays a candidate baseline.
@@ -124,6 +137,17 @@ impl LibraryWorker {
                         LibraryJob::Loaded(deck, id, path) => {
                             let fingerprint = FileFingerprint::from_path(&path);
                             LibraryResult::Loaded(deck, id, path, fingerprint)
+                        }
+                        LibraryJob::SetDuration(path, seconds) => {
+                            if let Some(store) = store.as_ref()
+                                && let Err(error) = lock(store).set_duration(&path, seconds)
+                            {
+                                eprintln!(
+                                    "slktr library: could not save duration for {}: {error}",
+                                    path.display()
+                                );
+                            }
+                            continue;
                         }
                         LibraryJob::Validate(mut paths) => {
                             paths.retain(|(path, expected)| {
@@ -400,6 +424,12 @@ fn save_failed_text(error: &str, seconds: u64) -> String {
 impl State {
     pub(crate) fn schedule_library_save(&mut self) {
         self.persistence.edited(EDIT_DELAY);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_library_store(&mut self, store: SharedStore) {
+        self.persistence.store = Some(store.clone());
+        self.persistence.worker = Some(LibraryWorker::start(Some(store)).unwrap());
     }
 
     /// For analysis results: waits longer while more are on their way.

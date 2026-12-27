@@ -458,6 +458,86 @@ pub struct VirtualCrate {
     pub playlists: Vec<ImportedPlaylist>,
 }
 
+#[derive(Debug, Default)]
+struct CratePathIndex {
+    inner: std::cell::RefCell<Option<CachedPathIndex>>,
+}
+
+#[derive(Debug)]
+struct CachedPathIndex {
+    len: usize,
+    first: Option<PathBuf>,
+    last: Option<PathBuf>,
+    by_key: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl Clone for CratePathIndex {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl CratePathIndex {
+    fn invalidate(&self) {
+        *self.inner.borrow_mut() = None;
+    }
+
+    fn indices_for(&self, entries: &[CrateEntry], key: &str) -> Vec<usize> {
+        let needs_rebuild = {
+            let guard = self.inner.borrow();
+            match guard.as_ref() {
+                Some(cached) => {
+                    cached.len != entries.len()
+                        || cached.first.as_ref() != entries.first().map(|e| &e.path)
+                        || cached.last.as_ref() != entries.last().map(|e| &e.path)
+                }
+                None => true,
+            }
+        };
+        if needs_rebuild {
+            self.rebuild(entries);
+        }
+        let candidates = self
+            .inner
+            .borrow()
+            .as_ref()
+            .and_then(|cached| cached.by_key.get(key).cloned())
+            .unwrap_or_default();
+        // Guard against external in-place mutation of `pub entries` without a length change.
+        if candidates.iter().any(|&idx| {
+            entries
+                .get(idx)
+                .is_none_or(|e| path_cache_key(&e.path) != key)
+        }) {
+            self.rebuild(entries);
+            return self
+                .inner
+                .borrow()
+                .as_ref()
+                .and_then(|cached| cached.by_key.get(key).cloned())
+                .unwrap_or_default();
+        }
+        candidates
+    }
+
+    fn rebuild(&self, entries: &[CrateEntry]) {
+        let mut by_key: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            by_key
+                .entry(path_cache_key(&entry.path))
+                .or_default()
+                .push(index);
+        }
+        *self.inner.borrow_mut() = Some(CachedPathIndex {
+            len: entries.len(),
+            first: entries.first().map(|e| e.path.clone()),
+            last: entries.last().map(|e| e.path.clone()),
+            by_key,
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CrateList {
     pub entries: Vec<CrateEntry>,
@@ -472,6 +552,9 @@ pub struct CrateList {
     pub directories: HashSet<PathBuf>,
     /// Index into [`CrateList::visible_rows`]. `selected` remains the persisted entry index.
     pub selected_row: usize,
+    /// True when `selected` was updated via O(1) track stepping without rebuilding `visible_rows`.
+    /// Readers like `selected_target_row` resolve against `selected` lazily without stalling skips.
+    pub selected_row_dirty: bool,
     /// Persisted imported libraries that live beside the filesystem tree.
     pub virtual_crates: Vec<VirtualCrate>,
     /// Runtime expansion for virtual crates, keyed by stable crate id and playlist path.
@@ -482,6 +565,8 @@ pub struct CrateList {
     pub loaded_virtual: Option<VirtualTrackId>,
     /// Runtime drawer search/filter/sort state. Intentionally not serialized.
     pub query: CrateQuery,
+    /// Lazy normalized-path -> entry indices cache for O(1) `set_duration` updates.
+    path_index: CratePathIndex,
 }
 
 impl Default for CrateList {
@@ -501,11 +586,13 @@ impl CrateList {
             expanded: HashSet::new(),
             directories: HashSet::new(),
             selected_row: 0,
+            selected_row_dirty: false,
             virtual_crates: Vec::new(),
             expanded_virtual: HashSet::new(),
             selected_virtual: None,
             loaded_virtual: None,
             query: CrateQuery::default(),
+            path_index: CratePathIndex::default(),
         }
     }
 
@@ -561,11 +648,13 @@ impl CrateList {
             expanded: HashSet::new(),
             directories: HashSet::new(),
             selected_row: 0,
+            selected_row_dirty: false,
             virtual_crates,
             expanded_virtual: HashSet::new(),
             selected_virtual: None,
             loaded_virtual: None,
             query: CrateQuery::default(),
+            path_index: CratePathIndex::default(),
         };
         list.sync_selection();
         list
@@ -626,6 +715,7 @@ impl CrateList {
         }
         if added > 0 {
             self.entries.sort_by(compare_entries);
+            self.path_index.invalidate();
             self.selected = selected_path
                 .and_then(|path| self.entries.iter().position(|entry| entry.path == path))
                 .unwrap_or(0);
@@ -638,6 +728,8 @@ impl CrateList {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.path_index.invalidate();
+        self.selected_row_dirty = false;
         self.folders.clear();
         self.selected = 0;
         self.loaded = None;
@@ -695,18 +787,28 @@ impl CrateList {
     }
 
     /// Stores the length of every local entry matching `path`. Returns true when one changed.
+    pub fn warm_path_index(&self) {
+        let needs_build = self.inner_path_index_needs_build();
+        if needs_build {
+            self.path_index.rebuild(&self.entries);
+        }
+    }
+
+    fn inner_path_index_needs_build(&self) -> bool {
+        self.path_index.inner.borrow().is_none()
+    }
+
     pub fn set_duration(&mut self, path: &Path, seconds: f64) -> bool {
-        let mut key: Option<String> = None;
+        if !duration_changed(None, seconds) || self.entries.is_empty() {
+            return false;
+        }
+        let key = path_cache_key(path);
+        let indices = self.path_index.indices_for(&self.entries, &key);
         let mut changed = false;
-        for entry in &mut self.entries {
-            if !duration_changed(entry.duration, seconds) {
-                continue;
-            }
-            let matched = entry.path == path || {
-                let target = key.get_or_insert_with(|| path_cache_key(path));
-                path_cache_key(&entry.path) == *target
-            };
-            if matched {
+        for index in indices {
+            if let Some(entry) = self.entries.get_mut(index)
+                && duration_changed(entry.duration, seconds)
+            {
                 entry.duration = Some(seconds);
                 changed = true;
             }
@@ -1068,6 +1170,7 @@ impl CrateList {
     }
 
     fn sync_selection_to_rows(&mut self, rows: &[CrateRow], flat_query: bool) {
+        self.selected_row_dirty = false;
         if rows.is_empty() {
             self.selected_row = 0;
             return;
@@ -1155,6 +1258,7 @@ impl CrateList {
 
     fn apply_visible_selection(&mut self, row: usize, kind: &CrateRowKind) {
         self.selected_row = row;
+        self.selected_row_dirty = false;
         match kind {
             CrateRowKind::Track { index } => {
                 self.selected = *index;
@@ -1440,9 +1544,73 @@ impl CrateList {
         self.sync_selection();
     }
 
+    /// O(1) track selection for Next/Prev skipping: expands ancestor folders (when not under an
+    /// active flat query) and updates `selected` without rebuilding the full `visible_rows` tree.
+    /// Readers resolve the matching row lazily via [`Self::selected_target_row`].
+    pub fn select_entry_fast(&mut self, index: usize) {
+        let Some(path) = self.entries.get(index).map(|entry| entry.path.clone()) else {
+            return;
+        };
+        if !self.query.is_active() {
+            let roots = self.folder_roots();
+            if let Some(root) = roots.iter().find(|root| path.starts_with(root)) {
+                let mut current = root.clone();
+                self.expanded.insert(current.clone());
+                if let Some(parent) = path.parent()
+                    && let Ok(relative) = parent.strip_prefix(root)
+                {
+                    for component in relative.components() {
+                        current.push(component.as_os_str());
+                        self.expanded.insert(current.clone());
+                    }
+                }
+            }
+        }
+        self.selected = index;
+        self.selected_virtual = None;
+        self.selected_row_dirty = true;
+    }
+
+    /// Resolves the currently selected row, honouring lazy O(1) skips from
+    /// [`Self::select_entry_fast`] in both tree mode and active-query mode.
+    pub fn selected_target_row(
+        &self,
+        cache: &TrackAnalysisCache,
+        reference: CrateReference,
+    ) -> Option<CrateRow> {
+        if self.selected_row_dirty {
+            if !self.query.is_active() {
+                let entry = self.entries.get(self.selected)?;
+                return Some(CrateRow {
+                    kind: CrateRowKind::Track {
+                        index: self.selected,
+                    },
+                    depth: 0,
+                    path: entry.path.clone(),
+                    label: entry.title.clone(),
+                    expanded: false,
+                    track_count: 0,
+                    missing: false,
+                });
+            }
+            let rows = self.visible_rows_with(cache, reference);
+            if let Some(row) = rows
+                .iter()
+                .find(|row| row.track_index() == Some(self.selected))
+            {
+                return Some(row.clone());
+            }
+            return rows.get(self.selected_row).cloned();
+        }
+        self.visible_rows_with(cache, reference)
+            .get(self.selected_row)
+            .cloned()
+    }
+
     /// Expands the ancestors of an entry and selects its row. A dropped file that already
     /// belonged to a closed folder becomes visible before it starts loading.
     pub fn reveal_entry(&mut self, index: usize) -> Option<usize> {
+        self.selected_row_dirty = false;
         let path = self.entries.get(index)?.path.clone();
         let roots = self.folder_roots();
         if let Some(root) = roots.iter().find(|root| path.starts_with(root)) {

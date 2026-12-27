@@ -6209,10 +6209,7 @@ impl State {
         let deck = self.crate_deck_target(deck);
         let list = self.crate_for(deck);
         let reference = self.crate_reference_for(deck);
-        let row = list
-            .visible_rows_with(&self.analysis_cache, reference)
-            .get(list.selected_row)?
-            .clone();
+        let row = list.selected_target_row(&self.analysis_cache, reference)?;
         self.analysis_for_row(list, &row)
     }
 
@@ -6505,10 +6502,7 @@ impl State {
         let deck = self.crate_deck_target(deck);
         let list = self.crate_for(deck);
         let reference = self.crate_reference_for(deck);
-        let row = list
-            .visible_rows_with(&self.analysis_cache, reference)
-            .get(list.selected_row)?
-            .clone();
+        let row = list.selected_target_row(&self.analysis_cache, reference)?;
         match row.kind {
             CrateRowKind::Track { index } => list
                 .entries
@@ -7283,13 +7277,9 @@ impl State {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return None;
         };
-        // Select the crate entry in O(1) without rebuilding the full folder tree on the UI thread;
-        // a 15k+ track library would stall Rune's render loop if `visible_rows()` ran on every skip.
-        {
-            let list = self.crate_for_mut(deck);
-            list.selected = index;
-            list.selected_virtual = None;
-        }
+        // Select the crate entry and expand its ancestor folders in O(depth) without rebuilding
+        // the full 15k+ `visible_rows()` tree on the UI thread; readers resolve lazily.
+        self.crate_for_mut(deck).select_entry_fast(index);
         let artist = entry
             .artist
             .as_deref()
@@ -8088,11 +8078,16 @@ impl State {
             }
         }
         let duration_changed = self.store_duration(&path, duration);
-        // Only persist the library when track metadata (duration) actually changed; cloning a
-        // 15k+ track library snapshot on every Next/Prev skip would stall the UI thread.
+        // Persist a changed duration directly on the background library worker without cloning the
+        // 52 MB library snapshot on the UI thread, and only re-sort the view cache when sorting by
+        // TIME (`library_view_cache.version` was already bumped above so TIME cells refresh).
         if duration_changed {
-            self.schedule_library_save();
-            self.rebuild_library_cache();
+            let _ = self
+                .persistence
+                .send(LibraryJob::SetDuration(path.clone(), duration));
+            if self.library_sort_column == crate::track_meta::LibrarySortColumn::Time {
+                self.rebuild_library_cache();
+            }
         }
         let _ = crate_marked;
         let job = LibraryJob::Loaded(deck, request, path);

@@ -291,3 +291,220 @@ fn rapid_next_prev_skips_stay_within_ui_frame_budget() {
     settle(&mut state);
     assert!(state.deck_track_paths[0].is_some());
 }
+
+#[test]
+fn skip_then_cycle_bpm_multiplier_targets_newly_selected_track_in_tree_and_query_modes() {
+    let dir = TempDir::new("skip-bpm-target");
+    let sub = dir.0.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let t0 = dir.wav("a_first.wav", 2);
+    let t1 = {
+        let path = sub.join("b_nested.wav");
+        std::fs::copy(&t0, &path).unwrap();
+        path
+    };
+    let t2 = dir.wav("c_third.wav", 2);
+
+    let mut state = dual_deck_state();
+    state.crate_a.folders.push(dir.0.clone());
+    state.add_crate_files_for(0, vec![t0.clone(), t1.clone(), t2.clone()]);
+    // Collapse the subfolder so we also verify ancestor expansion on skip.
+    state.crate_a.expanded.clear();
+    state.load_crate_index_for(0, 0);
+    settle(&mut state);
+    assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t0));
+
+    // Tree mode: skip from t0 -> t1 (inside collapsed `sub`), then cycle BPM multiplier.
+    let _ = state.request_next_track(0).expect("next in tree mode");
+    settle(&mut state);
+    assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t1));
+    assert!(
+        state.crate_a.expanded.contains(&sub),
+        "ancestor folder `sub` must expand when skipping into it"
+    );
+    state.cycle_selected_bpm_multiplier(0);
+    assert_eq!(
+        state.analysis_cache.get(&t1).map(|a| a.bpm_multiplier),
+        Some(BpmMultiplier::Double),
+        "tree mode: newly skipped track t1 must receive the BPM multiplier change"
+    );
+    assert_ne!(
+        state.analysis_cache.get(&t0).map(|a| a.bpm_multiplier),
+        Some(BpmMultiplier::Double),
+        "tree mode: previous track t0 must not be modified"
+    );
+
+    // Active query mode: filter to `c_third`, skip onto t2, then cycle BPM multiplier.
+    state.crate_a.query.text = "c_third".to_owned();
+    let _ = state.request_next_track(0).expect("next in query mode");
+    settle(&mut state);
+    assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t2));
+    state.cycle_selected_bpm_multiplier(0);
+    assert_eq!(
+        state.analysis_cache.get(&t2).map(|a| a.bpm_multiplier),
+        Some(BpmMultiplier::Double),
+        "query mode: newly skipped track t2 must receive the BPM multiplier change"
+    );
+}
+
+#[test]
+#[ignore = "reads a temporary copy of %APPDATA%\\SLKTR\\library.db for 15k-track timing proof"]
+fn bench_15k_library_next_prev_before_vs_after() {
+    let appdata = std::env::var_os("APPDATA").expect("APPDATA must be set");
+    let src_db = PathBuf::from(appdata).join("SLKTR").join("library.db");
+    assert!(src_db.is_file(), "missing {}", src_db.display());
+
+    let dir = TempDir::new("bench-15k");
+    let copy_db = dir.0.join("library.db");
+    std::fs::copy(&src_db, &copy_db).expect("copy library.db");
+    let wav_a = dir.wav("bench_a.wav", 2);
+    let wav_b = dir.wav("bench_b.wav", 2);
+    let wav_c = dir.wav("bench_c.wav", 2);
+
+    let (db, snapshot) = crate::library_io::open_library(Some(copy_db.clone())).unwrap();
+    let track_count = snapshot.library.entries.len();
+    let deck_a_count = snapshot.decks[0].entries.len();
+    eprintln!("BENCH_15K: loaded tracks={track_count}, deck_a_entries={deck_a_count}");
+
+    let mut state = dual_deck_state();
+    let store = Arc::new(std::sync::Mutex::new(crate::library_io::LibraryStore::new(
+        db,
+        snapshot.clone(),
+    )));
+    state.attach_test_library_store(store);
+    state.library = snapshot.library;
+    state.crate_a = snapshot.decks[0].clone();
+    state.crate_b = snapshot.decks[1].clone();
+    state.analysis_cache = snapshot.analysis;
+    state.rebuild_library_cache();
+
+    // Point 3 entries to our real temp WAVs: idx 0 has stored duration (2.0 s), idx 1 & 2 have
+    // missing/changed duration (None / 99.0 s) so we measure both paths accurately.
+    state.crate_a.entries[0].path = wav_a.clone();
+    state.crate_a.entries[0].duration = Some(2.0);
+    state.crate_a.entries[1].path = wav_b.clone();
+    state.crate_a.entries[1].duration = None;
+    state.crate_a.entries[2].path = wav_c.clone();
+    state.crate_a.entries[2].duration = Some(99.0);
+    state.library.entries[0].path = wav_a.clone();
+    state.library.entries[0].duration = Some(2.0);
+    state.library.entries[1].path = wav_b.clone();
+    state.library.entries[1].duration = None;
+    state.library.entries[2].path = wav_c.clone();
+    state.library.entries[2].duration = Some(99.0);
+    state.library.invalidate_indexes();
+    state.crate_a.warm_path_index();
+    state.crate_b.warm_path_index();
+
+    // ── BEFORE (pre-fix UI-thread operations measured on the exact same 15k-track State) ──
+    let reference = state.crate_reference_for(0);
+    let t = Instant::now();
+    let _ = state
+        .crate_a
+        .reveal_entry_with(1, &state.analysis_cache, reference);
+    let before_reveal_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    state.sync_crate_query_selection(0);
+    let before_sync_query_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let old_key = path_cache_key(&wav_b);
+    let mut dummy = 0usize;
+    for entry in &state.crate_a.entries {
+        if path_cache_key(&entry.path) == old_key {
+            dummy += 1;
+        }
+    }
+    let before_linear_set_duration_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _snap = state.library_snapshot();
+    let before_snapshot_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    state.rebuild_library_cache();
+    let before_rebuild_cache_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH_BEFORE (ms): reveal_entry_with={before_reveal_ms:.2}, sync_crate_query_selection={before_sync_query_ms:.2}, linear_set_duration={before_linear_set_duration_ms:.2}, library_snapshot={before_snapshot_ms:.2}, rebuild_library_cache={before_rebuild_cache_ms:.2}, dummy={dummy}"
+    );
+
+    // ── AFTER (real Next/Prev + adopt + poll + delayed save window on the same 15k State) ──
+    state.crate_a.loaded = Some(0);
+    let mut tx = Tx::default();
+    let mut now = 0.0_f64;
+
+    // 1. Rapid skips (8 skips across stored + missing/changed durations)
+    let mut max_rapid_req_ms = 0.0_f64;
+    let mut max_rapid_poll_ms = 0.0_f64;
+    for step in 0..8 {
+        let t = Instant::now();
+        let _ = if step % 3 == 2 {
+            state.request_prev_track(0)
+        } else {
+            state.request_next_track(0)
+        };
+        max_rapid_req_ms = max_rapid_req_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+        now += 0.035;
+        let t = Instant::now();
+        state.poll(now, &mut tx);
+        max_rapid_poll_ms = max_rapid_poll_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // 2. Skip onto stored-duration track (idx 0) and settle + wait past 250 ms save delay
+    state.crate_a.loaded = Some(1);
+    let t = Instant::now();
+    let _ = state.request_prev_track(0);
+    let after_stored_req_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let mut max_stored_poll_ms = 0.0_f64;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.engine.deck_loading(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(30));
+        now += 0.035;
+        let t = Instant::now();
+        state.poll(now, &mut tx);
+        max_stored_poll_ms = max_stored_poll_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // 3. Skip onto missing-duration track (idx 1) and settle + wait past 250 ms save delay
+    let t = Instant::now();
+    let _ = state.request_next_track(0);
+    let after_missing_req_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let mut max_missing_poll_ms = 0.0_f64;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.engine.deck_loading(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(30));
+        now += 0.035;
+        let t = Instant::now();
+        state.poll(now, &mut tx);
+        max_missing_poll_ms = max_missing_poll_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // 4. Skip onto changed-duration track (idx 2, 99.0 s -> 2.0 s) and settle + delayed save window
+    let t = Instant::now();
+    let _ = state.request_next_track(0);
+    let after_changed_req_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let mut max_changed_poll_ms = 0.0_f64;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.engine.deck_loading(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(30));
+        now += 0.035;
+        let t = Instant::now();
+        state.poll(now, &mut tx);
+        max_changed_poll_ms = max_changed_poll_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    eprintln!(
+        "BENCH_AFTER (ms): rapid_req_max={max_rapid_req_ms:.2}, rapid_poll_max={max_rapid_poll_ms:.2}, stored_req={after_stored_req_ms:.2}, stored_poll_max={max_stored_poll_ms:.2}, missing_req={after_missing_req_ms:.2}, missing_poll_max={max_missing_poll_ms:.2}, changed_req={after_changed_req_ms:.2}, changed_poll_max={max_changed_poll_ms:.2}"
+    );
+}
