@@ -782,7 +782,20 @@ impl ModulePreset {
 }
 
 // LFO shape indices: 0 Sine, 1 Square, 2 Ramp Down, 3 Ramp Up, 4 Chopper, 5 Clash.
-const SIREN_PRESETS: [ModulePreset; 20] = [
+const SIREN_PRESETS: [ModulePreset; 21] = [
+    ModulePreset {
+        name: "Default",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 0.0),
+            (ParamId::SIREN_PITCH_HZ, 330.0),
+            (ParamId::SIREN_RATE_HZ, 0.55),
+            (ParamId::SIREN_DEPTH, 0.45),
+            (ParamId::SIREN_DRY, 1.0),
+            (ParamId::SIREN_ECHO_SEND, 0.30),
+            (ParamId::SIREN_REVERB_SEND, 0.0),
+        ],
+    },
     ModulePreset {
         name: "Lickshot (Classic Yard)",
         values: &[
@@ -1045,7 +1058,19 @@ const SIREN_PRESETS: [ModulePreset; 20] = [
     },
 ];
 
-const ECHO_PRESETS: [ModulePreset; 6] = [
+const ECHO_PRESETS: [ModulePreset; 7] = [
+    ModulePreset {
+        name: "Default",
+        values: &[
+            (ParamId::ECHO_SYNC, 0.0),
+            (ParamId::ECHO_DIVISION, 1.0),
+            (ParamId::ECHO_TIME_MS, 321.0),
+            (ParamId::ECHO_FEEDBACK, 0.55),
+            (ParamId::ECHO_TONE, 0.55),
+            (ParamId::ECHO_MODULATION, 0.18),
+            (ParamId::ECHO_RETURN, 0.70),
+        ],
+    },
     ModulePreset {
         name: "Classic Dub",
         values: &[
@@ -1120,7 +1145,17 @@ const ECHO_PRESETS: [ModulePreset; 6] = [
     },
 ];
 
-const REVERB_PRESETS: [ModulePreset; 6] = [
+const REVERB_PRESETS: [ModulePreset; 7] = [
+    ModulePreset {
+        name: "Default",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.62),
+            (ParamId::REVERB_TONE, 0.50),
+            (ParamId::REVERB_DAMPING, 0.42),
+            (ParamId::REVERB_RETURN, 0.55),
+        ],
+    },
     ModulePreset {
         name: "Tubby Spring",
         values: &[
@@ -1183,7 +1218,17 @@ const REVERB_PRESETS: [ModulePreset; 6] = [
     },
 ];
 
-const FILTER_PRESETS: [ModulePreset; 6] = [
+const FILTER_PRESETS: [ModulePreset; 7] = [
+    ModulePreset {
+        name: "Default",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+            (ParamId::FILTER_RESONANCE, 0.7),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+        ],
+    },
     ModulePreset {
         name: "Sub Sweep",
         values: &[
@@ -1651,12 +1696,18 @@ mod tests {
             ModuleKind::Reverb,
             ModuleKind::Filter,
         ];
-        const EXPECTED_COUNTS: [usize; 4] = [20, 6, 6, 6];
+        const EXPECTED_COUNTS: [usize; 4] = [21, 7, 7, 7];
         for (module, expected_count) in MODULES.into_iter().zip(EXPECTED_COUNTS) {
             assert_eq!(
                 module.presets().len(),
                 expected_count,
                 "{} has the wrong number of presets",
+                module.key()
+            );
+            assert_eq!(
+                module.presets()[0].name,
+                "Default",
+                "{} should start with a Default patch for resetting the module",
                 module.key()
             );
             let mut expected = expected_module_params(module);
