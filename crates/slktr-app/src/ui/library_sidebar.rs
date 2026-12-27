@@ -24,9 +24,10 @@ pub(crate) const CRATE_EDIT_INPUT_KEY: &str = "library-new-crate-input";
 const SIDEBAR_ROW_H: f32 = 26.0;
 /// Shorter rows for sub-720 pt windows where the FX rack leaves only ~66 pt for the sidebar.
 const SIDEBAR_ROW_H_TIGHT: f32 = 18.0;
-/// Below this window height the sidebar tightens its vertical chrome so `ALL TRACKS` and
-/// `QUEUE` stay fully visible above the fold.
-const SIDEBAR_TIGHT_BELOW_H: f32 = 720.0;
+/// At or below this window height the sidebar tightens its vertical chrome so `ALL TRACKS`,
+/// `QUEUE` and the whole `SMART CRATES` header stay visible above the fold, with the next
+/// section starting cleanly below it instead of peeking out sliced.
+const SIDEBAR_TIGHT_MAX_H: f32 = 720.0;
 /// Vertical space between rows of one section.
 const SIDEBAR_ROW_GAP: f32 = 2.0;
 /// Per-level tree indent for imported playlists and nested folders.
@@ -36,7 +37,7 @@ const TREE_INDENT_MAX_DEPTH: usize = 8;
 const TREE_CHEVRON_W: f32 = 14.0;
 
 fn sidebar_tight(state: &State) -> bool {
-    state.window_size()[1] < SIDEBAR_TIGHT_BELOW_H
+    state.window_size()[1] <= SIDEBAR_TIGHT_MAX_H
 }
 
 fn sidebar_row_h(state: &State) -> f32 {
@@ -717,4 +718,53 @@ pub(crate) fn sidebar_splitter(state: &State) -> El {
         })
         .on_double_press(State::reset_sidebar_width)
         .child(el().w(2.0).h(36.0).radius(1.0).fill(p.line).inert())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    fn rects(rt: &rune::Runtime<State>) -> HashMap<String, [f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .filter_map(|element| Some((element.key?, element.rect)))
+            .collect()
+    }
+
+    #[test]
+    fn smart_crate_button_never_peeks_sliced_at_the_sidebar_bottom() {
+        for (size, scale) in [
+            ((1360.0, 720.0), 1.0),
+            ((1360.0, 720.0), 1.5),
+            ((1360.0, 680.0), 1.0),
+            ((1920.0, 1080.0), 1.0),
+            ((1920.0, 1080.0), 1.25),
+        ] {
+            let mut rt = crate::app().headless_runtime(size, rune::Env::new(true, scale));
+            rt.frame(FRAME);
+            rt.frame(FRAME);
+            let rects = rects(&rt);
+            let sections = rects["library-sidebar-sections"];
+            let button = rects["library-sidebar-new-smart-crate"];
+            let queue = rects["library-sidebar-prepare"];
+            let all = rects["library-sidebar-all-tracks"];
+            let inside_bottom =
+                |rect: [f32; 4]| rect[1] + rect[3] <= sections[1] + sections[3] + 0.5;
+            assert!(
+                inside_bottom(all) && inside_bottom(queue),
+                "{size:?} @{scale}: ALL TRACKS {all:?} and QUEUE {queue:?} must stay inside \
+                 sections {sections:?}"
+            );
+            let outside_bottom = button[1] >= sections[1] + sections[3] - 0.5;
+            let inside = button[1] >= sections[1] - 0.5 && inside_bottom(button);
+            assert!(
+                inside || outside_bottom,
+                "{size:?} @{scale}: smart crate + button {button:?} is sliced by sections {sections:?}"
+            );
+        }
+    }
 }
