@@ -1,9 +1,9 @@
 //! Rack sections: deck isolators and the FX modules.
 
 use super::controls::{
-    ChevronDirection, WheelControl, band_fader, compact_knob, crossfader_widget,
-    dropdown_trigger_ghost, momentary_button, power_button, preset_step_button,
-    segmented_horizontal, stacked_compact_knob, stacked_knob, tiny_button,
+    WheelControl, band_fader, compact_knob, crossfader_widget, fx_preset_step_pill,
+    momentary_button, power_button, segmented_horizontal, stacked_compact_knob, stacked_knob,
+    tiny_button,
 };
 use super::learn::LearnControl;
 use super::theme::{
@@ -11,6 +11,7 @@ use super::theme::{
     TYPE_PANEL_TITLE, TYPE_SECTION_TITLE, TYPE_VALUE, divider, label, mono, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
+use crate::State;
 use crate::audio::Band;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
@@ -18,7 +19,6 @@ use crate::params::{
     GAIN_UNITY_FADER, ParamId, format_gain_db, gain_db_from_fader, gain_db_to_fader,
 };
 use crate::preset::{LayoutMode, ModuleKind};
-use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 use slktr_core::tooltips::TooltipId;
 
@@ -28,8 +28,8 @@ const FILTER_MODE_KEYS: [&str; 3] = ["filter-mode-lp", "filter-mode-hp", "filter
 const SIREN_WAVE_LABELS: [&str; 5] = ["SINE", "SQR", "SAW", "TRI", "REED"];
 const SIREN_LFO_LABELS: [&str; 6] = ["SINE", "SQR", "DOWN", "UP", "CHOP", "CLASH"];
 const FAVORITE_CAPTIONS: [&str; 4] = ["1", "2", "3", "4"];
-/// Matches the 23 pt preset stepper so header favorites and `CLK` share one baseline.
-const CARD_HEADER_CONTROL_H: f32 = 23.0;
+/// Matches the 20 pt preset Step Pill so header favorites, `CLK`, and the pill share one baseline.
+const CARD_HEADER_CONTROL_H: f32 = 20.0;
 /// Power-off dimming for a module body; headers stay at full contrast.
 const BYPASSED_OPACITY: f32 = 0.50;
 
@@ -670,39 +670,65 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
     };
     let favorites = state.fx_preset_favorites(module);
     let active_index = state.module_presets[module.index()];
-    let tight = module == ModuleKind::Echo || !favorites.is_empty();
-    let mut controls = Vec::new();
-    for (slot, preset_index) in favorites.into_iter().enumerate() {
-        let Some(preset_name) = module.presets().get(preset_index).map(|preset| preset.name) else {
-            continue;
-        };
-        controls.push(
-            tiny_button(
-                p,
-                format!("{}-fav-{}", module.key(), slot + 1),
-                FAVORITE_CAPTIONS[slot.min(FAVORITE_CAPTIONS.len() - 1)],
-                active_index == Some(preset_index),
-                accent,
-                move |state| state.apply_module_preset(module, preset_index),
+    let favorite_buttons: Vec<El> = favorites
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, preset_index)| {
+            let preset_name = module.presets().get(preset_index)?.name;
+            let active = active_index == Some(preset_index);
+            Some(
+                el().key(format!("{}-fav-{}", module.key(), slot + 1))
+                    .role("button")
+                    .label(format!("Favorite {}: {}", slot + 1, preset_name))
+                    .focusable(true)
+                    .w(CARD_HEADER_CONTROL_H)
+                    .min_w(CARD_HEADER_CONTROL_H)
+                    .h(CARD_HEADER_CONTROL_H)
+                    .min_h(CARD_HEADER_CONTROL_H)
+                    .shrink_by(0.0)
+                    .px(0.0)
+                    .py(0.0)
+                    .center()
+                    .radius(HARDWARE_RADIUS)
+                    .fill(if active { accent.alpha(0.20) } else { p.well })
+                    .hover_fill(if active {
+                        accent.alpha(0.28)
+                    } else {
+                        p.control_hover
+                    })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |state: &mut State| {
+                        state.apply_module_preset(module, preset_index);
+                    })
+                    .dynamic_tooltip(
+                        format!("Favorite {}: {}", slot + 1, preset_name),
+                        Some("Recall this starred preset.".to_owned()),
+                    )
+                    .child(mono(
+                        FAVORITE_CAPTIONS[slot.min(FAVORITE_CAPTIONS.len() - 1)].to_owned(),
+                        TYPE_BUTTON_SMALL,
+                        if active { 750.0 } else { 700.0 },
+                        if active { p.ink } else { p.muted },
+                    )),
             )
-            .shrink_by(0.0)
-            .w(13.0)
-            .min_w(13.0)
-            .h(CARD_HEADER_CONTROL_H)
-            .min_h(CARD_HEADER_CONTROL_H)
-            .px(0.0)
-            .py(0.0)
-            .center()
-            .dynamic_tooltip(
-                format!("Favorite {}: {}", slot + 1, preset_name),
-                Some("Recall this starred preset.".to_owned()),
-            ),
+        })
+        .collect();
+    let has_favorites = !favorite_buttons.is_empty();
+    let tight = module == ModuleKind::Echo || has_favorites;
+    let mut children = vec![heading.shrink_by(0.0), el().grow(1.0).min_w(0.0)];
+    if has_favorites {
+        children.push(
+            row()
+                .gap(4.0)
+                .items_center()
+                .shrink_by(0.0)
+                .children(favorite_buttons),
         );
     }
     if module == ModuleKind::Echo {
-        // Separate the favorite pills from CLK with a quiet 1 px hairline.
-        if !controls.is_empty() {
-            controls.push(
+        // Separate the favorite squares from CLK with a quiet 1 px hairline.
+        if has_favorites {
+            children.push(
                 col()
                     .h(CARD_HEADER_CONTROL_H)
                     .min_h(CARD_HEADER_CONTROL_H)
@@ -712,7 +738,7 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
             );
         }
         let clock_sync = state.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
-        controls.push(
+        children.push(
             tiny_button(p, "echo-clock-sync", "CLK", clock_sync, p.green, |state| {
                 state.toggle_echo_clock_sync()
             })
@@ -732,40 +758,12 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
             ),
         );
     }
-    let step_w = if tight { 18.0 } else { 21.0 };
-    let mut children = vec![heading.shrink_by(0.0), el().grow(1.0).min_w(0.0)];
-    children.extend(controls);
     children.push(
-        preset_step_button(
-            p,
-            format!("{}-preset-prev", module.key()),
-            ChevronDirection::Left,
-            accent,
-            move |state| state.cycle_module_preset(module, false),
-        )
-        .shrink_by(0.0)
-        .w(step_w)
-        .min_w(step_w),
-    );
-    children.push(
-        dropdown_trigger_ghost(state, p, DropdownId::ModulePreset(module), accent)
+        fx_preset_step_pill(state, p, module, accent)
             .grow(1.0)
-            .min_w(47.0)
-            .px(1.0),
+            .min_w(47.0),
     );
-    children.push(
-        preset_step_button(
-            p,
-            format!("{}-preset-next", module.key()),
-            ChevronDirection::Right,
-            accent,
-            move |state| state.cycle_module_preset(module, true),
-        )
-        .shrink_by(0.0)
-        .w(step_w)
-        .min_w(step_w),
-    );
-    // Keep the controls directly in the header so the preset selector fills the free width.
+    // Keep the controls directly in the header so the preset pill fills the free width.
     card_header(children).gap(if tight { 1.0 } else { 2.0 })
 }
 

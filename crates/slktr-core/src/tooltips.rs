@@ -96,7 +96,7 @@ tooltip_ids! {
     FxTapeEchoToggle, FxTapeEchoTime, FxTapeEchoFeedback, FxTapeEchoMix, FxTapeEchoFilter,
     FxReverbToggle, FxReverbDecay, FxReverbDamp, FxReverbMix, FxDubFilterToggle, FxDubFilterFreq,
     FxDubFilterRes, FxDubFilterMode, FxAuxPunch, FxDubSirenTrigger, FxDubSirenFreq,
-    FxDubSirenRate, FxDubSirenDepth, FxDubSirenMode, FxDeckAssign,
+    FxDubSirenRate, FxDubSirenDepth, FxDubSirenMode, FxDeckAssign, FxPresetStepPill,
     // Footer and updates
     FooterRecordToggle, FooterRecordSave, FooterRecordDiscard, FooterStopAll, FooterUpdateBadge,
     // Modals
@@ -512,6 +512,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::FxDeckAssign => tip(
             "Effects deck",
             "Choose which deck goes through the effects.",
+        ),
+        Id::FxPresetStepPill => tip(
+            "FX preset",
+            "Click to choose a preset. Right-click or use the scroll wheel to cycle presets; Shift+Right-click goes back.",
         ),
 
         Id::FooterRecordToggle => key("Record mix", "Start or stop recording what you play.", "M"),

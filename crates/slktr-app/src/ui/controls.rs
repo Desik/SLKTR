@@ -4,12 +4,12 @@
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
 
+use super::icons::{MENU, MODIFIED_MARKER, POWER_OFF, POWER_ON};
 pub(super) use super::icons::{MINUS as MINUS_ICON, PLUS as PLUS_ICON};
-use super::icons::{MODIFIED_MARKER, POWER_OFF, POWER_ON};
 use super::learn::LearnControl;
 use super::theme::{
     CONTROL_H, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS, ICON_LG, ICON_MD,
-    ICON_SM, ICON_XS, Palette, TYPE_BUTTON, TYPE_KNOB, TYPE_VALUE,
+    ICON_SM, ICON_XS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_VALUE,
 };
 use super::tooltip::TooltipExt;
 use crate::State;
@@ -155,37 +155,92 @@ where
     slktr_ui::popover::popover_segmented_button(p, key, caption, active, accent, on_press)
 }
 
-const PRESET_CONTROL_H: f32 = 23.0;
-
-/// A compact hardware preset stepper, sized to the same height as the centre select well
-/// so the three controls read as one continuous selector group.
-pub(crate) fn preset_step_button<F>(
+/// Compact `20 pt` FX preset pill: the active preset name on the left and a menu glyph on the
+/// right. Left-click opens the preset popover, right-click steps forward (`Shift` steps back),
+/// and the mouse wheel steps through presets while the pointer rests on the pill.
+pub(crate) fn fx_preset_step_pill(
+    state: &State,
     p: &Palette,
-    key: impl Into<String>,
-    direction: ChevronDirection,
+    module: ModuleKind,
     accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    el().key(key)
+) -> El {
+    let id = DropdownId::ModulePreset(module);
+    let open = state.dropdown_is_open(id);
+    let full_value = dropdown_value(state, id);
+    let accessible_label = format!("{}: {full_value}", dropdown_name(id));
+    let (value, tweaked) = match full_value.strip_suffix(" *") {
+        Some(value) => (value.to_owned(), true),
+        None => (full_value.clone(), false),
+    };
+    let text_color = if open { accent } else { p.muted };
+    let mut pill = row()
+        .key(format!("dropdown-trigger-{}", id.index()))
         .role("button")
-        .label(direction.label())
-        .dynamic_tooltip(direction.label(), None)
+        .label(accessible_label)
         .focusable(true)
-        .w(21.0)
-        .h(PRESET_CONTROL_H)
-        .min_h(PRESET_CONTROL_H)
-        .center()
+        .h(20.0)
+        .min_h(20.0)
+        .px(6.0)
+        .gap(4.0)
+        .items_center()
         .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(p.control_hover)
+        .fill(if open { accent.alpha(0.18) } else { p.well })
+        .border(1.0, if open { accent } else { Color::TRANSPARENT })
+        .hover_fill(accent.alpha(0.16))
         .hover_border(accent)
+        .hover_group()
         .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(chevron(direction, ICON_SM, p.muted))
+        .on_press(move |state: &mut State| {
+            state.toggle_dropdown(id);
+        })
+        .on_secondary_press(
+            move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
+                state.cycle_module_preset(module, !state.shift_held);
+            },
+        )
+        .on_wheel(move |state: &mut State, event: WheelEvent, tx| {
+            if event.touch {
+                return false;
+            }
+            state.tooltip.dismiss();
+            let notches = if event.momentum || state.wheel_edits_blocked() {
+                0.0
+            } else {
+                wheel_notches(&event)
+            };
+            if notches == 0.0 {
+                tx.live_only();
+            } else {
+                // Wheel up is positive, so a downward scroll moves to the next preset.
+                state.cycle_module_preset(module, notches < 0.0);
+            }
+            true
+        })
+        .on_layout(move |state: &mut State, rect: [f32; 4]| {
+            state.set_dropdown_anchor(id, rect);
+        })
+        .tooltip_with_note(TooltipId::FxPresetStepPill, full_value)
+        .child(
+            super::theme::label(&value, TYPE_BUTTON_SMALL, 700.0, text_color)
+                .group_color(accent)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if tweaked {
+        pill = pill.child(
+            icon(&MODIFIED_MARKER, ICON_XS)
+                .color(accent)
+                .group_color(accent)
+                .shrink_by(0.0),
+        );
+    }
+    pill.child(
+        icon(&MENU, ICON_SM)
+            .color(text_color)
+            .group_color(accent)
+            .shrink_by(0.0),
+    )
 }
 
 /// Square enable switch used beside rack and master insert titles.
@@ -1178,7 +1233,7 @@ pub(super) fn popover_dropdown_trigger(
     width: f32,
 ) -> El {
     let open = state.dropdown_is_open(id);
-    dropdown_trigger_impl(state, p, id, accent, true)
+    dropdown_trigger_impl(state, p, id, accent)
         .w(width)
         .min_w(width)
         .h(POPOVER_DROPDOWN_H)
@@ -1198,29 +1253,10 @@ pub(crate) fn dropdown_trigger(
     accent: Color,
     width: f32,
 ) -> El {
-    dropdown_trigger_impl(state, p, id, accent, true).w(width)
+    dropdown_trigger_impl(state, p, id, accent).w(width)
 }
 
-/// The centre preset selector: a deliberate `panel_hi` surface with a 1 pt hairline in every
-/// state, a lifted hover face, and an accent border while its menu is open. It has no chevron;
-/// the value sits between the flanking step buttons. The menu still opens from the same trigger
-/// and anchors at root.
-pub(crate) fn dropdown_trigger_ghost(
-    state: &State,
-    p: &Palette,
-    id: crate::DropdownId,
-    accent: Color,
-) -> El {
-    dropdown_trigger_impl(state, p, id, accent, false)
-}
-
-fn dropdown_trigger_impl(
-    state: &State,
-    p: &Palette,
-    id: crate::DropdownId,
-    accent: Color,
-    field: bool,
-) -> El {
+fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, accent: Color) -> El {
     let open = state.dropdown_is_open(id);
     let full_value = dropdown_value(state, id);
     let label = format!("{}: {full_value}", dropdown_name(id));
@@ -1234,10 +1270,8 @@ fn dropdown_trigger_impl(
     let height = if skin_swatches.is_some() {
         // Match the compact header chips beside it rather than a full value field.
         20.0
-    } else if field {
-        CONTROL_H
     } else {
-        PRESET_CONTROL_H
+        CONTROL_H
     };
     let mut trigger = row()
         .key(format!("dropdown-trigger-{}", id.index()))
@@ -1246,7 +1280,7 @@ fn dropdown_trigger_impl(
         .focusable(true)
         .h(height)
         .min_h(height)
-        .px(if field { 8.0 } else { 4.0 })
+        .px(8.0)
         .items_center()
         .gap(6.0)
         .radius(HARDWARE_RADIUS)
@@ -1286,44 +1320,27 @@ fn dropdown_trigger_impl(
                 .child(down_chevron(ICON_XS, p.muted))
         };
     }
-    if field {
-        if let Some(colors) = skin_swatches {
-            // The skin face is a palette strip only: no value label and no chevron.
-            return trigger
-                .justify_center()
-                .child(palette_swatches(p, colors, 8.0, 2.0));
-        }
-        trigger = trigger.justify_between().child(
-            super::theme::label(
-                &value,
-                if input { 11. } else { TYPE_BUTTON },
-                if input { 500. } else { 650. },
-                if input { p.muted } else { p.ink },
-            )
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-        );
-        if tweaked {
-            trigger = trigger.child(icon(&MODIFIED_MARKER, ICON_XS).color(accent));
-        }
-        trigger.child(chevron(ChevronDirection::Down, ICON_SM, p.muted).shrink_by(0.0))
-    } else {
-        trigger = trigger.justify_center().child(
-            super::theme::label(
-                &value,
-                if input { 11. } else { TYPE_BUTTON },
-                if input { 500. } else { 650. },
-                if input { p.muted } else { p.ink },
-            )
-            .truncate()
-            .min_w(0.0),
-        );
-        if tweaked {
-            trigger = trigger.child(icon(&MODIFIED_MARKER, ICON_XS).color(accent));
-        }
-        trigger
+    if let Some(colors) = skin_swatches {
+        // The skin face is a palette strip only: no value label and no chevron.
+        return trigger
+            .justify_center()
+            .child(palette_swatches(p, colors, 8.0, 2.0));
     }
+    trigger = trigger.justify_between().child(
+        super::theme::label(
+            &value,
+            if input { 11. } else { TYPE_BUTTON },
+            if input { 500. } else { 650. },
+            if input { p.muted } else { p.ink },
+        )
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0),
+    );
+    if tweaked {
+        trigger = trigger.child(icon(&MODIFIED_MARKER, ICON_XS).color(accent));
+    }
+    trigger.child(chevron(ChevronDirection::Down, ICON_SM, p.muted).shrink_by(0.0))
 }
 
 fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
@@ -1618,15 +1635,14 @@ fn dropdown_row(
             .learn_press(state, MidiAction::DeckDvsMode { deck, mode }),
         None => built.dynamic_tooltip(label.clone(), None),
     };
-    let select_row = built.child(marker).child(
-        super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    let select_label = super::theme::label(&label, TYPE_BUTTON, 650.0, p.ink)
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0);
     let Some((module, preset_index)) = module_preset else {
-        return select_row.w_full();
+        return built.child(marker).child(select_label).w_full();
     };
+    let select_row = built.child(select_label);
     let starred = state.is_fx_preset_favorite(module, preset_index);
     let fav_count = state.fx_preset_favorites(module).len();
     let max_favs = module.max_favorites();
@@ -1641,22 +1657,15 @@ fn dropdown_row(
     let star_title = if starred {
         "Remove favorite"
     } else if can_star {
-        "Star as favorite"
+        "Favorite"
     } else {
-        "Favorite slots full"
-    };
-    let star_detail = if starred {
-        "Remove this preset from the module header quick-recall pills.".to_owned()
-    } else if can_star {
-        format!("Pin this preset to the module header (up to {max_favs} quick-recall pills).")
-    } else {
-        format!("Maximum {max_favs} starred favorites reached. Unstar one to add another.")
+        "Favorites full"
     };
     let star_btn = el()
         .key(format!("dropdown-star-{}-{preset_index}", module.key()))
         .role("button")
         .label(star_title)
-        .dynamic_tooltip(star_title, Some(star_detail))
+        .dynamic_tooltip(star_title, None)
         .focusable(true)
         .size(22.0, DROPDOWN_ROW_H)
         .min_w(22.0)

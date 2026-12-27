@@ -487,6 +487,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Plato de efectos",
             "Elige qué plato pasa por los efectos.",
         )),
+        Id::FxPresetStepPill => Some(tip(
+            "Preajuste de efectos",
+            "Haz clic para elegir un preajuste. Usa el clic derecho o la rueda del ratón para cambiar de preajuste; Mayús+clic derecho vuelve al anterior.",
+        )),
 
         // Footer and updates
         Id::FooterRecordToggle => Some(key(
