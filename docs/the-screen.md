@@ -1,7 +1,7 @@
 ---
 title: The Screen, Part by Part
 description: Find every part of the SLKTR window, with numbered pictures and what each control does.
-order: 6
+order: 2
 ---
 
 # The Screen, Part by Part
@@ -33,7 +33,7 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 1. **Menu.** Audio devices, timecode vinyl, tooltips, language and updates.
 2. **1 DECK / 2 DECK.** Show one large deck, or both side by side. Press `\` to switch.
-3. **SELECTOR / DJ MODE.** Selector suits playing one record after another. DJ mode suits blending two decks.
+3. **SELECTOR / DJ MODE.** Chooses what the mixer columns show first. Selector shows each deck's effects. DJ mode shows the sound bands.
 4. **BLEND.** How sharply the crossfader changes from one deck to the other.
 5. **AUTO.** SLKTR loads and mixes the next track for you. The arrow opens its settings.
 6. **MIX.** Turns automatic transitions between the decks on or off. The arrow opens the style and length.
@@ -46,7 +46,7 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 1. **LIBRARY, CONSOLE, MIC and SAMPLER.** Show or hide each panel. A filled button means the panel is open.
 2. **PRESET.** Save or recall a set of sound settings.
 3. **Skin.** Change the colors. Press `/` to try the next one.
-4. **MIDI.** Assign a button or knob on your controller. See [Controls, MIDI and Presets](controls-and-midi.md#midi-learn).
+4. **MIDI.** Assign a button or knob on your controller. See [MIDI Controllers](midi-controllers.md).
 
 ## A deck
 
@@ -71,7 +71,7 @@ Both decks have the same controls.
 
 8. **Close waveform.** The sound around the current position. The white line is what you hear now.
 9. **REW and PLAY.** **REW** returns to the start of the track. **PLAY** starts and pauses it.
-10. **CUE.** Jumps to your saved cue point. Hold `Shift` and click to save a new one.
+10. **CUE.** Jumps to your saved cue point. Hold `Shift` and click to save a new one. See [Save places in a track](decks-and-mixing.md#save-places-in-a-track).
 11. **PREV / NEXT.** Plays the previous or next track in the crate.
 12. **Loop.** The middle button repeats the number of beats shown. **1/2** and **2x** make the loop shorter or longer.
 13. **Whole track.** Shows how much has played and how much is left.
@@ -102,6 +102,21 @@ Deck A is on the left and Deck B is on the right.
 9. **CUE MIX.** Balances that deck against the main mix in your headphones.
 10. **SPLIT.** Puts the cued deck in one ear and the main mix in the other.
 11. **Crossfader.** Slide it towards the deck you want to hear. **A** and **B** fade there for you.
+
+## Isolator view
+
+Press `Tab` to close the library. Large faders take its place, for working the sound bands by hand.
+
+![The isolator view with six numbered controls](images/isolators.webp)
+
+1. **SUB, BASS, MIDS and TOPS.** The same four bands as **SUB**, **LOW**, **MID** and **HIGH** in the mixer.
+2. **KILL.** Cuts the band until you press it again.
+3. **HOLD.** Cuts the band while you hold it.
+4. **A VOL and B VOL.** The level of each deck. This is the same control as **GAIN**.
+5. **COLOR.** A quick filter sweep over the music.
+6. **GLUE.** Evens out the loud and quiet parts of the mix.
+
+Press `Tab` again to bring the library back.
 
 ## Library
 
@@ -155,7 +170,7 @@ Each effect has a power button beside its name and its own **PRESET** list.
 7. **PITCH, RATE and DEPTH.** How high the siren is, how fast it wobbles and how far.
 8. **FIRE and LATCH.** Hold **FIRE** or `S` to play the siren. With **LATCH** on, press once to start and again to stop.
 
-For the full path of the sound, see [Signal Flow and FX](signal-flow-and-fx.md).
+To use them, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md). For the full path of the sound, see [Signal Flow](signal-flow-and-fx.md).
 
 ## Sample player
 

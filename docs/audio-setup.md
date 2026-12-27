@@ -1,0 +1,127 @@
+---
+title: Audio Setup
+description: Choose your speakers and headphones, connect an audio interface, add a booth output and fix delay or crackles.
+order: 6
+---
+
+# Audio Setup
+
+Most people only need the first two sections. The rest is for audio interfaces with more than one output.
+
+## Choose your speakers
+
+1. Turn your speakers down.
+2. Open the menu (`☰`) at the top left.
+3. Under **MAIN / MASTER OUT**, choose your speakers or audio interface.
+4. Play a track and turn the speakers up slowly.
+
+Your device must support 48 kHz. Almost all of them do.
+
+## Set up your headphones
+
+To hear the next track before the crowd does, you need two separate outputs. There are three ways to get them:
+
+| What you have | What to do |
+| --- | --- |
+| A DJ controller or an interface with four outputs | Open the menu. Under **PHONES OUT**, choose **MAIN CH 3/4**. |
+| Two sound devices, such as a USB interface and the computer's headphone socket | Under **PHONES OUT**, choose the second device. |
+| One stereo output | Choose **OFF / SPLIT** and turn on **SPLIT** in the mixer. Your main mix is on the left and the headphones on the right. You need a splitter cable, and both are mono. |
+
+Then see [Listen ahead in your headphones](decks-and-mixing.md#listen-ahead-in-your-headphones).
+
+## The audio window
+
+For more outputs and inputs, open the menu and choose **AUDIO I/O & CHANNEL MATRIX**.
+
+![The audio window with eight numbered controls](images/audio-matrix.webp)
+
+1. **OUTPUT.** Your main device.
+2. **BUFFER.** The balance between delay and crackles. See [Buffer size](#buffer-size).
+3. **MASTER.** The pair of sockets for your main speakers.
+4. **CUE.** Your headphones.
+5. **BOOTH.** A second pair of speakers for you, with the main mix.
+6. **DECK A, DECK B and MIC.** The device and pair of sockets for each input.
+7. **RESCAN DEVICES.** Look again after you plug something in.
+8. **APPLY.** Nothing changes until you press this.
+
+Your own device names will be different.
+
+- **CUE** and **BOOTH** can use the main device or another one.
+- Outputs on the same device need different pairs, such as `1/2` and `3/4`.
+- All inputs can share one interface.
+- If a setting cannot work, **APPLY** is dimmed and a message tells you why.
+
+> **Do not press APPLY during a set.** It works, but the sound can stop for a moment.
+
+### An example for a club
+
+You have an interface with six outputs. The main speakers are in 1 and 2, your headphones in 3 and 4, and the booth speakers in 5 and 6.
+
+1. Set **OUTPUT** to the interface.
+2. Set **MASTER** to `1/2`, **CUE** to `3/4` and **BOOTH** to `5/6`.
+3. Press **APPLY**.
+
+The booth level has no control in the window yet. Use the knob on your booth speakers, or the [command line](cli-and-mcp.md#audio-devices-and-routing-requires-slktr-open).
+
+## Buffer size
+
+The buffer is a small store of sound. A smaller one reacts faster. A larger one is safer.
+
+| Size | Delay | Use it when |
+| --- | --- | --- |
+| `64` or `128` | 1 to 3 ms | You play with timecode vinyl or a live input, on a fast computer. |
+| `256` | 5 ms | A good place to start. |
+| `512` or `1024` | 11 to 21 ms | You hear crackles. |
+
+Sizes your device cannot use are dimmed. Your interface and its driver add a little more delay.
+
+## Connect a turntable or a player
+
+1. Connect it to an input on your interface.
+2. In the audio window, choose the device and pair for **DECK A** or **DECK B**. Press **APPLY**.
+3. Click **LIVE** on that deck.
+4. Set the level on your interface, then **GAIN** on the deck.
+
+### Turntables need a phono preamp
+
+A turntable is much quieter than other equipment, and its sound needs correcting.
+
+| How you connect it | What to choose |
+| --- | --- |
+| Into a **PHONO** input, or through a phono preamp | Nothing more to do. |
+| Straight into a **LINE** input | Turn on **ENABLE DVS**, use the deck in **THRU**, and choose **RIAA**. See [Timecode Vinyl](timecode-vinyl.md#play-a-normal-record). |
+
+Never use both a phono preamp and **RIAA**. The bass would be far too loud.
+
+If you hear a hum, connect the turntable's ground wire.
+
+## If a device is unplugged
+
+| What you unplug | What SLKTR does | What you do |
+| --- | --- | --- |
+| Main output | Pauses the music and uses your computer's default output. | Plug it in again. SLKTR goes back to it. Then press **PLAY**. |
+| Headphones or booth | The main mix keeps playing. | Plug it in again. SLKTR goes back to it. |
+| A **LIVE** deck's input | Changes the deck to **FILE**. | Plug it in, then click **LIVE**. |
+| A timecode turntable | Tells you the input is lost. | Plug it in. Set the deck to **INT**, then back to **ABS**, **REL** or **THRU**. |
+| Microphone | Turns the microphone off. The decks keep playing. | Plug it in and turn the microphone on again. |
+
+SLKTR remembers your choices. A badge in the audio window shows the state:
+
+| Badge | Meaning |
+| --- | --- |
+| **HOT-PLUG READY** | Your chosen outputs are in use. |
+| **HOT-PLUG FALLBACK** | An output is missing. SLKTR uses another one or leaves it off. |
+| **HOT-PLUG LOST** | No output works. |
+| **HOT-PLUG RESTORING** | SLKTR is going back to your chosen output. |
+
+If a device does not come back, open the audio window and press **APPLY**.
+
+## Technical details
+
+- **Audio system:** WASAPI on Windows, CoreAudio on macOS and ALSA on Linux. On PipeWire, SLKTR uses the ALSA and PulseAudio layers.
+- **Sample rate:** SLKTR always works at 48 kHz. The main output must support it. Inputs and separate headphone or booth devices can use another rate, and SLKTR converts them.
+- **ASIO** is not in the Windows download. To use it, build SLKTR yourself with the Steinberg ASIO SDK:
+
+  ```powershell
+  cargo build -p slktr --release --locked --features asio
+  ```

@@ -57,7 +57,7 @@ Multi-channel audio routing, opt-in pure-Rust timecode vinyl (DVS) with real-vin
 
 ### Documentation
 
-- **New guide.** Added [Hardware I/O and DVS](docs/hardware-io-and-dvs.md), and updated the Getting Started, Controls and MIDI, CLI and MCP guides and the README.
+- **New guide.** Added [Hardware I/O and DVS](https://github.com/Desik/SLKTR/blob/v0.2.0/docs/hardware-io-and-dvs.md), and updated the Getting Started, Controls and MIDI, CLI and MCP guides and the README.
 
 ## 0.1.9 - 2026-12-24
 

@@ -1,0 +1,213 @@
+---
+title: Decks and Mixing
+description: Load tracks, match their speed, set cues and loops, mix with the crossfader and listen ahead in your headphones.
+order: 3
+---
+
+# Decks and Mixing
+
+This chapter covers the two decks and how to mix from one to the other. To find a control, see [the numbered picture of a deck](the-screen.md#a-deck).
+
+## Load a track
+
+| What you do | What happens |
+| --- | --- |
+| Double-click a track in the library | It loads and waits. SLKTR picks an empty deck first, then a paused one. |
+| Drag a track from the library or queue to a deck | It loads and waits. |
+| Click **A** or **B** beside a track | It loads on that deck and starts to play. |
+| Select a track and press `Enter` | It loads and starts to play, usually on Deck A. To choose the deck, click **A** or **B** instead. |
+| Drop a file from your computer onto a deck | It loads and starts to play. SLKTR also adds it to your library. |
+
+If the deck is already playing, SLKTR asks before it replaces the track.
+
+You can play WAV, MP3, FLAC, M4A, AAC, Ogg, Opus and AIFF files. A track can be about 46 minutes long. Split longer recordings into parts.
+
+> **Tip:** To be safe during a set, double-click or drag. The new track waits until you press **PLAY**.
+
+## Play and move around
+
+| Action | Deck A | Deck B |
+| --- | --- | --- |
+| Play or pause | `Space` | `K` |
+| Go back or forward 5 seconds | `←` / `→` | `Shift` + `←` / `→` |
+| Jump back or forward by beats | `Ctrl` + `←` / `→` | `Ctrl` + `Shift` + `←` / `→` |
+| Backspin | `P` | `Shift` + `P` |
+
+- **Waveforms:** click or drag on the whole-track waveform to move to another place.
+- **Beat jump:** click the number between the two arrows to choose 4, 8 or 16 beats. The track needs a known tempo.
+- **REW:** goes back to the start of the track.
+- **Backspin:** spins the record backwards. Press **PLAY** to carry on.
+
+On a Mac, use `Cmd` instead of `Ctrl`.
+
+## Match the speed
+
+### Let SLKTR do it
+
+1. Press **MASTER** on the deck that sets the speed.
+2. Press **SYNC** on the other deck.
+
+The second deck now follows the first one's tempo and beat. Sync also works with half and double time. A 70 BPM track lines up with a 140 BPM track without changing speed.
+
+Both tracks need a tempo. SLKTR finds it when you load a track, or when you press [ANALYZE](library-and-autodj.md#analyze-your-music) in the library.
+
+### Do it by ear
+
+1. Listen to the next track [in your headphones](#listen-ahead-in-your-headphones).
+2. Move the **PITCH** fader until both tracks have the same speed.
+3. Nudge the deck to line up the beats. Hold `[` or `]` for Deck A, and `-` or `=` for Deck B.
+
+Other ways to change the pitch:
+
+- Click **+** or **−** for a step of 0.1%. Hold the button to keep going.
+- Hold `Shift` and press **+** or **−** to nudge.
+- Click **0%** for normal speed.
+- Click **PITCH ±8%** to change the range to ±12%.
+
+Turn on **KEY** to keep the musical key the same when the speed changes.
+
+### If the beats do not line up
+
+SLKTR may have the first beat of the bar in the wrong place. Pause the track exactly on that beat, then hold `Shift` and click **Q**. This moves the bar lines, and SLKTR remembers them.
+
+If the tempo is exactly half or double what you expect, leave it. **SYNC** handles that.
+
+## Save places in a track
+
+Turn on **Q** first if you want your cues and loops to land on the nearest beat.
+
+### Cue point
+
+Each deck has one cue point.
+
+- **Save it:** hold `Shift` and click **CUE**, or press `A` for Deck A and `H` for Deck B.
+- **Go to it:** click **CUE**, or press `G` for Deck A and `J` for Deck B.
+
+### Hot cues
+
+Each track has four hot cues. SLKTR saves them with the track.
+
+- **Save one:** click an empty hot cue.
+- **Go to it:** click it again. If the deck is playing, it keeps playing.
+- **Clear it:** right-click it, or hold `Shift` and click.
+
+## Repeat a part with a loop
+
+1. Click **1/2** or **2x** to choose the length: 1, 2, 4, 8, 16 or 32 beats.
+2. Click the middle button to start the loop.
+3. Click it again to carry on with the track.
+
+You can change the length while the loop plays. The track needs to be analyzed first.
+
+To choose the exact start and end yourself:
+
+1. At the start, hold `Shift` and click **1/2**.
+2. At the end, hold `Shift` and click **2x**.
+3. Press `Shift` + `L` for Deck A, or `Shift` + `O` for Deck B, to turn the loop on or off.
+
+To repeat the whole track, press `L` for Deck A or `O` for Deck B.
+
+## Shape the sound
+
+Each deck has four sound bands: **SUB**, **LOW**, **MID** and **HIGH**. Some screens and older guides call them sub, bass, mids and tops.
+
+| Action | Deck A | Deck B |
+| --- | --- | --- |
+| Cut a band until you press again | `1` `2` `3` `4` | `5` `6` `7` `8` |
+| Cut a band while you hold the key | `Z` `X` `C` `V` | `Shift` + `Z` `X` `C` `V` |
+
+The keys go from the lowest band to the highest.
+
+Set **GAIN** so both decks sound equally loud. If **CLIP** lights up, turn something down, then click the light to reset it.
+
+> **Try it:** hold `X` to take the bass out of Deck A. Release it on the first beat of the next bar.
+
+## Mix from one deck to the other
+
+### With the crossfader
+
+Drag the crossfader towards the deck you want to hear, or click **A** or **B** beside it for a smooth fade. Double-click it to return to the middle.
+
+Click **BLEND** in the top bar to change how it behaves:
+
+| Setting | Good for |
+| --- | --- |
+| **BLEND** | Smooth, even mixes |
+| **CUT** | Fast cuts and scratching |
+| **LIN** | A straight fade, a little quieter in the middle |
+
+### With one button
+
+SLKTR can do the whole mix for you.
+
+1. Load the next track, or add tracks to the [queue](library-and-autodj.md#plan-your-set-with-the-queue).
+2. Press the arrow button at the top of the playing deck, or press `F3` for Deck A and `F4` for Deck B.
+
+SLKTR waits for the next bar, then mixes. Press the button again before it starts to cancel. The round arrow beside it picks a different next track.
+
+Press `F5` to start the mix without waiting for the bar.
+
+### Choose how it mixes
+
+Click the arrow beside **MIX** in the top bar.
+
+![The mix settings with three groups of buttons](images/mix-settings.webp)
+
+1. **Style.** How one track gives way to the other.
+2. **Length.** The number of beats or seconds. **CUT** always takes one beat.
+3. **BPM match.** How far SLKTR may change the next track's speed to match. Choose **OFF** to leave the speed alone.
+
+| Style | What you hear |
+| --- | --- |
+| **BLEND** | Both tracks fade across evenly. |
+| **BASS** | The bass swaps from one track to the other in the middle of the mix. |
+| **ECHO** | The old track disappears into the echo. |
+| **FILTER** | The old track gets thinner until it is gone. |
+| **CUT** | A quick change. |
+
+Turn on **MIX** to make the crossfader's **A** and **B** buttons use this style too. To let SLKTR choose and mix every track, see [AutoDJ](library-and-autodj.md#let-autodj-play).
+
+## Listen ahead in your headphones
+
+You need a second output for your headphones. Set it up in [Audio Setup](audio-setup.md#set-up-your-headphones).
+
+1. Press the headphone button for the deck you want to hear.
+2. Turn **CUE MIX** left to hear only that deck, or right to hear only the main mix.
+3. Set the volume with **PHONES**.
+
+Turn on **SPLIT** to hear the main mix in your left ear and the cued deck in your right ear.
+
+## Copy a track to the other deck
+
+**Instant double** puts the same track on the other deck at the same position. Use it to repeat a phrase by hand, or to try a cue without stopping the music.
+
+Pause the other deck first. Then press the button with two discs, or press `Alt` + `→` to copy from A to B, and `Alt` + `←` to copy from B to A.
+
+It does not work with one deck on screen, with a **LIVE** deck or during an automatic mix.
+
+## Play from a turntable or another player
+
+Click **LIVE** on a deck to play sound from an input on your audio interface. The sound goes through the same bands, effects and crossfader as a file.
+
+![A deck on LIVE with nine numbered controls](images/deck-live.webp)
+
+1. **FILE / LIVE.** Switch back to **FILE** to play music from your library.
+2. **Waveform and level meters.** Show the sound coming in.
+3. **IN.** Choose the input device.
+4. **OK / DROPS.** **DROPS** means some sound was lost. Click it to reset the counter. If it comes back, choose a larger [buffer](audio-setup.md#buffer-size).
+5. **ON / OFF and MUTE.** Stop listening to the input, or silence it for a moment.
+6. **Quick settings.** Ready-made settings for a cable from another program, a turntable, a microphone or a clean line. The icons beside them save or reset your own.
+7. **HPF.** Removes deep rumble.
+8. **WIDTH.** Makes the sound narrower or wider. **0%** is mono.
+9. **BUF.** Turn it down for less delay, or up to stop crackles.
+
+To control your digital tracks with special records, see [Timecode Vinyl](timecode-vinyl.md).
+
+## Use one deck
+
+Press `\` to show one large deck. This suits playing one tune after another and working the effects.
+
+![The window with one large deck and the mixer](images/one-deck.webp)
+
+- `Space`, `1` to `4` and `Z` `X` `C` `V` control the deck on screen.
+- **MIX** brings in the next track. SLKTR loads it on the hidden deck, mixes, then shows it.

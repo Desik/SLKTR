@@ -2,7 +2,7 @@
 
 **A free, open-source DJ app and dub console.** Mix your tunes on two decks. Then dub them live: cut the bass for a bar, send the last snare into tape echo and set off the siren. SLKTR puts a four-band sound system preamp, two decks, tape echo, spring/room reverb, dub siren and a 16-pad sampler in one window—with virtual crates, BPM/key analysis, master clock sync, hot cues and MIDI Learn. Available for Windows x64, macOS (Apple Silicon) and Linux x64.
 
-[Website](https://slktr.app) · [Merch](https://shop.slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Docs](docs/getting-started.md) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
+[Website](https://slktr.app) · [Merch](https://shop.slktr.app) · [Releases](https://github.com/Desik/SLKTR/releases) · [Manual](https://slktr.app/docs/) · [Keyboard shortcuts](#keyboard-shortcuts) · [Sample guide](assets/presets/PADS.md) · [What’s new](CHANGELOG.md)
 
 <p align="center">
   <a href="https://slktr.app">
@@ -33,7 +33,7 @@
 - **OS drag-and-drop, English/Spanish tooltips and update checks.** Drop audio files or folders straight from your file manager onto decks, crates or the queue; hover any control for Detailed or Simple tooltips in **EN** or **ES**; and get a subtle header notice when a new version ships.
 - **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` now read and change audio routing, DVS, MIDI and tooltip/language settings, and check for updates (36 JSON-RPC methods and 40 MCP tools).
 
-> **Note on DVS hardware testing:** Timecode, `THRU` and multi-channel routing were tested on real equipment. Sticker Lock was added later and has only been checked with simulated audio. [Check known limits before your first gig](docs/hardware-io-and-dvs.md#known-limits-in-020).
+> **Note on DVS hardware testing:** Timecode, `THRU` and multi-channel routing were tested on real equipment. Sticker Lock was added later and has only been checked with simulated audio. [Check known limits before your first gig](https://slktr.app/docs/timecode-vinyl/#known-limits).
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -41,15 +41,17 @@
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md) — install, audio outputs, LIVE deck inputs, Mic setup, crates, and first dub workflow
-- [Signal Flow and FX](docs/signal-flow-and-fx.md) — full routing diagram, Mic Channel DSP and Talkover rules, and Sound System FX Rack
-- [Controls, MIDI and Presets](docs/controls-and-midi.md) — keyboard shortcuts, mouse wheel tuning, tooltips and language, `HeldControls`, MIDI Learn, 14-bit faders, encoders, controller lights, and presets
-- [Hardware I/O and DVS](docs/hardware-io-and-dvs.md) — multi-channel audio routing, software RIAA, timecode calibration, Sticker Lock, deck modes, and known limits
-- [CLI and MCP Reference](docs/cli-and-mcp.md) — all 14 `slktr-cli` commands (`ping`, `status`, `settings`, `update`, `reload`, `deck`, `mic`, `fx`, `audio`, `dvs`, `midi`, `library`, `crates`, `smart-crates`), exit codes, all 36 JSON-RPC methods, TCP IPC, and all 40 `slktr-mcp` tools
+Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered pictures and a search box. From version 0.2.1, every download also has a copy that works without the internet: open **Manual.html**. We write both from the chapters in `docs/`.
+
+- **Start here:** [Install and first mix](https://slktr.app/docs/getting-started/) · [The screen, part by part](https://slktr.app/docs/the-screen/)
+- **Playing:** [Decks and mixing](https://slktr.app/docs/decks-and-mixing/) · [Library, crates and AutoDJ](https://slktr.app/docs/library-and-autodj/) · [Effects, microphone and sampler](https://slktr.app/docs/mic-effects-and-sampler/)
+- **Your equipment:** [Audio setup](https://slktr.app/docs/audio-setup/) · [Timecode vinyl](https://slktr.app/docs/timecode-vinyl/) · [MIDI controllers](https://slktr.app/docs/midi-controllers/)
+- **Help:** [Troubleshooting](https://slktr.app/docs/troubleshooting/) · [Keyboard and mouse](https://slktr.app/docs/keyboard-and-mouse/) · [Settings, updates and files](https://slktr.app/docs/settings-and-files/)
+- **Technical:** [Signal flow](https://slktr.app/docs/signal-flow-and-fx/) · [Command line and AI assistants](https://slktr.app/docs/cli-and-mcp/)
 
 ## Downloads
 
-Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, and `Library/` (sample kits). On macOS, the app and `Library/` are inside `SLKTR.app`.
+Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and, from 0.2.1, the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
 
 - **Windows (`x64`):** `SLKTR-0.2.0-windows-x64.zip`
 - **macOS (`arm64`):** `SLKTR-0.2.0-macos-arm64.zip`
@@ -60,7 +62,7 @@ Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`,
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `windows-x64.zip`.
 2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp).
-3. Open **slktr.exe**. Check **OUT** at the top, turn your speakers down and press **Space**. While your library is empty, Deck A starts with a demo riddim.
+3. Open **slktr.exe**. Open the menu (`☰`), check **MAIN / MASTER OUT**, turn your speakers down and press **Space**. While your library is empty, Deck A starts with a demo riddim.
 
 The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer.
 
@@ -119,15 +121,15 @@ Your system needs:
 
 **Sort by riddim.** Right-click a track and choose **Edit Tags / Riddim...** to set its genre, riddim and tags. A Smart Crate then gathers every track that matches your BPM, key, genre, riddim or tag rules.
 
-**Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. Choose Standard, Camelot or Open Key notation and apply `x0.5`, `x1` or `x2` per track. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+**Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
 
-**Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads plus **SET 1**, **-10** and **+10** to set the downbeat and nudge the beat grid by 10 ms, with beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator drawn over the waveform.
+**Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads. Hold `Shift` and click **Q** to set the first beat of the bar. You also get beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator.
 
-**Cue the next tune.** Choose a second output under **PHONES OUT**, or use **Main Ch 3/4** on a four-channel interface. For other channels or a booth output, open **AUDIO I/O & CHANNEL MATRIX** in the menu. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
+**Cue the next tune.** Open the menu and choose a second output under **PHONES OUT**, or use **Main Ch 3/4** on a four-channel interface. For other channels or a booth output, open **AUDIO I/O & CHANNEL MATRIX** in the menu. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
-**Map a controller.** Click **MIDI LEARN**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The learn bar also loads starter presets.
+**Map a controller.** Click **MIDI**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The learn bar also loads starter presets.
 
 </details>
 
@@ -141,7 +143,7 @@ Your system needs:
 | Toggle sub, bass, mids or tops | `1 2 3 4` | `5 6 7 8` |
 | Cut a band while held | `Z X C V` | `Shift` + `Z X C V` |
 | Set cue / jump to cue | `A` / `G` | `H` / `J` |
-| Loop | `L` | `O` |
+| Repeat the whole track | `L` | `O` |
 | Beat jump back / forward | `Ctrl`/`Cmd` + `←` / `→` | `Ctrl`/`Cmd` + `Shift` + `←` / `→` |
 | Instant Double onto the other deck | `Alt` + `→` | `Alt` + `←` |
 | Nudge slower / faster | `[` / `]` | `-` / `=` |
@@ -198,7 +200,7 @@ Your system needs:
 .\slktr-cli midi learn start param:deck_a_pitch
 ```
 
-`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [CLI and MCP Reference](docs/cli-and-mcp.md) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, settings, updates, crates and Smart Crates.
+`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, settings, updates, crates and Smart Crates.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -254,7 +256,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; check for updates; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [CLI and MCP Reference](docs/cli-and-mcp.md) for all 40 tools and 3 resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; check for updates; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 40 tools and 3 resources.
 
 It comes with some safeguards:
 
@@ -329,7 +331,7 @@ with C++" workload is sufficient. SLKTR is currently QA'd on Windows 11.
 ```
 
 The script reads the version from `Cargo.toml`, runs `cargo build --release --locked --workspace`,
-checks the app’s `ProductName` and `ProductVersion` metadata and the version reported by
+builds `Manual.html` from `docs/` (needs Python 3), checks the app’s `ProductName` and `ProductVersion` metadata and the version reported by
 `slktr-cli` and `slktr-mcp`, stages the three programs, documentation,
 one combined `LICENSE` and six sample presets in a temporary folder, then runs a headless
 `--snap` smoke test from the staged folder with an empty `APPDATA` to prove the package has no

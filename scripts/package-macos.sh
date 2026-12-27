@@ -238,6 +238,8 @@ for doc in README.md CHANGELOG.md; do
     cp "$source" "$stage_dir/$doc"
 done
 
+python3 "$repo_root/scripts/build_manual.py" "$stage_dir/Manual.html" || fail "Could not build Manual.html."
+
 license_sources=(
     "SLKTR - MIT|LICENSE"
     "OpenMono font - SIL Open Font License 1.1|assets/fonts/OpenMono-OFL.txt"
@@ -337,6 +339,7 @@ for required in \
     "$package_name/slktr-cli" \
     "$package_name/slktr-mcp" \
     "$package_name/LICENSE" \
+    "$package_name/Manual.html" \
     "$package_name/README.md" \
     "$package_name/CHANGELOG.md"; do
     grep -Fxq "$required" "$archive_entries" || fail "Archive missing expected entry: $required"

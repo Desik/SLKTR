@@ -1,10 +1,10 @@
 ---
-title: CLI and MCP Reference
+title: Command Line and AI Assistants
 description: Control SLKTR decks, Mic Channel, FX Rack, audio routing, DVS (including Sticker Lock), MIDI, tooltip settings and updates via slktr-cli, JSON-RPC IPC, and slktr-mcp.
-order: 4
+order: 13
 ---
 
-# CLI and MCP Reference
+# Command Line and AI Assistants
 
 SLKTR ships with **`slktr-cli`** for terminal scripts and **`slktr-mcp`** for AI assistants. Both talk to the running app over JSON-RPC 2.0 and access `library.db` directly for offline library work.
 
@@ -188,7 +188,7 @@ slktr-cli --json dvs telemetry a --scope 256
 
 `dvs status` includes the lead-in and Sticker Lock offsets (`lead_in_seconds` and `lead_in_offset_secs`). `dvs telemetry` reports both `raw_timecode_seconds` (the raw absolute record position) and `timecode_seconds` (the position after the lead-in and Sticker Lock offsets). The live DVS platter indicator on the deck turns with the record only in the app window, when DVS is on and the deck is in `ABS` or `REL`.
 
-`dvs calibrate` returns at once. Play the record at normal speed and follow the progress with `dvs status`. See [Hardware I/O and DVS](hardware-io-and-dvs.md) for setup, Sticker Lock and the [known limits in 0.2.0](hardware-io-and-dvs.md#known-limits-in-020).
+`dvs calibrate` returns at once. Play the record at normal speed and follow the progress with `dvs status`. See [Timecode Vinyl](timecode-vinyl.md) for setup, Sticker Lock and the [known limits](timecode-vinyl.md#known-limits).
 
 | `dvs set <a\|b>` flag | Values |
 | --- | --- |

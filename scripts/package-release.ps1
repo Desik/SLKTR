@@ -101,6 +101,8 @@ try {
         }
         Copy-Item -LiteralPath $source -Destination (Join-Path $stageDir $name)
     }
+    & python (Join-Path $PSScriptRoot 'build_manual.py') (Join-Path $stageDir 'Manual.html')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build Manual.html (needs Python 3)' }
     # Keep the upstream notices intact in separate sections of the release license.
     $licenseSources = [ordered]@{
         'SLKTR - MIT' = 'LICENSE'
@@ -118,7 +120,7 @@ try {
     }
 
     # The app embeds its UI. Besides the three programs, only verified samples and documentation ship.
-    $allowedRootFiles = $exeNames + @('LICENSE') + $requiredFiles
+    $allowedRootFiles = $exeNames + @('LICENSE', 'Manual.html') + $requiredFiles
     $stagedFiles = $allowedRootFiles
     $presets = [ordered]@{
         reggae = 'Reggae'; roots = 'Roots'; steppers = 'Steppers'; grime = 'Grime'

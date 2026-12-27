@@ -1,12 +1,14 @@
 ---
-title: Signal Flow and FX
-description: Exact audio routing for Decks A/B, LIVE inputs, the Mic Channel, Dub Siren, Sampler, and the Sound System FX Rack.
-order: 2
+title: Signal Flow
+description: The exact path of the sound through SLKTR, with the range and default of each effect and microphone control.
+order: 12
 ---
 
-# Signal Flow and FX
+# Signal Flow
 
-SLKTR processes audio in one real-time stereo graph with zero audio-thread heap allocations. Every parameter change is smoothed at block or sample boundaries to prevent clicks and zipper noise. When you apply audio settings or switch output devices, active outputs fade out over 8 ms before the streams change, and new streams fade in over 8 ms, so the main outputs do not click.
+This chapter is for people who want the technical details. To learn how to use the effects, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md).
+
+SLKTR smooths every change you make to a control, so nothing clicks. When you change audio devices, the sound fades out and in again over 8 ms.
 
 ## Full signal path
 
@@ -108,3 +110,9 @@ Decks A and B, Aux Punch (bandpass-filtered), Sampler pads, Dub Siren, and the M
 - **Return Level (`FX LVL`):** Master wet return gain (`0%–100%`, default `100%`).
 - **Return Kill (`FX KILL`):** Click-free mute/bypass for the entire wet FX return bus.
 - **Global Stop (`Shift+Backspace`):** Immediately flushes all Tape Echo, Spring/Room Reverb, pre-delay, and return filter tails in place.
+
+## Color, glue and the limiter
+
+- **COLOR:** a single filter sweep over the processed music. Left is low-pass, right is high-pass and the center is off. **RES** goes from `0.2` to `12`.
+- **GLUE:** a compressor on the whole mix, including the microphone. **THRESH** goes from `-48` to `0 dB` (default `-18 dB`) and **MIX** from `0%` to `100%` (default `50%`).
+- **Limiter:** always on at the end of the path, with a ceiling of `-0.3 dBFS`. It protects the speakers and the recording.

@@ -217,6 +217,8 @@ for doc in README.md CHANGELOG.md; do
     cp "$source" "$stage_dir/$doc"
 done
 
+python3 "$repo_root/scripts/build_manual.py" "$stage_dir/Manual.html" || fail "Could not build Manual.html."
+
 license_sources=(
     "SLKTR - MIT|LICENSE"
     "OpenMono font - SIL Open Font License 1.1|assets/fonts/OpenMono-OFL.txt"
@@ -307,7 +309,7 @@ archive_files="$temp_root/archive-files.txt"
 tar -tzf "$temp_archive" | grep -v '/$' | sed "s|^$package_name/||" | LC_ALL=C sort > "$archive_files"
 diff -u "$staged_files_before" "$archive_files" || fail "Archive contents differ from the staged files."
 for required in "${binary_names[@]}" Library/CREDITS.txt Library/PADS.md Library/PRESETS.md \
-    LICENSE README.md CHANGELOG.md; do
+    LICENSE Manual.html README.md CHANGELOG.md; do
     grep -Fxq "$required" "$archive_files" || fail "Archive missing expected entry: $required"
 done
 
