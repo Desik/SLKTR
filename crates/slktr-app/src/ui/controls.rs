@@ -182,6 +182,7 @@ pub(crate) fn fx_preset_step_pill(
         Some(value) => (value.to_owned(), true),
         None => (full_value.clone(), false),
     };
+    let wide = state.window_size()[0] >= 1480.0;
     let text_color = if open { accent } else { p.muted };
     let mut pill = row()
         .key(format!("dropdown-trigger-{}", id.index()))
@@ -191,7 +192,7 @@ pub(crate) fn fx_preset_step_pill(
         .h(20.0)
         .min_h(20.0)
         .px(6.0)
-        .gap(4.0)
+        .gap(if tweaked || wide { 4.0 } else { 0.0 })
         .items_center()
         .radius(HARDWARE_RADIUS)
         .fill(if open { accent.alpha(0.18) } else { p.well })
@@ -232,6 +233,7 @@ pub(crate) fn fx_preset_step_pill(
         .tooltip_with_note(TooltipId::FxPresetStepPill, full_value)
         .child(
             super::theme::label(&value, TYPE_BUTTON_SMALL, 700.0, text_color)
+                .key(format!("fx-preset-pill-label-{}", module.key()))
                 .group_color(accent)
                 .truncate()
                 .grow(1.0)
@@ -245,9 +247,10 @@ pub(crate) fn fx_preset_step_pill(
                 .shrink_by(0.0),
         );
     }
-    if state.window_size()[0] >= 1480.0 {
+    if wide {
         pill = pill.child(
             icon(&MENU_DOWN, ICON_SM)
+                .key(format!("fx-preset-pill-glyph-{}", module.key()))
                 .color(text_color)
                 .group_color(accent)
                 .shrink_by(0.0),
@@ -2046,6 +2049,64 @@ mod tests {
             .wheel_event(WheelEvent::new(0.0, -100.0).precise(true).at(at.0, at.1));
         rig.0.frame(FRAME);
         assert!(rig.rect(key)[1] < resting[1]);
+    }
+
+    #[test]
+    fn narrow_step_pill_reclaims_glyph_space_and_wide_keeps_triangle() {
+        let populate = |state: &mut State| {
+            state.library_visible = false;
+            state.fx_visible = true;
+            state.settings.fx_preset_favorites.clear();
+            for index in 0..3 {
+                assert!(state.settings.toggle_fx_favorite(ModuleKind::Echo, index));
+            }
+        };
+
+        let narrow = Rig::new(crate::MIN_WINDOW_SIZE, populate);
+        assert_eq!(
+            narrow.0.state.fx_preset_favorites(ModuleKind::Echo).len(),
+            3
+        );
+        let rects = narrow.rects();
+        assert!(
+            !rects.contains_key("fx-preset-pill-glyph-echo"),
+            "narrow Step Pill must not keep a triangle glyph slot"
+        );
+        let pill = narrow.rect("dropdown-trigger-8");
+        let lbl = narrow.rect("fx-preset-pill-label-echo");
+        let left_inset = lbl[0] - pill[0];
+        let right_inset = (pill[0] + pill[2]) - (lbl[0] + lbl[2]);
+        assert!(
+            (left_inset - 6.0).abs() <= 2.0
+                && (right_inset - 6.0).abs() <= 2.0
+                && right_inset <= 8.0,
+            "pill padding should be symmetric at 6 pt: pill={pill:?} label={lbl:?} \
+             left={left_inset} right={right_inset}"
+        );
+        assert!(
+            pill[2] >= 52.0,
+            "narrow pill should reclaim header width: pill={pill:?}"
+        );
+        assert!(
+            lbl[2] >= pill[2] - 15.0,
+            "label should use nearly the whole pill: pill={pill:?} label={lbl:?}"
+        );
+
+        let wide = Rig::new((1920.0, 1080.0), populate);
+        let wide_rects = wide.rects();
+        let pill = wide.rect("dropdown-trigger-8");
+        let lbl = wide.rect("fx-preset-pill-label-echo");
+        let glyph = *wide_rects
+            .get("fx-preset-pill-glyph-echo")
+            .expect("wide Step Pill keeps the dropdown triangle");
+        assert!(
+            rect_inside(glyph, pill, 1.0),
+            "glyph {glyph:?} should sit inside pill {pill:?}"
+        );
+        assert!(
+            glyph[0] >= lbl[0] + lbl[2] - 0.5,
+            "glyph {glyph:?} should sit to the right of label {lbl:?}"
+        );
     }
 
     fn rect_inside(child: [f32; 4], parent: [f32; 4], eps: f32) -> bool {

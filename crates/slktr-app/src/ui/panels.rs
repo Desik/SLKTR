@@ -717,7 +717,15 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
         .collect();
     let has_favorites = !favorite_buttons.is_empty();
     let tight = module == ModuleKind::Echo || has_favorites;
-    let mut children = vec![heading.shrink_by(0.0), el().grow(1.0).min_w(0.0)];
+    // On narrow screens a growing spacer would split the free width with the preset pill.
+    // Keep only a compact gap when the header has favorites or is TAPE ECHO so the pill gets
+    // the rest of the row.
+    let spacer = if tight && state.window_size()[0] < 1480.0 {
+        el().w(2.0).shrink_by(0.0)
+    } else {
+        el().grow(1.0).min_w(0.0)
+    };
+    let mut children = vec![heading.shrink_by(0.0), spacer];
     if has_favorites {
         children.push(
             row()
