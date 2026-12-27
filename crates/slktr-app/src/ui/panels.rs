@@ -2,7 +2,7 @@
 
 use super::controls::{
     WheelControl, band_fader, compact_knob, crossfader_widget, fx_preset_step_pill,
-    module_header_label, momentary_button, power_button, segmented_horizontal,
+    module_chip_fill, module_header_label, momentary_button, power_button, segmented_horizontal,
     stacked_compact_knob, stacked_knob, tiny_button,
 };
 use super::learn::LearnControl;
@@ -692,7 +692,11 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
                     .py(0.0)
                     .center()
                     .radius(HARDWARE_RADIUS)
-                    .fill(if active { accent.alpha(0.20) } else { p.well })
+                    .fill(if active {
+                        accent.alpha(0.20)
+                    } else {
+                        module_chip_fill(p)
+                    })
                     .hover_fill(if active {
                         accent.alpha(0.28)
                     } else {

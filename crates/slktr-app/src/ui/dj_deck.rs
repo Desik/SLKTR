@@ -10,8 +10,8 @@ use super::deck::{self, DvsSignal, ResolvedGrid};
 use super::dvs_transport::{SIGNAL_METER_BAR_COUNT, SignalSlotState, signal_meter_lit_bars};
 use super::learn::LearnControl;
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE,
-    TYPE_TRACK, label, mono, palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META,
+    TYPE_PANEL_TITLE, TYPE_TRACK, label, mono, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
@@ -114,7 +114,7 @@ const RIGHT_KNOB_SLOT_W: f32 = 56.0;
 /// Fixed right-column dial sizes: GAIN matches the mixer channel knobs and ZOOM stays a visibly
 /// smaller secondary dial.
 const GAIN_DIAL_SIZE: f32 = 28.0;
-const ZOOM_DIAL_SIZE: f32 = 20.0;
+const ZOOM_DIAL_SIZE: f32 = 18.0;
 /// Slim beat-phase micro-meter track width.
 const PULSE_TRACK_W: f32 = 24.0;
 const DECK_GAP: f32 = 4.0;
@@ -2511,7 +2511,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         p.muted,
         RIGHT_COLUMN_W,
     )
-    .size(RIGHT_COLUMN_W, deck::DECK_TRANSPORT_ROW_H)
+    .size(RIGHT_COLUMN_W, CONTROL_H_SMALL)
     .min_w(RIGHT_COLUMN_W)
     .shrink_by(0.0)
     .px(0.)
@@ -2596,7 +2596,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         .min_h(0.0)
         .items_center()
         .justify_between()
-        .gap(2.0)
+        .gap(4.0)
         .child(
             col()
                 .grow(1.)
@@ -2608,7 +2608,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
                 .child(
                     super::theme::mono(
                         format!("{:+.1}%", if pitch_zero { 0.0 } else { pitch }),
-                        12.0,
+                        11.0,
                         700.0,
                         if pitch_zero { p.muted } else { accent },
                     )
@@ -2625,8 +2625,8 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
                         move |state| state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]),
                     )
                     .w(44.0)
-                    .h(20.0)
-                    .min_h(20.0)
+                    .h(18.0)
+                    .min_h(18.0)
                     .px(0.0)
                     .py(0.0)
                     .center()

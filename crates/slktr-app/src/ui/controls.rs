@@ -163,6 +163,17 @@ where
     slktr_ui::popover::popover_segmented_button(p, key, caption, active, accent, on_press)
 }
 
+/// Recessed chip surface derived from the active skin's module panel so preset pills and
+/// inactive favorite squares stay darker than the card while keeping the skin's exact hue.
+pub(crate) const fn module_chip_fill(p: &Palette) -> Color {
+    Color {
+        r: p.panel.r * 0.62,
+        g: p.panel.g * 0.62,
+        b: p.panel.b * 0.62,
+        a: 1.0,
+    }
+}
+
 /// Compact `20 pt` FX preset pill: the active preset name on the left and, on wide windows
 /// (`>= 1480 pt`), a solid downward triangle on the right. Narrow windows show text only so the
 /// preset name keeps the full pill width. Left-click opens the preset popover, right-click steps
@@ -195,7 +206,11 @@ pub(crate) fn fx_preset_step_pill(
         .gap(if tweaked || wide { 4.0 } else { 0.0 })
         .items_center()
         .radius(HARDWARE_RADIUS)
-        .fill(if open { accent.alpha(0.18) } else { p.well })
+        .fill(if open {
+            accent.alpha(0.18)
+        } else {
+            module_chip_fill(p)
+        })
         .border(1.0, if open { accent } else { Color::TRANSPARENT })
         .hover_fill(accent.alpha(0.16))
         .hover_border(accent)
@@ -696,7 +711,23 @@ pub(super) fn custom_stacked_compact_knob(
             ..KnobSpec::new(fraction, accent, dial_size)
         },
     );
-    stacked_compact_stack::<State>(p, dial, caption, value_text.into(), slot_width)
+    col()
+        .w(slot_width)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(1.0)
+        .child(dial)
+        .child(
+            col()
+                .items_center()
+                .gap(0.0)
+                .child(
+                    super::theme::label(caption, 7.5, 700.0, p.muted)
+                        .truncate()
+                        .max_w(slot_width),
+                )
+                .child(super::theme::mono(value_text.into(), 8.0, 600.0, p.dim)),
+        )
         .key(key)
         .role("slider")
         .label(caption)
@@ -2279,12 +2310,18 @@ mod tests {
                 state.library_visible = true;
                 state.fx_visible = true;
             });
-            let transport = rig.rect("dj-deck-0-transport-row");
+            let transport_btn = rig.rect("deck-0-loop-double");
             let pitch_btn = rig.rect("pitch-range-0");
             assert!(
-                (transport[1] - pitch_btn[1]).abs() <= 0.5
-                    && (transport[3] - pitch_btn[3]).abs() <= 0.5,
-                "at {size:?}: pitch-range-0 {pitch_btn:?} must align with dj-deck-0-transport-row {transport:?}"
+                (transport_btn[1] - pitch_btn[1]).abs() <= 0.5
+                    && (transport_btn[3] - pitch_btn[3]).abs() <= 0.5,
+                "at {size:?}: pitch-range-0 {pitch_btn:?} must match deck-0-loop-double {transport_btn:?}"
+            );
+            let key_btn = rig.rect("dj-deck-0-key-lock");
+            let zoom_knob = rig.rect("dj-deck-0-zoom");
+            assert!(
+                zoom_knob[1] >= key_btn[1] + key_btn[3] + 2.5,
+                "at {size:?}: zoom {zoom_knob:?} must stay clear of KEY {key_btn:?}"
             );
         }
     }
