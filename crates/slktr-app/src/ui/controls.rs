@@ -2266,4 +2266,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pitch_range_aligns_with_transport_row_at_every_deck_height() {
+        for size in [
+            (1360.0, 680.0),
+            (1360.0, 720.0),
+            (1600.0, 960.0),
+            (1920.0, 1080.0),
+        ] {
+            let rig = Rig::new(size, |state| {
+                state.library_visible = true;
+                state.fx_visible = true;
+            });
+            let transport = rig.rect("dj-deck-0-transport-row");
+            let pitch_btn = rig.rect("pitch-range-0");
+            assert!(
+                (transport[1] - pitch_btn[1]).abs() <= 0.5
+                    && (transport[3] - pitch_btn[3]).abs() <= 0.5,
+                "at {size:?}: pitch-range-0 {pitch_btn:?} must align with dj-deck-0-transport-row {transport:?}"
+            );
+        }
+    }
 }

@@ -10,8 +10,8 @@ use super::deck::{self, DvsSignal, ResolvedGrid};
 use super::dvs_transport::{SIGNAL_METER_BAR_COUNT, SignalSlotState, signal_meter_lit_bars};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META,
-    TYPE_PANEL_TITLE, TYPE_TRACK, label, mono, palette, panel_col,
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE,
+    TYPE_TRACK, label, mono, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
@@ -388,7 +388,7 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
         .on_drop_hover(move |state: &mut State, over: bool, _: &mut rune::Tx| {
             state.set_drag_hover(DropTarget::Deck(deck), over);
         })
-        .child(
+        .child(if state.deck_source_live(deck) {
             row()
                 .w_full()
                 .h_full()
@@ -399,26 +399,13 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(DECK_GAP)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(if compact { 4.0 } else { 5.0 })
-                                .items_start()
-                                .child(dj_identity_rail(state, deck, accent, compact))
-                                .child(
-                                    col()
-                                        .key(format!("dj-deck-{deck}-header-content"))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(HEADER_STACK_GAP)
-                                        .child(dj_header_row(state, p, deck, accent, compact))
-                                        .child(dj_metadata_row(state, p, deck, accent, compact)),
-                                ),
-                        )
-                        .child(dj_main_column(state, p, deck, accent)),
+                        .child(dj_header_block(state, p, deck, accent, compact))
+                        .child(dj_live_column(state, deck, accent)),
                 )
-                .child(dj_side_controls(state, p, deck, accent)),
-        );
+                .child(deck::live_knob_column(state, deck, accent, RIGHT_COLUMN_W))
+        } else {
+            dj_aligned_deck_body(state, p, deck, accent, compact)
+        });
     if hovered {
         panel = panel.child(super::library_table::drop_highlight(
             p,
@@ -1587,132 +1574,173 @@ fn dj_beat_pulse_indicator(
     )
 }
 
-/// Left main column: THRU shows the vinyl passthrough indicator; LIVE shows the live input strip;
-/// FILE gets the zoomed waveform, transport, slim overview and hot cues.
-fn dj_main_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    if state.dvs_thru_selected(deck) {
-        dj_thru_column(state, p, deck, accent)
-    } else if state.deck_source_live(deck) {
-        dj_live_column(state, deck, accent)
-    } else {
-        dj_file_column(state, p, deck, accent)
-    }
+fn dj_header_block(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
+    row()
+        .w_full()
+        .gap(if compact { 4.0 } else { 5.0 })
+        .items_start()
+        .child(dj_identity_rail(state, deck, accent, compact))
+        .child(
+            col()
+                .key(format!("dj-deck-{deck}-header-content"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(HEADER_STACK_GAP)
+                .child(dj_header_row(state, p, deck, accent, compact))
+                .child(dj_metadata_row(state, p, deck, accent, compact)),
+        )
 }
 
-/// DVS THRU column: the same geometry as the FILE column, with the waveform and overview wells
-/// replaced by clear vinyl passthrough indicators and the file transport/hot cues dimmed.
-fn dj_thru_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    let letter = if deck == 0 { "A" } else { "B" };
-    let detail = state.dvs_thru_detail(deck);
+/// File & DVS THRU deck body composed in three horizontal bands so `PITCH ±8%` / `PITCH ±12%`
+/// always shares the exact vertical band and height of the transport row at every deck height.
+fn dj_aligned_deck_body(
+    state: &State,
+    p: &Palette,
+    deck: usize,
+    accent: Color,
+    compact: bool,
+) -> El {
+    let thru = state.dvs_thru_selected(deck);
+    let (zoom_well, overview_well) = if thru {
+        let letter = if deck == 0 { "A" } else { "B" };
+        let detail = state.dvs_thru_detail(deck);
+        let zoom = el()
+            .key(format!("dj-deck-{deck}-zoom-wave"))
+            .role("img")
+            .label(format!("Deck {letter} vinyl passthrough"))
+            .w_full()
+            .grow(1.0)
+            .min_h(ZOOM_WAVE_H)
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, p.amber.alpha(0.45))
+            .clip_x()
+            .clip_y()
+            .center()
+            .child(
+                col()
+                    .key(format!("dj-deck-{deck}-thru-indicator"))
+                    .items_center()
+                    .gap(3.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                rune::icon(&super::icons::DECK_RECORD_MARK, 18.0)
+                                    .color(accent)
+                                    .shrink_by(0.0),
+                            )
+                            .child(
+                                label("VINYL THRU", TYPE_TRACK, 850.0, accent)
+                                    .nowrap()
+                                    .shrink_by(0.0),
+                            ),
+                    )
+                    .child(
+                        label(
+                            &format!("PASSTHROUGH · {detail}"),
+                            TYPE_META,
+                            650.0,
+                            p.muted,
+                        )
+                        .nowrap()
+                        .shrink_by(0.0),
+                    ),
+            );
+        let overview = el()
+            .key(format!("dj-deck-{deck}-overview"))
+            .role("img")
+            .label(format!("Deck {letter} vinyl passthrough overview"))
+            .w_full()
+            .grow(1.0)
+            .min_h(OVERVIEW_WAVE_H)
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, p.line)
+            .clip_x()
+            .clip_y()
+            .center()
+            .child(
+                label(
+                    "DIRECT TO MIXER · DECK TRANSPORT BYPASSED",
+                    9.0,
+                    700.0,
+                    p.muted,
+                )
+                .nowrap(),
+            );
+        (zoom, overview)
+    } else {
+        (
+            dj_zoom_wave(state, p, deck, accent),
+            dj_overview_wave(state, p, deck, accent),
+        )
+    };
+    let (side_top, side_range, side_bottom) = dj_side_bands(state, p, deck, accent);
     col()
-        .key(format!("dj-deck-{deck}-thru-column"))
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
         .h_full()
         .min_h(0.0)
         .gap(DECK_GAP)
         .child(
-            el().key(format!("dj-deck-{deck}-zoom-wave"))
-                .role("img")
-                .label(format!("Deck {letter} vinyl passthrough"))
+            row()
                 .w_full()
                 .grow(2.0)
-                .min_h(ZOOM_WAVE_H)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.well)
-                .border(1.0, p.amber.alpha(0.45))
-                .clip_x()
-                .clip_y()
-                .center()
+                .min_h(0.0)
+                .gap(8.0)
+                .items_stretch()
                 .child(
                     col()
-                        .key(format!("dj-deck-{deck}-thru-indicator"))
-                        .items_center()
-                        .gap(3.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(6.0)
-                                .child(
-                                    rune::icon(&super::icons::DECK_RECORD_MARK, 18.0)
-                                        .color(accent)
-                                        .shrink_by(0.0),
-                                )
-                                .child(
-                                    label("VINYL THRU", TYPE_TRACK, 850.0, accent)
-                                        .nowrap()
-                                        .shrink_by(0.0),
-                                ),
-                        )
-                        .child(
-                            label(
-                                &format!("PASSTHROUGH · {detail}"),
-                                TYPE_META,
-                                650.0,
-                                p.muted,
-                            )
-                            .nowrap()
-                            .shrink_by(0.0),
-                        ),
-                ),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .min_h(0.0)
+                        .gap(DECK_GAP)
+                        .child(dj_header_block(state, p, deck, accent, compact))
+                        .child(zoom_well),
+                )
+                .child(side_top),
         )
         .child(
             row()
                 .w_full()
                 .h(deck::DECK_TRANSPORT_ROW_H)
                 .min_h(deck::DECK_TRANSPORT_ROW_H)
-                .min_w(0.0)
-                .clip_y()
+                .shrink_by(0.0)
+                .gap(8.0)
                 .items_center()
-                .child(deck::transport_buttons(state, deck, accent)),
+                .child(
+                    row()
+                        .key(format!("dj-deck-{deck}-transport-row"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .clip_y()
+                        .items_center()
+                        .child(deck::transport_buttons(state, deck, accent)),
+                )
+                .child(side_range),
         )
         .child(
-            el().key(format!("dj-deck-{deck}-overview"))
-                .role("img")
-                .label(format!("Deck {letter} vinyl passthrough overview"))
+            row()
                 .w_full()
                 .grow(1.0)
-                .min_h(OVERVIEW_WAVE_H)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.well)
-                .border(1.0, p.line)
-                .clip_x()
-                .clip_y()
-                .center()
+                .min_h(0.0)
+                .gap(8.0)
+                .items_stretch()
                 .child(
-                    label(
-                        "DIRECT TO MIXER · DECK TRANSPORT BYPASSED",
-                        9.0,
-                        700.0,
-                        p.muted,
-                    )
-                    .nowrap(),
-                ),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .min_h(0.0)
+                        .gap(DECK_GAP)
+                        .child(overview_well)
+                        .child(deck::hot_cue_grid_strip(state, deck, accent, None)),
+                )
+                .child(side_bottom),
         )
-        .child(deck::hot_cue_grid_strip(state, deck, accent, None))
-}
-
-fn dj_file_column(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    col()
-        .key(format!("dj-deck-{deck}-file-column"))
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .gap(DECK_GAP)
-        .child(dj_zoom_wave(state, p, deck, accent))
-        .child(
-            row()
-                .w_full()
-                .h(deck::DECK_TRANSPORT_ROW_H)
-                .min_h(deck::DECK_TRANSPORT_ROW_H)
-                .min_w(0.0)
-                .clip_y()
-                .items_center()
-                .child(deck::transport_buttons(state, deck, accent)),
-        )
-        .child(dj_overview_wave(state, p, deck, accent))
-        .child(deck::hot_cue_grid_strip(state, deck, accent, None))
 }
 
 /// Active loop bounds in seconds for `deck`: explicit A/B loop bounds take priority over the
@@ -2411,10 +2439,7 @@ fn dj_live_column(state: &State, deck: usize, accent: Color) -> El {
         .child(deck::live_bottom_row(state, deck, if single { 155. } else { 59. }).shrink_by(0.))
 }
 
-fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    if state.deck_source_live(deck) {
-        return deck::live_knob_column(state, deck, accent, RIGHT_COLUMN_W);
-    }
+fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El, El, El) {
     let id = ParamId::DECK_PITCHES[deck];
     let pitch = state.param(id);
     let pitch_zero = pitch.abs() < 0.0005;
@@ -2486,7 +2511,9 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         p.muted,
         RIGHT_COLUMN_W,
     )
-    .size(RIGHT_COLUMN_W, CONTROL_H_SMALL)
+    .size(RIGHT_COLUMN_W, deck::DECK_TRANSPORT_ROW_H)
+    .min_w(RIGHT_COLUMN_W)
+    .shrink_by(0.0)
     .px(0.)
     .center()
     .tooltip(TooltipId::DeckPitchRange)
@@ -2496,7 +2523,8 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         } else {
             s.status = "Return pitch to ±8% before narrowing the range".into();
         }
-    });
+    })
+    .opacity(pitch_opacity);
     let zoom = custom_stacked_compact_knob(
         p,
         format!("dj-deck-{deck}-zoom"),
@@ -2518,16 +2546,14 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         Some("Set how much of the track the large waveform shows.".to_owned()),
     )
     .shrink_by(0.0);
-    // The full right column must fit inside the 264 pt content height used when the inline
-    // Sample Player is visible at 1600x960, while GAIN (54 pt) and ZOOM (intrinsic ~44 pt) never
-    // stretch with window height: only the pitch fader row and pitch readout / KEY column grow.
     let gain_container_h = HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP;
-    col()
+    let top = col()
         .w(RIGHT_COLUMN_W)
         .shrink_by(0.)
         .h_full()
+        .min_h(0.0)
         .items_center()
-        .gap(3.0)
+        .gap(DECK_GAP)
         .child(
             col()
                 .h(gain_container_h)
@@ -2547,7 +2573,7 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         .child(
             // Fits the three 26 pt nudge / reset keys with their 6 pt gaps without shrinking.
             row()
-                .grow(2.)
+                .grow(1.)
                 .min_h(90.0)
                 .w_full()
                 .items_center()
@@ -2562,17 +2588,23 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                         .child(reset)
                         .child(step(-1)),
                 ),
-        )
-        .child(range.opacity(pitch_opacity))
+        );
+    let bottom = col()
+        .w(RIGHT_COLUMN_W)
+        .shrink_by(0.)
+        .h_full()
+        .min_h(0.0)
+        .items_center()
+        .justify_between()
+        .gap(2.0)
         .child(
-            // Pitch readout (15 pt line) + 4 pt gap + 20 pt KEY button.
             col()
                 .grow(1.)
-                .min_h(39.0)
+                .min_h(0.0)
                 .w_full()
                 .items_center()
                 .justify_center()
-                .gap(4.0)
+                .gap(2.0)
                 .child(
                     super::theme::mono(
                         format!("{:+.1}%", if pitch_zero { 0.0 } else { pitch }),
@@ -2603,9 +2635,8 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                     .tooltip(TooltipId::DeckKeyLock),
                 ),
         )
-        // The zoom stack keeps its intrinsic height so it never stretches or climbs into the
-        // pitch readout / KEY column above it.
-        .child(zoom)
+        .child(zoom);
+    (top, range, bottom)
 }
 
 /// Pitch moves by percentage rather than fader travel: one notch is one press of the +/- buttons.
