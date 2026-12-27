@@ -1237,9 +1237,9 @@ const FILTER_PRESETS: [ModulePreset; 6] = [
     ModulePreset {
         name: "Bypass",
         values: &[
-            (ParamId::FILTER_ENABLED, 0.0),
+            (ParamId::FILTER_ENABLED, 1.0),
             (ParamId::FILTER_MODE, 0.0),
-            (ParamId::FILTER_CUTOFF_HZ, 18_000.0),
+            (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
             (ParamId::FILTER_RESONANCE, 0.7),
             (ParamId::DUB_FILTER_ROUTING, 0.0),
         ],

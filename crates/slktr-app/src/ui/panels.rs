@@ -45,21 +45,86 @@ const CARD_KNOB: f32 = 26.0;
 /// two 58 pt rows + bottom pad 1 + rack vertical padding 6 = 157, with 1 pt slack at 158.
 const RACK_H: f32 = 158.0;
 
-/// Dub Siren's right-hand action strip mirrors the AUX PUNCH column width; the meter takes a
-/// narrow gutter beyond it.
-const SIREN_ACTION_W: f32 = 56.0;
-const SIREN_ACTION_H: f32 = 22.0;
+/// Shared outer size of every rack column-four stack (TAPE ECHO's 2x2 grid, REVERB's two
+/// buttons and DUB SIREN's action and waveform blocks) so all four columns lock dead-level.
+const STACK_W: f32 = 50.0;
+const STACK_H: f32 = 44.0;
+const STACK_BUTTON_H: f32 = 20.0;
+const STACK_GAP: f32 = 4.0;
+/// Dub Siren's waveform cyclers hold the longest LFO names (`CLASH`), so their paired block
+/// widens just enough inside the same 44 pt box height.
+const SIREN_WAVE_W: f32 = 58.0;
+const SIREN_WAVE_BUTTON_W: f32 = 28.0;
+const SIREN_FIRE_H: f32 = 26.0;
+const SIREN_LATCH_H: f32 = 14.0;
+/// The far-right level well gutter.
 const SIREN_METER_W: f32 = 6.0;
 const SIREN_ROW_GAP: f32 = 4.0;
-/// Dub Siren's four action buttons plus the LFO tag read as one deliberate cluster: a 5 pt gap
-/// inside the stretched body instead of `justify_between` pinning them to the card edges. The
-/// shorter 22 pt faces keep the whole cluster inside the body of the 184 pt dual-rack
-/// card without clipping or forcing the card taller.
-const SIREN_ACTION_GAP: f32 = 5.0;
 
 /// An equal-width cell in a module's column grid, centring its control.
 fn grid_cell(children: impl IntoIterator<Item = El>) -> El {
     col().grow(1.0).min_w(0.0).items_center().children(children)
+}
+
+/// Flat hardware button sized for the compact rack stacks (TAPE ECHO 2x2 and DUB SIREN wave
+/// cyclers). It mirrors `tiny_button` at micro sizes so short labels stay inside their cells.
+#[allow(clippy::too_many_arguments)]
+fn stack_button<F>(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .w(width)
+        .min_w(width)
+        .h(height)
+        .min_h(height)
+        .shrink_by(0.0)
+        .px(0.0)
+        .py(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| on_press(state))
+        .child(label(
+            caption,
+            font_size,
+            750.0,
+            if active { p.bg } else { p.muted },
+        ))
+}
+
+/// Height below a `stacked_knob` dial (two 3 pt stack gaps, caption and value readout).
+/// Offsetting a side control's bottom padding by this amount lifts its center onto the dial
+/// centerline.
+fn stacked_knob_under_height(caption: &str, value: &str) -> f32 {
+    let caption_h = rune::text::measure(caption, &[], TextStyle::new(TYPE_KNOB, 700.0), None).1;
+    let value_h = rune::text::measure(
+        value,
+        &[],
+        TextStyle::new(TYPE_VALUE, 600.0)
+            .mono()
+            .features("'tnum' 1"),
+        None,
+    )
+    .1;
+    6.0 + caption_h + value_h
 }
 
 /// Top-align the title and preset controls, leaving a second line for return meters.
@@ -635,6 +700,17 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
         );
     }
     if module == ModuleKind::Echo {
+        // Separate the favorite pills from CLK with a quiet 1 px hairline.
+        if !controls.is_empty() {
+            controls.push(
+                col()
+                    .h(CARD_HEADER_CONTROL_H)
+                    .min_h(CARD_HEADER_CONTROL_H)
+                    .shrink_by(0.0)
+                    .justify_center()
+                    .child(el().w(1.0).h(14.0).fill(p.line)),
+            );
+        }
         let clock_sync = state.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
         controls.push(
             tiny_button(p, "echo-clock-sync", "CLK", clock_sync, p.green, |state| {
@@ -705,8 +781,8 @@ fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: 
         .child(label(title, TYPE_PANEL_TITLE, 750.0, p.ink))
 }
 
-/// TAPE ECHO: TIME/FB/TONE/SAT on the top row, MOD/→VERB/RET with stacked TAP/PP on the
-/// lower row, and a clean SYNC/division bar aligned to the four-column grid.
+/// TAPE ECHO: TIME/FB/TONE/SAT on the top row, MOD/→VERB/RET plus a 2x2 SYNC / division /
+/// TAP / PP block on the lower row, locked to the shared `card_row` and `grid_cell` datums.
 fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     let enabled = state.params.get_bool(ParamId::ECHO_ENABLED);
     let sync = state.params.get_bool(ParamId::ECHO_SYNC);
@@ -714,164 +790,176 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     let division = state.params.get_choice(ParamId::ECHO_DIVISION);
     let compact_dial = (dial - 4.0).max(20.0);
     let slot_w = (compact_dial + 24.0).max(46.0);
-    let tap_button = tiny_button(p, "echo-tap", "TAP", false, p.green, |state| {
-        state.tap_tempo()
-    })
-    .size(50.0, 20.0)
-    .px(0.0)
-    .py(0.0)
-    .center()
+    let green_accent = p.green;
+    let violet_accent = p.violet;
+    let grid_w = (STACK_W - 2.0) * 0.5;
+    let tap_button = stack_button(
+        p,
+        "echo-tap",
+        "TAP",
+        false,
+        p.green,
+        grid_w,
+        STACK_BUTTON_H,
+        8.0,
+        |state| state.tap_tempo(),
+    )
     .learn_press(state, MidiAction::TapTempo)
     .dynamic_tooltip(
         "Tap tempo",
         Some("Tap in time with the music to set the tempo.".to_owned()),
     );
-    let ping_pong_button = tiny_button(p, "echo-ping-pong", "PP", ping_pong, p.green, |state| {
-        state.toggle_param(ParamId::ECHO_PING_PONG)
-    })
-    .size(50.0, 20.0)
-    .px(0.0)
-    .py(0.0)
-    .center()
+    let ping_pong_button = stack_button(
+        p,
+        "echo-ping-pong",
+        "PP",
+        ping_pong,
+        p.green,
+        grid_w,
+        STACK_BUTTON_H,
+        8.0,
+        |state| state.toggle_param(ParamId::ECHO_PING_PONG),
+    )
     .label("Toggle Tape Echo Ping-Pong stereo cross-coupling")
     .learn_press(state, ParamId::ECHO_PING_PONG)
     .dynamic_tooltip(
         "Ping-pong echo",
         Some("Bounce the repeats between left and right.".to_owned()),
     );
-    let sync_button = tiny_button(p, "echo-sync", "SYNC", sync, p.green, |state| {
-        state.toggle_echo_sync()
-    })
-    .grow(1.0)
-    .min_w(0.0)
-    .h(20.0)
-    .min_h(20.0)
-    .px(0.0)
-    .py(0.0)
-    .center()
+    let sync_button = stack_button(
+        p,
+        "echo-sync",
+        "SYNC",
+        sync,
+        p.green,
+        grid_w,
+        STACK_BUTTON_H,
+        8.0,
+        |state| state.toggle_echo_sync(),
+    )
     .learn_press(state, ParamId::ECHO_SYNC)
     .dynamic_tooltip(
         "Echo sync",
         Some("Lock the echo time to the beat.".to_owned()),
     );
-    let division_button = tiny_button(
+    let division_button = stack_button(
         p,
         "echo-division",
         ECHO_DIVISION_LABELS[division.min(2)],
         sync,
         p.green,
+        grid_w,
+        STACK_BUTTON_H,
+        8.0,
         |state| state.cycle_echo_division(),
     )
-    .grow(1.0)
-    .min_w(0.0)
-    .h(20.0)
-    .min_h(20.0)
-    .px(0.0)
-    .py(0.0)
-    .center()
     .learn_press(state, ParamId::ECHO_DIVISION)
     .tooltip_with_note(
         TooltipId::FxTapeEchoTime,
         "Beat length used when SYNC is on.",
     );
-    let body = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .justify_evenly()
-        .gap(1.0)
+    let button_grid = col()
+        .w(STACK_W)
+        .min_w(STACK_W)
+        .h(STACK_H)
+        .min_h(STACK_H)
+        .items_center()
+        .justify_center()
+        .gap(STACK_GAP)
         .child(
             row()
-                .w_full()
                 .items_center()
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-time",
-                    "TIME",
-                    ParamId::ECHO_TIME_MS,
-                    p.green,
-                    compact_dial,
-                    slot_w,
-                )]))
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-feedback",
-                    "FB",
-                    ParamId::ECHO_FEEDBACK,
-                    p.green,
-                    compact_dial,
-                    slot_w,
-                )]))
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-tone",
-                    "TONE",
-                    ParamId::ECHO_TONE,
-                    p.green,
-                    compact_dial,
-                    slot_w,
-                )]))
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-saturation",
-                    "SAT",
-                    ParamId::ECHO_SATURATION,
-                    p.green,
-                    compact_dial,
-                    slot_w,
-                )])),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-mod",
-                    "MOD",
-                    ParamId::ECHO_MODULATION,
-                    p.green,
-                    compact_dial,
-                    slot_w,
-                )]))
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-to-reverb",
-                    "→VERB",
-                    ParamId::ECHO_TO_REVERB_SEND,
-                    p.violet,
-                    compact_dial,
-                    slot_w,
-                )]))
-                .child(grid_cell([stacked_compact_knob(
-                    state,
-                    "echo-return",
-                    "RET",
-                    ParamId::ECHO_RETURN,
-                    p.green,
-                    compact_dial,
-                    slot_w,
-                )]))
-                .child(grid_cell([col()
-                    .items_center()
-                    .justify_center()
-                    .gap(4.0)
-                    .child(tap_button)
-                    .child(ping_pong_button)])),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(4.0)
+                .gap(2.0)
                 .child(sync_button)
                 .child(division_button),
         )
-        .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY });
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .child(tap_button)
+                .child(ping_pong_button),
+        );
 
     card_root([
         module_header(state, p, "TAPE ECHO", ModuleKind::Echo, p.green),
-        body,
+        card_body(
+            card_row(
+                dial,
+                [
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-time",
+                        "TIME",
+                        ParamId::ECHO_TIME_MS,
+                        green_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-feedback",
+                        "FB",
+                        ParamId::ECHO_FEEDBACK,
+                        green_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-tone",
+                        "TONE",
+                        ParamId::ECHO_TONE,
+                        green_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-saturation",
+                        "SAT",
+                        ParamId::ECHO_SATURATION,
+                        green_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                ],
+            ),
+            card_row(
+                dial,
+                [
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-mod",
+                        "MOD",
+                        ParamId::ECHO_MODULATION,
+                        green_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-to-reverb",
+                        "→VERB",
+                        ParamId::ECHO_TO_REVERB_SEND,
+                        violet_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([stacked_compact_knob(
+                        state,
+                        "echo-return",
+                        "RET",
+                        ParamId::ECHO_RETURN,
+                        green_accent,
+                        compact_dial,
+                        slot_w,
+                    )]),
+                    grid_cell([button_grid]),
+                ],
+            ),
+        )
+        .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
     ])
 }
 
@@ -883,6 +971,9 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     let return_kill = state.params.get_bool(ParamId::FX_RETURN_KILL);
     let compact_dial = (dial - 2.0).max(20.0);
     let slot_w = (compact_dial + 24.0).max(48.0);
+    let violet_accent = p.violet;
+    let amber_accent = p.amber;
+    let green_accent = p.green;
     let type_button = tiny_button(
         p,
         "reverb-type",
@@ -891,7 +982,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
         p.violet,
         |state| state.toggle_reverb_type(),
     )
-    .size(50.0, 20.0)
+    .size(STACK_W, STACK_BUTTON_H)
     .px(0.0)
     .py(0.0)
     .center()
@@ -909,7 +1000,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
         p.red,
         |state| state.toggle_param(ParamId::FX_RETURN_KILL),
     )
-    .size(50.0, 20.0)
+    .size(STACK_W, STACK_BUTTON_H)
     .px(0.0)
     .py(0.0)
     .center()
@@ -931,7 +1022,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "reverb-size",
                         "DECAY",
                         ParamId::REVERB_DECAY,
-                        p.violet,
+                        violet_accent,
                         compact_dial,
                         slot_w,
                     )]),
@@ -940,7 +1031,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "reverb-tone",
                         "TONE",
                         ParamId::REVERB_TONE,
-                        p.violet,
+                        violet_accent,
                         compact_dial,
                         slot_w,
                     )]),
@@ -949,7 +1040,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "reverb-damp",
                         "DAMP",
                         ParamId::REVERB_DAMPING,
-                        p.violet,
+                        violet_accent,
                         compact_dial,
                         slot_w,
                     )]),
@@ -958,7 +1049,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "reverb-return",
                         "RET",
                         ParamId::REVERB_RETURN,
-                        p.violet,
+                        violet_accent,
                         compact_dial,
                         slot_w,
                     )]),
@@ -972,7 +1063,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "reverb-pre-delay",
                         "PRE",
                         ParamId::REVERB_PRE_DELAY_MS,
-                        p.violet,
+                        violet_accent,
                         compact_dial,
                         slot_w,
                     )]),
@@ -981,7 +1072,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "fx-return-hpf",
                         "HPF",
                         ParamId::FX_RETURN_HPF_HZ,
-                        p.amber,
+                        amber_accent,
                         compact_dial,
                         slot_w,
                     )]),
@@ -990,14 +1081,18 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
                         "fx-return-level",
                         "FX LVL",
                         ParamId::FX_RETURN_LEVEL,
-                        p.green,
+                        green_accent,
                         compact_dial,
                         slot_w,
                     )]),
                     grid_cell([col()
+                        .w(STACK_W)
+                        .min_w(STACK_W)
+                        .h(STACK_H)
+                        .min_h(STACK_H)
                         .items_center()
                         .justify_center()
-                        .gap(4.0)
+                        .gap(STACK_GAP)
                         .child(type_button)
                         .child(kill_button)]),
                 ],
@@ -1045,7 +1140,7 @@ fn filter_routing_button(state: &State, p: &Palette, master: bool, width: f32) -
 }
 
 /// The centred CUT/RES pair shared by both Dub Filter layouts.
-fn filter_knobs(state: &State, p: &Palette, dial: f32) -> El {
+fn filter_knobs(state: &State, accent: Color, dial: f32) -> El {
     row()
         .items_center()
         .gap(16.0)
@@ -1054,7 +1149,7 @@ fn filter_knobs(state: &State, p: &Palette, dial: f32) -> El {
             "filter-cutoff",
             "CUT",
             ParamId::FILTER_CUTOFF_HZ,
-            p.amber,
+            accent,
             dial,
         ))
         .child(compact_knob(
@@ -1062,7 +1157,7 @@ fn filter_knobs(state: &State, p: &Palette, dial: f32) -> El {
             "filter-resonance",
             "RES",
             ParamId::FILTER_RESONANCE,
-            p.amber,
+            accent,
             dial,
         ))
 }
@@ -1072,29 +1167,23 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
     let enabled = state.params.get_bool(ParamId::FILTER_ENABLED);
     let mode = state.params.get_choice(ParamId::FILTER_MODE).min(2);
     let master = state.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
+    let knob_accent = p.amber;
     let knob_spacing = super::controls::compact_knob_width(dial) + 16.0;
     let mode_width = 26.0;
     let group_width = 3.0 * mode_width + 2.0 * 3.0;
     let route_width = 48.0;
     card_root([
         module_header(state, p, "DUB FILTER", ModuleKind::Filter, p.amber),
-        // Dub Filter carries no return meter, so its two rows sit tight together in the middle
-        // of the card instead of inheriting the evenly-distributed slack the other cards use.
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .justify_center()
-            .gap(2.0)
-            .child(card_row(
+        card_body(
+            card_row(
                 dial,
                 [row()
                     .w_full()
                     .items_center()
                     .justify_center()
-                    .child(filter_knobs(state, p, dial))],
-            ))
-            .child(card_row(
+                    .child(filter_knobs(state, knob_accent, dial))],
+            ),
+            card_row(
                 dial,
                 [row()
                     .w_full()
@@ -1104,8 +1193,9 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
                     .gap(knob_spacing - (group_width + route_width) * 0.5)
                     .child(filter_mode_row(state, p, mode, mode_width))
                     .child(filter_routing_button(state, p, master, route_width))],
-            ))
-            .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
+            ),
+        )
+        .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
     ])
     .key("dub-filter-inserts")
 }
@@ -1129,6 +1219,13 @@ fn aux_send_row(
     dial: f32,
 ) -> El {
     let punch = state.params.get_bool(punch_id);
+    // Lift the tag and PUNCH button by half the caption/value block beneath the dial so every
+    // row element shares the dial centerline while the row stays items_center.
+    let under = ["SEND", "BP", "Q"]
+        .into_iter()
+        .zip([send_id, hz_id, q_id])
+        .map(|(caption, id)| stacked_knob_under_height(caption, &id.spec().format(state.param(id))))
+        .fold(0.0_f32, f32::max);
     row()
         .w_full()
         .items_center()
@@ -1136,6 +1233,7 @@ fn aux_send_row(
             col()
                 .w(36.0)
                 .items_start()
+                .pb(under)
                 .child(label(tag, TYPE_META, 800.0, accent)),
         )
         .child(grid_cell([stacked_knob(
@@ -1148,7 +1246,7 @@ fn aux_send_row(
             state, q_key, "Q", q_id, accent, dial,
         )]))
         .child(
-            col().w(56.0).items_end().child(
+            col().w(56.0).items_end().pb(under).child(
                 momentary_button(
                     p,
                     punch_key,
@@ -1231,46 +1329,39 @@ const SIREN_BOTTOM_KNOBS: [(&str, &str, ParamId); 3] = [
     ("siren-reverb", "VERB", ParamId::SIREN_REVERB_SEND),
 ];
 
-/// Three equal knob cells on one row, using the same stacked dial as AUX SEND.
+/// Three equal knob cells plus the column-four stack on one row, using the shared rack
+/// `grid_cell` and stacked dial.
 fn siren_knob_row(
     state: &State,
-    p: &Palette,
     knobs: [(&'static str, &'static str, ParamId); 3],
+    accent: Color,
     dial: f32,
+    column_four: El,
 ) -> El {
-    row().w_full().items_center().children(
-        knobs.into_iter().map(|(key, caption, id)| {
-            grid_cell([stacked_knob(state, key, caption, id, p.red, dial)])
-        }),
-    )
+    let mut row = row().w_full().items_center();
+    for (key, caption, id) in knobs {
+        row = row.child(grid_cell([stacked_knob(
+            state, key, caption, id, accent, dial,
+        )]));
+    }
+    row.child(grid_cell([column_four]))
 }
 
-/// Every action button takes the full PUNCH column width and one shared height.
-fn siren_action_button(button: El) -> El {
-    button
-        .w(SIREN_ACTION_W)
-        .h(SIREN_ACTION_H)
-        .min_h(SIREN_ACTION_H)
-        .center()
-}
-
-/// FIRE / LATCH / carrier waveform / LFO shape, centred as one compact cluster in the AUX PUNCH
-/// column so the right edge reads as the same deliberate affordance in both racks. The tiny LFO
-/// tag separates the two lettered cyclers, whose labels can otherwise both read SINE at startup.
-fn siren_action_column(state: &State, p: &Palette) -> El {
-    let waveform = state.params.get_choice(ParamId::SIREN_WAVEFORM);
-    let shape = state.params.get_choice(ParamId::SIREN_LFO_SHAPE);
+/// Row 1 column 4: a taller momentary FIRE above a slim LATCH toggle, filling the shared 50x44
+/// stack slot so the siren action column locks level with TAPE ECHO and REVERB.
+fn siren_trigger_stack(state: &State, p: &Palette) -> El {
     let latch = state.params.get_bool(ParamId::SIREN_LATCH);
     let on = state.params.get_bool(ParamId::SIREN_TRIGGER);
     col()
-        .w(SIREN_ACTION_W)
-        .min_w(SIREN_ACTION_W)
-        .h_full()
+        .w(STACK_W)
+        .min_w(STACK_W)
+        .h(STACK_H)
+        .min_h(STACK_H)
         .items_center()
         .justify_center()
-        .gap(SIREN_ACTION_GAP)
+        .gap(STACK_GAP)
         .child(
-            siren_action_button(momentary_button(
+            momentary_button(
                 p,
                 "siren-fire",
                 "FIRE",
@@ -1278,54 +1369,108 @@ fn siren_action_column(state: &State, p: &Palette) -> El {
                 p.red,
                 TYPE_BUTTON,
                 |state, active| state.hold_with_pointer(HeldControl::Siren, active),
-            ))
+            )
+            .w(STACK_W)
+            .h(SIREN_FIRE_H)
+            .min_h(SIREN_FIRE_H)
+            .px(0.0)
+            .py(0.0)
+            .center()
             .learn_press(state, ParamId::SIREN_TRIGGER)
             .tooltip(TooltipId::FxDubSirenTrigger),
         )
         .child(
-            siren_action_button(tiny_button(
+            stack_button(
                 p,
                 "siren-latch",
                 "LATCH",
                 latch,
                 p.red,
+                STACK_W,
+                SIREN_LATCH_H,
+                8.5,
                 |state| state.toggle_siren_latch(),
-            ))
+            )
             .learn_press(state, ParamId::SIREN_LATCH)
             .dynamic_tooltip(
                 "Siren latch",
                 Some("Keep the siren sounding until you click again.".to_owned()),
             ),
         )
+}
+
+/// Row 2 column 4: paired `OSC` / `LFO` wave cyclers with tiny header labels inside the same
+/// 44 pt box height as TAPE ECHO's 2x2 grid and REVERB's button stack.
+fn siren_wave_stack(state: &State, p: &Palette) -> El {
+    let waveform = state
+        .params
+        .get_choice(ParamId::SIREN_WAVEFORM)
+        .min(SIREN_WAVE_LABELS.len() - 1);
+    let shape = state
+        .params
+        .get_choice(ParamId::SIREN_LFO_SHAPE)
+        .min(SIREN_LFO_LABELS.len() - 1);
+    let header = row()
+        .w(SIREN_WAVE_W)
+        .items_center()
+        .gap(2.0)
         .child(
-            siren_action_button(tiny_button(
-                p,
-                "siren-waveform",
-                SIREN_WAVE_LABELS[waveform],
-                waveform != 0,
-                p.red,
-                |state| state.cycle_siren_waveform(),
-            ))
-            .learn_press(state, ParamId::SIREN_WAVEFORM)
-            .tooltip(TooltipId::FxDubSirenMode),
+            col()
+                .w(SIREN_WAVE_BUTTON_W)
+                .min_w(SIREN_WAVE_BUTTON_W)
+                .items_center()
+                .child(label("OSC", 7.5, 750.0, p.dim)),
         )
         .child(
             col()
+                .w(SIREN_WAVE_BUTTON_W)
+                .min_w(SIREN_WAVE_BUTTON_W)
                 .items_center()
-                .gap(1.0)
-                .child(label("LFO", TYPE_META, 700.0, p.dim))
+                .child(label("LFO", 7.5, 750.0, p.dim)),
+        );
+    col()
+        .w(SIREN_WAVE_W)
+        .min_w(SIREN_WAVE_W)
+        .h(STACK_H)
+        .min_h(STACK_H)
+        .items_center()
+        .justify_center()
+        .gap(2.0)
+        .child(header)
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
                 .child(
-                    siren_action_button(tiny_button(
+                    stack_button(
+                        p,
+                        "siren-waveform",
+                        SIREN_WAVE_LABELS[waveform],
+                        waveform != 0,
+                        p.red,
+                        SIREN_WAVE_BUTTON_W,
+                        STACK_BUTTON_H,
+                        8.0,
+                        |state| state.cycle_siren_waveform(),
+                    )
+                    .learn_press(state, ParamId::SIREN_WAVEFORM)
+                    .tooltip(TooltipId::FxDubSirenMode),
+                )
+                .child(
+                    stack_button(
                         p,
                         "siren-lfo-shape",
                         SIREN_LFO_LABELS[shape],
                         shape != 0,
                         p.red,
+                        SIREN_WAVE_BUTTON_W,
+                        STACK_BUTTON_H,
+                        8.0,
                         |state| state.cycle_siren_lfo_shape(),
-                    ))
+                    )
+                    .learn_press(state, ParamId::SIREN_LFO_SHAPE)
                     .tooltip_with_note(TooltipId::FxDubSirenMode, "Shape of the wobble."),
-                )
-                .learn_press(state, ParamId::SIREN_LFO_SHAPE),
+                ),
         )
 }
 
@@ -1346,11 +1491,11 @@ fn siren_meter(state: &State, p: &Palette) -> El {
         )
 }
 
-/// DUB SIREN: two balanced rows of three knobs, a compact FIRE/LATCH/waveform/LFO cluster in
-/// the right-hand action column, and a full-height level well on the far right.
+/// DUB SIREN: two `card_row` rows of three knobs plus a column-four stack (FIRE/LATCH above,
+/// OSC/LFO wave cyclers below), and a full-height level well on the far right.
 fn siren_section(state: &State, p: &Palette, dial: f32) -> El {
     let enabled = state.params.get_bool(ParamId::SIREN_ENABLED);
-    let action = siren_action_column(state, p);
+    let knob_accent = p.red;
     let meter = siren_meter(state, p);
     card_root([
         module_header(state, p, "DUB SIREN", ModuleKind::Siren, p.red),
@@ -1367,14 +1512,25 @@ fn siren_section(state: &State, p: &Palette, dial: f32) -> El {
                     .justify_evenly()
                     .child(card_row(
                         dial,
-                        [siren_knob_row(state, p, SIREN_TOP_KNOBS, dial)],
+                        [siren_knob_row(
+                            state,
+                            SIREN_TOP_KNOBS,
+                            knob_accent,
+                            dial,
+                            siren_trigger_stack(state, p),
+                        )],
                     ))
                     .child(card_row(
                         dial,
-                        [siren_knob_row(state, p, SIREN_BOTTOM_KNOBS, dial)],
+                        [siren_knob_row(
+                            state,
+                            SIREN_BOTTOM_KNOBS,
+                            knob_accent,
+                            dial,
+                            siren_wave_stack(state, p),
+                        )],
                     )),
             )
-            .child(action)
             .child(meter)
             .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
     ])

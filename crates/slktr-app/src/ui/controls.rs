@@ -394,7 +394,6 @@ pub(super) fn knob(
 /// starting from 7:30 so live values read at a glance on the colored ring.
 pub(crate) fn knob_arc_for_param(id: ParamId) -> (KnobArc, bool) {
     if ParamId::DECK_GAINS.contains(&id)
-        || ParamId::DECK_FILTERS.contains(&id)
         || matches!(
             id,
             ParamId::CUE_MIX

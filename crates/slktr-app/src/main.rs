@@ -1220,6 +1220,13 @@ impl State {
     /// `target` is the library database file, or `None` for a private in-memory one.
     fn with_library(target: Option<PathBuf>) -> Self {
         let params = Arc::new(ParamStore::new());
+        // Start Dub Filter powered ON on its neutral Bypass preset (20.0 kHz LP, 0.70 Q)
+        // so the FX rack opens with all 5 modules active and zero audio coloration.
+        params.set_bool(ParamId::FILTER_ENABLED, true);
+        params.set(ParamId::FILTER_MODE, 0.0);
+        params.set(ParamId::FILTER_CUTOFF_HZ, 20_000.0);
+        params.set(ParamId::FILTER_RESONANCE, 0.7);
+        params.set(ParamId::DUB_FILTER_ROUTING, 0.0);
         let mut settings = match preset::load_settings() {
             Ok(Some(settings)) => settings,
             Ok(None) => AppSettings::default(),
