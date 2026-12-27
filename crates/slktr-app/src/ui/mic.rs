@@ -337,3 +337,116 @@ pub(crate) fn mic_strip(state: &State) -> El {
         );
     super::probe(panel, "mic-strip")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::theme::{DROPDOWN_PAD, DROPDOWN_ROW_H};
+    use super::*;
+
+    const FRAME: f64 = 1.0 / 60.0;
+    const WINDOW: (f32, f32) = (1360.0, 720.0);
+
+    fn rect(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .map(|element| element.rect)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn click(rt: &mut rune::Runtime<State>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(FRAME);
+    }
+
+    /// Opens the mic strip's input dropdown and checks the rendered menu surface, not just the
+    /// cached anchor: it must sit directly against the trigger, never at the window corner or
+    /// wherever the hamburger menu's MIC INPUT selector last sat.
+    fn assert_mic_dropdown_anchored(rt: &mut rune::Runtime<State>) {
+        let strip = rect(rt, "mic-channel-strip");
+        let trigger = rect(rt, "dropdown-trigger-6");
+        assert!(
+            trigger[0] >= strip[0] - 1.0 && trigger[1] >= strip[1] - 1.0,
+            "trigger {trigger:?} must sit inside the mic strip {strip:?}"
+        );
+        let (x, y) = (trigger[0] + trigger[2] * 0.5, trigger[1] + trigger[3] * 0.5);
+        click(rt, x, y);
+        assert_eq!(rt.state.dropdown_open(), Some(DropdownId::MicInput));
+
+        let elements = rt.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|element| !element.exiting
+                    && element.key.as_deref() == Some("dropdown-overlay")),
+            "dropdown overlay must be rendered"
+        );
+        let rows = elements
+            .iter()
+            .filter(|element| {
+                !element.exiting
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("dropdown-row-6-"))
+            })
+            .count();
+        assert!(rows > 0, "mic input menu must have rows");
+        let first = rect(rt, "dropdown-row-6-0");
+        let menu_x = first[0] - DROPDOWN_PAD;
+        let menu_y = first[1] - DROPDOWN_PAD;
+        let menu_w = 230.0;
+        let menu_h = rows as f32 * DROPDOWN_ROW_H + 2.0 * DROPDOWN_PAD;
+        let [want_x, want_y] =
+            super::super::dropdown_position(trigger, [menu_w, menu_h], [WINDOW.0, WINDOW.1]);
+        assert!(
+            (menu_x - want_x).abs() < 0.5 && (menu_y - want_y).abs() < 0.5,
+            "menu at [{menu_x}, {menu_y}] should be at [{want_x}, {want_y}] for trigger {trigger:?}"
+        );
+        assert!(
+            (menu_x - trigger[0]).abs() < 0.5,
+            "menu x {menu_x} must line up with trigger x {}",
+            trigger[0]
+        );
+        let above = (menu_y + menu_h + 2.0 - trigger[1]).abs() < 0.5;
+        let below = (menu_y - (trigger[1] + trigger[3]) - 2.0).abs() < 0.5;
+        assert!(
+            above || below,
+            "menu [{menu_x}, {menu_y}, {menu_w}, {menu_h}] must touch trigger {trigger:?}"
+        );
+    }
+
+    #[test]
+    fn mic_input_dropdown_opens_anchored_to_the_mic_strip_trigger() {
+        // First open right after toggling the MIC drawer on, with a hamburger anchor left behind.
+        let mut rt = crate::app().headless_runtime(WINDOW, rune::Env::default());
+        rt.update(|state, _| state.mic_visible = false);
+        rt.frame(FRAME);
+        rt.frame(FRAME);
+        rt.update(|state, _| state.toggle_hamburger());
+        rt.frame(FRAME);
+        let stale = rect(&rt, "dropdown-trigger-6");
+        rt.update(|state, _| state.close_hamburger());
+        rt.frame(FRAME);
+        rt.update(|state, _| state.toggle_mic_panel());
+        rt.frame(FRAME);
+        assert_mic_dropdown_anchored(&mut rt);
+        let first = rect(&rt, "dropdown-row-6-0");
+        assert!(
+            (first[0] - DROPDOWN_PAD - stale[0]).abs() > 1.0,
+            "menu must not stay at the hamburger trigger's x"
+        );
+        rt.update(|state, _| state.close_dropdown());
+        rt.frame(FRAME);
+
+        // A hamburger pass while the MIC strip is already visible overwrites the shared anchor;
+        // opening the strip's own dropdown afterwards must still anchor at the strip trigger.
+        rt.update(|state, _| state.toggle_hamburger());
+        rt.frame(FRAME);
+        rt.update(|state, _| state.close_hamburger());
+        rt.frame(FRAME);
+        assert_mic_dropdown_anchored(&mut rt);
+    }
+}

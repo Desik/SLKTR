@@ -1054,6 +1054,7 @@ fn dropdown_width(id: DropdownId) -> f32 {
         DropdownId::SampleKit => 160.0,
         DropdownId::ModulePreset(_) => 210.0,
         DropdownId::DvsMode(_) => 80.0,
+        DropdownId::MidiPreset => 170.0,
     }
 }
 
@@ -1111,6 +1112,7 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
         DropdownId::DeckInput(0) | DropdownId::DvsMode(0) => p.deck_a,
         DropdownId::DeckInput(_) | DropdownId::DvsMode(_) => p.deck_b,
         DropdownId::ModulePreset(module) => module_accent(p, module),
+        DropdownId::MidiPreset => p.learn,
     }
 }
 
@@ -1130,6 +1132,7 @@ fn dropdown_name(id: DropdownId) -> &'static str {
         DropdownId::ModulePreset(ModuleKind::Filter) => "Dub filter preset",
         DropdownId::DvsMode(0) => "Deck A DVS mode",
         DropdownId::DvsMode(_) => "Deck B DVS mode",
+        DropdownId::MidiPreset => "MIDI preset",
     }
 }
 
@@ -1156,6 +1159,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         }
         DropdownId::ModulePreset(module) => state.module_preset_label(module),
         DropdownId::DvsMode(deck) => dvs_mode_label(state.dvs_settings(deck).mode).to_owned(),
+        DropdownId::MidiPreset => state.midi_host.active_preset.clone(),
     }
 }
 
@@ -1261,7 +1265,7 @@ fn dropdown_trigger_impl(
     trigger = match id {
         DropdownId::SoundPreset => trigger.tooltip_with_note(TooltipId::PresetMenu, value.clone()),
         DropdownId::Skin => trigger.tooltip_with_note(TooltipId::ThemeToggle, value.clone()),
-        DropdownId::ModulePreset(_) | DropdownId::DvsMode(_) => {
+        DropdownId::ModulePreset(_) | DropdownId::DvsMode(_) | DropdownId::MidiPreset => {
             trigger.dynamic_tooltip(label, None)
         }
         DropdownId::SampleKit => named_tooltip(trigger, state, label, TooltipId::SamplerBank),
@@ -1503,6 +1507,23 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                     active: mode == wanted,
                     swatches: None,
                 }),
+            );
+        }
+        DropdownId::MidiPreset => {
+            let active = &state.midi_host.active_preset;
+            options.extend(
+                super::learn::midi_preset_names()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        let is_active = name.eq_ignore_ascii_case(active);
+                        MenuOption {
+                            label: name,
+                            action: DropdownAction::SelectMidiPreset(index),
+                            active: is_active,
+                            swatches: None,
+                        }
+                    }),
             );
         }
     }

@@ -14,7 +14,7 @@ mod exit_modal;
 mod footer;
 mod header;
 mod icons;
-mod learn;
+pub(crate) mod learn;
 mod library_sidebar;
 pub(crate) mod library_table;
 mod master;
@@ -30,7 +30,7 @@ pub(crate) mod tooltip;
 mod update_badge;
 
 use crate::preset::LayoutMode;
-use crate::{MIN_WINDOW_SIZE, State};
+use crate::{DropdownId, MIN_WINDOW_SIZE, State};
 use rune::{Color, Cx, El, col, el, row};
 
 fn dropdown_position(
@@ -49,14 +49,23 @@ fn dropdown_position(
     [menu_x, menu_y]
 }
 
-fn dropdown_overlay(state: &State) -> Option<El> {
+fn dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
     let menu = controls::dropdown_menu(state)?;
     let id = state.dropdown_open()?;
-    let [menu_x, menu_y] = dropdown_position(
-        state.dropdown_anchor(id),
-        [menu.width, menu.height],
-        state.window_size(),
-    );
+    let mut anchor = state.dropdown_anchor(id);
+    // The hamburger menu's MIC INPUT selector shares this anchor slot, and an `on_layout`
+    // callback only fires when a trigger's rect moves. When the MIC strip itself owns the menu,
+    // read its trigger's laid-out rect directly so a stale hamburger anchor or an undelivered
+    // layout pass cannot leave the menu floating in the wrong place.
+    if id == DropdownId::MicInput
+        && state.mic_visible
+        && state.hamburger_pane().is_none()
+        && let Some(rect) = cx.window_layout("dropdown-trigger-6")
+    {
+        anchor = rect;
+    }
+    let [menu_x, menu_y] =
+        dropdown_position(anchor, [menu.width, menu.height], state.window_size());
     let scrim = el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::TRANSPARENT)
@@ -150,12 +159,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let extra_width = (width - MIN_WINDOW_SIZE.0).max(0.0);
     let gap = if short { 4. } else { 6. };
     let footer_h = theme::FOOTER_H;
-    // The MIDI learn row, when open, takes its height from the console above it.
-    let learn_h = match (state.learn.active(), short) {
-        (false, _) => 0.0,
-        (true, true) => 24.0,
-        (true, false) => 28.0,
-    };
     let sampler_extra = sampler::FIXED_HEIGHT - sampler::SAMPLER_HEIGHT;
     let sampler_shown = show_sampler || drawer;
     let sampler_h = if sampler_shown {
@@ -163,13 +166,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         0.0
     };
+    // MIDI Learn renders inline in the single-row footer, so it never takes console height.
     let body_h = (height
         - 10.0
         - BOTTOM_PAD
         - footer_h
         - gap
-        - if sampler_shown { sampler_h + gap } else { 0.0 }
-        - if learn_h > 0.0 { learn_h + gap } else { 0.0 })
+        - if sampler_shown { sampler_h + gap } else { 0.0 })
     .max(0.0);
     let body_baseline = if show_sampler {
         INLINE_SAMPLER_HEIGHT
@@ -384,19 +387,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .key("sampler-panel"),
         );
     }
-    if state.learn.active() {
-        content = content.child(
-            row()
-                .key("midi-mapping-tools")
-                .w_full()
-                .h(learn_h)
-                .shrink_by(0.)
-                .items_center()
-                .gap(8.)
-                .child(learn::feedback(state, short).unwrap_or_else(|| el().grow(1.)))
-                .child(learn::learn_bar(state)),
-        );
-    }
     let content = content.child(probe(footer::footer(state), "footer"));
 
     let mut root = col()
@@ -417,7 +407,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = header::hamburger_menu_overlay(state, is_full_screen) {
         root = root.child(menu);
     }
-    if let Some(overlay) = dropdown_overlay(state) {
+    if let Some(overlay) = dropdown_overlay(state, cx) {
         root = root.child(overlay);
     }
     if state.library_menu().is_some() {

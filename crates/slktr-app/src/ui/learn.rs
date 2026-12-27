@@ -1,7 +1,7 @@
 //! MIDI learn toggle, arm status and mapping-profile actions.
 
-use super::controls::{tiny_button, tiny_button_tx};
-use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette};
+use super::controls::{down_chevron, tiny_button, tiny_button_tx};
+use super::theme::{HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON_SMALL, label, mono, palette};
 use super::tooltip::TooltipExt;
 use crate::State;
 use crate::midi::mapping::{
@@ -9,7 +9,7 @@ use crate::midi::mapping::{
 };
 use rune::{Color, Cursor, El, el, row};
 use slktr_core::tooltips::TooltipId;
-use slktr_ipc::protocol::{MidiPresetLoadParams, MidiSetParams};
+use slktr_ipc::protocol::MidiSetParams;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
@@ -194,16 +194,16 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
         .key("learn-feedback")
         .grow(1.)
         .min_w(0.)
-        .h(if short { 24. } else { 28. })
-        .px(6.)
+        .h(if short { PILL_H } else { 28. })
+        .px(if short { 4. } else { 6. })
         .items_center()
-        .gap(12.)
+        .gap(if short { 6. } else { 12. })
         .radius(4.)
         .fill(color.alpha(0.02))
         .clip_x()
         .child(
             el().w(84.)
-                .h(20.)
+                .h(if short { 18. } else { 20. })
                 .shrink_by(0.)
                 .radius(2.)
                 .center()
@@ -218,13 +218,14 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
         .child(
             label(&target_name, 13., 750., p.ink)
                 .truncate()
-                .max_w(180.)
+                .max_w(if short { 140. } else { 180. })
                 .dynamic_tooltip(target_name.clone(), None),
         )
         .children(current.map(|current| {
             mono(current, 12., 650., p.muted)
                 .key("learn-current-binding")
-                .nowrap()
+                .truncate()
+                .max_w(if short { 150. } else { 260. })
                 .shrink_by(0.)
         }))
         .child(
@@ -245,9 +246,9 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
     Some(bar)
 }
 
-/// Built-in and saved preset names for the tooltip. The folder is read at most every few seconds,
-/// never on each frame.
-fn preset_names() -> Vec<String> {
+/// Built-in and saved MIDI preset names, cached for the preset picker and its menu. The folder is
+/// read at most every few seconds, never on each frame.
+pub(crate) fn midi_preset_names() -> Vec<String> {
     const MAX_AGE: Duration = Duration::from_secs(5);
     thread_local! {
         static CACHE: RefCell<Option<(Instant, Vec<String>)>> = const { RefCell::new(None) };
@@ -282,6 +283,7 @@ fn dedup_names(names: &mut Vec<String>) {
 }
 
 /// Every other preset in the order to try them, starting after `active`.
+#[cfg(test)]
 fn presets_after(mut names: Vec<String>, active: &str) -> Vec<String> {
     dedup_names(&mut names);
     if let Some(index) = names
@@ -294,27 +296,6 @@ fn presets_after(mut names: Vec<String>, active: &str) -> Vec<String> {
     names
 }
 
-fn load_next_preset(state: &mut State) {
-    let names = state
-        .ipc_midi_preset_list()
-        .presets
-        .into_iter()
-        .map(|preset| preset.name)
-        .collect();
-    let mut failure = None;
-    // A damaged preset file must not block the ones after it.
-    for name in presets_after(names, &state.midi_host.active_preset) {
-        match state.ipc_midi_preset_load(MidiPresetLoadParams { name }, &mut false) {
-            Ok(_) => return,
-            Err(error) => failure = Some(error.message),
-        }
-    }
-    state.status = failure.map_or_else(
-        || "No other MIDI preset to load.".into(),
-        |error| format!("Could not load a MIDI preset: {error}"),
-    );
-}
-
 fn set_midi(state: &mut State, params: MidiSetParams) {
     if let Err(error) = state.ipc_midi_set(params, &mut false) {
         state.status = format!("Could not change the MIDI setting: {}", error.message);
@@ -323,7 +304,8 @@ fn set_midi(state: &mut State, params: MidiSetParams) {
 
 fn preset_picker(state: &State, p: &Palette) -> El {
     let active = &state.midi_host.active_preset;
-    let names = preset_names()
+    let open = state.dropdown_is_open(crate::DropdownId::MidiPreset);
+    let names = midi_preset_names()
         .iter()
         .map(|name| {
             if name.eq_ignore_ascii_case(active) {
@@ -334,30 +316,38 @@ fn preset_picker(state: &State, p: &Palette) -> El {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    el().key("learn-preset")
+    row()
+        .key("learn-preset")
         .role("button")
-        .label(format!("MIDI preset {active}. Load the next preset"))
+        .label(format!("MIDI preset {active}. Choose a controller mapping"))
         .focusable(true)
         .size(PRESET_W, PILL_H)
         .shrink_by(0.)
         .px(6.)
-        .center()
+        .gap(4.)
+        .items_center()
+        .justify_between()
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
-        .border(1., p.line)
+        .border(1., if open { p.learn } else { p.line })
         .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
+        .hover_border(if open { p.learn } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
         .tooltip_with_note(
             TooltipId::MidiLearnPresetPicker,
-            format!("Click: load the next one, replacing this mapping. Presets: {names}"),
+            format!("Choose controller mapping. Presets: {names}"),
         )
-        .on_press(load_next_preset)
+        .on_press(|state: &mut State| state.toggle_dropdown(crate::DropdownId::MidiPreset))
+        .on_layout(|state: &mut State, rect: [f32; 4]| {
+            state.set_dropdown_anchor(crate::DropdownId::MidiPreset, rect);
+        })
         .child(
             label(active, TYPE_BUTTON_SMALL, 700., p.ink)
                 .truncate()
+                .grow(1.0)
                 .min_w(0.),
         )
+        .child(down_chevron(ICON_SM, p.muted).shrink_by(0.0))
 }
 
 /// An on/off pill: solid when lit, outlined in `color` when on but not working, dim when off.
@@ -456,16 +446,24 @@ fn led_pill(state: &State, p: &Palette) -> El {
     })
 }
 
+fn compact_button(button: El) -> El {
+    button.h(PILL_H).min_h(PILL_H).py(0.0).shrink_by(0.0)
+}
+
 pub(crate) fn learn_bar(state: &State) -> El {
     let p = palette(state.settings.theme);
-    let mut bar = row().gap(4.0).items_center().shrink_by(0.);
-    if state.learn.selected().is_none() {
-        bar = bar.child(label("Click a control", TYPE_META, 700., p.muted));
-    }
+    let bar = row().gap(4.0).h(PILL_H).items_center().shrink_by(0.);
     // The captions are abbreviations, so each button spells out what it does.
-    let named = |button: El, text: &'static str| button.label(text).dynamic_tooltip(text, None);
-    let identified =
-        |button: El, text: &'static str, tip| button.label(text).tooltip_with_note(tip, text);
+    let named = |button: El, text: &'static str| {
+        compact_button(button)
+            .label(text)
+            .dynamic_tooltip(text, None)
+    };
+    let identified = |button: El, text: &'static str, tip| {
+        compact_button(button)
+            .label(text)
+            .tooltip_with_note(tip, text)
+    };
     bar.child(preset_picker(state, p))
         .child(takeover_pill(state, p))
         .child(led_pill(state, p))

@@ -266,10 +266,11 @@ pub enum DropdownId {
     ModulePreset(ModuleKind),
     SampleKit,
     DvsMode(usize),
+    MidiPreset,
 }
 
 impl DropdownId {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
     pub const ALL: [DropdownId; Self::COUNT] = [
         DropdownId::Output,
         DropdownId::PhonesOutput,
@@ -285,6 +286,7 @@ impl DropdownId {
         DropdownId::SampleKit,
         DropdownId::DvsMode(0),
         DropdownId::DvsMode(1),
+        DropdownId::MidiPreset,
     ];
 
     pub fn index(self) -> usize {
@@ -303,6 +305,7 @@ impl DropdownId {
             DropdownId::SampleKit => 11,
             DropdownId::DvsMode(0) => 12,
             DropdownId::DvsMode(_) => 13,
+            DropdownId::MidiPreset => 14,
         }
     }
 }
@@ -343,6 +346,7 @@ pub enum DropdownAction {
     SelectSampleKit(usize),
     SelectModulePreset { module: ModuleKind, index: usize },
     SelectDvsMode { deck: usize, mode: DvsMode },
+    SelectMidiPreset(usize),
 }
 
 /// Popup geometry. Anchors are window-point rects cached by each trigger's layout pass.
@@ -4324,6 +4328,16 @@ impl State {
             }
             DropdownAction::SelectDvsMode { deck, mode } => {
                 self.select_dvs_mode(deck, mode);
+            }
+            DropdownAction::SelectMidiPreset(index) => {
+                if let Some(name) = ui::learn::midi_preset_names().get(index).cloned()
+                    && let Err(error) = self.ipc_midi_preset_load(
+                        slktr_ipc::protocol::MidiPresetLoadParams { name },
+                        &mut false,
+                    )
+                {
+                    self.status = format!("Could not load MIDI preset: {}", error.message);
+                }
             }
         }
     }

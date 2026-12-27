@@ -4,7 +4,7 @@
 use super::controls::tiny_button_tx;
 use super::header::{header_button, keycap};
 use super::icons::{CLOSE, RECORD, STOP};
-use super::learn::LearnControl;
+use super::learn::{LearnControl, feedback as learn_feedback, learn_bar};
 use super::theme::{
     FOOTER_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_FOOTER, TYPE_META, label, mono, palette,
 };
@@ -82,6 +82,7 @@ fn global_stop(state: &State, p: &Palette) -> El {
 pub(crate) fn footer(state: &State) -> El {
     let p = palette(state.settings.theme);
     let narrow = state.window_size()[0] < 1500.0;
+    let learning = state.learn.active();
     let mut recording = row()
         .key("record-group")
         .shrink_by(0.0)
@@ -191,8 +192,18 @@ pub(crate) fn footer(state: &State) -> El {
     if !status_text.is_empty() {
         status = status.dynamic_tooltip(status_text, None);
     }
-    bar.child(status)
-        .child(
+    // MIDI Learn lives inline in this single row: feedback takes the status slot, and the
+    // learn/management controls sit to the left of REC and STOP AUDIO.
+    let left = if learning {
+        learn_feedback(state, true).unwrap_or(status)
+    } else {
+        status
+    };
+    bar = bar.child(left);
+    if learning {
+        bar = bar.child(learn_bar(state));
+    } else {
+        bar = bar.child(
             row()
                 .key("telemetry")
                 .shrink_by(0.0)
@@ -212,7 +223,145 @@ pub(crate) fn footer(state: &State) -> El {
                         .max_w(if narrow { 270.0 } else { 430.0 })
                         .dynamic_tooltip(state.output_status.clone(), None),
                 ),
-        )
-        .child(recording)
-        .child(global_stop(state, p).ml(4.0))
+        );
+    }
+    bar.child(recording).child(global_stop(state, p).ml(4.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::mapping::LearnTarget;
+    use crate::params::ParamId;
+    use slktr_core::midi::MidiEvent;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    const FRAME: f64 = 1.0 / 60.0;
+    const WINDOW: (f32, f32) = (1360.0, 720.0);
+
+    fn rects(rt: &rune::Runtime<State>) -> HashMap<String, [f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .filter_map(|element| Some((element.key?, element.rect)))
+            .collect()
+    }
+
+    fn inside(child: [f32; 4], parent: [f32; 4]) -> bool {
+        child[0] >= parent[0] - 0.5
+            && child[1] >= parent[1] - 0.5
+            && child[0] + child[2] <= parent[0] + parent[2] + 0.5
+            && child[1] + child[3] <= parent[1] + parent[3] + 0.5
+    }
+
+    #[test]
+    fn midi_learn_renders_inline_in_the_single_row_footer() {
+        for scale in [1.0, 1.5] {
+            for mapped in [false, true] {
+                let case = format!("1360x720 @{scale} mapped={mapped}");
+                let mut rt = crate::app().headless_runtime(WINDOW, rune::Env::new(true, scale));
+                rt.frame(FRAME);
+                rt.frame(FRAME);
+                let before = rects(&rt);
+                rt.update(|state, _| {
+                    assert!(state.learn.arm_with_timeout(
+                        LearnTarget::Param(ParamId::DECK_GAINS[0]),
+                        Some(Duration::from_secs(5)),
+                    ));
+                    if mapped {
+                        state.learn.confirm(
+                            MidiEvent::Control {
+                                channel: 0,
+                                controller: 7,
+                                value: 64,
+                            },
+                            true,
+                        );
+                    }
+                });
+                rt.frame(FRAME);
+                rt.frame(FRAME);
+                let now = rects(&rt);
+                assert!(
+                    !now.contains_key("midi-mapping-tools"),
+                    "{case}: stacked MIDI learn row must be gone"
+                );
+                assert_eq!(
+                    now["dj-top-row"], before["dj-top-row"],
+                    "{case}: opening Learn must not resize the console"
+                );
+                assert_eq!(
+                    now["library-sidebar"], before["library-sidebar"],
+                    "{case}: opening Learn must not resize the library bay"
+                );
+                let footer = now["status-footer"];
+                assert!(
+                    (footer[3] - FOOTER_H).abs() < 0.5,
+                    "{case}: footer height {}",
+                    footer[3]
+                );
+                let feedback = now["learn-feedback"];
+                assert!(inside(feedback, footer), "{case}: feedback {feedback:?}");
+                assert!(
+                    !now.contains_key("status"),
+                    "{case}: feedback replaces the status line"
+                );
+                for key in ["learn-timeout", "learn-current-binding"] {
+                    if let Some(&rect) = now.get(key) {
+                        assert!(
+                            inside(rect, feedback),
+                            "{case}: {key} {rect:?} overflowed feedback {feedback:?}"
+                        );
+                    }
+                }
+                let controls = [
+                    "learn-preset",
+                    "learn-pickup",
+                    "learn-led",
+                    "learn-clear",
+                    "map-default",
+                    "map-save",
+                    "map-load",
+                    "map-export",
+                    "map-import",
+                    "learn-exit",
+                ];
+                let mut previous_right = feedback[0] + feedback[2];
+                for key in controls {
+                    let rect = now[key];
+                    assert!(
+                        (rect[3] - 20.0).abs() < 0.5,
+                        "{case}: {key} height {} must be 20 pt",
+                        rect[3]
+                    );
+                    assert!(
+                        inside(rect, footer),
+                        "{case}: {key} {rect:?} outside footer"
+                    );
+                    assert!(
+                        rect[0] >= previous_right - 0.5,
+                        "{case}: {key} {rect:?} overlaps the control before it"
+                    );
+                    previous_right = rect[0] + rect[2];
+                }
+                for key in ["record", "global-stop"] {
+                    let rect = now[key];
+                    assert!(
+                        inside(rect, footer) && rect[0] >= previous_right - 0.5,
+                        "{case}: {key} {rect:?} clipped or overlapped"
+                    );
+                    previous_right = rect[0] + rect[2];
+                }
+                assert!(
+                    previous_right <= footer[0] + footer[2] + 0.5,
+                    "{case}: footer content runs past the right edge"
+                );
+                assert!(
+                    (footer[0] + footer[2] - previous_right).abs() < 1.0,
+                    "{case}: STOP AUDIO must stay pinned at the right edge"
+                );
+            }
+        }
+    }
 }
