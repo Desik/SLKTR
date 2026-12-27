@@ -1,5 +1,6 @@
 //! Three-zone segmented LED ballistics shared by the master, GR, isolator and return
-//! ladders, plus the vertical, horizontal and flexible horizontal meter widgets.
+//! ladders, plus the vertical (fill-up and top-down GR), horizontal and flexible horizontal
+//! meter widgets.
 
 use crate::theme::{HARDWARE_RADIUS, Palette};
 use rune::{Color, El, Live, col, el, row};
@@ -42,12 +43,20 @@ impl Default for SegmentMeter {
     }
 }
 
-/// The three ballistics zones shared by every segmented ladder: the bottom half is the normal
-/// zone, the middle 28% is warning, and the top 22% is hot.
+/// The three ballistics zones in normal / warning / hot order: the first half is the normal
+/// zone, the middle 28% is warning, and the last 22% is hot. Fill-up ladders stack them from the
+/// bottom; top-down GR ladders stack the same fractions from the top.
 const SEGMENT_ZONES: [f32; 3] = [0.50, 0.28, 0.22];
 /// One dark seam per LED cell inside each zone. Counts follow the zone height so the pitch stays
 /// close to the hardware ladder's discrete segments without needing a live per-cell value.
 const SEGMENT_CELLS: [usize; 3] = [9, 5, 4];
+/// Opacity of the unlit cell backing over the recessed `p.well` track. Staying well below opaque
+/// keeps unlit cells as subtle recessed segments instead of competing with lit LEDs.
+const UNLIT_ALPHA: f32 = 0.55;
+
+fn unlit_fill(p: &Palette) -> Color {
+    p.panel_hi.alpha(UNLIT_ALPHA)
+}
 
 fn segment_accent(p: &Palette, zone: usize) -> Color {
     match zone {
@@ -57,11 +66,26 @@ fn segment_accent(p: &Palette, zone: usize) -> Color {
     }
 }
 
-fn zone_block<F>(p: &Palette, weight: f32, accent: Color, cells: usize, live: F) -> El
+/// Which zone indices a vertical ladder paints, in paint order. Fill-up ladders paint hot first
+/// so every block grows upward from its own bottom edge; top-down ladders paint normal first so
+/// green sits at the top and bars grow downward.
+fn vertical_zone_order(top_down: bool) -> [usize; 3] {
+    if top_down { [0, 1, 2] } else { [2, 1, 0] }
+}
+
+fn zone_block<F>(
+    p: &Palette,
+    weight: f32,
+    accent: Color,
+    cells: usize,
+    top_down: bool,
+    live: F,
+) -> El
 where
     F: FnOnce(El) -> El,
 {
-    let fill = live(el().w_full().h_full().fill(accent).origin(0.5, 1.0));
+    let origin_y = if top_down { 0.0 } else { 1.0 };
+    let fill = live(el().w_full().h_full().fill(accent).origin(0.5, origin_y));
     let seams = col()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .children((0..cells).map(|_| {
@@ -70,34 +94,49 @@ where
                 .min_h(0.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.well)
         }));
-    col()
-        .w_full()
-        .grow(weight)
-        .min_h(0.0)
-        .justify_end()
-        .fill(p.panel_hi)
-        .child(fill)
-        .child(seams)
+    let block = col().w_full().grow(weight).min_h(0.0).fill(unlit_fill(p));
+    let block = if top_down {
+        block.justify_start()
+    } else {
+        block.justify_end()
+    };
+    block.child(fill).child(seams)
 }
 
-/// One vertical three-zone segmented LED ladder in a recessed well: green low, amber mid and red
-/// hot blocks separated by crisp 1 px gaps, with a bright peak-hold cap bound straight to the
-/// live peak. `height` may be overridden by the caller (`h_full`) when the ladder stretches.
-pub fn segmented_vertical(p: &Palette, meter: &SegmentMeter, width: f32, height: f32) -> El {
+fn vertical_ladder(
+    p: &Palette,
+    meter: &SegmentMeter,
+    width: f32,
+    height: f32,
+    top_down: bool,
+) -> El {
     let mut segments = col().w_full().h_full().padding(1.0).gap(1.0);
-    // Hardware order, bottom to top: green low, amber mid, red hot. The reversed iteration
-    // paints hot first while every block still grows upward from its own bottom edge.
-    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate().rev() {
+    for zone in vertical_zone_order(top_down) {
         let accent = segment_accent(p, zone);
         let live = match zone {
             0 => &meter.low,
             1 => &meter.mid,
             _ => &meter.hot,
         };
-        segments = segments.child(zone_block(p, weight, accent, SEGMENT_CELLS[zone], |fill| {
-            fill.live_h_frac(live)
-        }));
+        segments = segments.child(zone_block(
+            p,
+            SEGMENT_ZONES[zone],
+            accent,
+            SEGMENT_CELLS[zone],
+            top_down,
+            |fill| fill.live_h_frac(live),
+        ));
     }
+    let peak_align = if top_down {
+        col().justify_start()
+    } else {
+        col().justify_end()
+    };
+    let (origin_y, cap_sides) = if top_down {
+        (0.0, [0.0, 0.0, 2.0, 0.0])
+    } else {
+        (1.0, [2.0, 0.0, 0.0, 0.0])
+    };
     el().w(width)
         .h(height)
         .fill(p.well)
@@ -106,18 +145,37 @@ pub fn segmented_vertical(p: &Palette, meter: &SegmentMeter, width: f32, height:
         .clip_y()
         .child(segments)
         .child(
-            // The childless bordered box is itself live-scaled, so its top hairline is the cap.
-            col()
+            // The childless bordered box is itself live-scaled, so its leading hairline is the
+            // cap: top edge for fill-up ladders, bottom edge for top-down GR ladders.
+            peak_align
                 .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
-                .justify_end()
                 .child(
                     el().w_full()
                         .h_full()
-                        .origin(0.5, 1.0)
+                        .origin(0.5, origin_y)
                         .live_h_frac(&meter.peak)
-                        .border_sides([2.0, 0.0, 0.0, 0.0], p.ink),
+                        .border_sides(cap_sides, p.ink),
                 ),
         )
+}
+
+/// One vertical three-zone segmented LED ladder in a recessed well: green low, amber mid and red
+/// hot blocks separated by crisp 1 px gaps, with a bright peak-hold cap bound straight to the
+/// live peak. `height` may be overridden by the caller (`h_full`) when the ladder stretches.
+pub fn segmented_vertical(p: &Palette, meter: &SegmentMeter, width: f32, height: f32) -> El {
+    vertical_ladder(p, meter, width, height, false)
+}
+
+/// Top-down GR twin of [`segmented_vertical`]: 0 dB sits at the top and gain reduction pulls
+/// downward, so green (`low`) is the top 50%, amber (`mid`) the middle 28% and red (`hot`) the
+/// bottom 22%. The peak-hold cap is the bottom hairline of a downward-growing box.
+pub fn segmented_vertical_top_down(
+    p: &Palette,
+    meter: &SegmentMeter,
+    width: f32,
+    height: f32,
+) -> El {
+    vertical_ladder(p, meter, width, height, true)
 }
 
 fn zone_row<F>(p: &Palette, weight: f32, accent: Color, cells: usize, live: F) -> El
@@ -138,7 +196,7 @@ where
         .grow(weight)
         .min_w(0.0)
         .justify_start()
-        .fill(p.panel_hi)
+        .fill(unlit_fill(p))
         .child(fill)
         .child(seams)
 }
@@ -227,7 +285,7 @@ pub fn segmented_horizontal_flex(p: &Palette, meter: &SegmentMeter, height: f32)
                 .grow(weight)
                 .min_w(0.0)
                 .justify_start()
-                .fill(p.panel_hi.alpha(0.55))
+                .fill(unlit_fill(p))
                 .child(fill)
                 .child(seams),
         );
@@ -252,4 +310,65 @@ pub fn segmented_horizontal_flex(p: &Palette, meter: &SegmentMeter, height: f32)
                         .border_sides([0.0, 2.0, 0.0, 0.0], p.ink),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ThemeId, palette};
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1.0e-5
+    }
+
+    #[test]
+    fn top_down_vertical_orders_green_amber_red_from_the_top() {
+        assert_eq!(vertical_zone_order(false), [2, 1, 0]);
+        assert_eq!(vertical_zone_order(true), [0, 1, 2]);
+
+        let p = palette(ThemeId::Matte);
+        assert_eq!(segment_accent(p, 0), p.green);
+        assert_eq!(segment_accent(p, 1), p.amber);
+        assert_eq!(segment_accent(p, 2), p.red);
+        assert_eq!(SEGMENT_ZONES, [0.50, 0.28, 0.22]);
+    }
+
+    #[test]
+    fn both_vertical_ladders_construct_with_live_values() {
+        let p = palette(ThemeId::Matte);
+        let meter = SegmentMeter::new();
+        meter.update(0.64, 0.8);
+        let fill_up = segmented_vertical(p, &meter, 18.0, 196.0);
+        let top_down = segmented_vertical_top_down(p, &meter, 18.0, 196.0);
+        assert_eq!(fill_up.key_ref(), None);
+        assert_eq!(top_down.key_ref(), None);
+    }
+
+    #[test]
+    fn update_splits_level_into_three_zones_and_clamps() {
+        let meter = SegmentMeter::new();
+        meter.update(0.25, 1.4);
+        assert!(close(meter.low.get(), 0.5));
+        assert!(close(meter.mid.get(), 0.0));
+        assert!(close(meter.hot.get(), 0.0));
+        assert!(close(meter.peak.get(), 1.0));
+
+        meter.update(0.64, 0.25);
+        assert!(close(meter.low.get(), 1.0));
+        assert!(close(meter.mid.get(), 0.5));
+        assert!(close(meter.hot.get(), 0.0));
+        assert!(close(meter.peak.get(), 0.25));
+
+        meter.update(0.89, -0.2);
+        assert!(close(meter.low.get(), 1.0));
+        assert!(close(meter.mid.get(), 1.0));
+        assert!(close(meter.hot.get(), 0.5));
+        assert!(close(meter.peak.get(), 0.0));
+
+        meter.update(-0.5, 0.0);
+        assert!(close(meter.low.get(), 0.0));
+        assert!(close(meter.mid.get(), 0.0));
+        assert!(close(meter.hot.get(), 0.0));
+        assert!(close(meter.peak.get(), 0.0));
+    }
 }

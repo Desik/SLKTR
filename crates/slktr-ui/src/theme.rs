@@ -114,8 +114,8 @@ pub const CONTROL_HOVER_LINE: Color = lin(0.042_311, 0.049_707, 0.068_478);
 pub const INK: Color = lin(0.806_952, 0.822_786, 0.854_993);
 /// `#AEB4BF` — secondary silkscreen grey, readable at 10 pt.
 pub const MUTED: Color = lin(0.423_268, 0.456_411, 0.520_996);
-/// `#737A86` — unlit silkscreen / inactive hardware, still legible at 10 pt.
-pub const DIM: Color = lin(0.171_441, 0.194_618, 0.238_398);
+/// `#7E8592` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+pub const DIM: Color = lin(0.208_637, 0.234_551, 0.287_441);
 /// `#3FE0B0` — backlit green LED.
 pub const GREEN: Color = lin(0.049_707, 0.745_404, 0.434_154);
 /// `#FF4F47` — clipping / record LED.
@@ -167,6 +167,9 @@ pub struct Palette {
     pub deck_b: Color,
     pub slot_accents: [Color; 4],
     pub band_colors: [Color; 4],
+    /// Waveform layer colours: `[Low / Drums, Mid / Bass, High / Vocals, Aux / Other]`. The first
+    /// three drive `WaveformMode::Freq3Band`; all four drive the 4-stem modes and FX-layer tints.
+    pub layers: [Color; 4],
 }
 
 /// Matte charcoal studio hardware — the default faceplate.
@@ -191,6 +194,17 @@ pub static MATTE: Palette = Palette {
     deck_b: DECK_B,
     slot_accents: [RED, AMBER, VIOLET, BLUE],
     band_colors: BAND_COLORS,
+    // Corals, amber, cyan-teal and violet-indigo: warm-to-cool band separation without neon.
+    layers: [
+        // `#F56F62` — Low / Drums, warm coral red.
+        lin(0.913_099, 0.158_961, 0.122_139),
+        // `#FFB454` — Mid / Bass, amber gold.
+        lin(1.000_000, 0.456_411, 0.088_656),
+        // `#3FD4D6` — High / Vocals, cool cyan teal.
+        lin(0.049_707, 0.658_375, 0.672_443),
+        // `#A593FF` — Aux / Other, soft violet indigo.
+        lin(0.376_262, 0.291_771, 1.000_000),
+    ],
 };
 
 /// Bright pitch-black sound-system hardware with a strict red/yellow/green vocabulary.
@@ -199,12 +213,12 @@ pub static RASTA: Palette = Palette {
     bg: lin(0.002_125, 0.002_125, 0.002_732),
     // `#0E0F11` — sub-panel plate.
     panel: lin(0.004_391, 0.004_777, 0.005_605),
-    // `#151311` — warm raised sub-panel / control face.
-    panel_hi: lin(0.007_499, 0.006_512, 0.005_605),
-    // `#1E1B17` — lifted warm control face on hover.
-    control_hover: lin(0.012_983, 0.010_960, 0.008_568),
-    // `#3E382F` — brighter warm hover hairline.
-    control_hover_line: lin(0.048_172, 0.039_546, 0.028_426),
+    // `#1D1916` — warm raised sub-panel / control face.
+    panel_hi: lin(0.012_286, 0.009_721, 0.008_023),
+    // `#28241E` — lifted warm control face on hover.
+    control_hover: lin(0.021_219, 0.017_642, 0.012_983),
+    // `#443D34` — brighter warm hover hairline.
+    control_hover_line: lin(0.057_805, 0.046_665, 0.034_340),
     // `#030304` — deep recessed well.
     well: lin(0.000_911, 0.000_911, 0.001_214),
     // `#2E2B27` — warm charcoal 1 px silkscreen rule.
@@ -213,14 +227,14 @@ pub static RASTA: Palette = Palette {
     ink: lin(0.846_873, 0.806_952, 0.715_694),
     // `#C2BAAB` — warm secondary silkscreen, readable at 10 pt.
     muted: lin(0.539_479, 0.491_021, 0.407_240),
-    // `#827A6E` — unlit silkscreen / inactive hardware, still legible at 10 pt.
-    dim: lin(0.223_228, 0.194_618, 0.155_926),
+    // `#8C8377` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+    dim: lin(0.262_251, 0.226_966, 0.184_475),
     // `#A6FF4D` — bright lime-green Tape Echo / play LED.
     green: lin(0.381_326, 1.000_000, 0.074_214),
     // `#FF2E2E` — bright crimson kill / clip / record / siren LED.
     red: lin(1.000_000, 0.027_321, 0.027_321),
-    // `#FF6B2C` — red-orange Dub Filter shade.
-    amber: lin(1.000_000, 0.147_027, 0.025_187),
+    // `#FF8A1F` — vivid orange Dub Filter shade, distinct from crimson.
+    amber: lin(1.000_000, 0.254_152, 0.013_702),
     // `#FFB81F` — warm gold Reverb shade.
     violet: lin(1.000_000, 0.479_320, 0.013_702),
     // `#FFD426` — vivid yellow auxiliary shade.
@@ -244,6 +258,17 @@ pub static RASTA: Palette = Palette {
         lin(1.000_000, 0.658_375, 0.019_382),
         lin(0.015_996, 0.783_538, 0.111_932),
     ],
+    // Roots crimson, gold-amber, bright roots green and warm bone-cream against pitch black.
+    layers: [
+        // `#E9383A` — Low / Drums, roots crimson.
+        lin(0.814_847, 0.039_546, 0.042_311),
+        // `#FFB627` — Mid / Bass, rich gold amber.
+        lin(1.000_000, 0.467_784, 0.020_289),
+        // `#45DE5C` — High / Vocals, bright roots green.
+        lin(0.059_511, 0.730_461, 0.107_023),
+        // `#EDE1C2` — Aux / Other, warm bone cream.
+        lin(0.846_873, 0.752_942, 0.539_479),
+    ],
 };
 
 /// Warm anodized-steel preamp with tungsten lamp glow and cream silkscreen.
@@ -266,8 +291,8 @@ pub static PREAMP: Palette = Palette {
     ink: lin(0.814_847, 0.730_461, 0.577_580),
     // `#CBB99D` — secondary silkscreen buff, readable at 10 pt.
     muted: lin(0.597_202, 0.485_150, 0.337_164),
-    // `#8C7D63` — unlit silkscreen / inactive hardware, still legible at 10 pt.
-    dim: lin(0.262_251, 0.205_079, 0.124_772),
+    // `#9A8A6E` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+    dim: lin(0.323_143, 0.254_152, 0.155_926),
     // `#8FAE6A` — subdued tube green LED.
     green: lin(0.274_677, 0.423_268, 0.144_128),
     // `#E0533D` — tungsten record LED.
@@ -297,6 +322,17 @@ pub static PREAMP: Palette = Palette {
         lin(0.693_872, 0.381_326, 0.045_186),
         lin(0.806_952, 0.171_441, 0.027_321),
     ],
+    // Anodized tungsten rust, brass amber, cream ivory and a cool steel-blue counterpoint.
+    layers: [
+        // `#D65A24` — Low / Drums, deep tungsten rust orange.
+        lin(0.672_443, 0.102_242, 0.017_642),
+        // `#E8AC4E` — Mid / Bass, warm brass amber.
+        lin(0.806_952, 0.412_543, 0.076_185),
+        // `#F0E3C6` — High / Vocals, cream ivory.
+        lin(0.871_367, 0.768_151, 0.564_712),
+        // `#6F9FCB` — Aux / Other, cool steel blue.
+        lin(0.158_961, 0.346_704, 0.597_202),
+    ],
 };
 
 /// Aged 1970s Rasta hardware: warm anodized steel with red/yellow/green only.
@@ -319,14 +355,14 @@ pub static VINTAGE_RASTA: Palette = Palette {
     ink: lin(0.822_786, 0.745_404, 0.617_207),
     // `#C4B7A1` — secondary silkscreen buff, readable at 10 pt.
     muted: lin(0.552_011, 0.473_531, 0.356_400),
-    // `#8A7D69` — unlit silkscreen / inactive hardware, still legible at 10 pt.
-    dim: lin(0.254_152, 0.205_079, 0.141_263),
+    // `#9A8D76` — unlit silkscreen / inactive hardware, still legible at 10 pt.
+    dim: lin(0.323_143, 0.266_356, 0.181_164),
     // `#7FB36A` — light sage-green Tape Echo / play LED.
     green: lin(0.212_231, 0.450_786, 0.144_128),
-    // `#D94A36` — vermilion kill / clip / record LED.
-    red: lin(0.693_872, 0.068_478, 0.036_889),
-    // `#B95A38` — rust-red Dub Filter shade.
-    amber: lin(0.485_150, 0.102_242, 0.039_546),
+    // `#E45B40` — warm vermilion kill / clip / record LED.
+    red: lin(0.775_822, 0.104_616, 0.051_269),
+    // `#D0843A` — burnt amber Dub Filter shade, distinct from vermilion.
+    amber: lin(0.630_757, 0.230_740, 0.042_311),
     // `#D9A244` — warm ochre Reverb / Spring shade.
     violet: lin(0.693_872, 0.361_307, 0.057_805),
     // `#6F9F5E` — aged sage-green auxiliary indicator.
@@ -349,6 +385,17 @@ pub static VINTAGE_RASTA: Palette = Palette {
         lin(0.693_872, 0.223_228, 0.024_158),
         lin(0.806_952, 0.423_268, 0.039_546),
         lin(0.072_272, 0.450_786, 0.102_242),
+    ],
+    // Muted heritage red, vintage ochre gold, olive-roots green and warm parchment.
+    layers: [
+        // `#D05B48` — Low / Drums, muted heritage red.
+        lin(0.630_757, 0.104_616, 0.064_803),
+        // `#D2A04A` — Mid / Bass, vintage ochre gold.
+        lin(0.644_480, 0.351_533, 0.068_478),
+        // `#8FA85C` — High / Vocals, olive-roots green.
+        lin(0.274_677, 0.391_572, 0.107_023),
+        // `#DCC9A6` — Aux / Other, warm parchment.
+        lin(0.715_694, 0.584_078, 0.381_326),
     ],
 };
 
@@ -386,4 +433,118 @@ pub fn panel_col(p: &Palette) -> El {
 /// A single-pixel silkscreen rule.
 pub fn divider(p: &Palette) -> El {
     el().h(1.0).w_full().fill(p.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (la, lb) = (a.luminance(), b.luminance());
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn hue_degrees(c: Color) -> f32 {
+        let [_, a, b, _] = c.to_oklab();
+        b.atan2(a).to_degrees().rem_euclid(360.0)
+    }
+
+    fn hue_distance(a: Color, b: Color) -> f32 {
+        let delta = (hue_degrees(a) - hue_degrees(b)).abs() % 360.0;
+        delta.min(360.0 - delta)
+    }
+
+    #[test]
+    fn palettes_keep_surface_steps_and_text_contrast() {
+        for theme in ThemeId::ALL {
+            let p = palette(theme);
+            let name = theme.name();
+
+            assert!(
+                p.well.luminance() < p.bg.luminance() && p.well.luminance() < p.panel.luminance(),
+                "{name}: well must stay darker than bg and panel"
+            );
+            assert!(
+                p.bg.luminance().max(p.panel.luminance()) < p.panel_hi.luminance()
+                    && p.panel_hi.luminance() < p.control_hover.luminance(),
+                "{name}: expected bg/panel < panel_hi < control_hover"
+            );
+            assert!(
+                p.line.luminance() < p.control_hover_line.luminance(),
+                "{name}: control_hover_line must brighten from line"
+            );
+            assert!(
+                p.dim.luminance() < p.muted.luminance() && p.muted.luminance() < p.ink.luminance(),
+                "{name}: expected dim < muted < ink"
+            );
+
+            assert!(
+                contrast(p.panel_hi, p.panel) >= 1.08,
+                "{name}: panel_hi step over panel is {:.3}",
+                contrast(p.panel_hi, p.panel)
+            );
+            assert!(
+                contrast(p.panel_hi, p.bg) >= 1.06,
+                "{name}: panel_hi step over bg is {:.3}",
+                contrast(p.panel_hi, p.bg)
+            );
+            assert!(
+                contrast(p.control_hover, p.panel_hi) >= 1.10,
+                "{name}: hover lift is {:.3}",
+                contrast(p.control_hover, p.panel_hi)
+            );
+            assert!(
+                contrast(p.control_hover_line, p.line) >= 1.20,
+                "{name}: hover line lift is {:.3}",
+                contrast(p.control_hover_line, p.line)
+            );
+            assert!(
+                contrast(p.dim, p.panel_hi) >= 4.5,
+                "{name}: dim contrast on panel_hi is {:.3}",
+                contrast(p.dim, p.panel_hi)
+            );
+            assert!(
+                contrast(p.muted, p.panel_hi) >= 4.5,
+                "{name}: muted contrast on panel_hi is {:.3}",
+                contrast(p.muted, p.panel_hi)
+            );
+            assert!(
+                contrast(p.ink, p.panel_hi) >= 4.5,
+                "{name}: ink contrast on panel_hi is {:.3}",
+                contrast(p.ink, p.panel_hi)
+            );
+
+            for (zone, led) in [
+                ("green", p.green),
+                ("amber", p.amber),
+                ("red", p.red),
+                ("learn", p.learn),
+            ] {
+                assert!(
+                    contrast(led, p.panel_hi) >= 4.0,
+                    "{name}: {zone} LED contrast on panel_hi is {:.3}",
+                    contrast(led, p.panel_hi)
+                );
+            }
+            for (a_name, a, b_name, b) in [
+                ("green", p.green, "amber", p.amber),
+                ("amber", p.amber, "red", p.red),
+                ("green", p.green, "red", p.red),
+            ] {
+                assert!(
+                    hue_distance(a, b) >= 25.0,
+                    "{name}: {a_name}/{b_name} hues are only {:.1} deg apart",
+                    hue_distance(a, b)
+                );
+            }
+            for (layer, color) in p.layers.iter().enumerate() {
+                assert!(
+                    contrast(*color, p.well) >= 4.5,
+                    "{name}: waveform layer {layer} contrast on well is {:.3}",
+                    contrast(*color, p.well)
+                );
+            }
+        }
+    }
 }

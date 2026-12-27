@@ -44,6 +44,46 @@ pub fn down_chevron(size: f32, color: Color) -> El {
 
 pub fn button_label(p: &Palette, caption: &'static str, active: bool, size: f32) -> El {
     crate::theme::label(caption, size, 750.0, if active { p.bg } else { p.muted })
+        .group_color(if active { p.bg } else { p.ink })
+}
+
+/// Fill, border, ink and hover colors for one flat hardware face.
+fn button_colors(p: &Palette, active: bool, accent: Color) -> DeckButtonColors {
+    if active {
+        DeckButtonColors {
+            fill: accent,
+            border: accent,
+            ink: p.bg,
+            hover_fill: accent,
+            hover_border: accent,
+        }
+    } else {
+        DeckButtonColors {
+            fill: p.panel_hi,
+            border: p.line,
+            ink: p.muted,
+            hover_fill: p.control_hover,
+            hover_border: p.control_hover_line,
+        }
+    }
+}
+
+/// Applies the shared flat face paint and interaction affordances. Hovering the face lights its
+/// `hover_group` so labels and icons carrying `group_color` brighten; disabled faces stay
+/// recessed with no hover lift and no pointer cursor.
+fn button_surface(face: El, colors: &DeckButtonColors, disabled: bool) -> El {
+    let face = face
+        .radius(HARDWARE_RADIUS)
+        .fill(colors.fill)
+        .border(1.0, colors.border)
+        .hover_fill(colors.hover_fill)
+        .hover_border(colors.hover_border)
+        .hover_group();
+    if disabled {
+        face.disabled(true)
+    } else {
+        face.cursor(Cursor::Pointer)
+    }
 }
 
 pub fn button_face(
@@ -53,16 +93,12 @@ pub fn button_face(
     active: bool,
     accent: Color,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
+    let colors = button_colors(p, active, accent);
+    button_surface(
+        el().key(key).role("button").label(label).focusable(true),
+        &colors,
+        false,
+    )
 }
 
 fn labeled_icon_button_impl(
@@ -76,6 +112,7 @@ fn labeled_icon_button_impl(
 ) -> El {
     let symbol = icon(glyph, ICON_SM)
         .color(if active { p.bg } else { p.muted })
+        .group_color(if active { p.bg } else { p.ink })
         .shrink_by(0.0);
     let label = button_label(p, caption, active, TYPE_BUTTON);
     let content = if trailing {
@@ -126,20 +163,11 @@ pub fn dense_chip<S: 'static, F>(
 where
     F: Fn(&mut S) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
+    button_face(p, key, caption, active, accent)
         .px(7.0)
         .py(4.0)
         .center()
         .min_h(CONTROL_H_SMALL)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
         .on_press(move |state: &mut S| on_press(state))
         .child(button_label(p, caption, active, TYPE_BUTTON))
 }
@@ -155,26 +183,18 @@ pub fn tiny_button<S: 'static, F>(
 where
     F: Fn(&mut S) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
+    button_face(p, key, caption, active, accent)
         .px(6.0)
         .py(3.0)
         .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
         .on_press(move |state: &mut S| on_press(state))
         .child(button_label(p, caption, active, TYPE_BUTTON_SMALL))
 }
 
-/// Color treatment for the shared three-state deck toggle/action buttons: available (accent
-/// outline and ink on a dark face), active (solid accent face with dark ink), and disabled
-/// (muted grey outline and ink on a dark face).
+/// Color treatment for the shared three-state deck toggle/action buttons: available (crisp
+/// accent outline and ink on a dark face with an accent-tinted hover lift), active (solid accent
+/// face with dark `p.bg` ink), and disabled (recessed `p.panel` face with muted `p.line` outline
+/// and `p.dim` ink, and no hover lift).
 pub struct DeckButtonColors {
     pub fill: Color,
     pub border: Color,
@@ -191,10 +211,10 @@ pub fn deck_button_colors(
 ) -> DeckButtonColors {
     if disabled {
         DeckButtonColors {
-            fill: p.panel_hi,
+            fill: p.panel,
             border: p.line,
             ink: p.dim,
-            hover_fill: p.panel_hi,
+            hover_fill: p.panel,
             hover_border: p.line,
         }
     } else if active {
@@ -210,7 +230,7 @@ pub fn deck_button_colors(
             fill: p.panel_hi,
             border: accent,
             ink: accent,
-            hover_fill: p.control_hover,
+            hover_fill: p.control_hover.mix(accent, 0.10),
             hover_border: accent,
         }
     }
@@ -230,31 +250,21 @@ where
     F: Fn(&mut S) + 'static,
 {
     let colors = deck_button_colors(p, accent, active, disabled);
-    let mut button = el()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(6.0)
-        .py(3.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(colors.fill)
-        .border(1.0, colors.border)
-        .hover_fill(colors.hover_fill)
-        .hover_border(colors.hover_border)
-        .disabled(disabled)
-        .on_press(move |state: &mut S| on_press(state))
-        .child(crate::theme::label(
-            caption,
-            TYPE_BUTTON_SMALL,
-            750.0,
-            colors.ink,
-        ));
-    if !disabled {
-        button = button.cursor(Cursor::Pointer);
-    }
-    button
+    button_surface(
+        el().key(key)
+            .role("button")
+            .label(caption)
+            .focusable(true)
+            .px(6.0)
+            .py(3.0)
+            .center(),
+        &colors,
+        disabled,
+    )
+    .on_press(move |state: &mut S| on_press(state))
+    .child(
+        crate::theme::label(caption, TYPE_BUTTON_SMALL, 750.0, colors.ink).group_color(colors.ink),
+    )
 }
 
 pub fn tiny_button_tx<S: 'static, F>(
@@ -268,19 +278,10 @@ pub fn tiny_button_tx<S: 'static, F>(
 where
     F: Fn(&mut S, &mut Tx) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
+    button_face(p, key, caption, active, accent)
         .px(6.0)
         .py(3.0)
         .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
         .on_press(move |state: &mut S, tx: &mut Tx| on_press(state, tx))
         .child(button_label(p, caption, active, TYPE_BUTTON_SMALL))
 }
@@ -297,18 +298,9 @@ pub fn momentary_button<S: 'static, F>(
 where
     F: Fn(&mut S, bool) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
+    button_face(p, key, caption, active, accent)
         .px(8.0)
         .py(4.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut S, drag: &mut Drag, _| match drag.phase {
             Phase::Down => on_change(state, true),
             Phase::Up => on_change(state, false),
@@ -335,12 +327,64 @@ where
         .size(CONTROL_H_SMALL, CONTROL_H_SMALL)
         .shrink_by(0.0)
         .center()
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
         .on_drag(move |state: &mut S, drag: &mut Drag, _| match drag.phase {
             Phase::Down => on_change(state, true),
             Phase::Up => on_change(state, false),
             Phase::Move => {}
         })
-        .child(icon(glyph, ICON_MD).color(if active { p.bg } else { p.muted }))
+        .child(
+            icon(glyph, ICON_MD)
+                .color(if active { p.bg } else { p.muted })
+                .group_color(if active { p.bg } else { p.ink }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ThemeId, palette};
+
+    #[test]
+    fn button_and_deck_state_colors_stay_consistent_across_palettes() {
+        for theme in ThemeId::ALL {
+            let p = palette(theme);
+            let accent = p.amber;
+
+            let rest = button_colors(p, false, accent);
+            assert_eq!(rest.fill, p.panel_hi);
+            assert_eq!(rest.border, p.line);
+            assert_eq!(rest.ink, p.muted);
+            assert_eq!(rest.hover_fill, p.control_hover);
+            assert_eq!(rest.hover_border, p.control_hover_line);
+
+            let latched = button_colors(p, true, accent);
+            assert_eq!(latched.fill, accent);
+            assert_eq!(latched.border, accent);
+            assert_eq!(latched.ink, p.bg);
+            assert_eq!(latched.hover_fill, accent);
+            assert_eq!(latched.hover_border, accent);
+
+            let available = deck_button_colors(p, accent, false, false);
+            assert_eq!(available.fill, p.panel_hi);
+            assert_eq!(available.border, accent);
+            assert_eq!(available.ink, accent);
+            assert_eq!(available.hover_border, accent);
+            assert_ne!(available.hover_fill, available.fill);
+            assert!(available.hover_fill.luminance() > available.fill.luminance());
+
+            let active = deck_button_colors(p, accent, true, false);
+            assert_eq!(active.fill, accent);
+            assert_eq!(active.border, accent);
+            assert_eq!(active.ink, p.bg);
+            assert_eq!(active.hover_fill, accent);
+            assert_eq!(active.hover_border, accent);
+
+            let disabled = deck_button_colors(p, accent, false, true);
+            assert_eq!(disabled.fill, p.panel);
+            assert_eq!(disabled.border, p.line);
+            assert_eq!(disabled.ink, p.dim);
+            assert_eq!(disabled.hover_fill, disabled.fill);
+            assert_eq!(disabled.hover_border, disabled.border);
+        }
+    }
 }

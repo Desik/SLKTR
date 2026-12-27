@@ -10,8 +10,8 @@ pub const POPOVER_SEGMENT_H: f32 = 24.0;
 pub const POPOVER_DROPDOWN_H: f32 = 26.0;
 
 /// Unified elevated shell for header popovers (`AUTO`, `MIX`, `Settings`).
-/// Uses `p.panel`, a crisp visible outer border (`p.control_hover_line`), a soft drop shadow,
-/// uniform `12 px` outer padding, and `10 px` section spacing.
+/// Uses `p.panel`, a crisp visible outer border (`p.control_hover_line`), layered flat black
+/// elevation shadows, uniform `12 px` outer padding, and `10 px` section spacing.
 pub fn popover_shell<S: 'static>(key: &'static str, p: &Palette, width: f32) -> El {
     col()
         .key(key)
@@ -19,16 +19,22 @@ pub fn popover_shell<S: 'static>(key: &'static str, p: &Palette, width: f32) -> 
         .min_w(width)
         .padding(12.0)
         .gap(10.0)
-        .fill(p.panel.alpha(1.0))
+        .fill(p.panel)
         .border(1.0, p.control_hover_line)
         .radius(HARDWARE_RADIUS)
-        .shadow(6.0, 22.0, Color::BLACK.alpha(0.55))
+        .shadow(2.0, 8.0, Color::BLACK.alpha(0.45))
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.60))
         .on_press(|_: &mut S| {})
 }
 
 /// Uniform uppercase muted section header (`10 px`, bold, `p.muted`) for header popovers.
 pub fn popover_section_header(p: &Palette, caption: &str) -> El {
-    theme::label(caption, POPOVER_SECTION_FONT, 800.0, p.muted)
+    theme::label(
+        &caption.to_uppercase(),
+        POPOVER_SECTION_FONT,
+        800.0,
+        p.muted,
+    )
 }
 
 /// Uniform `1 px` full-width divider for header popovers.
@@ -38,7 +44,7 @@ pub fn popover_divider(p: &Palette) -> El {
 
 /// Unified segmented choice button (`24 px` tall) shared by `STYLE`, `LENGTH`, `BPM MATCH`,
 /// `CROSSFADER`, and popover toggle pills: recessed dark well when inactive, subtle tinted
-/// surface + crisp accent border + bright text when active.
+/// surface + crisp accent border + bright `p.ink` text when active.
 pub fn popover_segmented_button<S: 'static, F>(
     p: &Palette,
     key: impl Into<String>,
@@ -61,22 +67,21 @@ where
         .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
-        .fill(if active { accent.alpha(0.16) } else { p.well })
+        .fill(if active { accent.alpha(0.18) } else { p.well })
         .border(1.0, if active { accent } else { p.line })
         .hover_fill(if active {
-            accent.alpha(0.22)
+            accent.alpha(0.24)
         } else {
             p.control_hover
         })
         .hover_border(if active { accent } else { p.control_hover_line })
+        .hover_group()
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut S| on_press(state))
-        .child(theme::label(
-            caption,
-            10.0,
-            800.0,
-            if active { accent } else { p.muted },
-        ))
+        .child(
+            theme::label(caption, 10.0, 800.0, if active { p.ink } else { p.muted })
+                .group_color(p.ink),
+        )
 }
 
 /// Five representative colours for one skin: the faceplate background plus the four isolator

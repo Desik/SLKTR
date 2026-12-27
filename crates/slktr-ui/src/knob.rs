@@ -1,32 +1,36 @@
-//! Matte rotary knobs: the shared scale ring, raised face and accent pointer, plus opt-in
-//! unipolar/bipolar/range arc highlights and a 12 o'clock center-detent marker.
+//! Matte rotary knobs: the shared calibrated scale ring, recessed well collar, flat face rim,
+//! raised face and accent pointer, plus opt-in unipolar/bipolar/range arc highlights and a
+//! 12 o'clock center-detent notch.
 //!
-//! [`KnobArc::None`] with `center_detent: false` is the default and renders exactly the v0.2.0
-//! dial: scale ring, face and pointer only. Arcs and detents are extra pure-`rune` shape
-//! layers drawn only when asked for.
+//! [`KnobArc::None`] with `center_detent: false` is the default dial: calibrated scale ring,
+//! collar, face and pointer only. Arcs and detents are extra pure-`rune` shape layers drawn only
+//! when asked for.
 
-use crate::theme::{Palette, TYPE_KNOB, TYPE_VALUE, label, mono};
-use rune::{Color, El, Icon, Shape, col, el, icon, row};
+use crate::theme::{HARDWARE_RADIUS, Palette, TYPE_KNOB, TYPE_VALUE, label, mono};
+use rune::{Color, El, Icon, LineCap, Shape, col, el, icon, row};
 
-/// Scale-ring glyph: a 270 degree sweep centred on twelve o'clock with a top hairline tick.
+/// Scale-ring glyph: a 270 degree sweep centred on twelve o'clock with a single crisp 12 o'clock
+/// center calibration tick crossing the ring. The sweep ends stay tick-free so compact dials stay
+/// clean at 28-30 pt.
 pub static KNOB_SCALE: Icon = Icon {
     name: "slktr-knob-scale",
     view: 32.0,
-    body: r#"<path d="M5.7 26.3 A14.6 14.6 0 1 1 26.3 26.3 M16 0.9V3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>"#,
+    body: r#"<path d="M5.7 26.3 A14.6 14.6 0 1 1 26.3 26.3" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><path d="M16 0.85V3.45" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="butt"/>"#,
 };
 
-/// Raised matte knob face.
+/// Raised matte knob face. The flat rim and recessed collar around it are painted as a palette
+/// shape layer by [`knob_dial`].
 pub static KNOB_FACE: Icon = Icon {
     name: "slktr-knob-face",
     view: 32.0,
-    body: r#"<circle cx="16" cy="16" r="11.4" fill="currentColor"/>"#,
+    body: r#"<circle cx="16" cy="16" r="10.25" fill="currentColor"/>"#,
 };
 
-/// Accent indicator line on the face.
+/// Accent indicator line on the face: a crisp flat bar from the rim inward.
 pub static KNOB_POINTER: Icon = Icon {
     name: "slktr-knob-pointer",
     view: 32.0,
-    body: r#"<path d="M16 7.5V15" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="round"/>"#,
+    body: r#"<path d="M16 5.9V12.2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="butt"/>"#,
 };
 
 /// The rotary sweep shared by every knob: 270 degrees centred on twelve o'clock.
@@ -41,15 +45,30 @@ const KNOB_VIEW: f32 = 32.0;
 const KNOB_CENTER: f32 = 16.0;
 const KNOB_RING_RADIUS: f32 = 14.6;
 const KNOB_RING_STROKE: f32 = 1.55;
-/// Radius of the 12 o'clock center-detent dot on the ring, in view-box units.
-const KNOB_DETENT_RADIUS: f32 = 1.4;
+/// Radius of the recessed well collar behind the raised face, in view-box units.
+const KNOB_COLLAR_RADIUS: f32 = 12.3;
+/// Centre radius of the crisp flat rim stroke around the face, in view-box units.
+const KNOB_RIM_RADIUS: f32 = 10.85;
+/// Width of the face rim stroke, in view-box units.
+const KNOB_RIM_STROKE: f32 = 1.4;
+/// Accent arc width relative to the scale ring.
+const KNOB_ARC_WIDTH_SCALE: f32 = 1.15;
+/// Minimum and maximum accent arc stroke width in points, so arcs stay crisp at compact sizes
+/// and never overpower full-size dials.
+const KNOB_ARC_STROKE_MIN: f32 = 1.2;
+const KNOB_ARC_STROKE_MAX: f32 = 3.8;
 /// Radius of a zero-width arc cap dot, in view-box units (half the ring stroke plus a hair).
 const KNOB_ARC_DOT_RADIUS: f32 = 0.9;
+/// Centre-detent notch geometry at twelve o'clock, in view-box units: a flat accent bar that
+/// spans the 12 o'clock calibration tick and crosses the ring without touching the view-box edge.
+const KNOB_DETENT_INNER: f32 = 12.4;
+const KNOB_DETENT_OUTER: f32 = 15.5;
+const KNOB_DETENT_HALF_WIDTH: f32 = 1.2;
 
-/// Opt-in accent arc drawn on the scale ring. [`KnobArc::None`] is the v0.2.0 default dial.
+/// Opt-in accent arc drawn on the scale ring. [`KnobArc::None`] is the default dial.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum KnobArc {
-    /// No arc; the plain v0.2.0 matte dial.
+    /// No arc; the plain matte dial with its calibrated scale ring.
     #[default]
     None,
     /// Fills clockwise from the minimum (7:30) to the current value.
@@ -60,27 +79,25 @@ pub enum KnobArc {
     Range { start: f32, end: f32 },
 }
 
-/// Visual description of one knob dial. Build the default v0.2.0 dial with
-/// [`KnobSpec::new`] and set the opt-in fields directly, e.g.
+/// Visual description of one knob dial. Build the default dial with [`KnobSpec::new`] and set
+/// the opt-in fields directly, e.g.
 /// `KnobSpec { arc: KnobArc::Bipolar, center_detent: true, ..KnobSpec::new(0.5, accent, 44.0) }`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnobSpec {
     /// Current position, `0.0..=1.0`; out-of-range and non-finite values clamp safely.
     pub fraction: f32,
-    /// Accent colour for the pointer (replaced by `p.learn` while `learning` is set).
+    /// Accent colour for the pointer and any arc or center detent.
     pub accent: Color,
     /// Dial diameter in points.
     pub size: f32,
     /// Optional arc highlight.
     pub arc: KnobArc,
-    /// When set, paints a small accent dot on the ring at twelve o'clock.
+    /// When set, paints a flat accent notch on the ring at twelve o'clock.
     pub center_detent: bool,
-    /// MIDI-learn ring: lights the scale ring and pointer with `p.learn`.
-    pub learning: bool,
 }
 
 impl KnobSpec {
-    /// The default v0.2.0 dial: no arc, no center detent and no learn ring.
+    /// The default dial: no arc and no center detent.
     pub fn new(fraction: f32, accent: Color, size: f32) -> Self {
         Self {
             fraction,
@@ -88,7 +105,6 @@ impl KnobSpec {
             size,
             arc: KnobArc::None,
             center_detent: false,
-            learning: false,
         }
     }
 }
@@ -150,6 +166,20 @@ fn ring_point(angle: f32) -> [f32; 2] {
     ]
 }
 
+/// Polylines a circle centred on `center` in the dial's view-box units.
+fn circle_points(center: [f32; 2], radius: f32, segments: usize) -> Vec<[f32; 2]> {
+    let segments = segments.max(3);
+    (0..segments)
+        .map(|i| {
+            let turn = i as f32 / segments as f32 * std::f32::consts::TAU;
+            [
+                center[0] + radius * turn.cos(),
+                center[1] + radius * turn.sin(),
+            ]
+        })
+        .collect()
+}
+
 /// Polyline along the scale ring between `from` and `to` (radians, sweep order).
 fn arc_points(from: f32, to: f32) -> Vec<[f32; 2]> {
     let span = (to - from).abs();
@@ -167,12 +197,57 @@ fn arc_points(from: f32, to: f32) -> Vec<[f32; 2]> {
 /// Filled dot on the scale ring centred on `angle`, in view-box units.
 fn ring_dot(angle: f32, radius: f32) -> Vec<[f32; 2]> {
     let [cx, cy] = ring_point(angle);
-    (0..16)
-        .map(|i| {
-            let turn = i as f32 / 16.0 * std::f32::consts::TAU;
-            [cx + radius * turn.cos(), cy + radius * turn.sin()]
-        })
-        .collect()
+    circle_points([cx, cy], radius, 16)
+}
+
+/// Converts a stroke width measured in view-box units to points for a dial of `size` points,
+/// never thinner than one hairline point.
+fn knob_view_stroke(view_units: f32, size: f32) -> f32 {
+    let size = if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        KNOB_VIEW
+    };
+    (view_units * size / KNOB_VIEW).max(1.0)
+}
+
+/// Accent arc stroke width in points for a dial of `size` points.
+fn knob_arc_stroke(size: f32) -> f32 {
+    knob_view_stroke(KNOB_RING_STROKE * KNOB_ARC_WIDTH_SCALE, size)
+        .clamp(KNOB_ARC_STROKE_MIN, KNOB_ARC_STROKE_MAX)
+}
+
+/// Four corners of a flat radial bar at `angle` radians clockwise from twelve o'clock, spanning
+/// `inner..outer` radius and `2 * half_width` tangentially, in view-box units.
+fn radial_bar_points(angle: f32, inner: f32, outer: f32, half_width: f32) -> Vec<[f32; 2]> {
+    let (sin, cos) = angle.sin_cos();
+    let corner = |radius: f32, tangent: f32| {
+        [
+            KNOB_CENTER + sin * radius + cos * tangent,
+            KNOB_CENTER - cos * radius + sin * tangent,
+        ]
+    };
+    vec![
+        corner(inner, -half_width),
+        corner(outer, -half_width),
+        corner(outer, half_width),
+        corner(inner, half_width),
+    ]
+}
+
+/// Recessed collar and flat rim around the face, drawn on the dial grid with palette tokens so
+/// the raised cap separates cleanly from `p.panel` on every faceplate.
+fn knob_collar_shape(size: f32, p: &Palette) -> Shape {
+    let center = [KNOB_CENTER, KNOB_CENTER];
+    let collar = circle_points(center, KNOB_COLLAR_RADIUS, 48);
+    let rim = circle_points(center, KNOB_RIM_RADIUS, 48);
+    Shape::new().fill(collar, p.well).stroke_with(
+        rim,
+        true,
+        knob_view_stroke(KNOB_RIM_STROKE, size),
+        LineCap::Round,
+        p.line,
+    )
 }
 
 /// Extra arc and/or center-detent paint layer for a dial of `size` points. Coordinates stay
@@ -185,39 +260,50 @@ fn knob_overlay_shape(
     color: Color,
 ) -> Shape {
     let mut shape = Shape::new();
-    let stroke = (KNOB_RING_STROKE * size / KNOB_VIEW).max(1.0);
     if let Some((lo, hi)) = arc {
         if hi - lo > 1.0e-4 {
-            shape = shape.stroke(arc_points(lo, hi), stroke, color);
+            shape = shape.stroke(arc_points(lo, hi), knob_arc_stroke(size), color);
         } else {
             shape = shape.fill(ring_dot((lo + hi) * 0.5, KNOB_ARC_DOT_RADIUS), color);
         }
     }
     if center_detent {
-        shape = shape.fill(ring_dot(0.0, KNOB_DETENT_RADIUS), color);
+        shape = shape.fill(
+            radial_bar_points(
+                0.0,
+                KNOB_DETENT_INNER,
+                KNOB_DETENT_OUTER,
+                KNOB_DETENT_HALF_WIDTH,
+            ),
+            color,
+        );
     }
     shape
 }
 
-/// The shared matte rotary dial face: scale ring, raised face, accent pointer and, when the
-/// spec opts in, an accent arc and/or 12 o'clock center-detent dot. Learn mode lights the ring
-/// and uses `p.learn` for the pointer and any arc.
-///
-/// With `KnobArc::None` and `center_detent: false` the element tree and paint match v0.2.0
-/// exactly.
+/// The shared matte rotary dial face: scale ring with its 12 o'clock center tick, recessed collar
+/// and flat rim, raised face, accent pointer and, when the spec opts in, an accent arc and/or a
+/// 12 o'clock center-detent notch. MIDI Learn is not drawn on the dial; wrap the control with
+/// [`crate::learn::learn_overlay`] instead. The dial keeps its exact `size x size` footprint;
+/// hover and keyboard focus show a flat hairline ring inside that box.
 pub fn knob_dial<S: 'static>(p: &Palette, spec: KnobSpec) -> El {
     let size = spec.size;
-    let accent = if spec.learning { p.learn } else { spec.accent };
-    let ring = if accent == p.learn {
-        p.learn
-    } else {
-        p.muted.alpha(0.6)
-    };
+    let accent = spec.accent;
+    let ring = p.muted.alpha(0.6);
     let angle = knob_angle(spec.fraction);
     let mut dial = el()
         .size(size, size)
         .shrink_by(0.0)
-        .child(icon(&KNOB_SCALE, size).color(ring).absolute(0.0, 0.0));
+        .radius(HARDWARE_RADIUS)
+        .border(1.0, Color::TRANSPARENT)
+        .hover_border(p.control_hover_line)
+        .focus_border(accent.alpha(0.85))
+        .child(icon(&KNOB_SCALE, size).color(ring).absolute(0.0, 0.0))
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(size, size)
+                .shape(knob_collar_shape(size, p).view_box(KNOB_VIEW, KNOB_VIEW)),
+        );
     let arc = knob_arc_angles(spec.fraction, spec.arc);
     if arc.is_some() || spec.center_detent {
         let shape = knob_overlay_shape(size, arc, spec.center_detent, accent);
@@ -496,8 +582,63 @@ mod tests {
         let spec = KnobSpec::new(0.6, Color::WHITE, 44.0);
         assert_eq!(spec.arc, KnobArc::None);
         assert!(!spec.center_detent);
-        assert!(!spec.learning);
         assert_eq!(spec.size, 44.0);
         assert_eq!(knob_arc_angles(spec.fraction, spec.arc), None);
+    }
+
+    #[test]
+    fn knob_scale_keeps_only_the_twelve_oclock_center_tick() {
+        assert!(KNOB_SCALE.body.contains("M16 0.85V3.45"));
+        assert!(KNOB_SCALE.body.contains("A14.6 14.6 0 1 1 26.3 26.3"));
+        assert!(!KNOB_SCALE.body.contains("M7.13 24.87"));
+        assert!(!KNOB_SCALE.body.contains("4.62 27.38"));
+        assert!(!KNOB_SCALE.body.contains("M24.87 24.87"));
+        assert!(!KNOB_SCALE.body.contains("27.38 27.38"));
+    }
+
+    #[test]
+    fn arc_stroke_scales_with_dial_size_within_crisp_bounds() {
+        let compact = knob_arc_stroke(30.0);
+        let medium = knob_arc_stroke(44.0);
+        let large = knob_arc_stroke(56.0);
+        assert!(compact < medium && medium < large);
+        assert!(compact >= KNOB_ARC_STROKE_MIN);
+        assert!(large <= KNOB_ARC_STROKE_MAX);
+        // Arc stroke stays slightly wider than the ring stroke at every supported size.
+        for size in [30.0, 44.0, 56.0] {
+            let ring = knob_view_stroke(KNOB_RING_STROKE, size);
+            assert!(knob_arc_stroke(size) > ring);
+        }
+        // Non-finite sizes fall back to the view-box scale instead of panicking.
+        assert_eq!(knob_arc_stroke(f32::NAN), knob_arc_stroke(KNOB_VIEW));
+        assert_eq!(knob_arc_stroke(0.0), knob_arc_stroke(KNOB_VIEW));
+    }
+
+    #[test]
+    fn center_detent_notch_sits_inside_the_view_box_at_twelve_oclock() {
+        let points = radial_bar_points(
+            0.0,
+            KNOB_DETENT_INNER,
+            KNOB_DETENT_OUTER,
+            KNOB_DETENT_HALF_WIDTH,
+        );
+        assert_eq!(points.len(), 4);
+        for [x, y] in &points {
+            assert!(*x >= 0.0 && *x <= KNOB_VIEW, "x {x} outside view box");
+            assert!(*y >= 0.0 && *y <= KNOB_VIEW, "y {y} outside view box");
+        }
+        let xs: Vec<f32> = points.iter().map(|p| p[0]).collect();
+        let ys: Vec<f32> = points.iter().map(|p| p[1]).collect();
+        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(close(min_x, KNOB_CENTER - KNOB_DETENT_HALF_WIDTH));
+        assert!(close(max_x, KNOB_CENTER + KNOB_DETENT_HALF_WIDTH));
+        assert!(close(min_y, KNOB_CENTER - KNOB_DETENT_OUTER));
+        assert!(close(max_y, KNOB_CENTER - KNOB_DETENT_INNER));
+        // The notch begins below the view-box edge and crosses the ring at twelve o'clock.
+        assert!(min_y > 0.0);
+        assert!(min_y < KNOB_CENTER - KNOB_RING_RADIUS);
     }
 }

@@ -4,7 +4,7 @@
 //! never rebuilds the view.
 
 use crate::theme::{HARDWARE_RADIUS, Palette};
-use rune::{Drag, El, Live, Phase, ScrollPos, Tx, col, el};
+use rune::{Cursor, Drag, El, Live, Phase, ScrollPos, Tx, col, el};
 
 /// Track width, sized to fit inside a list's right inset.
 pub const SCROLL_BAR_W: f32 = 8.0;
@@ -111,6 +111,7 @@ pub fn with_scroll_bar<S: 'static>(
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(SCROLL_BAR_W)
         .fill(p.well)
+        .cursor(Cursor::Pointer)
         .live_opacity(&shown)
         .wheel_scrolls(wheel_key)
         .on_drag(move |_: &mut S, drag: &mut Drag, tx: &mut Tx| {
@@ -133,8 +134,9 @@ pub fn with_scroll_bar<S: 'static>(
                 .absolute(0.0, 0.0)
                 .size(SCROLL_THUMB_W, SCROLL_THUMB_MIN_H)
                 .radius(HARDWARE_RADIUS)
-                .fill(p.dim)
-                .hover_fill(p.muted)
+                .fill(p.muted.alpha(0.65))
+                .hover_fill(p.ink)
+                .cursor(Cursor::Pointer)
                 .live_rect(&thumb),
         );
     col()

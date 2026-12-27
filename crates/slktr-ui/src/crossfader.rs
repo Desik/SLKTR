@@ -59,9 +59,61 @@ pub fn crossfader_position_at(x: f32, width: f32) -> f32 {
     }
 }
 
+/// Number of calibration steps across the travel: seven ticks at steps `0..=6`.
+const CROSSFADER_TICK_STEPS: usize = 6;
+/// Height of the center detent tick, centered on the rail inside the 18 pt slider.
+const CROSSFADER_CENTRE_TICK_H: f32 = 14.0;
+/// Height of each end-stop tick, centered on the rail.
+const CROSSFADER_END_TICK_H: f32 = 10.0;
+/// Height of the intermediate cut-in guide ticks.
+const CROSSFADER_GUIDE_TICK_H: f32 = 4.0;
+/// Gap between the intermediate guide ticks and the top of the rail.
+const CROSSFADER_GUIDE_TICK_GAP: f32 = 4.0;
+
+/// Geometry `[x, y, w, h]` inside the slider of the calibration tick at `step` (`0..=6`,
+/// clamped): end stops straddle the rail, intermediate guide ticks sit just above it, and the
+/// centre detent is the tallest mark.
+fn crossfader_tick_rect(step: usize) -> [f32; 4] {
+    let step = step.min(CROSSFADER_TICK_STEPS);
+    let travel = crossfader_travel();
+    let track_y = (CROSSFADER_SLIDER_H - CROSSFADER_TRACK_H) * 0.5;
+    let centre_x = CROSSFADER_HANDLE_W * 0.5
+        + (travel - CROSSFADER_HANDLE_W) * step as f32 / CROSSFADER_TICK_STEPS as f32;
+    match step {
+        0 | 6 => [
+            centre_x - 1.0,
+            track_y - (CROSSFADER_END_TICK_H - CROSSFADER_TRACK_H) * 0.5,
+            2.0,
+            CROSSFADER_END_TICK_H,
+        ],
+        3 => [
+            centre_x - 1.0,
+            (CROSSFADER_SLIDER_H - CROSSFADER_CENTRE_TICK_H) * 0.5,
+            2.0,
+            CROSSFADER_CENTRE_TICK_H,
+        ],
+        _ => [
+            centre_x - 0.5,
+            track_y - CROSSFADER_GUIDE_TICK_GAP,
+            1.0,
+            CROSSFADER_GUIDE_TICK_H,
+        ],
+    }
+}
+
+/// Colour of the calibration tick at `step`: the centre detent is full ink, the end stops are a
+/// lighter ink and the intermediate guides are muted.
+fn crossfader_tick_color(p: &Palette, step: usize) -> Color {
+    match step {
+        3 => p.ink,
+        0 | CROSSFADER_TICK_STEPS => p.ink.alpha(0.7),
+        _ => p.muted.alpha(0.8),
+    }
+}
+
 /// The paint layers inside the crossfader slider, in v0.2.0 order: recessed rail, optional
-/// AutoDJ sweep tint, seven calibration ticks (centre taller and brighter) and the cap as the
-/// last child so ticks never paint over it.
+/// AutoDJ sweep tint, seven calibration ticks (end stops at Deck A / Deck B, cut-in guides and a
+/// taller ink centre detent) and the cap as the last child so ticks never paint over it.
 ///
 /// `fraction` is the current `0..=1` position used for the cap's static layout alongside the
 /// live `thumb` rect. `auto_sweeping` paints the translucent green tint (v0.2.0
@@ -87,7 +139,8 @@ pub fn crossfader_track_children<S: 'static>(
         .size(travel, track_h)
         .radius(1.0)
         .fill(p.well)
-        .border(1.0, p.line);
+        .border(1.0, p.line)
+        .outline(1.0, 0.0, p.well);
     children.push(rail);
     if auto_sweeping {
         children.push(
@@ -97,25 +150,26 @@ pub fn crossfader_track_children<S: 'static>(
                 .fill(p.green.alpha(0.28)),
         );
     }
-    // Sparse calibration ticks sit just above the slot; the centre detent is twice as wide and
-    // runs the full slot height so it stays readable as the cap travels away from centre.
-    for step in 0..=6 {
-        let x = handle_w * 0.5 + (travel - handle_w) * step as f32 / 6.0;
-        let centre = step == 3;
+    // Sparse calibration ticks sit alongside the rail; the centre detent is the tallest and
+    // brightest so it stays unmistakable as the cap travels away from centre.
+    for step in 0..=CROSSFADER_TICK_STEPS {
+        let [x, y, w, h] = crossfader_tick_rect(step);
         children.push(
-            el().absolute(x - if centre { 1.0 } else { 0.5 }, track_y - 4.0)
-                .size(
-                    if centre { 2.0 } else { 1.0 },
-                    if centre { 12.0 } else { 4.0 },
-                )
-                .fill(if centre { p.ink } else { p.muted }),
+            el().absolute(x, y)
+                .size(w, h)
+                .fill(crossfader_tick_color(p, step)),
         );
     }
     // Thumb is the last child so ticks and the slot never paint over or obstruct it.
-    let (thumb_fill, thumb_border, thumb_center): (Color, Color, Color) = if auto_owned {
-        (p.green.alpha(0.26), p.green, p.ink)
+    let (thumb_fill, thumb_hover_fill, thumb_border, thumb_hover_border): (
+        Color,
+        Color,
+        Color,
+        Color,
+    ) = if auto_owned {
+        (p.green.alpha(0.26), p.green.alpha(0.4), p.green, p.green)
     } else {
-        (p.panel_hi, p.muted, p.ink)
+        (p.panel_hi, p.control_hover, p.control_hover_line, p.muted)
     };
     children.push(
         el().absolute(handle_left, handle_y)
@@ -124,8 +178,10 @@ pub fn crossfader_track_children<S: 'static>(
             .radius(HARDWARE_RADIUS)
             .fill(thumb_fill)
             .border(1.0, thumb_border)
+            .hover_fill(thumb_hover_fill)
+            .hover_border(thumb_hover_border)
             .live_rect(thumb)
-            .child(el().size(2.0, 12.0).fill(thumb_center)),
+            .child(el().size(2.0, 12.0).fill(p.ink)),
     );
     children
 }
@@ -188,5 +244,52 @@ mod tests {
         assert_eq!(crossfader_position_at(10.0, 0.0), 0.0);
         assert_eq!(crossfader_position_at(10.0, f32::NAN), 0.0);
         assert_eq!(crossfader_position_at(f32::NAN, width), 0.0);
+    }
+
+    #[test]
+    fn ticks_stay_inside_the_slider_and_align_with_the_cap_centres() {
+        let travel = crossfader_travel();
+        let mut centres = Vec::new();
+        for step in 0..=CROSSFADER_TICK_STEPS {
+            let [x, y, w, h] = crossfader_tick_rect(step);
+            assert!(x >= 0.0 && x + w <= travel, "step {step} leaves travel");
+            assert!(
+                y >= 0.0 && y + h <= CROSSFADER_SLIDER_H,
+                "step {step} leaves slider"
+            );
+            let centre = x + w * 0.5;
+            let expected = crossfader_thumb_rect(step as f32 / 6.0)[0] + CROSSFADER_HANDLE_W * 0.5;
+            assert!(
+                close(centre, expected),
+                "step {step} centre drifts from cap centre"
+            );
+            centres.push(centre);
+        }
+        // Seven evenly spaced ticks, symmetric around the rail centre.
+        for pair in centres.windows(2) {
+            assert!(close(
+                pair[1] - pair[0],
+                (travel - CROSSFADER_HANDLE_W) / 6.0
+            ));
+        }
+        assert!(close(centres[0] + centres[6], travel));
+        // Step 3 is the unmistakable centre detent: widest, tallest and full ink.
+        let [cx, cy, cw, ch] = crossfader_tick_rect(3);
+        let [gx, _, gw, gh] = crossfader_tick_rect(2);
+        let [ex, ey, ew, eh] = crossfader_tick_rect(0);
+        assert!(ex < gx);
+        assert!(cw > gw && ch > gh);
+        assert!(ew > gw && eh > gh);
+        assert!(close(cx + cw * 0.5, travel * 0.5));
+        assert!(close(cy + ch * 0.5, CROSSFADER_SLIDER_H * 0.5));
+        assert!(close(ey + eh * 0.5, CROSSFADER_SLIDER_H * 0.5));
+        // Step indices past the calibration range clamp to the Deck B end stop.
+        assert_eq!(crossfader_tick_rect(99), crossfader_tick_rect(6));
+        // Colours: centre full ink, end stops lighter ink, guides muted.
+        let p = &crate::theme::MATTE;
+        assert_eq!(crossfader_tick_color(p, 3), p.ink);
+        assert_eq!(crossfader_tick_color(p, 0), p.ink.alpha(0.7));
+        assert_eq!(crossfader_tick_color(p, 6), p.ink.alpha(0.7));
+        assert_eq!(crossfader_tick_color(p, 1), p.muted.alpha(0.8));
     }
 }
