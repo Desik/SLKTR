@@ -2,8 +2,8 @@
 
 use super::controls::{
     WheelControl, band_fader, compact_knob, crossfader_widget, fx_preset_step_pill,
-    momentary_button, power_button, segmented_horizontal, stacked_compact_knob, stacked_knob,
-    tiny_button,
+    module_header_label, momentary_button, power_button, segmented_horizontal,
+    stacked_compact_knob, stacked_knob, tiny_button,
 };
 use super::learn::LearnControl;
 use super::theme::{
@@ -37,12 +37,13 @@ const BYPASSED_OPACITY: f32 = 0.50;
 /// space-evenly. The dual rack grows the rows with its knobs.
 const CARD_HEADER_H: f32 = 32.0;
 const CARD_TITLE_H: f32 = 21.0;
-const CARD_ROW_H: f32 = 58.0;
+const CARD_ROW_H: f32 = 55.0;
 const CARD_GAP: f32 = 2.0;
+const CARD_TOP_PAD: f32 = 5.0;
 const CARD_BOTTOM_PAD: f32 = 1.0;
 const CARD_KNOB: f32 = 26.0;
-/// The dual rack keeps one 58 pt control row per card at the minimum height: header 32 + gap 2 +
-/// two 58 pt rows + bottom pad 1 + rack vertical padding 6 = 157, with 1 pt slack at 158.
+/// The dual rack keeps two 55 pt control rows per card at the minimum height: top pad 5 + header
+/// 32 + gap 2 + two 55 pt rows + bottom pad 1 + rack vertical padding 6 = 156, inside 158.
 const RACK_H: f32 = 158.0;
 
 /// Shared outer size of every rack column-four stack (TAPE ECHO's 2x2 grid, REVERB's two
@@ -169,6 +170,7 @@ fn card_root(children: impl IntoIterator<Item = El>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .gap(CARD_GAP)
+        .pt(CARD_TOP_PAD)
         .pb(CARD_BOTTOM_PAD)
         .children(children)
 }
@@ -299,7 +301,7 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     );
 
     let title_group = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(
-        label(&title, TYPE_SECTION_TITLE, 800.0, p.ink)
+        module_header_label(&title, TYPE_SECTION_TITLE - 2.0, 800.0, p.ink)
             .truncate()
             .grow(1.0)
             .min_w(0.0),
@@ -776,7 +778,12 @@ fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: 
             power_button(p, id.key(), title, id, state.params.get_bool(id), accent)
                 .learn_press(state, id),
         )
-        .child(label(title, TYPE_PANEL_TITLE, 750.0, p.ink))
+        .child(module_header_label(
+            title,
+            TYPE_PANEL_TITLE - 2.0,
+            800.0,
+            p.ink,
+        ))
 }
 
 /// TAPE ECHO: TIME/FB/TONE/SAT on the top row, MOD/→VERB/RET plus a 2x2 SYNC / division /

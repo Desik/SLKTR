@@ -225,7 +225,9 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         .label("QUEUE")
         .checked(queue_open)
         .focusable(true)
-        .size(if c { 62.0 } else { 90.0 }, 22.0)
+        // Always wide enough for the icon, `QUEUE` caption and count badge together, at every
+        // viewport width, so the icon never collapses away.
+        .size(92.0, 22.0)
         .shrink_by(0.0)
         .center()
         .px(4.0)
@@ -241,11 +243,8 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         })
         .cursor(Cursor::Pointer)
         .tooltip(TooltipId::LibraryQueueToggle)
-        .on_press(State::toggle_queue_panel);
-    if c {
-        queue =
-            queue.child(rune::icon(&super::icons::QUEUE, super::theme::ICON_LG).color(queue_ink));
-    }
+        .on_press(State::toggle_queue_panel)
+        .child(rune::icon(&super::icons::QUEUE, super::theme::ICON_LG).color(queue_ink));
     let badge = el()
         .px(3.0)
         .radius(3.0)

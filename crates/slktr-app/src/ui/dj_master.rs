@@ -22,10 +22,10 @@ const SIDE_COLUMN_WIDTH: f32 = 60.0;
 const CENTER_COLUMN_WIDTH: f32 = 92.0;
 /// Slot width for the four center knobs.
 const CENTER_KNOB_SLOT_WIDTH: f32 = 72.0;
-/// Enlarged dial diameter (~25% larger) for all four center knobs in the tall Master panel.
-const CENTER_DIAL_SIZE: f32 = 27.0;
-/// Enlarged dial diameter (~25% larger) for all four side-column knobs in both FX and ISO modes.
-const SIDE_DIAL_SIZE: f32 = 30.0;
+/// Dial diameter for all four center knobs in the tall Master panel (+20% for Phase 8 polish).
+const CENTER_DIAL_SIZE: f32 = 33.0;
+/// Dial diameter for all four side-column knobs in both FX and ISO modes (+20% for Phase 8).
+const SIDE_DIAL_SIZE: f32 = 36.0;
 /// Enlarged width of each vertical LED channel meter bar.
 pub(super) const METER_WIDTH: f32 = 14.0;
 /// Horizontal GR ladder geometry in the top-center readout chip.

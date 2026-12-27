@@ -2,7 +2,7 @@
 //! EDIT PAD mode), and the droppable waveform start scrubber.
 
 use super::actions::choose_sample;
-use super::controls::{KnobLayout, dropdown_trigger, knob_with_format};
+use super::controls::{KnobLayout, dropdown_trigger, knob_with_format, module_header_label};
 use super::learn::LearnControl;
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette,
@@ -839,7 +839,12 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
             row()
                 .items_center()
                 .gap(6.0)
-                .child(label("SAMPLE PLAYER", TYPE_PANEL_TITLE, 750.0, p.ink))
+                .child(module_header_label(
+                    "SAMPLE PLAYER",
+                    TYPE_PANEL_TITLE - 2.0,
+                    800.0,
+                    p.ink,
+                ))
                 .child(
                     dropdown_trigger(state, p, DropdownId::SampleKit, p.amber, 140.0)
                         .h(22.0)

@@ -4,7 +4,7 @@
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
 
-use super::icons::{MENU, MODIFIED_MARKER, POWER_OFF, POWER_ON};
+use super::icons::{MENU_DOWN, MODIFIED_MARKER, POWER_OFF, POWER_ON};
 pub(super) use super::icons::{MINUS as MINUS_ICON, PLUS as PLUS_ICON};
 use super::learn::LearnControl;
 use super::theme::{
@@ -82,6 +82,14 @@ where
     slktr_ui::button::tiny_button(p, key, caption, active, accent, on_press)
 }
 
+/// Uppercase module header silkscreen: smaller caps with a touch of positive tracking so the
+/// reduced headings stay crisp and readable.
+pub(crate) fn module_header_label(title: &str, size: f32, weight: f32, color: Color) -> El {
+    text(title.to_owned())
+        .font(TextStyle::new(size, weight).tracking(0.4))
+        .color(color)
+}
+
 pub(super) fn deck_state_button<F>(
     p: &Palette,
     key: impl Into<String>,
@@ -155,9 +163,11 @@ where
     slktr_ui::popover::popover_segmented_button(p, key, caption, active, accent, on_press)
 }
 
-/// Compact `20 pt` FX preset pill: the active preset name on the left and a menu glyph on the
-/// right. Left-click opens the preset popover, right-click steps forward (`Shift` steps back),
-/// and the mouse wheel steps through presets while the pointer rests on the pill.
+/// Compact `20 pt` FX preset pill: the active preset name on the left and, on wide windows
+/// (`>= 1480 pt`), a solid downward triangle on the right. Narrow windows show text only so the
+/// preset name keeps the full pill width. Left-click opens the preset popover, right-click steps
+/// forward (`Shift` steps back), and the mouse wheel steps through presets while the pointer
+/// rests on the pill.
 pub(crate) fn fx_preset_step_pill(
     state: &State,
     p: &Palette,
@@ -235,12 +245,15 @@ pub(crate) fn fx_preset_step_pill(
                 .shrink_by(0.0),
         );
     }
-    pill.child(
-        icon(&MENU, ICON_SM)
-            .color(text_color)
-            .group_color(accent)
-            .shrink_by(0.0),
-    )
+    if state.window_size()[0] >= 1480.0 {
+        pill = pill.child(
+            icon(&MENU_DOWN, ICON_SM)
+                .color(text_color)
+                .group_color(accent)
+                .shrink_by(0.0),
+        );
+    }
+    pill
 }
 
 /// Square enable switch used beside rack and master insert titles.
@@ -1553,12 +1566,6 @@ static STAR_OUTLINE: rune::Icon = rune::Icon {
     body: r#"<path d="M8 1.7l1.85 3.75 4.15.6-3 2.92.71 4.13L8 11.15 4.29 13.1 5 8.97 2 6.05l4.15-.6L8 1.7z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
 };
 
-static STAR_FILLED: rune::Icon = rune::Icon {
-    name: "slktr-star-filled",
-    view: 16.0,
-    body: r#"<path d="M8 1.7l1.85 3.75 4.15.6-3 2.92.71 4.13L8 11.15 4.29 13.1 5 8.97 2 6.05l4.15-.6L8 1.7z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>"#,
-};
-
 fn dropdown_row(
     state: &State,
     p: &Palette,
@@ -1643,17 +1650,11 @@ fn dropdown_row(
         return built.child(marker).child(select_label).w_full();
     };
     let select_row = built.child(select_label);
-    let starred = state.is_fx_preset_favorite(module, preset_index);
-    let fav_count = state.fx_preset_favorites(module).len();
+    let favorites = state.fx_preset_favorites(module);
+    let favorite_slot = favorites.iter().position(|&index| index == preset_index);
+    let starred = favorite_slot.is_some();
     let max_favs = module.max_favorites();
-    let can_star = starred || fav_count < max_favs;
-    let star_color = if starred {
-        accent
-    } else if can_star {
-        p.muted
-    } else {
-        p.dim.alpha(0.45)
-    };
+    let can_star = starred || favorites.len() < max_favs;
     let star_title = if starred {
         "Remove favorite"
     } else if can_star {
@@ -1680,8 +1681,26 @@ fn dropdown_row(
         })
         .on_press(move |state: &mut State| {
             state.toggle_fx_preset_favorite(module, preset_index);
-        })
-        .child(icon(if starred { &STAR_FILLED } else { &STAR_OUTLINE }, ICON_SM).color(star_color));
+        });
+    let star_btn = if let Some(slot) = favorite_slot {
+        // Favorited rows wear the same numbered tinted square as the module header favorites.
+        let caption = (slot + 1).clamp(1, 4);
+        star_btn.child(
+            el().size(20.0, 20.0)
+                .radius(HARDWARE_RADIUS)
+                .fill(accent.alpha(0.20))
+                .center()
+                .child(super::theme::mono(
+                    caption.to_string(),
+                    TYPE_BUTTON_SMALL,
+                    750.0,
+                    p.ink,
+                )),
+        )
+    } else {
+        let star_color = if can_star { p.muted } else { p.dim.alpha(0.45) };
+        star_btn.child(icon(&STAR_OUTLINE, ICON_SM).color(star_color))
+    };
     row()
         .w_full()
         .h(DROPDOWN_ROW_H)

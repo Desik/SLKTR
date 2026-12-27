@@ -44,6 +44,11 @@ const ZOOM_WAVE_H: f32 = 92.0;
 const OVERVIEW_WAVE_H: f32 = 42.0;
 /// Top/bottom indicator bands that keep overview bars crisp and centered.
 const OVERVIEW_BAND: f32 = 4.0;
+/// Inset of the zoomed waveform canvas inside its 1 px well border, leaving a crisp gap so
+/// painting never overlaps the container edge.
+const WAVE_WELL_INSET: f32 = 1.0;
+/// Inset of the slim overview wave, shading and marker layers inside the 1 px well border.
+const OVERVIEW_CONTENT_INSET: f32 = 2.0;
 /// Overview hardware columns (three of the engine's 384 buckets each).
 const OVERVIEW_COLUMNS: usize = 128;
 /// Compact FILE / LIVE / handoff / swap source switches.
@@ -1804,7 +1809,12 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         move |[width, height], _scale, shape| draw_zoom_wave(shape, width, height, &data),
     )
     .key(format!("dj-deck-{deck}-zoom-canvas"))
-    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    .pin(
+        Some(WAVE_WELL_INSET),
+        Some(WAVE_WELL_INSET),
+        Some(WAVE_WELL_INSET),
+        Some(WAVE_WELL_INSET),
+    )
     .inert();
     let mut well = el()
         .key(format!("dj-deck-{deck}-zoom-wave"))
@@ -1822,6 +1832,7 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         .border(1.0, p.line)
         .clip_x()
         .clip_y()
+        .clip_rounded(HARDWARE_RADIUS)
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
@@ -2151,9 +2162,9 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     let mut wave = row()
         .key(format!("dj-deck-{deck}-overview-wave"))
         .pin(
-            Some(1.0),
+            Some(OVERVIEW_CONTENT_INSET),
             Some(OVERVIEW_BAND),
-            Some(1.0),
+            Some(OVERVIEW_CONTENT_INSET),
             Some(OVERVIEW_BAND),
         )
         .items_center()
@@ -2207,6 +2218,7 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         .border(1.0, p.line)
         .clip_x()
         .clip_y()
+        .clip_rounded(HARDWARE_RADIUS)
         .cursor(Cursor::Pointer)
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.w > 0.0 {
@@ -2216,7 +2228,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
         .child(wave)
         .child(
             el().key(format!("dj-deck-{deck}-overview-center"))
-                .pin(Some(1.0), Some(0.0), Some(1.0), Some(0.0))
+                .pin(
+                    Some(OVERVIEW_CONTENT_INSET),
+                    Some(OVERVIEW_CONTENT_INSET),
+                    Some(OVERVIEW_CONTENT_INSET),
+                    Some(OVERVIEW_CONTENT_INSET),
+                )
                 .center()
                 .inert()
                 .child(el().w_full().h(1.0).fill(p.line.alpha(0.8))),
@@ -2229,7 +2246,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
             well = well.child(
                 row()
                     .key(format!("dj-deck-{deck}-overview-cue"))
-                    .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                    .pin(
+                        Some(OVERVIEW_CONTENT_INSET),
+                        Some(OVERVIEW_CONTENT_INSET),
+                        Some(OVERVIEW_CONTENT_INSET),
+                        Some(OVERVIEW_CONTENT_INSET),
+                    )
                     .items_center()
                     .child(el().grow(position.max(0.0001)))
                     .child(el().w(2.0).h_full().fill(p.amber))
@@ -2239,7 +2261,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     }
     well = well.child(
         el().key(format!("dj-deck-{deck}-overview-played"))
-            .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+            .pin(
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+            )
             .fill(accent.alpha(0.22))
             .origin(0.0, 0.5)
             .live_w_frac(&state.live_progress[deck])
@@ -2260,7 +2287,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 )
             })
             .key(format!("dj-deck-{deck}-overview-loop-band"))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pin(
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+            )
             .inert(),
         );
     }
@@ -2270,7 +2302,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 deck::draw_wave_overlay(&overlay, width, height)
             })
             .key(format!("dj-deck-{deck}-overview-overlay"))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pin(
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+            )
             .inert(),
         );
     }
@@ -2290,7 +2327,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 )
             })
             .key(format!("dj-deck-{deck}-overview-loop-rails"))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pin(
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+            )
             .inert(),
         );
     }
@@ -2308,7 +2350,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
             .role("img")
             .label("AutoDJ mix-out point")
             .key(format!("dj-deck-{deck}-overview-mixout"))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pin(
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+                Some(OVERVIEW_CONTENT_INSET),
+            )
             .inert(),
         );
     }

@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 use super::controls::{
-    dropdown_trigger, momentary_button, power_button, segmented_horizontal, stacked_compact_knob,
-    tiny_button,
+    dropdown_trigger, module_header_label, momentary_button, power_button, segmented_horizontal,
+    stacked_compact_knob, tiny_button,
 };
 use super::learn::LearnControl;
 use super::theme::{
@@ -96,7 +96,12 @@ pub(crate) fn mic_strip(state: &State) -> El {
                             )
                             .learn_press(state, ParamId::MIC_ENABLED),
                         )
-                        .child(label("MIC", TYPE_PANEL_TITLE, 800.0, p.ink)),
+                        .child(module_header_label(
+                            "MIC",
+                            TYPE_PANEL_TITLE - 2.0,
+                            800.0,
+                            p.ink,
+                        )),
                 )
                 .child(status_badge(badge_text, badge_color).key("mic-capture-badge")),
         )

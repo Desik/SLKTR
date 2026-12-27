@@ -54,6 +54,9 @@ const MAX_GAIN: f32 = 2.0;
 const STEM_BADGE_PADDING: f32 = 6.0;
 /// Gap between the `[M]` and `[S]` badges on one lane.
 const STEM_BADGE_GAP: f32 = 2.0;
+/// Default boundary inset `[left, top, right, bottom]` in points so painted peaks, bars, dividers
+/// and playheads stay strictly inside a 1 px well border.
+pub const WAVEFORM_BOUNDARY_INSET: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
 /// Linear-sRGB colour helper for the skin-independent waveform presets.
 const fn lin(r: f32, g: f32, b: f32) -> Color {
@@ -422,6 +425,7 @@ fn layer_amplitudes(column: &WaveformColumn, layer: Layer) -> (f32, f32) {
 /// Shared coordinate and sample context for painting one lane inside a waveform shape.
 #[derive(Clone, Copy)]
 struct LaneContext<'a> {
+    left: f32,
     width: f32,
     col_w: f32,
     subpixel: f32,
@@ -440,6 +444,7 @@ struct LaneContext<'a> {
 impl LaneContext<'_> {
     #[allow(clippy::too_many_arguments)]
     fn new(
+        left: f32,
         width: f32,
         col_w: f32,
         subpixel: f32,
@@ -454,6 +459,7 @@ impl LaneContext<'_> {
     ) -> LaneContext<'_> {
         let bar_w = (col_w * BAR_WIDTH_FRACTION).max(MIN_BAR_WIDTH);
         LaneContext {
+            left,
             width,
             col_w,
             subpixel,
@@ -580,6 +586,7 @@ fn paint_pass(
     };
 
     let mut batch = TriangleBatch::new(ctx.center_y, ctx.end + 1);
+    let right_limit = ctx.left + ctx.width;
     match ctx.style {
         WaveformStyle::Continuous => {
             // Sample the silhouette at column centers and join consecutive samples with shared
@@ -588,40 +595,40 @@ fn paint_pass(
             let mut knots: Vec<(f32, f32)> = Vec::with_capacity(ctx.end + 2);
             let mut right_edge: Option<(f32, f32)> = None;
             for (index, column) in ctx.columns.iter().take(ctx.end).enumerate() {
-                let x = column_x(index, ctx.col_w, ctx.subpixel);
-                if x >= ctx.width || x + ctx.col_w <= 0.0 {
+                let x = ctx.left + column_x(index, ctx.col_w, ctx.subpixel);
+                if x >= right_limit || x + ctx.col_w <= ctx.left {
                     continue;
                 }
                 let center_x = x + ctx.col_w * 0.5;
                 let half = sample_half(column, layer, use_rms, ctx.max_half);
                 if knots.is_empty() {
-                    knots.push((0.0, half));
+                    knots.push((ctx.left, half));
                 }
-                if center_x <= 0.0 {
+                if center_x <= ctx.left {
                     // The column center sits just left of the lane: the left edge carries its
                     // sample instead, keeping the ribbon flat into the well's left border.
                     knots[0].1 = half;
-                } else if center_x < ctx.width {
+                } else if center_x < right_limit {
                     knots.push((center_x, half));
                 } else {
                     // Interpolate the right border between the last knot and this off-lane sample.
-                    let (last_x, last_half) = *knots.last().unwrap_or(&(0.0, half));
+                    let (last_x, last_half) = *knots.last().unwrap_or(&(ctx.left, half));
                     let span = center_x - last_x;
                     let t = if span > 0.0 {
-                        ((ctx.width - last_x) / span).clamp(0.0, 1.0)
+                        ((right_limit - last_x) / span).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
-                    right_edge = Some((ctx.width, last_half + (half - last_half) * t));
+                    right_edge = Some((right_limit, last_half + (half - last_half) * t));
                     break;
                 }
             }
             if let Some(edge) = right_edge {
                 knots.push(edge);
             } else if let Some(&(last_x, last_half)) = knots.last()
-                && last_x < ctx.width
+                && last_x < right_limit
             {
-                knots.push((ctx.width, last_half));
+                knots.push((right_limit, last_half));
             }
             for pair in knots.windows(2) {
                 let ((x0, h0), (x1, h1)) = (pair[0], pair[1]);
@@ -630,13 +637,13 @@ fn paint_pass(
         }
         WaveformStyle::Bars => {
             for (index, column) in ctx.columns.iter().take(ctx.end).enumerate() {
-                let x = column_x(index, ctx.col_w, ctx.subpixel);
-                if x >= ctx.width || x + ctx.col_w <= 0.0 {
+                let x = ctx.left + column_x(index, ctx.col_w, ctx.subpixel);
+                if x >= right_limit || x + ctx.col_w <= ctx.left {
                     continue;
                 }
                 let half = sample_half(column, layer, use_rms, ctx.max_half);
-                let left = x + ctx.bar_inset;
-                let right = left + ctx.bar_w;
+                let left = (x + ctx.bar_inset).clamp(ctx.left, right_limit);
+                let right = (x + ctx.bar_inset + ctx.bar_w).clamp(ctx.left, right_limit);
                 batch.push_quad(left, right, half, half, color_at(x + ctx.col_w * 0.5));
             }
         }
@@ -697,42 +704,45 @@ fn paint_composite_pass(
     };
 
     let mut batch = TriangleBatch::new(ctx.center_y, (ctx.end + 1) * 2);
+    let right_limit = ctx.left + ctx.width;
     match ctx.style {
         WaveformStyle::Continuous => {
             let mut knots: Vec<(f32, f32, usize)> = Vec::with_capacity(ctx.end + 2);
             let mut right_edge: Option<(f32, f32, usize)> = None;
             for (index, column) in ctx.columns.iter().take(ctx.end).enumerate() {
-                let x = column_x(index, ctx.col_w, ctx.subpixel);
-                if x >= ctx.width || x + ctx.col_w <= 0.0 {
+                let x = ctx.left + column_x(index, ctx.col_w, ctx.subpixel);
+                if x >= right_limit || x + ctx.col_w <= ctx.left {
                     continue;
                 }
                 let center_x = x + ctx.col_w * 0.5;
                 let (half, layer_index) = sample(column);
                 if knots.is_empty() {
-                    knots.push((0.0, half, layer_index));
+                    knots.push((ctx.left, half, layer_index));
                 }
-                if center_x <= 0.0 {
-                    knots[0] = (0.0, half, layer_index);
-                } else if center_x < ctx.width {
+                if center_x <= ctx.left {
+                    knots[0] = (ctx.left, half, layer_index);
+                } else if center_x < right_limit {
                     knots.push((center_x, half, layer_index));
                 } else {
-                    let (last_x, last_half, _) = *knots.last().unwrap_or(&(0.0, half, layer_index));
+                    let (last_x, last_half, _) =
+                        *knots.last().unwrap_or(&(ctx.left, half, layer_index));
                     let span = center_x - last_x;
                     let t = if span > 0.0 {
-                        ((ctx.width - last_x) / span).clamp(0.0, 1.0)
+                        ((right_limit - last_x) / span).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
-                    right_edge = Some((ctx.width, last_half + (half - last_half) * t, layer_index));
+                    right_edge =
+                        Some((right_limit, last_half + (half - last_half) * t, layer_index));
                     break;
                 }
             }
             if let Some(edge) = right_edge {
                 knots.push(edge);
             } else if let Some(&(last_x, last_half, last_index)) = knots.last()
-                && last_x < ctx.width
+                && last_x < right_limit
             {
-                knots.push((ctx.width, last_half, last_index));
+                knots.push((right_limit, last_half, last_index));
             }
             for pair in knots.windows(2) {
                 let (x0, h0, index0) = pair[0];
@@ -758,16 +768,16 @@ fn paint_composite_pass(
         }
         WaveformStyle::Bars => {
             for (index, column) in ctx.columns.iter().take(ctx.end).enumerate() {
-                let x = column_x(index, ctx.col_w, ctx.subpixel);
-                if x >= ctx.width || x + ctx.col_w <= 0.0 {
+                let x = ctx.left + column_x(index, ctx.col_w, ctx.subpixel);
+                if x >= right_limit || x + ctx.col_w <= ctx.left {
                     continue;
                 }
                 let (half, layer_index) = sample(column);
                 if half <= 0.0 {
                     continue;
                 }
-                let left = x + ctx.bar_inset;
-                let right = left + ctx.bar_w;
+                let left = (x + ctx.bar_inset).clamp(ctx.left, right_limit);
+                let right = (x + ctx.bar_inset + ctx.bar_w).clamp(ctx.left, right_limit);
                 let color =
                     layer_color_at(ctx, layers[layer_index], base_alpha, x + ctx.col_w * 0.5);
                 batch.push_quad(left, right, half, half, color);
@@ -942,6 +952,7 @@ const PERCENT_GLYPH: [u8; 5] = [0b101, 0b001, 0b010, 0b100, 0b101];
 /// a muted or solo-dimmed `StemSplit` lane.
 fn draw_stem_opacity(
     mut shape: Shape,
+    left: f32,
     lane_top: f32,
     lane_h: f32,
     width: f32,
@@ -972,8 +983,8 @@ fn draw_stem_opacity(
 
     let cells_w = count * 4 - 1;
     let pixel_w = cells_w as f32 * scale;
-    let start_x = (width - STEM_BADGE_PADDING - pixel_w).round();
-    if start_x < STEM_BADGE_PADDING {
+    let start_x = left + (width - STEM_BADGE_PADDING - pixel_w).round();
+    if start_x < left + STEM_BADGE_PADDING {
         return shape;
     }
     let top_y = (lane_top + (lane_h - 5.0 * scale) * 0.5).round();
@@ -1010,8 +1021,10 @@ fn draw_stem_opacity(
 /// knocked-out `well` glyph. Inactive badges stay as recessed `well` tiles with a crisp 1 px
 /// border and layer-coloured glyph. Badges start at `STEM_BADGE_PADDING` (`6 pt`) and clear the
 /// right readout so neither side clips on any lane.
+#[allow(clippy::too_many_arguments)]
 fn draw_stem_badge(
     mut shape: Shape,
+    left: f32,
     lane_top: f32,
     lane_h: f32,
     width: f32,
@@ -1026,8 +1039,8 @@ fn draw_stem_badge(
     if size < 7.0 {
         return shape;
     }
-    let x0 = STEM_BADGE_PADDING;
-    if width < x0 + size * 2.0 + STEM_BADGE_GAP + STEM_BADGE_PADDING {
+    let x0 = left + STEM_BADGE_PADDING;
+    if width < STEM_BADGE_PADDING * 2.0 + size * 2.0 + STEM_BADGE_GAP {
         return shape;
     }
     let y0 = (lane_top + (lane_h - size) * 0.5).round();
@@ -1058,6 +1071,7 @@ fn draw_stem_badge(
     if layer.dimmed {
         shape = draw_stem_opacity(
             shape,
+            left,
             lane_top,
             lane_h,
             width,
@@ -1068,9 +1082,11 @@ fn draw_stem_badge(
     shape
 }
 
-/// Paints the crisp `ink` playhead rule at `playhead_x`.
+/// Paints the crisp `ink` playhead rule at `playhead_x`, clamped inside the inset drawing rect.
 fn draw_playhead(
     shape: Shape,
+    left: f32,
+    top: f32,
     width: f32,
     height: f32,
     playhead_x: Option<f32>,
@@ -1083,15 +1099,16 @@ fn draw_playhead(
     if line_w <= 0.0 {
         return shape;
     }
-    let left = (x - line_w * 0.5).clamp(0.0, (width - line_w).max(0.0));
-    shape.rect([left, 0.0, line_w, height], ink.alpha(0.92))
+    let line_left = (x - line_w * 0.5).clamp(left, (left + width - line_w).max(left));
+    shape.rect([line_left, top, line_w, height], ink.alpha(0.92))
 }
 
-/// Paints a complete waveform on top of `shape`, laid out in a `width` by `height` box.
+/// Paints a complete waveform on top of `shape`, laid out in a `width` by `height` box inset by
+/// [`WAVEFORM_BOUNDARY_INSET`] on every side.
 ///
 /// Invalid sizes (`<= 0.0` or non-finite) and empty column slices return `shape` unchanged.
-/// Column `index` is placed at [`column_x`] on the fixed `col_width = width / visible_columns`
-/// pitch, with no integer snapping. Columns completely outside `[-col_w, width]` are skipped.
+/// Column `index` is placed at [`column_x`] on the fixed `col_width = inner_width / visible_columns`
+/// pitch, with no integer snapping. Columns completely outside `[-col_w, inner_width]` are skipped.
 ///
 /// `Continuous` paints tight touching columns as one seamless ribbed silhouette through the
 /// column centers; `Bars` paints centered `max(col_w * 0.68, 1.0)` hardware bars. Every layer
@@ -1101,7 +1118,23 @@ fn draw_playhead(
 /// badges on the left and a ghost-opacity percentage readout on dimmed lanes. When
 /// `playhead_fraction` is `Some`, columns left of the playhead dim and a crisp `ink` playhead rule
 /// is painted last.
-pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformSpec<'_>) -> Shape {
+pub fn draw_waveform(shape: Shape, width: f32, height: f32, spec: &WaveformSpec<'_>) -> Shape {
+    draw_waveform_inset(shape, width, height, WAVEFORM_BOUNDARY_INSET, spec)
+}
+
+/// Paints a complete waveform inset from the caller's box by `inset = [left, top, right, bottom]`
+/// points, clamping every peak, bar, divider, badge and playhead inside the resulting rectangle so
+/// geometry never touches or crosses the caller's edges (such as a 1 px well border).
+///
+/// Non-finite or negative inset edges count as zero; an inset that consumes the whole box returns
+/// `shape` unchanged. See [`draw_waveform`] for the painting modes.
+pub fn draw_waveform_inset(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    inset: [f32; 4],
+    spec: &WaveformSpec<'_>,
+) -> Shape {
     if !width.is_finite()
         || !height.is_finite()
         || width <= 0.0
@@ -1110,8 +1143,23 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
     {
         return shape;
     }
+    let sanitize = |edge: f32| {
+        if edge.is_finite() && edge > 0.0 {
+            edge
+        } else {
+            0.0
+        }
+    };
+    let [inset_left, inset_top, inset_right, inset_bottom] = inset.map(sanitize);
+    let left = inset_left;
+    let top = inset_top;
+    let inner_w = width - inset_left - inset_right;
+    let inner_h = height - inset_top - inset_bottom;
+    if !inner_w.is_finite() || !inner_h.is_finite() || inner_w <= 0.0 || inner_h <= 0.0 {
+        return shape;
+    }
     let visible_columns = spec.visible_columns.max(1);
-    let col_w = width / visible_columns as f32;
+    let col_w = inner_w / visible_columns as f32;
     if !col_w.is_finite() || col_w <= 0.0 {
         return shape;
     }
@@ -1119,9 +1167,9 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
     let playhead_x = spec
         .playhead_fraction
         .filter(|fraction| fraction.is_finite())
-        .map(|fraction| fraction.clamp(0.0, 1.0) * width);
+        .map(|fraction| left + fraction.clamp(0.0, 1.0) * inner_w);
     // With `subpixel < 1.0`, column `visible_columns` is the only extra column that can still
-    // peek in from the right edge; columns past it are always outside `[0, width]`.
+    // peek in from the right edge; columns past it are always outside the inset box.
     let end = spec.columns.len().min(visible_columns.saturating_add(1));
     if end == 0 {
         return shape;
@@ -1131,19 +1179,20 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
     let layers = &layers[..layer_count];
 
     if spec.mode == WaveformMode::StemSplit {
-        let divider = if height >= 12.0 { LANE_DIVIDER_H } else { 0.0 };
-        let lane_h = ((height - divider * (STEM_LANES as f32 - 1.0)) / STEM_LANES as f32).max(0.0);
+        let divider = if inner_h >= 12.0 { LANE_DIVIDER_H } else { 0.0 };
+        let lane_h = ((inner_h - divider * (STEM_LANES as f32 - 1.0)) / STEM_LANES as f32).max(0.0);
         if lane_h > 0.0 {
             for (lane, layer) in layers.iter().enumerate() {
-                let lane_top = lane as f32 * (lane_h + divider);
+                let lane_top = top + lane as f32 * (lane_h + divider);
                 let center_y = lane_top + lane_h * 0.5;
                 let pad = (lane_h * 0.10).clamp(0.0, 2.0).min(lane_h * 0.25);
                 let max_half = (lane_h * 0.5 - pad).max(0.0);
                 if lane_h >= 4.0 {
-                    shape = shape.rect([0.0, center_y - 0.5, width, 1.0], spec.line);
+                    shape = shape.rect([left, center_y - 0.5, inner_w, 1.0], spec.line);
                 }
                 let ctx = LaneContext::new(
-                    width,
+                    left,
+                    inner_w,
                     col_w,
                     subpixel,
                     end,
@@ -1159,35 +1208,37 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
             }
             for boundary in 1..STEM_LANES {
                 if divider > 0.0 {
-                    let y = boundary as f32 * lane_h + (boundary as f32 - 1.0) * divider;
-                    shape = shape.rect([0.0, y, width, divider], spec.line);
+                    let y = top + boundary as f32 * lane_h + (boundary as f32 - 1.0) * divider;
+                    shape = shape.rect([left, y, inner_w, divider], spec.line);
                 }
             }
             let ghost_alpha = clamp_ghost_alpha(spec.ghost_alpha);
             for (lane, layer) in layers.iter().enumerate() {
-                let lane_top = lane as f32 * (lane_h + divider);
+                let lane_top = top + lane as f32 * (lane_h + divider);
                 shape = draw_stem_badge(
                     shape,
+                    left,
                     lane_top,
                     lane_h,
-                    width,
+                    inner_w,
                     *layer,
                     ghost_alpha,
                     spec.well,
                 );
             }
         }
-        return draw_playhead(shape, width, height, playhead_x, spec.ink);
+        return draw_playhead(shape, left, top, inner_w, inner_h, playhead_x, spec.ink);
     }
 
-    let center_y = height * 0.5;
-    let pad = (height * 0.06).clamp(0.0, 3.0);
-    let max_half = (height * 0.5 - pad).max(0.0);
-    if height >= 6.0 {
-        shape = shape.rect([0.0, center_y - 0.5, width, 1.0], spec.line);
+    let center_y = top + inner_h * 0.5;
+    let pad = (inner_h * 0.06).clamp(0.0, 3.0);
+    let max_half = (inner_h * 0.5 - pad).max(0.0);
+    if inner_h >= 6.0 {
+        shape = shape.rect([left, center_y - 0.5, inner_w, 1.0], spec.line);
     }
     let ctx = LaneContext::new(
-        width,
+        left,
+        inner_w,
         col_w,
         subpixel,
         end,
@@ -1200,7 +1251,7 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
         spec.ghost_alpha,
     );
     shape = paint_lane(shape, &ctx, layers);
-    draw_playhead(shape, width, height, playhead_x, spec.ink)
+    draw_playhead(shape, left, top, inner_w, inner_h, playhead_x, spec.ink)
 }
 
 #[cfg(test)]
@@ -1684,6 +1735,73 @@ mod tests {
                     rest_shape, playhead_shape,
                     "{mode:?}/{style:?}: playhead must change paint"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_waveform_keeps_every_painted_point_inside_the_inset_bounds() {
+        use rune::shape::Op;
+
+        let columns = sample_columns();
+        let (width, height) = (240.0_f32, 96.0_f32);
+        let insets = [WAVEFORM_BOUNDARY_INSET, [2.0, 1.5, 3.0, 2.5], [0.0; 4]];
+        for mode in [
+            WaveformMode::Mono,
+            WaveformMode::Freq3Band,
+            WaveformMode::StemComposite,
+            WaveformMode::StemSplit,
+        ] {
+            for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
+                let mut wave = spec(&columns, mode, style);
+                wave.gains = [2.0; 4];
+                for inset in insets {
+                    let shape = draw_waveform_inset(Shape::new(), width, height, inset, &wave);
+                    let mut min = [f32::INFINITY; 2];
+                    let mut max = [f32::NEG_INFINITY; 2];
+                    let mut visit = |x: f32, y: f32| {
+                        min[0] = min[0].min(x);
+                        min[1] = min[1].min(y);
+                        max[0] = max[0].max(x);
+                        max[1] = max[1].max(y);
+                    };
+                    for op in &shape.ops {
+                        match op {
+                            Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => {
+                                visit(rect[0], rect[1]);
+                                visit(rect[0] + rect[2], rect[1] + rect[3]);
+                            }
+                            Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
+                                for &[x, y] in points {
+                                    visit(x, y);
+                                }
+                            }
+                            Op::Tris { points, .. } => {
+                                for &[x, y] in points {
+                                    visit(x, y);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(
+                        min[0].is_finite(),
+                        "{mode:?}/{style:?}: waveform must paint geometry"
+                    );
+                    let want = [inset[0], inset[1], width - inset[2], height - inset[3]];
+                    let eps = 1.0e-3;
+                    assert!(
+                        min[0] >= want[0] - eps
+                            && min[1] >= want[1] - eps
+                            && max[0] <= want[2] + eps
+                            && max[1] <= want[3] + eps,
+                        "{mode:?}/{style:?} inset {inset:?}: painted bounds [{}, {}]..[{}, {}] escaped {want:?}",
+                        min[0],
+                        min[1],
+                        max[0],
+                        max[1]
+                    );
+                }
             }
         }
     }
