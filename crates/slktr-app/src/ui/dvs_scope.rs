@@ -1410,17 +1410,26 @@ mod tests {
         assert!(note.contains("No locked"), "{note}");
 
         // Capture the exact raw record position, not the offset effective position.
-        // Publish and capture inside one update so the live audio thread cannot overwrite the
-        // synthetic telemetry snapshot between calls.
+        // Retry briefly with yield in case the live audio thread overwrites the synthetic
+        // telemetry snapshot between publish() and set_sticker_lock().
         rt.update(|state, _| {
             let handles = state.engine.dvs_read_handles();
-            handles.telemetry[0].publish(&DvsBlock {
-                lock: LockState::Locked,
-                position_seconds: Some(15.0),
-                raw_position_seconds: Some(25.25),
-                ..DvsBlock::default()
+            let captured = (0..128).any(|_| {
+                handles.telemetry[0].publish(&DvsBlock {
+                    lock: LockState::Locked,
+                    position_seconds: Some(15.0),
+                    raw_position_seconds: Some(25.25),
+                    ..DvsBlock::default()
+                });
+                set_sticker_lock(state, 0);
+                if state.dvs_settings(0).lead_in_offset_secs == 25.25 {
+                    true
+                } else {
+                    std::thread::yield_now();
+                    false
+                }
             });
-            set_sticker_lock(state, 0);
+            assert!(captured, "expected sticker lock to capture 25.25 s");
         });
         rt.frame(FRAME);
         assert_eq!(rt.state.dvs_settings(0).lead_in_offset_secs, 25.25);

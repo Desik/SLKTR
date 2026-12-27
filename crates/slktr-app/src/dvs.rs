@@ -1162,17 +1162,22 @@ mod tests {
             "no row-1 DVS platter duplicate"
         );
 
-        // A published velocity advances the live angle. Retry a few times in case the live audio
+        // A published velocity advances the live angle. Retry with yield in case the live audio
         // thread publishes an idle block in the microsecond between publish() and poll_dvs_platter().
         rt.update(|state, _| {
             let handles = state.engine.dvs_read_handles();
             let before = state.live_dvs_platter_angle[0].get();
-            let repainted = (0..16).any(|_| {
+            let repainted = (0..128).any(|_| {
                 handles.telemetry[0].publish(&DvsBlock {
                     velocity: 1.0,
                     ..DvsBlock::default()
                 });
-                state.poll_dvs_platter(0.5)
+                if state.poll_dvs_platter(0.5) {
+                    true
+                } else {
+                    std::thread::yield_now();
+                    false
+                }
             });
             assert!(repainted);
             let after = state.live_dvs_platter_angle[0].get();
