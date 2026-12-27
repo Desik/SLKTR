@@ -2323,6 +2323,12 @@ mod tests {
                 zoom_knob[1] >= key_btn[1] + key_btn[3] + 2.5,
                 "at {size:?}: zoom {zoom_knob:?} must stay clear of KEY {key_btn:?}"
             );
+            let cue_mix = rig.rect("dj-master-cue-mix");
+            let cue_split = rig.rect("dj-master-cue-split");
+            assert!(
+                cue_split[1] >= cue_mix[1] + cue_mix[3] + 1.5,
+                "at {size:?}: SPLIT {cue_split:?} must not clip CUE MIX {cue_mix:?}"
+            );
         }
     }
 }

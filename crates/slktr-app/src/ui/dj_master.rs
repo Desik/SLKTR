@@ -273,10 +273,10 @@ fn side_column(state: &State, p: &Palette, deck: usize) -> El {
 fn gr_strip(state: &State, p: &Palette) -> El {
     col()
         .key("dj-master-gr")
-        .h(46.0)
+        .h(42.0)
         .justify_between()
         .w_full()
-        .gap(2.0)
+        .gap(1.0)
         .items_center()
         .child(label("MASTER", TYPE_META, 800.0, p.ink))
         .child(
@@ -382,7 +382,7 @@ fn center_column(state: &State, p: &Palette) -> El {
             id,
             accent,
             CENTER_DIAL_SIZE,
-            KnobLayout::StackedCompact(CENTER_KNOB_SLOT_WIDTH, SIDE_DIAL_SIZE),
+            KnobLayout::StackedCompact(CENTER_KNOB_SLOT_WIDTH, CENTER_DIAL_SIZE),
         )
     };
     let cue_row = col()
@@ -424,8 +424,8 @@ fn center_column(state: &State, p: &Palette) -> El {
                 .min_h(0.0)
                 .items_center()
                 .justify_between()
-                .pt(9.0)
-                .pb(3.0)
+                .pt(4.0)
+                .pb(2.0)
                 .child(control(
                     "dj-master-gain",
                     "MASTER",
