@@ -1,0 +1,179 @@
+---
+title: The Screen, Part by Part
+description: Find every part of the SLKTR window, with numbered pictures and what each control does.
+order: 6
+---
+
+# The Screen, Part by Part
+
+This chapter shows where everything is and what it does. The pictures use the two-deck layout in **DJ MODE**, with every panel open. Your window can look different if you hide panels, choose another skin or use a smaller screen.
+
+To learn a control while you play, hold the pointer over it for a moment. A short explanation appears.
+
+## The whole window
+
+![The SLKTR window with ten numbered areas](images/screen-overview.webp)
+
+1. **Top bar.** Layouts, automatic mixing and the panels you want to see.
+2. **Deck A.** Plays one track. Its color is green.
+3. **Mixer.** Shapes the sound of both decks and sets your volume.
+4. **Deck B.** Plays the other track. Its color is blue.
+5. **Crossfader.** Moves the sound from one deck to the other.
+6. **Library.** Your tracks and crates.
+7. **Queue.** The tracks waiting to play.
+8. **Effects.** Echo, reverb, filter and siren.
+9. **Sample player.** Sixteen pads for short sounds.
+10. **Status bar.** Messages, recording and the button that stops all sound.
+
+## Top bar
+
+### Left side
+
+![The left side of the top bar with seven numbered controls](images/screen-header.webp)
+
+1. **Menu.** Audio devices, timecode vinyl, tooltips, language and updates.
+2. **1 DECK / 2 DECK.** Show one large deck, or both side by side. Press `\` to switch.
+3. **SELECTOR / DJ MODE.** Selector suits playing one record after another. DJ mode suits blending two decks.
+4. **BLEND.** How sharply the crossfader changes from one deck to the other.
+5. **AUTO.** SLKTR loads and mixes the next track for you. The arrow opens its settings.
+6. **MIX.** Turns automatic transitions between the decks on or off. The arrow opens the style and length.
+7. **FX / ISO.** Changes this deck's column in the mixer. **FX** shows echo, reverb and filter. **ISO** shows the four sound bands.
+
+### Right side
+
+![The right side of the top bar with four numbered controls](images/screen-header-right.webp)
+
+1. **LIBRARY, CONSOLE, MIC and SAMPLER.** Show or hide each panel. A filled button means the panel is open.
+2. **PRESET.** Save or recall a set of sound settings.
+3. **Skin.** Change the colors. Press `/` to try the next one.
+4. **MIDI.** Assign a button or knob on your controller. See [Controls, MIDI and Presets](controls-and-midi.md#midi-learn).
+
+## A deck
+
+Both decks have the same controls.
+
+![Deck A with nineteen numbered controls](images/screen-deck.webp)
+
+### Track and source
+
+1. **Platter.** Turns while the track plays.
+2. **FILE / LIVE.** **FILE** plays music from your library. **LIVE** plays a turntable or player connected to your computer.
+3. **Instant double.** Copies this track, at the same position, to the other deck.
+4. **Hand off.** Mixes from this deck to the next track now. The round arrow beside it picks a different next track.
+
+### Timing
+
+5. **Beat, tempo and key.** Shows the beat, the speed in beats per minute (BPM) and the musical key.
+6. **Q (quantize).** Moves cues and loops onto the nearest beat.
+7. **SYNC and MASTER.** **MASTER** makes this deck the one to follow. **SYNC** matches this deck to the other one.
+
+### Playing
+
+8. **Close waveform.** The sound around the current position. The white line is what you hear now.
+9. **REW and PLAY.** **REW** returns to the start of the track. **PLAY** starts and pauses it.
+10. **CUE.** Jumps to your saved cue point. Hold `Shift` and click to save a new one.
+11. **PREV / NEXT.** Plays the previous or next track in the crate.
+12. **Loop.** The middle button repeats the number of beats shown. **1/2** and **2x** make the loop shorter or longer.
+13. **Whole track.** Shows how much has played and how much is left.
+14. **Hot cues.** Four saved points. Click one to jump straight to it.
+15. **Beat jump.** Moves back or forward by the number of beats shown.
+
+### Level and speed
+
+16. **GAIN.** How loud this track is before the mixer.
+17. **PITCH.** Speeds the track up or slows it down. **0%** returns it to normal. The button below sets how far the fader can go.
+18. **KEY.** Keeps the musical key the same when you change the speed.
+19. **ZOOM.** How much of the track the close waveform shows.
+
+## Mixer and crossfader
+
+Deck A is on the left and Deck B is on the right.
+
+![The mixer and crossfader with eleven numbered controls](images/screen-mixer.webp)
+
+1. **FX.** Sends this deck through the effects. When it is off, the deck still plays, without effects.
+2. **HOLD.** Switches this deck's effects the other way while you hold it.
+3. **HIGH, MID, LOW and SUB.** Turn each part of the sound up or down, from the highest sounds to the deepest bass.
+4. **CLIP.** Lights when the sound was too loud. Turn the level down, then click the light to reset it.
+5. **MASTER.** The volume of your main speakers.
+6. **MIC.** The volume of your voice.
+7. **PHONES.** The volume of your headphones.
+8. **Headphone buttons.** Hear a deck in your headphones before the crowd does.
+9. **CUE MIX.** Balances that deck against the main mix in your headphones.
+10. **SPLIT.** Puts the cued deck in one ear and the main mix in the other.
+11. **Crossfader.** Slide it towards the deck you want to hear. **A** and **B** fade there for you.
+
+## Library
+
+![The library with eight numbered controls](images/screen-library.webp)
+
+1. **Search.** Type a title, artist or crate. Press `Ctrl` + `F` to start.
+2. **KEY MATCH and ±6% BPM.** Show only tracks that fit the key or speed of the **MASTER** deck.
+3. **ALL TRACKS.** Everything in your library.
+4. **PREPARE.** The tracks you set aside to play. The queue uses this list.
+5. **Smart crates.** Press **+** to make a crate that fills itself using your rules.
+6. **Crates.** Your own lists. Click one to open it.
+7. **Column headings.** Click to sort. Click again to reverse the order.
+8. **Tracks.** Drag one to a deck, a crate or the queue. **STATUS** shows what is loaded and what has played.
+
+### Adding music and the queue
+
+![The library buttons and the queue with seven numbered controls](images/screen-queue.webp)
+
+1. **+ FOLDER.** Add a folder of music.
+2. **IMPORT.** Bring in crates and playlists from other DJ apps.
+3. **ANALYZE.** Finds the speed, key and loudness of your tracks.
+4. **QUEUE.** Shows or hides the queue.
+5. **A, B and +P.** Load a track on Deck A or Deck B, or add it to **PREPARE**.
+6. **NEXT.** Starts the change to the next track now.
+7. **CLEAR.** Empties the queue. Your music files are not deleted.
+
+## Effects
+
+Each effect has a power button beside its name and its own **PRESET** list.
+
+![Tape echo and reverb with nine numbered controls](images/screen-echo-reverb.webp)
+
+1. **TAPE ECHO.** Turns the repeating echo on or off.
+2. **TIME.** The gap between repeats.
+3. **FB (feedback).** How many times the echo repeats.
+4. **TAP.** Tap it in time with the music to set the echo's speed. **SYNC** and **CLK** follow the tempo for you.
+5. **RET (return).** How loud the echo is.
+6. **REVERB.** Turns the room-like reverb on or off.
+7. **DECAY.** How long the reverb lasts.
+8. **SPRING.** Switches between a spring and a room sound.
+9. **FX KILL.** Silences the echo and reverb at once.
+
+![Dub filter, aux punch and dub siren with eight numbered controls](images/screen-filter-siren.webp)
+
+1. **DUB FILTER.** Turns the sweeping filter on or off.
+2. **CUT.** Sweeps the filter from low sounds to high sounds.
+3. **LP, HP and BP.** Let through the low, high or middle sounds.
+4. **AUX PUNCH.** Turns on the two punch buttons.
+5. **PUNCH.** Hold to send a short burst into the echo or reverb. Press `D` for echo and `F` for reverb.
+6. **DUB SIREN.** Turns the siren on or off.
+7. **PITCH, RATE and DEPTH.** How high the siren is, how fast it wobbles and how far.
+8. **FIRE and LATCH.** Hold **FIRE** or `S` to play the siren. With **LATCH** on, press once to start and again to stop.
+
+For the full path of the sound, see [Signal Flow and FX](signal-flow-and-fx.md).
+
+## Sample player
+
+![The sample player with seven numbered controls](images/screen-sampler.webp)
+
+1. **Kit.** Choose a set of sixteen sounds.
+2. **EDIT PAD.** Shows the settings for the selected pad.
+3. **Pads.** Click a pad, or press the key shown in its corner. Pads 9 to 16 also need `Shift`.
+4. **Pad waveform.** Shows the sound and where it starts.
+5. **LOAD.** Put your own sound on the pad. **CLR** removes it.
+6. **1-SHOT / LOOP.** Play the sound once, or repeat it.
+7. **GAIN, START, ECHO and VERB.** The pad's volume, starting point and effects.
+
+At the top right, **ROUTE** sends the pads straight to the speakers, or through Deck A's sound bands. **STOP ALL** stops every pad.
+
+## Status bar
+
+The bottom line shows messages on the left, and your MIDI and audio status on the right.
+
+- **REC.** Records your mix. Press `M` to start or stop.
+- **STOP AUDIO.** Stops every sound at once. SLKTR asks you to confirm.
