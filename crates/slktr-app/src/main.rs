@@ -3329,28 +3329,31 @@ impl State {
         self.deck_waveform_cache[deck.min(1)].clone()
     }
 
-    /// Schedules an off-UI-thread fixed-grid 3-band peak/RMS cache rebuild for `deck`,
-    /// installing a fast mono-peak fallback immediately so Rune's render loop never stalls.
+    /// Schedules an off-UI-thread fixed-grid 3-band peak/RMS cache rebuild for `deck`.
+    /// Never builds waveform columns synchronously on the UI thread; until the worker finishes,
+    /// zoomed waveforms fall back to the already-decoded zero-copy `zoom_peaks` slice.
     fn rebuild_deck_waveform_cache(&mut self, deck: usize) {
         let deck = deck.min(1);
         self.deck_waveform_gen[deck] = self.deck_waveform_gen[deck].wrapping_add(1).max(1);
         let generation = self.deck_waveform_gen[deck];
-        self.deck_waveform_cache[deck] = self.engine.track_deck_zoom_peaks(deck).map(|peaks| {
-            Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
-                &peaks,
-                audio::track::ZOOM_PEAK_STRIDE_FRAMES,
-                audio::track::ENGINE_RATE,
-            ))
-        });
+        self.deck_waveform_cache[deck] = None;
         if let Some(samples) = self.engine.track_deck_samples(deck) {
             let tx = self.waveform_cache_tx.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("slktr-wave-{deck}"))
                 .spawn(move || {
+                    let started = Instant::now();
                     let cache = Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
                         &samples,
                         audio::track::ENGINE_RATE,
                     ));
+                    let lr_cache_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    if lr_cache_ms > 16.0 {
+                        eprintln!(
+                            "slktr perf: deck {} waveform lr_cache_ms={lr_cache_ms:.1} (off-thread, gen={generation})",
+                            if deck == 0 { "A" } else { "B" }
+                        );
+                    }
                     let _ = tx.send((deck, generation, cache));
                 });
         }
@@ -7155,48 +7158,93 @@ impl State {
         }
     }
 
-    /// Step from the loaded crate track, wrapping at either end. With no track loaded from
-    /// the crate, start playback from its selection.
+    /// Non-blocking Next Track request for `deck`. Supersedes any in-flight load via the
+    /// monotonic per-deck `load_gen` request id and returns that id when accepted.
+    pub fn request_next_track(&mut self, deck: usize) -> Option<u64> {
+        self.step_crate_playback_request(deck, 1)
+    }
+
+    /// Non-blocking Previous Track request for `deck`. Supersedes any in-flight load via the
+    /// monotonic per-deck `load_gen` request id and returns that id when accepted.
+    pub fn request_prev_track(&mut self, deck: usize) -> Option<u64> {
+        self.step_crate_playback_request(deck, -1)
+    }
+
+    /// Step from the loaded (or currently loading) crate track, wrapping at either end. With no
+    /// track loaded from the crate, start playback from its selection.
     pub fn step_crate_playback(&mut self, deck: usize, delta: i8) {
+        let _ = self.step_crate_playback_request(deck, delta);
+    }
+
+    fn step_crate_playback_request(&mut self, deck: usize, delta: i8) -> Option<u64> {
+        let started = Instant::now();
+        let deck = deck.min(1);
         if self.deck_source_live(deck) {
             self.status = format!(
                 "{} is in LIVE mode; track stepping is a FILE action.",
                 deck_label(deck)
             );
-            return;
+            return None;
         }
-        if self.deck_loading(deck) {
-            self.status = format!("{} is already loading.", deck_label(deck));
-            return;
-        }
-        let virtual_active = self.crate_for(deck).loaded_virtual.is_some()
+        // Derive the stepping base from any in-flight load so rapid Next/Prev clicks advance
+        // sequentially and supersede the old decode instead of stalling or getting refused.
+        let inflight_source = self
+            .engine
+            .with_loading_deck(deck, |load| load.source.clone());
+        let virtual_active = matches!(inflight_source, Some(DeckLoadSource::Imported(_)))
+            || self.crate_for(deck).loaded_virtual.is_some()
             || self.crate_for(deck).selected_virtual.is_some();
         if virtual_active {
+            if let Some(DeckLoadSource::Imported(inflight_id)) = inflight_source {
+                self.crate_for_mut(deck).selected_virtual = Some(inflight_id);
+            }
             let next = self.crate_for(deck).active_virtual_neighbor(delta);
+            let db_lookup_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if db_lookup_ms > 16.0 {
+                eprintln!(
+                    "slktr perf: step_crate_playback(deck={deck}, delta={delta}) db_lookup_ms={db_lookup_ms:.1}"
+                );
+            }
             if let Some(id) = next {
-                self.load_virtual_neighbor_for(deck, id);
+                if self.load_virtual_neighbor_for(deck, id) {
+                    return self.engine.unsettled_deck_load(deck);
+                }
             } else {
                 self.status = format!(
                     "No playable imported track next to the current selection on {}.",
                     deck_label(deck)
                 );
             }
-            return;
+            return None;
         }
         let crate_list = self.crate_for(deck);
         let len = crate_list.entries.len();
         if len == 0 {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
-            return;
+            return None;
         }
-        let target = crate_list.loaded.map_or(crate_list.selected, |loaded| {
+        let base = match inflight_source {
+            Some(DeckLoadSource::CrateEntry(idx)) if idx < len => Some(idx),
+            _ => crate_list.loaded,
+        };
+        let target = base.map_or(crate_list.selected, |loaded| {
             if delta < 0 {
                 (loaded + len - 1) % len
             } else {
                 (loaded + 1) % len
             }
         });
-        self.load_crate_index_for(deck, target);
+        let db_lookup_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let req_started = Instant::now();
+        let request = self.load_crate_index_for_request(deck, target);
+        let request_load_ms = req_started.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if total_ms > 16.0 {
+            eprintln!(
+                "slktr perf: step_crate_playback(deck={deck}, delta={delta}) db_lookup_ms={db_lookup_ms:.1} request_load_ms={request_load_ms:.1} total_ms={total_ms:.1}"
+            );
+        }
+        request
     }
 
     /// Loads a flat entry index. Kept for direct entry loads (auto-next, tests and the
@@ -7207,11 +7255,15 @@ impl State {
     }
 
     pub fn load_crate_index_for(&mut self, deck: usize, index: usize) {
+        let _ = self.load_crate_index_for_request(deck, index);
+    }
+
+    fn load_crate_index_for_request(&mut self, deck: usize, index: usize) -> Option<u64> {
         self.disengage_manual_override();
         let deck = deck.min(1);
         let Some(entry) = self.crate_for(deck).entries.get(index).cloned() else {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
-            return;
+            return None;
         };
         // Reveal the row before loading so a track inside a closed folder is visible.
         let reference = self.crate_reference_for(deck);
@@ -7230,15 +7282,21 @@ impl State {
             source: DeckLoadSource::CrateEntry(index),
             ..DeckLoad::new(entry.path, true)
         };
-        self.status = match self.request_deck_load(deck, load) {
-            Ok(_) => format!(
-                "Loading crate {} track on {}: {}",
-                if deck == 0 { "A" } else { "B" },
-                deck_label(deck),
-                entry.title
-            ),
-            Err(error) => format!("Could not load crate track: {error}"),
-        };
+        match self.request_deck_load(deck, load) {
+            Ok(request) => {
+                self.status = format!(
+                    "Loading crate {} track on {}: {}",
+                    if deck == 0 { "A" } else { "B" },
+                    deck_label(deck),
+                    entry.title
+                );
+                Some(request)
+            }
+            Err(error) => {
+                self.status = format!("Could not load crate track: {error}");
+                None
+            }
+        }
     }
 
     pub fn add_crate_folder(&mut self, path: std::path::PathBuf) {
@@ -7969,6 +8027,7 @@ impl State {
     }
 
     fn adopt_identity(&mut self, deck: usize, load: DeckLoad) {
+        let swap_started = Instant::now();
         let DeckLoad {
             request,
             path,
@@ -7983,6 +8042,7 @@ impl State {
 
         // The crate may have changed since the request: the path decides, the index is a hint.
         let duration = self.deck_durations[deck];
+        let mut crate_marked = false;
         let list = self.crate_for_mut(deck);
         list.loaded = None;
         list.loaded_virtual = None;
@@ -7997,23 +8057,32 @@ impl State {
                 if let Some(index) = index {
                     list.selected = index;
                     list.mark_loaded(index, Some(duration));
-                    self.save_crate();
+                    crate_marked = true;
                 }
             }
             DeckLoadSource::Imported(id) => {
                 if list.virtual_track(&id).is_some_and(|t| t.path == path) {
                     list.mark_loaded_virtual(id);
-                    self.save_crate();
+                    crate_marked = true;
                 }
             }
         }
-        if self.store_duration(&path, duration) {
+        let duration_changed = self.store_duration(&path, duration);
+        if crate_marked || duration_changed {
             self.schedule_library_save();
+        }
+        if duration_changed {
             self.rebuild_library_cache();
         }
         let job = LibraryJob::Loaded(deck, request, path);
         if let Err(error) = self.persistence.send(job) {
             self.status = error;
+        }
+        let swap_ms = swap_started.elapsed().as_secs_f64() * 1000.0;
+        if swap_ms > 16.0 {
+            eprintln!(
+                "slktr perf: adopt_identity(deck={deck}, req={request}) swap_ms={swap_ms:.1}"
+            );
         }
     }
 

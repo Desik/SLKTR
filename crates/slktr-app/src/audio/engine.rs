@@ -1500,12 +1500,16 @@ impl Engine {
                 return;
             };
             let started = Instant::now();
+            let mut file_decode_ms = 0.0;
+            let mut lock_or_ipc_ms = 0.0;
             let result = {
                 let _decode_guard = PlaybackDecodeGuard::enter();
+                let decode_started = Instant::now();
                 Track::from_file_with_info_cancellable(&path, || {
                     state.load_slot().current(request).is_none()
                 })
                 .and_then(|decoded| {
+                    file_decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
                     let details = (
                         decoded.source_frames,
                         decoded.source_rate,
@@ -1513,15 +1517,18 @@ impl Engine {
                         decoded.track.frames(),
                         decoded.track.overview_arc().len(),
                     );
-                    Self::land_requested_track(&shared, deck, decoded.track, true, request)
-                        .map(|summary| (summary, details))
+                    let land_started = Instant::now();
+                    let landed =
+                        Self::land_requested_track(&shared, deck, decoded.track, true, request);
+                    lock_or_ipc_ms = land_started.elapsed().as_secs_f64() * 1000.0;
+                    landed.map(|summary| (summary, details))
                 })
             };
             let label = if deck == 0 { "A" } else { "B" };
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             match result {
                 Ok((summary, (frames, rate, channels, output, buckets))) => eprintln!(
-                    "slktr audio: deck {label} loaded '{}' in {ms:.1} ms ({frames} source frames @ {rate} Hz x{channels} -> {output} output frames, {buckets} overview buckets)",
+                    "slktr audio: deck {label} loaded '{}' in {ms:.1} ms (file_decode_ms={file_decode_ms:.1}, lock_or_ipc_ms={lock_or_ipc_ms:.1}, {frames} source frames @ {rate} Hz x{channels} -> {output} output frames, {buckets} overview buckets)",
                     summary.name
                 ),
                 // A superseded load is not reported; the next pass picks up its successor.

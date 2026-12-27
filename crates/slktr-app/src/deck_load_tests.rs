@@ -172,3 +172,122 @@ fn p11_next_while_target_deck_is_loading() {
     assert_eq!(state.deck_names[1], "users");
     assert_eq!(state.library.prepare.len(), 1);
 }
+
+#[test]
+fn next_prev_track_nonblocking_and_stale_gen_rejected() {
+    let dir = TempDir::new("next-prev-gen");
+    let t1 = dir.wav("track1.wav", 4);
+    let t2 = dir.wav("track2.wav", 4);
+    let t3 = dir.wav("track3.wav", 4);
+    let mut state = dual_deck_state();
+    state.add_crate_files_for(0, vec![t1.clone(), t2.clone(), t3.clone()]);
+    state.load_crate_index_for(0, 0);
+    settle(&mut state);
+    assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t1));
+
+    // Request next and immediately supersede with another next, then prev — each UI call must
+    // return well under one 16 ms frame budget (< 5 ms) and increment load_gen monotonically.
+    let t_next1 = Instant::now();
+    let gen_1 = state.request_next_track(0).expect("next 1 accepted");
+    let next1_ms = t_next1.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        next1_ms < 5.0,
+        "request_next_track() took {next1_ms:.2} ms (budget < 5 ms)"
+    );
+
+    let t_next2 = Instant::now();
+    let gen_2 = state.request_next_track(0).expect("next 2 accepted");
+    let next2_ms = t_next2.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        next2_ms < 5.0,
+        "second request_next_track() took {next2_ms:.2} ms (budget < 5 ms)"
+    );
+    assert!(gen_2 > gen_1, "load_gen must increment: {gen_1} -> {gen_2}");
+
+    let t_prev = Instant::now();
+    let gen_3 = state.request_prev_track(0).expect("prev accepted");
+    let prev_ms = t_prev.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        prev_ms < 5.0,
+        "request_prev_track() took {prev_ms:.2} ms (budget < 5 ms)"
+    );
+    assert!(gen_3 > gen_2, "load_gen must increment: {gen_2} -> {gen_3}");
+
+    // Stepping 0 -> +1 (t2) -> +1 (t3) -> -1 (t2) must land on t2 cleanly.
+    settle(&mut state);
+    assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t2));
+
+    // Build real WaveformCaches from synthetic multi-minute stereo PCM buffers (3 min @ 44.1 kHz)
+    // and verify a delayed gen_1 completion never overwrites an active/completed gen_2 cache.
+    let pcm_len = 44_100 * 180 * 2;
+    let synth_stale = vec![0.25_f32; pcm_len];
+    let synth_fresh = vec![0.75_f32; pcm_len];
+    let stale_cache = Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
+        &synth_stale,
+        44_100,
+    ));
+    let fresh_cache = Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
+        &synth_fresh,
+        44_100,
+    ));
+    // Drain any prior background waveform build and advance to a clean generation so we can
+    // deterministically inject a delayed stale gen_1 after gen_2 is active.
+    let _ = state.poll_deck_waveform_caches();
+    let active_gen = state.deck_waveform_gen[0].wrapping_add(10);
+    state.deck_waveform_gen[0] = active_gen;
+    state.deck_waveform_cache[0] = Some(fresh_cache.clone());
+
+    // Delayed gen_1 arrives after gen_2 is already active: must be discarded.
+    state
+        .waveform_cache_tx
+        .send((0, active_gen - 1, stale_cache))
+        .unwrap();
+    assert!(!state.poll_deck_waveform_caches());
+    assert!(Arc::ptr_eq(
+        state.deck_waveform_cache[0].as_ref().unwrap(),
+        &fresh_cache
+    ));
+}
+
+#[test]
+fn rapid_next_prev_skips_stay_within_ui_frame_budget() {
+    let dir = TempDir::new("frame-budget");
+    let tracks: Vec<PathBuf> = (0..5)
+        .map(|i| dir.wav(&format!("riddim_{i}.wav"), 3))
+        .collect();
+    let mut state = dual_deck_state();
+    state.add_crate_files_for(0, tracks.clone());
+    state.load_crate_index_for(0, 0);
+    settle(&mut state);
+
+    let mut max_tick_ms = 0.0_f64;
+    let mut tx = Tx::default();
+    let mut now = 0.0_f64;
+    for step in 0..8 {
+        let tick_start = Instant::now();
+        let req = if step % 3 == 2 {
+            state.request_prev_track(0)
+        } else {
+            state.request_next_track(0)
+        };
+        assert!(
+            req.is_some(),
+            "skip {step} must be accepted without stalling"
+        );
+        now += 0.016;
+        state.poll(now, &mut tx);
+        let tick_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
+        if tick_ms > max_tick_ms {
+            max_tick_ms = tick_ms;
+        }
+    }
+    // Even in unoptimized debug builds, non-blocking request + poll must stay well under a
+    // 16 ms frame budget (allow 25 ms headroom only for debug-mode CI jitter; release is < 1 ms).
+    let budget_ms = if cfg!(debug_assertions) { 25.0 } else { 16.0 };
+    assert!(
+        max_tick_ms < budget_ms,
+        "max UI tick during rapid Next/Prev skips was {max_tick_ms:.2} ms (budget < {budget_ms:.1} ms)"
+    );
+    settle(&mut state);
+    assert!(state.deck_track_paths[0].is_some());
+}
