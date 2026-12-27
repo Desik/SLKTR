@@ -1,6 +1,6 @@
 //! Unified Library track table: fixed sortable column headers over a natively virtualized
 //! Rune row list (`El::virtual_rows`), with status badges, harmonic key dots, flat row
-//! actions for loading decks, toggling Prepare and relinking missing tracks. Also renders the
+//! actions for loading decks, toggling Queue and relinking missing tracks. Also renders the
 //! right-click context menu overlay shared by the sidebar and track table.
 
 use super::actions::{choose_crate_folder, import_crate};
@@ -512,8 +512,8 @@ fn render_row(state: &State, index: usize) -> El {
                 row_action_button(
                     p,
                     format!("library-row-{index}-prepare"),
-                    "+P",
-                    "Toggle track in Prepare",
+                    "+Q",
+                    "Toggle track in Queue",
                     p.amber,
                     view.in_prepare,
                     move |state| state.library_toggle_row_prepare(index),
@@ -521,8 +521,8 @@ fn render_row(state: &State, index: usize) -> El {
                 .w(32.0)
                 .min_w(32.0)
                 .dynamic_tooltip(
-                    "Prepare",
-                    Some("Add this track to Prepare, or remove it.".to_owned()),
+                    "Queue",
+                    Some("Add this track to Queue, or remove it.".to_owned()),
                 ),
             )
     };
@@ -772,7 +772,7 @@ fn track_menu(
     rows.push(menu_item(
         p,
         "library-menu-add-prepare".to_owned(),
-        "Add to Prepare",
+        "Add to Queue",
         false,
         move |state, _| {
             let paths = state.menu_paths(&prepare);
@@ -978,6 +978,7 @@ pub(crate) fn library_menu(state: &State) -> El {
         .child(card.absolute(x, y))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn empty_action_button(
     p: &Palette,
     key: &'static str,
@@ -985,17 +986,19 @@ fn empty_action_button(
     caption: &'static str,
     accessible: &'static str,
     accent: Color,
+    compact: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let height = if compact { 20.0 } else { 24.0 };
     row()
         .key(key)
         .role("button")
         .label(accessible)
         .focusable(true)
-        .h(24.0)
-        .min_h(24.0)
-        .px(12.0)
-        .gap(5.0)
+        .h(height)
+        .min_h(height)
+        .px(if compact { 8.0 } else { 12.0 })
+        .gap(if compact { 4.0 } else { 5.0 })
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(p.panel_hi)
@@ -1005,14 +1008,65 @@ fn empty_action_button(
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
         .child(
-            rune::icon(glyph, super::theme::ICON_MD)
-                .color(accent)
-                .shrink_by(0.0),
+            rune::icon(
+                glyph,
+                if compact {
+                    super::theme::ICON_SM
+                } else {
+                    super::theme::ICON_MD
+                },
+            )
+            .color(accent)
+            .shrink_by(0.0),
         )
         .child(label(caption, TYPE_BUTTON_SMALL, 750.0, accent))
 }
 
-fn first_run_empty_state(p: &Palette) -> El {
+fn first_run_empty_state(state: &State, p: &Palette) -> El {
+    let compact = state.window_size()[1] < 720.0;
+    let add_folder = |compact: bool| {
+        empty_action_button(
+            p,
+            "library-empty-add-folder",
+            &super::icons::FOLDER_PLUS,
+            "ADD FOLDER",
+            "Add folder to library",
+            p.deck_a,
+            compact,
+            |_, tx| choose_crate_folder(tx),
+        )
+        .tooltip(TooltipId::LibraryAddFolder)
+    };
+    let import_crates = |compact: bool| {
+        empty_action_button(
+            p,
+            "library-empty-import-crates",
+            &super::icons::IMPORT,
+            "IMPORT CRATES",
+            "Import crates into library",
+            p.deck_b,
+            compact,
+            |_, tx| import_crate(tx),
+        )
+        .dynamic_tooltip("Import crates into library", None)
+    };
+    if compact {
+        // Tight 680 pt windows leave about one button row below the fixed header, so the
+        // empty-state title and actions share one clipped line instead of overlapping the header.
+        return row()
+            .key("library-first-run")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .items_center()
+            .justify_center()
+            .px(8.0)
+            .clip_y()
+            .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
+            .child(add_folder(true))
+            .child(import_crates(true));
+    }
     col()
         .key("library-first-run")
         .w_full()
@@ -1022,6 +1076,7 @@ fn first_run_empty_state(p: &Palette) -> El {
         .justify_center()
         .gap(4.0)
         .px(16.0)
+        .clip_y()
         .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
         .child(label(
             "Add a folder of tracks or import a crate to get started.",
@@ -1033,30 +1088,8 @@ fn first_run_empty_state(p: &Palette) -> El {
             row()
                 .gap(6.0)
                 .items_center()
-                .child(
-                    empty_action_button(
-                        p,
-                        "library-empty-add-folder",
-                        &super::icons::FOLDER_PLUS,
-                        "ADD FOLDER",
-                        "Add folder to library",
-                        p.deck_a,
-                        |_, tx| choose_crate_folder(tx),
-                    )
-                    .tooltip(TooltipId::LibraryAddFolder),
-                )
-                .child(
-                    empty_action_button(
-                        p,
-                        "library-empty-import-crates",
-                        &super::icons::IMPORT,
-                        "IMPORT CRATES",
-                        "Import crates into library",
-                        p.deck_b,
-                        |_, tx| import_crate(tx),
-                    )
-                    .dynamic_tooltip("Import crates into library", None),
-                ),
+                .child(add_folder(false))
+                .child(import_crates(false)),
         )
 }
 
@@ -1095,7 +1128,7 @@ pub(crate) fn library_table(state: &State) -> El {
         let first_run = state.library_selection == LibrarySidebarSelection::AllTracks
             && state.library_all_tracks_count() == 0;
         if first_run {
-            first_run_empty_state(p)
+            first_run_empty_state(state, p)
         } else {
             col()
                 .key("library-table-empty")
@@ -1105,6 +1138,7 @@ pub(crate) fn library_table(state: &State) -> El {
                 .items_center()
                 .justify_center()
                 .px(16.0)
+                .clip_y()
                 .child(label(
                     "No tracks match the current view. Add a folder or clear search filters.",
                     TYPE_BUTTON_SMALL,
@@ -1146,6 +1180,13 @@ pub(crate) fn library_table(state: &State) -> El {
             );
         with_scroll_bar(p, &state.library_scroll, rows)
     };
+    let body = col()
+        .key("library-table-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_y()
+        .child(body);
     panel_col(p)
         .key("library-table")
         .grow(1.0)

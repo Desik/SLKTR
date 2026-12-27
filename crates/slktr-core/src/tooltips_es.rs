@@ -97,7 +97,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::CheckUpdatesToggle => Some(tip(
             "Buscar actualizaciones",
-            "Busca una versión más nueva de SLKTR al iniciar.",
+            "Busca una versión más nueva de SLKTR una vez al día.",
+        )),
+        Id::HelpManual => Some(tip(
+            "Ayuda / Manual",
+            "Abre el manual de SLKTR en tu navegador.",
         )),
         Id::ResetLibrary => Some(tip(
             "Restablecer biblioteca",
@@ -168,10 +172,9 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Tamaño del salto",
             "Elige cuántos beats mueve cada salto.",
         )),
-        Id::DeckAutoLoop => Some(key(
+        Id::DeckAutoLoop => Some(tip(
             "Bucle automático",
-            "Repite la cantidad elegida de beats hasta que lo desactives.",
-            "L (A), O (B)",
+            "Haz clic para repetir la cantidad elegida de beats hasta que lo desactives. L (A), O (B) o Shift+Click repiten la pista completa.",
         )),
         Id::DeckLoopHalve => Some(tip(
             "Reducir bucle a la mitad",
@@ -627,6 +630,14 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         Id::LanguageSelector => Some(tip(
             "Idioma de las ayudas emergentes",
             "Elige si las ayudas emergentes aparecen en inglés o en español.",
+        )),
+        Id::WaveformMode => Some(tip(
+            "Modo de color de onda",
+            "Alterna entre onda mono de un color y 3 bandas de graves, medios y agudos.",
+        )),
+        Id::WaveformStyle => Some(tip(
+            "Estilo de onda",
+            "Alterna entre silueta continua suave y barras verticales clásicas.",
         )),
     }
 }

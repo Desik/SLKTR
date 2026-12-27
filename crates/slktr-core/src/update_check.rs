@@ -278,6 +278,42 @@ pub fn open_release_url(url: &str) -> bool {
     command.stdout(Stdio::null()).spawn().is_ok()
 }
 
+/// Finds the bundled manual beside the executable, in the macOS app bundle's `Resources`
+/// folder, or at the top of a portable layout three folders above the executable.
+pub fn resolve_manual_path(exe_dir: &Path) -> Option<PathBuf> {
+    [
+        exe_dir.join("Manual.html"),
+        exe_dir.join("../Resources/Manual.html"),
+        exe_dir.join("../../../Manual.html"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// Opens a local manual file in the default browser. Returns false when the file is missing or
+/// no browser could be started.
+pub fn open_local_manual(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let mut command = if cfg!(windows) {
+        let mut command = quiet_command("rundll32");
+        // `FileProtocolHandler` opens the path directly without a shell, so spaces, `&` and other
+        // shell characters in the path stay literal.
+        command.arg("url.dll,FileProtocolHandler").arg(path);
+        command
+    } else {
+        let mut command = quiet_command(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        command.arg(path);
+        command
+    };
+    command.stdout(Stdio::null()).spawn().is_ok()
+}
+
 /// A command without input, error output or (on Windows) a flashing console window.
 fn quiet_command(program: &str) -> Command {
     let mut command = Command::new(program);
@@ -572,6 +608,25 @@ mod tests {
         }
     }
 
+    /// A folder tree in the system temp directory, removed again when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("slktr-manual-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn wait_until_idle(checker: &UpdateChecker) -> UpdateSnapshot {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -856,6 +911,63 @@ mod tests {
         assert!(!found.update_available);
         assert_eq!(found.latest_version, None);
         assert_eq!(*requested.lock().unwrap(), [override_url]);
+    }
+
+    #[test]
+    fn manual_path_checks_bundle_then_resources_then_portable_root() {
+        let temp = TempDir::new("resolve");
+
+        // macOS app bundle: exe_dir is Contents/MacOS and the manual first appears in Resources.
+        let bundle = temp.0.join("bundle");
+        let bundle_exe = bundle.join("SLKTR.app/Contents/MacOS");
+        let bundle_resources = bundle.join("SLKTR.app/Contents/Resources");
+        std::fs::create_dir_all(&bundle_exe).unwrap();
+        std::fs::create_dir_all(&bundle_resources).unwrap();
+        assert_eq!(resolve_manual_path(&bundle_exe), None);
+        std::fs::write(bundle_resources.join("Manual.html"), "<html>").unwrap();
+        assert_eq!(
+            resolve_manual_path(&bundle_exe),
+            Some(bundle_exe.join("../Resources/Manual.html"))
+        );
+        // Next to the executable wins when both exist.
+        std::fs::write(bundle_exe.join("Manual.html"), "<html>").unwrap();
+        assert_eq!(
+            resolve_manual_path(&bundle_exe),
+            Some(bundle_exe.join("Manual.html"))
+        );
+
+        // Resources wins over a manual at the portable root three folders up.
+        let portable = temp.0.join("portable");
+        let portable_exe = portable.join("app/bin/macos");
+        std::fs::create_dir_all(&portable_exe).unwrap();
+        std::fs::write(portable.join("Manual.html"), "<html>").unwrap();
+        assert_eq!(
+            resolve_manual_path(&portable_exe),
+            Some(portable_exe.join("../../../Manual.html"))
+        );
+        let portable_resources = portable.join("app/bin/Resources");
+        std::fs::create_dir_all(&portable_resources).unwrap();
+        std::fs::write(portable_resources.join("Manual.html"), "<html>").unwrap();
+        assert_eq!(
+            resolve_manual_path(&portable_exe),
+            Some(portable_exe.join("../Resources/Manual.html"))
+        );
+        std::fs::write(portable_exe.join("Manual.html"), "<html>").unwrap();
+        assert_eq!(
+            resolve_manual_path(&portable_exe),
+            Some(portable_exe.join("Manual.html"))
+        );
+
+        // A folder named Manual.html is not a manual file.
+        let folder_only = temp.0.join("folder-only");
+        std::fs::create_dir_all(folder_only.join("Manual.html")).unwrap();
+        assert_eq!(resolve_manual_path(&folder_only), None);
+    }
+
+    #[test]
+    fn opening_a_missing_manual_fails_without_starting_a_browser() {
+        let temp = TempDir::new("open-missing");
+        assert!(!open_local_manual(&temp.0.join("Manual.html")));
     }
 
     #[test]

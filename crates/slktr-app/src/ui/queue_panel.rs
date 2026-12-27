@@ -1,4 +1,4 @@
-//! Collapsible right-side `QUEUE` rail displaying the live `PREPARE` FIFO queue alongside the
+//! Collapsible right-side `QUEUE` rail displaying the live FIFO queue alongside the
 //! Unified Library table.
 
 #![forbid(unsafe_code)]
@@ -499,7 +499,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 .gap(4.0)
                 .child(label("QUEUE EMPTY", TYPE_META, 750.0, p.muted))
                 .child(label(
-                    "Click + on tracks to add to PREPARE.",
+                    "Click + on tracks to add to QUEUE.",
                     TYPE_META,
                     500.0,
                     p.dim,

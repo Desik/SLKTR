@@ -239,6 +239,9 @@ for doc in README.md CHANGELOG.md; do
 done
 
 python3 "$repo_root/scripts/build_manual.py" "$stage_dir/Manual.html" || fail "Could not build Manual.html."
+# Keep a copy inside the app bundle so the in-app Help / Manual entry finds it on macOS.
+cp "$stage_dir/Manual.html" "$resources_dir/Manual.html"
+[[ -s "$resources_dir/Manual.html" ]] || fail "Missing bundled manual: $resources_dir/Manual.html"
 
 license_sources=(
     "SLKTR - MIT|LICENSE"
@@ -333,6 +336,7 @@ for required in \
     "$package_name/SLKTR.app/Contents/MacOS/slktr" \
     "$package_name/SLKTR.app/Contents/Info.plist" \
     "$package_name/SLKTR.app/Contents/Resources/SLKTR.icns" \
+    "$package_name/SLKTR.app/Contents/Resources/Manual.html" \
     "$package_name/SLKTR.app/Contents/Resources/Library/CREDITS.txt" \
     "$package_name/SLKTR.app/Contents/Resources/Library/PADS.md" \
     "$package_name/SLKTR.app/Contents/Resources/Library/PRESETS.md" \

@@ -939,15 +939,15 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     bay_button(
                         p,
                         "sampler-stop-all",
-                        "STOP ALL",
+                        "STOP PADS",
                         false,
                         p.red,
                         true,
                         State::stop_all_samples,
                     )
                     .dynamic_tooltip(
-                        "Stop all samples",
-                        Some("Stop every sample that is playing.".to_owned()),
+                        "Stop all pads",
+                        Some("Stop every pad that is playing.".to_owned()),
                     ),
                 ),
         );

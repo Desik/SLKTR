@@ -75,7 +75,7 @@ tooltip_ids! {
     ConsoleMaster, ThemeToggle, MidiLearn, AutoDjToggle, AutoDjSettings, MixToggle, MixSettings,
     FullscreenToggle, WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
-    PresetMenu, SamplerToggle,
+    PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle,
     // Decks
     DeckPlay, DeckCue, DeckSync, DeckKeyLock, DeckPitchFader, DeckPitchReset, DeckPitchRange,
     DeckNudgeBack, DeckNudgeForward, DeckBeatJumpBack, DeckBeatJumpForward, DeckBeatJumpSize,
@@ -218,8 +218,9 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         ),
         Id::CheckUpdatesToggle => tip(
             "Check for updates",
-            "Look for a newer version of SLKTR when it starts.",
+            "Look for a newer version of SLKTR once a day.",
         ),
+        Id::HelpManual => tip("Help / Manual", "Open the SLKTR manual in your browser."),
         Id::ResetLibrary => tip(
             "Reset library",
             "Remove all tracks and crates from the library, but keep your music files.",
@@ -273,10 +274,9 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Ctrl+Right (A), Ctrl+Shift+Right (B)",
         ),
         Id::DeckBeatJumpSize => tip("Jump size", "Choose how many beats each jump moves."),
-        Id::DeckAutoLoop => key(
+        Id::DeckAutoLoop => tip(
             "Auto loop",
-            "Repeat the chosen number of beats until you turn it off.",
-            "L (A), O (B)",
+            "Click to repeat the chosen number of beats until you turn it off. L (A), O (B) or Shift+Click repeat the whole track.",
         ),
         Id::DeckLoopHalve => tip(
             "Halve loop",
@@ -622,6 +622,14 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Esc",
         ),
         Id::ExitModalConfirm => tip("Confirm exit", "Close SLKTR and stop all audio."),
+        Id::WaveformMode => tip(
+            "Waveform color mode",
+            "Switch between single-color mono waveforms and 3-band low/mid/high color.",
+        ),
+        Id::WaveformStyle => tip(
+            "Waveform drawing style",
+            "Switch between a smooth continuous silhouette and classic vertical bars.",
+        ),
     }
 }
 

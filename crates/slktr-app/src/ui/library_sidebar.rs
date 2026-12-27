@@ -294,7 +294,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
                 state,
                 p,
                 LibrarySidebarSelection::Prepare,
-                "PREPARE",
+                "QUEUE",
                 state.library_prepare_count(),
                 None,
             )
