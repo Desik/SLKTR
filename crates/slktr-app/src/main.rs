@@ -982,6 +982,13 @@ pub struct State {
     pub deck_wave_zoom: [f32; 2],
     /// Fixed-grid 3-band peak/RMS waveform cache per deck, built off the audio thread on load.
     pub(crate) deck_waveform_cache: [Option<Arc<slktr_core::waveform::WaveformCache>>; 2],
+    /// Monotonic generation counter per deck guarding async 3-band waveform cache builds.
+    pub(crate) deck_waveform_gen: [u64; 2],
+    /// Background channel delivering completed `(deck, generation, cache)` waveform builds.
+    waveform_cache_tx:
+        std::sync::mpsc::Sender<(usize, u64, Arc<slktr_core::waveform::WaveformCache>)>,
+    waveform_cache_rx:
+        std::sync::mpsc::Receiver<(usize, u64, Arc<slktr_core::waveform::WaveformCache>)>,
     /// UI-thread playhead smoother per deck driven by `AtomicDeckTransport` snapshots.
     pub(crate) deck_visual_playhead: [slktr_core::waveform::VisualPlayhead; 2],
     /// Active waveform color mode (`Mono` or `Freq3Band`).
@@ -1323,25 +1330,9 @@ impl State {
         let deck_visual_playhead = std::array::from_fn(|deck| {
             slktr_core::waveform::VisualPlayhead::new(deck_positions[deck])
         });
-        let deck_waveform_cache = std::array::from_fn(|deck| {
-            engine
-                .track_deck_samples(deck)
-                .map(|samples| {
-                    Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
-                        &samples,
-                        audio::track::ENGINE_RATE,
-                    ))
-                })
-                .or_else(|| {
-                    engine.track_deck_zoom_peaks(deck).map(|peaks| {
-                        Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
-                            &peaks,
-                            audio::track::ZOOM_PEAK_STRIDE_FRAMES,
-                            audio::track::ENGINE_RATE,
-                        ))
-                    })
-                })
-        });
+        let (waveform_cache_tx, waveform_cache_rx) = std::sync::mpsc::channel();
+        let deck_waveform_cache: [Option<Arc<slktr_core::waveform::WaveformCache>>; 2] =
+            [None, None];
         let live_playhead_seconds =
             std::array::from_fn(|deck| Arc::new(AtomicU64::new(deck_positions[deck].to_bits())));
         let last_zoom_position = deck_positions;
@@ -1535,6 +1526,9 @@ impl State {
             dvs_preview: [None; 2],
             deck_wave_zoom: [DEFAULT_WAVE_ZOOM_SECS; 2],
             deck_waveform_cache,
+            deck_waveform_gen: [0, 0],
+            waveform_cache_tx,
+            waveform_cache_rx,
             deck_visual_playhead,
             waveform_mode: slktr_ui::waveform::WaveformMode::Mono,
             waveform_style: slktr_ui::waveform::WaveformStyle::Bars,
@@ -1691,6 +1685,9 @@ impl State {
         }
         state.sync_single_deck_audio();
         state.rebuild_library_cache();
+        for deck in 0..2 {
+            state.rebuild_deck_waveform_cache(deck);
+        }
         state
     }
 
@@ -3278,27 +3275,44 @@ impl State {
         self.deck_waveform_cache[deck.min(1)].clone()
     }
 
-    /// Rebuilds the off-audio-thread fixed-grid 3-band peak/RMS cache for `deck`.
+    /// Schedules an off-UI-thread fixed-grid 3-band peak/RMS cache rebuild for `deck`,
+    /// installing a fast mono-peak fallback immediately so Rune's render loop never stalls.
     fn rebuild_deck_waveform_cache(&mut self, deck: usize) {
         let deck = deck.min(1);
-        self.deck_waveform_cache[deck] = self
-            .engine
-            .track_deck_samples(deck)
-            .map(|samples| {
-                Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
-                    &samples,
-                    audio::track::ENGINE_RATE,
-                ))
-            })
-            .or_else(|| {
-                self.engine.track_deck_zoom_peaks(deck).map(|peaks| {
-                    Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
-                        &peaks,
-                        audio::track::ZOOM_PEAK_STRIDE_FRAMES,
+        self.deck_waveform_gen[deck] = self.deck_waveform_gen[deck].wrapping_add(1).max(1);
+        let generation = self.deck_waveform_gen[deck];
+        self.deck_waveform_cache[deck] = self.engine.track_deck_zoom_peaks(deck).map(|peaks| {
+            Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
+                &peaks,
+                audio::track::ZOOM_PEAK_STRIDE_FRAMES,
+                audio::track::ENGINE_RATE,
+            ))
+        });
+        if let Some(samples) = self.engine.track_deck_samples(deck) {
+            let tx = self.waveform_cache_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("slktr-wave-{deck}"))
+                .spawn(move || {
+                    let cache = Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
+                        &samples,
                         audio::track::ENGINE_RATE,
-                    ))
-                })
-            });
+                    ));
+                    let _ = tx.send((deck, generation, cache));
+                });
+        }
+    }
+
+    /// Adopts completed background 3-band waveform caches whose generation still matches the deck.
+    pub(crate) fn poll_deck_waveform_caches(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((deck, generation, cache)) = self.waveform_cache_rx.try_recv() {
+            if deck < 2 && generation == self.deck_waveform_gen[deck] {
+                self.deck_waveform_cache[deck] = Some(cache);
+                self.live_zoom_wave_rev[deck].bump();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Sets the deck waveform color mode (`Mono` or `Freq3Band`) and repaints both decks.
@@ -3691,6 +3705,7 @@ impl State {
         self.params.set(ParamId::DECK_CUE_POINTS[target], cue);
         self.deck_positions[target] = self.deck_positions[source_deck];
         self.deck_visual_playhead[target].reset(self.deck_positions[target]);
+        self.deck_waveform_gen[target] = self.deck_waveform_gen[target].wrapping_add(1).max(1);
         self.deck_waveform_cache[target] = self.deck_waveform_cache[source_deck].clone();
         self.live_playhead_seconds[target]
             .store(self.deck_positions[target].to_bits(), Ordering::Relaxed);
@@ -8221,6 +8236,7 @@ impl State {
         }
 
         changed |= self.adopt_deck_loads();
+        changed |= self.poll_deck_waveform_caches();
 
         self.engine.drain_retired_pcm();
         changed |= self.poll_sample_loads();
@@ -12544,5 +12560,39 @@ mod tests {
         assert_eq!(saved.entries.len(), 6);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn async_waveform_cache_discards_stale_generation_and_adopts_latest() {
+        let mut state = State::new();
+        // Flush any startup demo worker completion first.
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = state.poll_deck_waveform_caches();
+
+        state.deck_waveform_cache[1] = None;
+        state.deck_waveform_gen[1] = 10;
+        let stale = Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
+            &[0.2, 0.4],
+            audio::track::ZOOM_PEAK_STRIDE_FRAMES,
+            audio::track::ENGINE_RATE,
+        ));
+        let fresh = Arc::new(slktr_core::waveform::WaveformCache::from_mono_peaks(
+            &[0.1, 0.5, 0.9, 0.3],
+            audio::track::ZOOM_PEAK_STRIDE_FRAMES,
+            audio::track::ENGINE_RATE,
+        ));
+        state.waveform_cache_tx.send((1, 9, stale)).unwrap();
+        assert!(!state.poll_deck_waveform_caches());
+        assert!(state.deck_waveform_cache[1].is_none());
+
+        state
+            .waveform_cache_tx
+            .send((1, 10, Arc::clone(&fresh)))
+            .unwrap();
+        assert!(state.poll_deck_waveform_caches());
+        assert_eq!(
+            state.deck_waveform_cache[1].as_ref().map(|c| c.len()),
+            Some(fresh.len())
+        );
     }
 }
