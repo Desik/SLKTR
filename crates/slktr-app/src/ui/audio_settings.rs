@@ -15,6 +15,7 @@ use super::tooltip::TooltipExt;
 use crate::State;
 use crate::ipc_host::AudioEngineState;
 use rune::{Anim, Color, Cursor, El, PointerPress, ScrollSpec, Tx, col, el, icon, row};
+use slktr_core::asio_detect::{ASIO4ALL_URL, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL};
 use slktr_core::audio::routing::{AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment};
 use slktr_core::audio::track::ENGINE_RATE;
 use slktr_core::tooltips::TooltipId;
@@ -1160,6 +1161,156 @@ fn input_section(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusRe
         }))
 }
 
+fn asio_section(p: &Palette, state: &State) -> El {
+    let probe = state.asio_probe();
+    let probing = state.asio_probing();
+    let platform_supported = probe.map_or(cfg!(windows), |snapshot| snapshot.platform_supported);
+    let build_enabled = probe.is_some_and(|snapshot| snapshot.build_enabled);
+    let drivers: &[String] = probe.map_or(&[], |snapshot| snapshot.drivers.as_slice());
+
+    let (status, status_ink) = if !platform_supported {
+        ("WINDOWS ONLY", p.dim)
+    } else if build_enabled {
+        ("ASIO READY", p.green)
+    } else {
+        ("WASAPI MODE", p.amber)
+    };
+    let status_hint = if !platform_supported {
+        "ASIO audio is available in Windows builds only."
+    } else if build_enabled {
+        "This build can use installed ASIO drivers."
+    } else {
+        "This build uses Windows Audio (WASAPI)."
+    };
+
+    let drivers_text = if probing || probe.is_none() {
+        "Scanning...".to_owned()
+    } else if drivers.is_empty() {
+        "No ASIO drivers detected".to_owned()
+    } else {
+        drivers.join(" · ")
+    };
+    let drivers_ink = if probing || drivers.is_empty() {
+        p.muted
+    } else {
+        p.ink
+    };
+
+    let asio_chip = |key: &'static str,
+                     caption: &'static str,
+                     enabled: bool,
+                     tooltip: TooltipId,
+                     on_press: fn(&mut State)| {
+        el().key(key)
+            .role("button")
+            .label(caption)
+            .tooltip(tooltip)
+            .focusable(enabled)
+            .press_on_return()
+            .h(FIELD_H)
+            .min_h(FIELD_H)
+            .px(8.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(HARDWARE_RADIUS)
+            .fill(p.panel_hi)
+            .border(1.0, p.line)
+            .hover_fill(if enabled { p.control_hover } else { p.panel_hi })
+            .hover_border(if enabled {
+                p.control_hover_line
+            } else {
+                p.line
+            })
+            .cursor(if enabled {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .on_press(move |state: &mut State| {
+                if enabled {
+                    on_press(state);
+                }
+            })
+            .child(label(
+                caption,
+                TYPE_BUTTON_SMALL,
+                750.0,
+                if enabled { p.ink } else { p.dim },
+            ))
+    };
+
+    col()
+        .key("audio-settings-asio")
+        .w_full()
+        .shrink_by(0.0)
+        .gap(5.0)
+        .child(section_title(
+            p,
+            "ASIO & GUIDED SETUP",
+            "Optional low-latency driver for Windows (opens official pages; never auto-downloads).",
+        ))
+        .child(
+            row()
+                .w_full()
+                .shrink_by(0.0)
+                .items_center()
+                .gap(6.0)
+                .child(badge(p, status.to_owned(), status_ink).key("audio-settings-asio-status"))
+                .child(
+                    label(status_hint, TYPE_META, 550.0, p.dim)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(asio_chip(
+                    "audio-settings-asio-rescan",
+                    "RESCAN ASIO",
+                    !probing,
+                    TooltipId::AudioAsioRescan,
+                    |state: &mut State| state.trigger_asio_rescan(),
+                ))
+                .child(asio_chip(
+                    "audio-settings-asio-flexasio",
+                    "FLEXASIO",
+                    true,
+                    TooltipId::AudioAsioFlexAsio,
+                    |state: &mut State| state.open_external_url(FLEXASIO_URL),
+                ))
+                .child(asio_chip(
+                    "audio-settings-asio-asio4all",
+                    "ASIO4ALL",
+                    true,
+                    TooltipId::AudioAsioAsio4All,
+                    |state: &mut State| state.open_external_url(ASIO4ALL_URL),
+                ))
+                .child(asio_chip(
+                    "audio-settings-asio-guide",
+                    "ASIO GUIDE",
+                    true,
+                    TooltipId::AudioAsioGuide,
+                    |state: &mut State| state.open_external_url(SLKTR_ASIO_GUIDE_URL),
+                )),
+        )
+        .child(
+            col()
+                .key("audio-settings-asio-drivers")
+                .w_full()
+                .shrink_by(0.0)
+                .gap(3.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.well)
+                .border(1.0, p.line)
+                .child(label("DETECTED DRIVERS", TYPE_META, 750.0, p.muted))
+                .child(
+                    label(&drivers_text, TYPE_BUTTON_SMALL, 600.0, drivers_ink)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+}
+
 pub(crate) fn audio_settings_modal(state: &State, window_controls: El) -> Option<El> {
     let modal = state.audio_settings_editor()?;
     let p = palette(state.settings.theme);
@@ -1210,7 +1361,9 @@ pub(crate) fn audio_settings_modal(state: &State, window_controls: El) -> Option
         .child(divider(p).shrink_by(0.0))
         .child(output_section(p, modal))
         .child(divider(p).shrink_by(0.0))
-        .child(input_section(p, modal, &status));
+        .child(input_section(p, modal, &status))
+        .child(divider(p).shrink_by(0.0))
+        .child(asio_section(p, state));
 
     let footer = row()
         .w_full()

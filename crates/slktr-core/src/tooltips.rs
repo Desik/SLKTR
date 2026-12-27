@@ -102,6 +102,7 @@ tooltip_ids! {
     // Modals
     AudioSettingsDevice, AudioSettingsSampleRate, AudioSettingsBufferSize,
     AudioSettingsChannelPair, AudioSettingsApply, AudioSettingsCancel, AudioSettingsRefresh,
+    AudioAsioRescan, AudioAsioFlexAsio, AudioAsioAsio4All, AudioAsioGuide,
     DvsScopeDeckSelect, DvsScopeFormatSelect, DvsScopeRiaaToggle, DvsScopeGainTrim,
     DvsScopeNoiseThreshold, DvsScopeCalibrate, DvsStickerLockSet, DvsStickerLockReset,
     DvsScopeClose, MidiLearnPresetPicker,
@@ -553,6 +554,22 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::AudioSettingsRefresh => {
             tip("Refresh devices", "Look again for connected sound devices.")
         }
+        Id::AudioAsioRescan => tip(
+            "Rescan ASIO drivers",
+            "Look again in the Windows registry for installed ASIO drivers.",
+        ),
+        Id::AudioAsioFlexAsio => tip(
+            "FlexASIO guide",
+            "Open the official FlexASIO page in your browser. SLKTR never downloads or installs drivers.",
+        ),
+        Id::AudioAsioAsio4All => tip(
+            "ASIO4ALL guide",
+            "Open the official ASIO4ALL page in your browser. SLKTR never downloads or installs drivers.",
+        ),
+        Id::AudioAsioGuide => tip(
+            "ASIO setup guide",
+            "Open the SLKTR audio setup guide in your browser.",
+        ),
         Id::DvsScopeDeckSelect => tip("Scope deck", "Choose which deck's timecode signal to view."),
         Id::DvsScopeFormatSelect => tip(
             "Timecode type",

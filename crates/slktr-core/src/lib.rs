@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod art_cache;
+pub mod asio_detect;
 pub mod audio;
 pub mod crate_list;
 pub mod db;

@@ -195,6 +195,9 @@ impl State {
     }
 
     pub(crate) fn open_audio_settings_modal(&mut self) {
+        if self.asio_probe().is_none() && !self.asio_probing() {
+            self.trigger_asio_rescan();
+        }
         let modal = ui::audio_settings::AudioSettingsModal::from_state(self, false);
         self.open_editor(Editor::AudioSettings(Box::new(modal)));
     }

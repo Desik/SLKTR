@@ -993,6 +993,11 @@ pub struct State {
         std::sync::mpsc::Sender<(usize, u64, Arc<slktr_core::waveform::WaveformCache>)>,
     waveform_cache_rx:
         std::sync::mpsc::Receiver<(usize, u64, Arc<slktr_core::waveform::WaveformCache>)>,
+    /// Cached Windows ASIO probe snapshot, populated lazily on a background thread.
+    asio_probe: Option<slktr_core::asio_detect::AsioProbeSnapshot>,
+    asio_probing: bool,
+    asio_probe_tx: std::sync::mpsc::Sender<slktr_core::asio_detect::AsioProbeSnapshot>,
+    asio_probe_rx: std::sync::mpsc::Receiver<slktr_core::asio_detect::AsioProbeSnapshot>,
     /// UI-thread playhead smoother per deck driven by `AtomicDeckTransport` snapshots.
     pub(crate) deck_visual_playhead: [slktr_core::waveform::VisualPlayhead; 2],
     /// Active waveform color mode (`Mono` or `Freq3Band`).
@@ -1228,6 +1233,46 @@ impl State {
         self.status = "Could not open the SLKTR manual.".to_owned();
     }
 
+    pub(crate) fn open_external_url(&mut self, url: &str) {
+        if !open_release_url(url) {
+            self.status = format!("Could not open {url}.");
+        }
+    }
+
+    pub(crate) fn asio_probe(&self) -> Option<&slktr_core::asio_detect::AsioProbeSnapshot> {
+        self.asio_probe.as_ref()
+    }
+
+    pub(crate) fn asio_probing(&self) -> bool {
+        self.asio_probing
+    }
+
+    pub(crate) fn trigger_asio_rescan(&mut self) {
+        self.asio_probing = true;
+        let tx = self.asio_probe_tx.clone();
+        let build_enabled = cfg!(feature = "asio");
+        if std::thread::Builder::new()
+            .name("slktr-asio-probe".to_owned())
+            .spawn(move || {
+                let snapshot = slktr_core::asio_detect::probe_asio(build_enabled);
+                let _ = tx.send(snapshot);
+            })
+            .is_err()
+        {
+            self.asio_probing = false;
+        }
+    }
+
+    fn poll_asio_probe(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(snapshot) = self.asio_probe_rx.try_recv() {
+            self.asio_probe = Some(snapshot);
+            self.asio_probing = false;
+            changed = true;
+        }
+        changed
+    }
+
     /// `target` is the library database file, or `None` for a private in-memory one.
     fn with_library(target: Option<PathBuf>) -> Self {
         let params = Arc::new(ParamStore::new());
@@ -1335,6 +1380,7 @@ impl State {
             slktr_core::waveform::VisualPlayhead::new(deck_positions[deck])
         });
         let (waveform_cache_tx, waveform_cache_rx) = std::sync::mpsc::channel();
+        let (asio_probe_tx, asio_probe_rx) = std::sync::mpsc::channel();
         let deck_waveform_cache: [Option<Arc<slktr_core::waveform::WaveformCache>>; 2] =
             [None, None];
         let live_playhead_seconds =
@@ -1533,6 +1579,10 @@ impl State {
             deck_waveform_gen: [0, 0],
             waveform_cache_tx,
             waveform_cache_rx,
+            asio_probe: None,
+            asio_probing: false,
+            asio_probe_tx,
+            asio_probe_rx,
             deck_visual_playhead,
             waveform_mode: slktr_ui::waveform::WaveformMode::Mono,
             waveform_style: slktr_ui::waveform::WaveformStyle::Bars,
@@ -8251,6 +8301,7 @@ impl State {
 
         changed |= self.adopt_deck_loads();
         changed |= self.poll_deck_waveform_caches();
+        changed |= self.poll_asio_probe();
 
         self.engine.drain_retired_pcm();
         changed |= self.poll_sample_loads();

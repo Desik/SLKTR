@@ -546,6 +546,22 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Actualizar dispositivos",
             "Busca de nuevo dispositivos de sonido conectados.",
         )),
+        Id::AudioAsioRescan => Some(tip(
+            "Buscar controladores ASIO de nuevo",
+            "Vuelve a mirar en el registro de Windows si hay controladores ASIO instalados.",
+        )),
+        Id::AudioAsioFlexAsio => Some(tip(
+            "Guía de FlexASIO",
+            "Abre la página oficial de FlexASIO en tu navegador. SLKTR nunca descarga ni instala controladores.",
+        )),
+        Id::AudioAsioAsio4All => Some(tip(
+            "Guía de ASIO4ALL",
+            "Abre la página oficial de ASIO4ALL en tu navegador. SLKTR nunca descarga ni instala controladores.",
+        )),
+        Id::AudioAsioGuide => Some(tip(
+            "Guía de configuración de ASIO",
+            "Abre la guía de configuración de audio de SLKTR en tu navegador.",
+        )),
         Id::DvsScopeDeckSelect => Some(tip(
             "Plato del timecode",
             "Elige la señal de timecode de qué plato quieres ver.",
