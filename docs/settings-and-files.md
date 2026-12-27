@@ -95,4 +95,4 @@ Delete the SLKTR folder or `SLKTR.app`. To remove your library and settings too,
 
 SLKTR plays, mixes and records without a connection. It only goes online to look for a new version, and that request contains nothing about your music.
 
-The manual works without the internet too. Open `Manual.html` in the folder you downloaded.
+From version 0.2.1, the manual works without the internet too. Open `Manual.html` in the folder you downloaded.
