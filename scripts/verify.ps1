@@ -18,6 +18,11 @@ try {
         exit 1
     }
 
+    # Many app tests run a real audio engine on high-priority threads. One per core starves the
+    # desktop for about 20 seconds and makes other sound crackle, so run fewer at once.
+    if (-not $env:RUST_TEST_THREADS) {
+        $env:RUST_TEST_THREADS = [Math]::Min(6, [Environment]::ProcessorCount)
+    }
     & cargo test --workspace --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -28,7 +33,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if ($Release) {
-        & cargo build --release --locked
+        & (Join-Path $PSScriptRoot 'build-release.ps1')
         $exe = Join-Path $appRoot 'target\release\slktr.exe'
     } else {
         & cargo build --locked

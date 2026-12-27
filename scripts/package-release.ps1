@@ -62,9 +62,9 @@ try {
     Write-Host "Packaging SLKTR $version for Windows x64"
 
     if (-not $SkipBuild) {
-        & cargo build --release --locked --workspace
+        & (Join-Path $PSScriptRoot 'build-release.ps1')
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --locked --workspace failed with exit code $LASTEXITCODE"
+            throw "build-release.ps1 failed with exit code $LASTEXITCODE"
         }
     }
     else {
