@@ -696,10 +696,17 @@ impl CrateList {
 
     /// Stores the length of every local entry matching `path`. Returns true when one changed.
     pub fn set_duration(&mut self, path: &Path, seconds: f64) -> bool {
-        let key = path_cache_key(path);
+        let mut key: Option<String> = None;
         let mut changed = false;
         for entry in &mut self.entries {
-            if path_cache_key(&entry.path) == key && duration_changed(entry.duration, seconds) {
+            if !duration_changed(entry.duration, seconds) {
+                continue;
+            }
+            let matched = entry.path == path || {
+                let target = key.get_or_insert_with(|| path_cache_key(path));
+                path_cache_key(&entry.path) == *target
+            };
+            if matched {
                 entry.duration = Some(seconds);
                 changed = true;
             }

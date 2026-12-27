@@ -7283,20 +7283,22 @@ impl State {
             self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
             return None;
         };
-        // Reveal the row before loading so a track inside a closed folder is visible.
-        let reference = self.crate_reference_for(deck);
+        // Select the crate entry in O(1) without rebuilding the full folder tree on the UI thread;
+        // a 15k+ track library would stall Rune's render loop if `visible_rows()` ran on every skip.
         {
-            let Self {
-                crate_a,
-                crate_b,
-                analysis_cache,
-                ..
-            } = self;
-            let list = if deck == 0 { crate_a } else { crate_b };
-            list.reveal_entry_with(index, analysis_cache, reference);
+            let list = self.crate_for_mut(deck);
+            list.selected = index;
+            list.selected_virtual = None;
         }
+        let artist = entry
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.resolve_artist_for_path(deck, &entry.path));
         let load = DeckLoad {
-            artist: self.resolve_artist_for_path(deck, &entry.path),
+            artist,
             source: DeckLoadSource::CrateEntry(index),
             ..DeckLoad::new(entry.path, true)
         };
@@ -8086,12 +8088,13 @@ impl State {
             }
         }
         let duration_changed = self.store_duration(&path, duration);
-        if crate_marked || duration_changed {
-            self.schedule_library_save();
-        }
+        // Only persist the library when track metadata (duration) actually changed; cloning a
+        // 15k+ track library snapshot on every Next/Prev skip would stall the UI thread.
         if duration_changed {
+            self.schedule_library_save();
             self.rebuild_library_cache();
         }
+        let _ = crate_marked;
         let job = LibraryJob::Loaded(deck, request, path);
         if let Err(error) = self.persistence.send(job) {
             self.status = error;
@@ -8596,7 +8599,9 @@ impl State {
             let reference = self.crate_reference_for(deck);
             if reference != self.last_crate_references[deck] {
                 self.last_crate_references[deck] = reference;
-                self.sync_crate_query_selection(deck);
+                if self.crate_for(deck).query.is_active() {
+                    self.sync_crate_query_selection(deck);
+                }
                 changed = true;
             }
         }
