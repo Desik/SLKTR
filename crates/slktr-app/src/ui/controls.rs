@@ -236,7 +236,7 @@ pub(crate) fn fx_preset_step_pill(
                 .key(format!("fx-preset-pill-label-{}", module.key()))
                 .group_color(accent)
                 .truncate()
-                .grow(1.0)
+                .shrink_by(1.0)
                 .min_w(0.0),
         );
     if tweaked {
@@ -2103,12 +2103,28 @@ mod tests {
              left={left_inset} right={right_inset}"
         );
         assert!(
-            pill[2] >= 52.0,
-            "narrow pill should reclaim header width: pill={pill:?}"
+            pill[2] <= lbl[2] + 14.0 && pill[2] <= 60.0,
+            "short PRESET pill should auto-fit its text without wasted space: pill={pill:?} label={lbl:?}"
         );
+        // Selecting a longer preset expands the pill cleanly into the remaining header width.
+        let mut narrow_long = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+            populate(state);
+            state.apply_module_preset(ModuleKind::Echo, 3);
+        });
+        narrow_long.0.frame(FRAME);
+        let long_pill = narrow_long.rect("dropdown-trigger-8");
+        let long_lbl = narrow_long.rect("fx-preset-pill-label-echo");
         assert!(
-            lbl[2] >= pill[2] - 15.0,
-            "label should use nearly the whole pill: pill={pill:?} label={lbl:?}"
+            long_pill[2] > pill[2] && long_lbl[2] >= long_pill[2] - 15.0,
+            "long preset should expand to reclaim header width: short={pill:?} long={long_pill:?} label={long_lbl:?}"
+        );
+        // A short label ("PRESET") on an unfavorited module must auto-size to its text instead
+        // of stretching across the header with dead black padding.
+        let siren_pill = narrow.rect("dropdown-trigger-7");
+        let siren_lbl = narrow.rect("fx-preset-pill-label-siren");
+        assert!(
+            siren_pill[2] <= siren_lbl[2] + 16.0 && siren_pill[2] <= 72.0,
+            "short PRESET pill should auto-fit its text without wasted space: pill={siren_pill:?} label={siren_lbl:?}"
         );
 
         let wide = Rig::new((1920.0, 1080.0), populate);
