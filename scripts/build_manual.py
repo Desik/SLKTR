@@ -5,9 +5,13 @@ Usage: python scripts/build_manual.py OUTPUT.html
 The packaging scripts put the page in every download as Manual.html. The website shows the same
 chapters. Only the Markdown that the chapters use is supported: anything else stops the build, and
 so does a broken link or a missing picture. Needs only the Python standard library.
+
+docs/reviewed-for.txt holds the version the manual was last checked for. On the build servers, a
+different version stops the release. On your own computer it is only a warning.
 """
 import base64
 import html
+import os
 import re
 import sys
 from pathlib import Path
@@ -202,6 +206,12 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     version = re.search(r'^version = "([^"]+)"', (ROOT / 'Cargo.toml').read_text(encoding='utf8'), re.M)[1]
+    reviewed = (DOCS / 'reviewed-for.txt').read_text(encoding='utf8').strip()
+    if reviewed != version:
+        problem = f'The manual was last checked for {reviewed}, not {version}. Update docs/, then write {version} in docs/reviewed-for.txt.'
+        if os.environ.get('CI'):
+            sys.exit(problem)
+        print(f'WARNING: {problem}', file=sys.stderr)
     chapters = sorted((Chapter(path) for path in DOCS.glob('*.md')), key=lambda chapter: chapter.order)
     if not chapters or len({chapter.order for chapter in chapters}) != len(chapters):
         sys.exit('Each chapter in docs/ needs its own order number')

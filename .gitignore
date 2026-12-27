@@ -12,6 +12,7 @@
 # Published Markdown guides and PNG screenshots belong in app documentation
 /docs/*
 !/docs/*.md
+!/docs/reviewed-for.txt
 !/docs/screenshots/
 !/docs/images/
 /docs/images/*
