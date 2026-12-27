@@ -1051,8 +1051,8 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
         .dynamic_tooltip("Import crates into library", None)
     };
     if compact {
-        // Tight 680 pt windows leave about one button row below the fixed header, so the
-        // empty-state title and actions share one clipped line instead of overlapping the header.
+        // Tight 680 pt windows leave only one button row below the fixed header, so hide the
+        // empty-state copy and center the two actions in the remaining table body.
         return row()
             .key("library-first-run")
             .w_full()
@@ -1063,7 +1063,6 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
             .justify_center()
             .px(8.0)
             .clip_y()
-            .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
             .child(add_folder(true))
             .child(import_crates(true));
     }

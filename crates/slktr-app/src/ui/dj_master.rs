@@ -395,7 +395,21 @@ fn center_column(state: &State, p: &Palette) -> El {
             p.amber,
         ))
         .child(phones(state, p, 0).absolute(3.0, 4.5))
-        .child(phones(state, p, 1).absolute(68.0, 4.5));
+        .child(phones(state, p, 1).absolute(68.0, 4.5))
+        .child(
+            el().w(21.0)
+                .center()
+                .inert()
+                .child(label("CUE", 7.5, 700.0, p.dim))
+                .absolute(3.0, 27.5),
+        )
+        .child(
+            el().w(21.0)
+                .center()
+                .inert()
+                .child(label("MST", 7.5, 700.0, p.dim))
+                .absolute(68.0, 27.5),
+        );
     col()
         .w(CENTER_COLUMN_WIDTH)
         .min_w(CENTER_COLUMN_WIDTH)

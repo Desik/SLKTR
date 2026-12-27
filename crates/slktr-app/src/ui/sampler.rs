@@ -27,6 +27,8 @@ const BANK_GAP: f32 = 4.0;
 const BAY_PAD: f32 = 8.0;
 const KNOB_SIZE: f32 = 26.0;
 const ACTION_H: f32 = 22.0;
+/// Empty-pad edit controls dim to the same contrast as bypassed FX modules.
+const EMPTY_EDIT_OPACITY: f32 = 0.50;
 const WAVE_BARS: usize = 64;
 const PAD_COLUMNS: usize = 4;
 const PAD_ROWS: usize = 2;
@@ -671,9 +673,13 @@ where
 
 fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
     let selected = state.selected_pad;
+    let loaded = !state.sample_names[selected].is_empty();
     let duration = state.sample_duration(selected);
     let looping = state.pad_play_mode(selected) == PadPlayMode::Loop;
     let play_mode = ParamId::SAMPLE_PLAY_MODE[selected];
+    let green_accent = p.green;
+    let amber_accent = p.amber;
+    let violet_accent = p.violet;
     let knob_growth = (extra_height * 0.10)
         .min((width - 420.0).max(0.0) * 0.08)
         .min(12.0);
@@ -718,7 +724,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
         "pad-gain",
         "GAIN",
         ParamId::SAMPLE_GAIN[selected],
-        p.green,
+        green_accent,
         knob_size,
         |value| format_gain_db(20.0 * value.max(1.0e-6).log10()),
     );
@@ -727,7 +733,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
         "pad-start",
         "START",
         ParamId::SAMPLE_START[selected],
-        p.amber,
+        amber_accent,
         knob_size,
         move |value| start_readout(duration, value),
     );
@@ -736,7 +742,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
         "pad-echo",
         "ECHO",
         ParamId::SAMPLE_ECHO_SEND[selected],
-        p.green,
+        green_accent,
         knob_size,
         move |value| ParamId::SAMPLE_ECHO_SEND[selected].spec().format(value),
     );
@@ -745,7 +751,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
         "pad-verb",
         "VERB",
         ParamId::SAMPLE_REVERB_SEND[selected],
-        p.violet,
+        violet_accent,
         knob_size,
         move |value| ParamId::SAMPLE_REVERB_SEND[selected].spec().format(value),
     );
@@ -756,6 +762,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
         .min_h(knob_size + 2.0)
         .items_center()
         .justify_between()
+        .opacity(if loaded { 1.0 } else { EMPTY_EDIT_OPACITY })
         .child(mode_switch)
         .child(gain.w(68.0 + knob_growth).min_w(68.0 + knob_growth))
         .child(start.w(62.0 + knob_growth).min_w(62.0 + knob_growth))

@@ -2370,6 +2370,7 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     }
     let id = ParamId::DECK_PITCHES[deck];
     let pitch = state.param(id);
+    let pitch_zero = pitch.abs() < 0.0005;
     let wide = state.wide_pitch[deck] || pitch.abs() > 8.;
     let key_lock = state.params.get_bool(ParamId::DECK_KEY_LOCKS[deck]);
     let effective_control = super::dvs_transport::effective_control_mode(
@@ -2526,8 +2527,13 @@ fn dj_side_controls(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 .justify_center()
                 .gap(4.0)
                 .child(
-                    super::theme::mono(format!("{pitch:+.1}%"), 12., 700., accent)
-                        .opacity(pitch_opacity),
+                    super::theme::mono(
+                        format!("{:+.1}%", if pitch_zero { 0.0 } else { pitch }),
+                        12.0,
+                        700.0,
+                        if pitch_zero { p.muted } else { accent },
+                    )
+                    .opacity(pitch_opacity),
                 )
                 .child(
                     deck_state_button(

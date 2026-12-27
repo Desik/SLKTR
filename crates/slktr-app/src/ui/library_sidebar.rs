@@ -22,6 +22,11 @@ pub(crate) const CRATE_EDIT_INPUT_KEY: &str = "library-new-crate-input";
 
 /// Compact sidebar row height; keeps dense trees readable at 720 pt.
 const SIDEBAR_ROW_H: f32 = 26.0;
+/// Shorter rows for sub-720 pt windows where the FX rack leaves only ~66 pt for the sidebar.
+const SIDEBAR_ROW_H_TIGHT: f32 = 18.0;
+/// Below this window height the sidebar tightens its vertical chrome so `ALL TRACKS` and
+/// `QUEUE` stay fully visible above the fold.
+const SIDEBAR_TIGHT_BELOW_H: f32 = 720.0;
 /// Vertical space between rows of one section.
 const SIDEBAR_ROW_GAP: f32 = 2.0;
 /// Per-level tree indent for imported playlists and nested folders.
@@ -29,6 +34,18 @@ const TREE_INDENT: f32 = 10.0;
 const TREE_INDENT_MAX_DEPTH: usize = 8;
 /// Disclosure chevron button width; leaves reserve the same slot so labels line up.
 const TREE_CHEVRON_W: f32 = 14.0;
+
+fn sidebar_tight(state: &State) -> bool {
+    state.window_size()[1] < SIDEBAR_TIGHT_BELOW_H
+}
+
+fn sidebar_row_h(state: &State) -> f32 {
+    if sidebar_tight(state) {
+        SIDEBAR_ROW_H_TIGHT
+    } else {
+        SIDEBAR_ROW_H
+    }
+}
 
 fn tree_indent(depth: usize) -> f32 {
     depth.min(TREE_INDENT_MAX_DEPTH) as f32 * TREE_INDENT
@@ -64,15 +81,21 @@ fn empty_hint(p: &Palette, text: &str) -> El {
     label(text, TYPE_META, 550.0, p.dim).px(6.0).py(2.0)
 }
 
-fn sidebar_row_shell(p: &Palette, key: String, accessible: String, selected: bool) -> El {
+fn sidebar_row_shell(
+    p: &Palette,
+    key: String,
+    accessible: String,
+    selected: bool,
+    row_h: f32,
+) -> El {
     row()
         .key(key)
         .role("button")
         .label(accessible)
         .focusable(true)
         .w_full()
-        .h(SIDEBAR_ROW_H)
-        .min_h(SIDEBAR_ROW_H)
+        .h(row_h)
+        .min_h(row_h)
         .gap(5.0)
         .items_center()
         .px(6.0)
@@ -116,15 +139,17 @@ fn nav_row(
     caption: &str,
     count: usize,
     tip: Option<TooltipId>,
+    row_h: f32,
 ) -> El {
     let selected = state.library_selection == selection;
     let key = sidebar_key(&selection);
     let accessible = format!("{caption}, {count} tracks");
     let selection_for_press = selection.clone();
-    let mut shell =
-        sidebar_row_shell(p, key, accessible, selected).on_press(move |state: &mut State| {
+    let mut shell = sidebar_row_shell(p, key, accessible, selected, row_h).on_press(
+        move |state: &mut State| {
             state.library_select_sidebar(selection_for_press.clone());
-        });
+        },
+    );
     if let Some(menu) = selection_menu(&selection) {
         shell = shell.on_secondary_press(
             move |state: &mut State, press: rune::PointerPress, _tx: &mut Tx| {
@@ -185,12 +210,18 @@ enum TreeRowKind {
     Folder,
 }
 
-fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRowKind) -> El {
+fn tree_row(
+    state: &State,
+    p: &Palette,
+    item: &LibrarySidebarItem,
+    kind: TreeRowKind,
+    row_h: f32,
+) -> El {
     let selected = state.library_selection == item.selection;
     let key = sidebar_key(&item.selection);
     let accessible = format!("{}, {} tracks", item.label, item.count);
     let selection_for_press = item.selection.clone();
-    let mut row_el = sidebar_row_shell(p, key.clone(), accessible, selected)
+    let mut row_el = sidebar_row_shell(p, key.clone(), accessible, selected, row_h)
         .on_press(move |state: &mut State| {
             state.library_select_sidebar(selection_for_press.clone());
         })
@@ -237,8 +268,9 @@ fn tree_row(state: &State, p: &Palette, item: &LibrarySidebarItem, kind: TreeRow
 
 /// Inline crate name editor shared by "+ CRATE" creation and context-menu rename. Main owns
 /// Enter/Esc (commit/cancel) while this field only binds the text model and focus key.
-fn crate_edit_row(state: &State, p: &Palette, renaming: bool) -> El {
+fn crate_edit_row(state: &State, p: &Palette, renaming: bool, row_h: f32) -> El {
     let style = TextStyle::new(TYPE_BUTTON_SMALL, 600.0);
+    let edit_h = row_h.min(24.0);
     let input = text_input(&state.library_new_crate_edit, style)
         .key(CRATE_EDIT_INPUT_KEY)
         .label(if renaming {
@@ -254,9 +286,9 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool) -> El {
         .selection_color(p.deck_a.alpha(0.30))
         .grow(1.0)
         .min_w(0.0)
-        .h(20.0)
+        .h(edit_h - 4.0)
         .px(2.0)
-        .py(3.0)
+        .py(1.0)
         .fill(p.well)
         .on_edit(|state: &mut State| &mut state.library_new_crate_edit);
 
@@ -267,8 +299,8 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool) -> El {
             "library-new-crate-row"
         })
         .w_full()
-        .h(24.0)
-        .min_h(24.0)
+        .h(edit_h)
+        .min_h(edit_h)
         .items_center()
         .px(3.0)
         .radius(HARDWARE_RADIUS)
@@ -278,9 +310,10 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool) -> El {
 }
 
 fn collection_section(state: &State, p: &Palette) -> El {
+    let row_h = sidebar_row_h(state);
     col()
         .w_full()
-        .gap(2.0)
+        .gap(SIDEBAR_ROW_GAP)
         .child(nav_row(
             state,
             p,
@@ -288,6 +321,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
             "ALL TRACKS",
             state.library_all_tracks_count(),
             None,
+            row_h,
         ))
         .child(
             nav_row(
@@ -297,6 +331,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
                 "QUEUE",
                 state.library_prepare_count(),
                 None,
+                row_h,
             )
             .on_press(|state: &mut State| state.library_select_prepare()),
         )
@@ -305,7 +340,13 @@ fn collection_section(state: &State, p: &Palette) -> El {
 /// One custom crate row as a drop target for desktop files and in-app track drags. `gap` is the
 /// space below the row. It belongs to the target, so a drag moving between adjacent crates never
 /// crosses a strip that would hand the drop to the sidebar behind them.
-fn crate_drop_row(state: &State, p: &Palette, item: &LibrarySidebarItem, gap: f32) -> El {
+fn crate_drop_row(
+    state: &State,
+    p: &Palette,
+    item: &LibrarySidebarItem,
+    gap: f32,
+    row_h: f32,
+) -> El {
     let mut row = nav_row(
         state,
         p,
@@ -313,6 +354,7 @@ fn crate_drop_row(state: &State, p: &Palette, item: &LibrarySidebarItem, gap: f3
         &item.label,
         item.count,
         Some(TooltipId::LibraryCrateItem),
+        row_h,
     );
     if state.is_user_crate_drag_hovered(&item.label) {
         row = row
@@ -328,8 +370,8 @@ fn crate_drop_row(state: &State, p: &Palette, item: &LibrarySidebarItem, gap: f3
     col()
         .key(format!("library-sidebar-crate-drop-{}", item.label))
         .w_full()
-        .h(SIDEBAR_ROW_H + gap)
-        .min_h(SIDEBAR_ROW_H + gap)
+        .h(row_h + gap)
+        .min_h(row_h + gap)
         .accepts_drag(|_: &State, paths: &[std::path::PathBuf]| {
             paths.iter().any(|path| accepts_folder_or_audio(path))
         })
@@ -373,12 +415,13 @@ fn crates_section(state: &State, p: &Palette) -> El {
     let crates = state.library_custom_crates();
     let creating = state.library_creating_crate;
     let renaming = state.library_renaming.as_deref();
+    let row_h = sidebar_row_h(state);
     let mut section = col()
         .w_full()
         .gap(SIDEBAR_ROW_GAP)
         .child(section_header(p, "CRATES"));
     if creating && renaming.is_none() {
-        section = section.child(crate_edit_row(state, p, false));
+        section = section.child(crate_edit_row(state, p, false, row_h));
     }
     let mut renamed_inline = false;
     if crates.is_empty() {
@@ -396,22 +439,24 @@ fn crates_section(state: &State, p: &Palette) -> El {
             };
             if creating && renaming == Some(item.label.as_str()) {
                 rows = rows
-                    .child(crate_edit_row(state, p, true))
+                    .child(crate_edit_row(state, p, true, row_h))
                     .child(el().h(gap).min_h(gap));
                 renamed_inline = true;
             } else {
-                rows = rows.child(crate_drop_row(state, p, item, gap));
+                rows = rows.child(crate_drop_row(state, p, item, gap, row_h));
             }
         }
         section = section.child(rows);
     }
     if creating && renaming.is_some() && !renamed_inline {
-        section = section.child(crate_edit_row(state, p, true));
+        section = section.child(crate_edit_row(state, p, true, row_h));
     }
     section
 }
 
 fn smart_crates_section(state: &State, p: &Palette) -> El {
+    let tight = sidebar_tight(state);
+    let row_h = sidebar_row_h(state);
     let mut section = col().w_full().gap(2.0).child(
         row()
             .key("library-sidebar-smart-crates-header")
@@ -425,6 +470,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
                 &PLUS,
                 "Create new Smart Crate",
                 TooltipId::LibraryNewSmartCrate,
+                tight,
                 |state, tx| {
                     state.open_smart_crate_modal_create();
                     tx.focus(super::smart_crate_modal::SMART_CRATE_NAME_KEY, true);
@@ -443,7 +489,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
             let selection_for_press = selection.clone();
             let menu = LibraryMenu::SmartCrate(smart_crate.id.clone());
             section = section.child(
-                sidebar_row_shell(p, key, accessible, selected)
+                sidebar_row_shell(p, key, accessible, selected, row_h)
                     .tooltip_with_note(
                         TooltipId::LibraryCrateItem,
                         format!("{}, {count} tracks", smart_crate.name),
@@ -481,6 +527,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
 
 fn imported_section(state: &State, p: &Palette) -> El {
     let items = state.library_imported_items();
+    let row_h = sidebar_row_h(state);
     let mut section = col().w_full().gap(2.0).child(section_header(p, "IMPORTED"));
     if items.is_empty() {
         section = section.child(empty_hint(p, "No imported trees"));
@@ -488,7 +535,7 @@ fn imported_section(state: &State, p: &Palette) -> El {
         section = section.children(
             items
                 .iter()
-                .map(|item| tree_row(state, p, item, TreeRowKind::Imported)),
+                .map(|item| tree_row(state, p, item, TreeRowKind::Imported, row_h)),
         );
     }
     section
@@ -496,6 +543,7 @@ fn imported_section(state: &State, p: &Palette) -> El {
 
 fn folders_section(state: &State, p: &Palette) -> El {
     let items = state.library_folder_items();
+    let row_h = sidebar_row_h(state);
     let mut section = col().w_full().gap(2.0).child(section_header(p, "FOLDERS"));
     if items.is_empty() {
         section = section.child(empty_hint(p, "Drop folder or + FOLDER"));
@@ -503,27 +551,30 @@ fn folders_section(state: &State, p: &Palette) -> El {
         section = section.children(
             items
                 .iter()
-                .map(|item| tree_row(state, p, item, TreeRowKind::Folder)),
+                .map(|item| tree_row(state, p, item, TreeRowKind::Folder, row_h)),
         );
     }
     section
 }
 
+#[allow(clippy::too_many_arguments)]
 fn header_icon_button(
     p: &Palette,
     key: &'static str,
     glyph: &'static Icon,
     accessible: &'static str,
     tip: TooltipId,
+    tight: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let size = if tight { 16.0 } else { 20.0 };
     el().key(key)
         .role("button")
         .label(accessible)
         .focusable(true)
-        .size(20.0, 20.0)
-        .min_w(20.0)
-        .min_h(20.0)
+        .size(size, size)
+        .min_w(size)
+        .min_h(size)
         .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
@@ -533,7 +584,7 @@ fn header_icon_button(
         .hover_border(p.control_hover_line)
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State, tx: &mut Tx| on_press(state, tx))
-        .child(icon(glyph, ICON_MD).color(p.muted))
+        .child(icon(glyph, if tight { ICON_SM } else { ICON_MD }).color(p.muted))
         .tooltip(tip)
 }
 
@@ -568,12 +619,15 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             .iter()
             .any(|item| state.is_user_crate_drag_hovered(&item.label));
     let width = state.effective_sidebar_width();
+    let tight = sidebar_tight(state);
 
     let header = row()
         .key("library-sidebar-header")
         .w_full()
+        .h(if tight { 16.0 } else { 20.0 })
+        .min_h(if tight { 16.0 } else { 20.0 })
         .items_center()
-        .gap(4.0)
+        .gap(if tight { 3.0 } else { 4.0 })
         .child(
             mono("COLLECTIONS".to_owned(), TYPE_META, 800.0, p.ink)
                 .grow(1.0)
@@ -586,6 +640,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             &NEW_CRATE,
             "Create new crate",
             TooltipId::LibraryNewCrate,
+            tight,
             |state, tx| {
                 state.begin_crate_edit(None, Vec::new());
                 tx.focus(CRATE_EDIT_INPUT_KEY, true);
@@ -597,6 +652,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             &FOLDER_PLUS,
             "Add folder to library",
             TooltipId::LibraryAddFolder,
+            tight,
             |_, tx| choose_crate_folder(tx),
         ));
 
@@ -607,7 +663,9 @@ pub(crate) fn library_sidebar(state: &State) -> El {
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
-        .gap(6.0)
+        .px(14.0)
+        .py(if tight { 1.0 } else { 3.0 })
+        .gap(if tight { 2.0 } else { 4.0 })
         .fill(if drop_hover { p.control_hover } else { p.panel })
         .border(
             if drop_hover { 2.0 } else { 1.0 },
@@ -621,7 +679,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(10.0)
+                .gap(if tight { 6.0 } else { 10.0 })
                 .scroll(ScrollSpec::default())
                 .child(collection_section(state, p))
                 .child(smart_crates_section(state, p))

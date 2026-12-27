@@ -214,23 +214,52 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         )
     };
     let n = state.library_prepare_count();
-    let mut queue = super::header::keycap(
-        p,
-        "library-queue-toggle",
-        "QUEUE",
-        c.then_some(&super::icons::QUEUE),
-        state.queue_panel_open,
-        p.deck_a,
-        if c { 26. } else { 48. },
-    )
-    .tooltip(TooltipId::LibraryQueueToggle)
-    .on_press(State::toggle_queue_panel);
+    let queue_open = state.queue_panel_open;
+    // An empty, closed queue stays a recessed neutral key; any queued track or the open
+    // drawer lights the key in the Deck A accent.
+    let queue_lit = queue_open || n > 0;
+    let queue_ink = if queue_lit { p.bg } else { p.muted };
+    let mut queue = row()
+        .key("library-queue-toggle")
+        .role("button")
+        .label("QUEUE")
+        .checked(queue_open)
+        .focusable(true)
+        .size(if c { 62.0 } else { 90.0 }, 22.0)
+        .shrink_by(0.0)
+        .center()
+        .px(4.0)
+        .gap(3.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(if queue_lit { p.deck_a } else { p.well })
+        .border(1.0, if queue_lit { p.deck_a } else { p.line })
+        .hover_fill(if queue_lit { p.deck_a } else { p.panel_hi })
+        .hover_border(if queue_lit {
+            p.deck_a
+        } else {
+            p.control_hover_line
+        })
+        .cursor(Cursor::Pointer)
+        .tooltip(TooltipId::LibraryQueueToggle)
+        .on_press(State::toggle_queue_panel);
+    if c {
+        queue =
+            queue.child(rune::icon(&super::icons::QUEUE, super::theme::ICON_LG).color(queue_ink));
+    }
     let badge = el()
-        .px(3.)
-        .radius(3.)
-        .fill(p.well)
-        .child(mono(n.to_string(), 9., 800., p.deck_a));
-    queue = queue.w(if c { 62. } else { 90. }).child(badge);
+        .px(3.0)
+        .radius(3.0)
+        .shrink_by(0.0)
+        .fill(if queue_lit { p.well } else { p.panel_hi })
+        .child(mono(
+            n.to_string(),
+            9.0,
+            800.0,
+            if queue_lit { p.deck_a } else { p.muted },
+        ));
+    queue = queue
+        .child(label("QUEUE", 9.0, 750.0, queue_ink))
+        .child(badge);
     let active = state.analysis_progress().active;
     let controls = row()
         .w_full()

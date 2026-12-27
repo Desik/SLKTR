@@ -763,7 +763,12 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         .shrink_by(0.0)
         .child(clip_pill)
         .child(meter)
-        .child(super::theme::mono(caption.to_owned(), 9.0, 800.0, p.muted).shrink_by(0.0))
+        .child(
+            el().w(ladder_width)
+                .center()
+                .shrink_by(0.0)
+                .child(super::theme::mono(caption.to_owned(), 9.0, 800.0, p.muted)),
+        )
 }
 
 fn band_thumb_rect(height: f32, fraction: f32) -> [f32; 4] {
