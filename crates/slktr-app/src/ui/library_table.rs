@@ -15,9 +15,7 @@ use crate::track_meta::{
     HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus, SortDirection,
 };
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
-use rune::{
-    Color, Cursor, Drag, El, GrowthSpec, Live, Phase, ScrollPos, ScrollSpec, Tx, col, el, row,
-};
+use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use slktr_core::tooltips::TooltipId;
 use std::borrow::Cow;
 
@@ -64,120 +62,22 @@ const MENU_GAP: f32 = 1.0;
 const MENU_MARGIN: f32 = 6.0;
 
 const SCROLL_KEY: &str = "library-table-scroll";
-/// The scroll bar fits inside the rows' right inset, so it never covers a load button.
-const SCROLL_BAR_W: f32 = TABLE_PX;
-const SCROLL_THUMB_W: f32 = 4.0;
-const SCROLL_THUMB_MIN_H: f32 = 24.0;
 
 /// Where the track list is scrolled to and the live thumb that follows it, so scrolling never
 /// rebuilds the view.
-pub(crate) struct TableScroll {
-    /// `[offset, max offset, viewport height, unused]` in points.
-    view: Live<[f32; 4]>,
-    thumb: Live<[f32; 4]>,
-    /// 1 while the rows overflow. At 0 the bar is neither drawn nor pressable.
-    shown: Live<f32>,
-}
-
-impl Default for TableScroll {
-    fn default() -> Self {
-        Self {
-            view: Live::new([0.0; 4]),
-            thumb: Live::new([0.0; 4]),
-            shown: Live::new(0.0),
-        }
-    }
-}
-
-/// The thumb's top and height on a track `track` points tall, or `None` when everything fits.
-fn scroll_thumb([offset, max, viewport, _]: [f32; 4], track: f32) -> Option<[f32; 2]> {
-    if max <= 0.0 || viewport <= 0.0 || track <= 0.0 {
-        return None;
-    }
-    let height = (track * viewport / (viewport + max))
-        .max(SCROLL_THUMB_MIN_H)
-        .min(track);
-    Some([(offset / max).clamp(0.0, 1.0) * (track - height), height])
-}
-
-/// The scroll offset that puts a thumb `height` points tall at `top`.
-fn scroll_offset_at(top: f32, height: f32, max: f32, track: f32) -> f32 {
-    let travel = track - height;
-    if travel <= 0.0 {
-        0.0
-    } else {
-        (top / travel).clamp(0.0, 1.0) * max
-    }
-}
-
-/// How far down the thumb a press at `y` holds it. A press on the bare track holds its middle,
-/// which makes the thumb jump to the pointer.
-fn scroll_grab(y: f32, [top, height]: [f32; 2]) -> f32 {
-    if (top..=top + height).contains(&y) {
-        y - top
-    } else {
-        height * 0.5
-    }
-}
+pub(crate) use slktr_ui::scrollbar::ScrollBarState as TableScroll;
+#[cfg(test)]
+use slktr_ui::scrollbar::{SCROLL_THUMB_MIN_H, scroll_grab, scroll_offset_at, scroll_thumb};
 
 /// Puts the flat hardware scroll bar over the right edge of the track list.
 fn with_scroll_bar(p: &Palette, scroll: &TableScroll, viewport: El) -> El {
-    let (view, thumb, shown) = (
-        scroll.view.clone(),
-        scroll.thumb.clone(),
-        scroll.shown.clone(),
-    );
-    let viewport = viewport.on_scroll_offset(move |at: ScrollPos| {
-        let now = [at.offset[1], at.max[1], at.viewport[1], 0.0];
-        view.set(now);
-        let place = scroll_thumb(now, at.viewport[1]);
-        shown.set(if place.is_some() { 1.0 } else { 0.0 });
-        if let Some([top, height]) = place {
-            let x = (SCROLL_BAR_W - SCROLL_THUMB_W) * 0.5;
-            thumb.set([x, top, SCROLL_THUMB_W, height]);
-        }
-    });
-    let bar = el()
-        .key("library-table-scrollbar")
-        .role("scrollbar")
-        .label("Scroll track list")
-        .pin(None, Some(0.0), Some(0.0), Some(0.0))
-        .w(SCROLL_BAR_W)
-        .fill(p.well)
-        .live_opacity(&scroll.shown)
-        .wheel_scrolls(SCROLL_KEY)
-        .on_drag(|state: &mut State, drag: &mut Drag, tx| {
-            tx.live_only();
-            let view = state.library_scroll.view.get();
-            let Some(thumb) = scroll_thumb(view, drag.h) else {
-                return;
-            };
-            if drag.cancelled() {
-                return;
-            }
-            if drag.phase == Phase::Down {
-                drag.data = scroll_grab(drag.y, thumb);
-            }
-            let offset = scroll_offset_at(drag.y - drag.data, thumb[1], view[1], drag.h);
-            tx.scroll_to_y(SCROLL_KEY, offset);
-        })
-        .child(
-            el().key("library-table-scroll-thumb")
-                .absolute(0.0, 0.0)
-                .size(SCROLL_THUMB_W, SCROLL_THUMB_MIN_H)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.dim)
-                .hover_fill(p.muted)
-                .live_rect(&scroll.thumb),
-        );
-    col()
-        .key("library-table-scroll-area")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .child(viewport)
-        .child(bar)
+    slktr_ui::scrollbar::with_scroll_bar::<State>(
+        p,
+        scroll,
+        SCROLL_KEY,
+        "Scroll track list",
+        viewport,
+    )
 }
 
 fn fixed_cell(width: f32) -> El {

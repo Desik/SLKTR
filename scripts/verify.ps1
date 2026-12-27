@@ -26,6 +26,9 @@ try {
     & cargo test --workspace --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    & cargo check -p slktr-ui --example gallery --locked
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     & cargo fmt --all -- --check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

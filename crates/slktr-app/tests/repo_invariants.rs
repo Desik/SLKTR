@@ -125,22 +125,26 @@ fn clean_checkout_has_no_dev_repo_coupling() {
 
 #[test]
 fn ui_forbids_vertical_side_accent_borders() {
-    let ui_dir = app_root().join("crates/slktr-app/src/ui");
     let mut violations = Vec::new();
 
-    for entry in fs::read_dir(&ui_dir).expect("read ui dir").flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
-        let content = fs::read_to_string(&path).expect("read ui file");
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
+    for ui_dir in [
+        app_root().join("crates/slktr-app/src/ui"),
+        app_root().join("crates/slktr-ui/src"),
+    ] {
+        for entry in fs::read_dir(&ui_dir).expect("read ui dir").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
                 continue;
             }
-            if trimmed.contains("border_left(") || trimmed.contains("border_right(") {
-                violations.push(format!("{}:{}", path.display(), idx + 1));
+            let content = fs::read_to_string(&path).expect("read ui file");
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("border_left(") || trimmed.contains("border_right(") {
+                    violations.push(format!("{}:{}", path.display(), idx + 1));
+                }
             }
         }
     }
@@ -183,6 +187,8 @@ fn every_crate_root_forbids_unsafe_code() {
         "slktr-ipc/src/lib.rs",
         "slktr-cli/src/main.rs",
         "slktr-mcp/src/main.rs",
+        "slktr-ui/src/lib.rs",
+        "slktr-ui/examples/gallery.rs",
         "slktr-app/src/main.rs",
     ] {
         let source = fs::read_to_string(crates.join(root)).expect("read crate root");
@@ -193,6 +199,31 @@ fn every_crate_root_forbids_unsafe_code() {
             "{root} must forbid unsafe code"
         );
     }
+}
+
+#[test]
+fn slktr_ui_has_zero_slktr_dependencies() {
+    let manifest = fs::read_to_string(app_root().join("crates/slktr-ui/Cargo.toml"))
+        .expect("read crates/slktr-ui/Cargo.toml");
+    let mut in_deps = false;
+    let mut violations = Vec::new();
+    for (idx, raw_line) in manifest.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_deps = line.contains("dependencies");
+            continue;
+        }
+        if in_deps && line.contains("slktr-") {
+            violations.push(format!("crates/slktr-ui/Cargo.toml:{}: {line}", idx + 1));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "crates/slktr-ui must have zero slktr-* dependencies: {violations:?}"
+    );
 }
 
 #[test]
@@ -280,17 +311,24 @@ fn every_tooltip_is_referenced_in_the_ui() {
 /// Rune draws its own tooltip for `help`, which would double up with `ui/tooltip.rs`.
 #[test]
 fn ui_uses_only_the_slktr_tooltip_overlay() {
-    let ui = app_root().join("crates/slktr-app/src/ui");
-    for entry in fs::read_dir(&ui).expect("read src/ui") {
-        let path = entry.expect("read src/ui entry").path();
-        let source = fs::read_to_string(&path).expect("read UI source");
-        for (index, line) in source.lines().enumerate() {
-            assert!(
-                !line.contains(".help(") && !line.contains(".help_when_truncated("),
-                "{}:{}: use `TooltipExt` instead of Rune's `help`",
-                path.display(),
-                index + 1
-            );
+    for ui in [
+        app_root().join("crates/slktr-app/src/ui"),
+        app_root().join("crates/slktr-ui/src"),
+    ] {
+        for entry in fs::read_dir(&ui).expect("read ui dir") {
+            let path = entry.expect("read ui entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).expect("read UI source");
+            for (index, line) in source.lines().enumerate() {
+                assert!(
+                    !line.contains(".help(") && !line.contains(".help_when_truncated("),
+                    "{}:{}: use `TooltipExt` instead of Rune's `help`",
+                    path.display(),
+                    index + 1
+                );
+            }
         }
     }
 }

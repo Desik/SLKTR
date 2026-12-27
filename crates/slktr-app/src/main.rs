@@ -378,36 +378,7 @@ impl DropdownState {
     }
 }
 
-/// Three-zone segmented LED ballistics shared by the master, GR, isolator and return ladders.
-///
-/// Each value is a normalized 0..1 fill for one palette zone (normal, warning, hot). Publishing
-/// through `Live<f32>` keeps the segmented ladders animating at 30 Hz without rebuilding the view.
-pub struct SegmentMeter {
-    pub low: Live<f32>,
-    pub mid: Live<f32>,
-    pub hot: Live<f32>,
-    pub peak: Live<f32>,
-}
-
-impl SegmentMeter {
-    fn new() -> Self {
-        Self {
-            low: Live::new(0.0),
-            mid: Live::new(0.0),
-            hot: Live::new(0.0),
-            peak: Live::new(0.0),
-        }
-    }
-
-    /// `level` and `peak` are normalized to the full meter height.
-    fn update(&self, level: f32, peak: f32) {
-        let level = level.clamp(0.0, 1.0);
-        self.low.set((level / 0.50).clamp(0.0, 1.0));
-        self.mid.set(((level - 0.50) / 0.28).clamp(0.0, 1.0));
-        self.hot.set(((level - 0.78) / 0.22).clamp(0.0, 1.0));
-        self.peak.set(peak.clamp(0.0, 1.0));
-    }
-}
+pub use slktr_ui::meter::SegmentMeter;
 
 /// Fields the user has edited manually for one cached path. A late analysis worker may still
 /// fill missing BPM/key data, but these fields win over the worker result for this session.

@@ -4,18 +4,14 @@
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
 
-use super::icons::{
-    CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, MODIFIED_MARKER, POWER_OFF, POWER_ON,
-};
 pub(super) use super::icons::{MINUS as MINUS_ICON, PLUS as PLUS_ICON};
+use super::icons::{MODIFIED_MARKER, POWER_OFF, POWER_ON};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H, CONTROL_H_SMALL, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS,
-    ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB,
-    TYPE_VALUE,
+    CONTROL_H, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS, ICON_LG, ICON_MD,
+    ICON_SM, ICON_XS, Palette, TYPE_BUTTON, TYPE_KNOB, TYPE_VALUE,
 };
 use super::tooltip::TooltipExt;
-use crate::SegmentMeter;
 use crate::State;
 use crate::audio::Band;
 use crate::autodj::CrossfadeDirection;
@@ -26,61 +22,137 @@ use crate::params::{
 use crate::preset::{ModuleKind, Theme};
 use crate::{DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS, SoundPresetChoice};
 use rune::{
-    Color, Cursor, Drag, El, Icon, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col,
-    el, icon, row, text,
+    Color, Cursor, Drag, El, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col, el,
+    icon, row, text,
 };
 use slktr_core::audio::dvs::DvsMode;
 use slktr_core::tooltips::{TooltipId, tooltip_for};
+pub(crate) use slktr_ui::button::ChevronDirection;
+use slktr_ui::button::{button_face, chevron};
+pub(super) use slktr_ui::button::{
+    deck_button_colors, down_chevron, labeled_icon_button, labeled_icon_button_trailing,
+};
+use slktr_ui::crossfader::{
+    CROSSFADER_BUTTON_SIZE, CROSSFADER_GAP, CROSSFADER_SLIDER_H, CROSSFADER_TOTAL_W,
+    CROSSFADER_WIDGET_H, crossfader_thumb_rect, crossfader_track_children, crossfader_travel,
+};
+pub(crate) use slktr_ui::fader::BAND_FADER_TRAVEL;
+use slktr_ui::fader::{
+    BAND_FADER_MIN_H, BAND_FILL_FLOOR, fader_thumb_rect, vertical_fader_fill, vertical_fader_slot,
+    vertical_fader_thumb, vertical_fader_unity_marks,
+};
+pub(super) use slktr_ui::knob::KnobLayout;
+use slktr_ui::knob::{KNOB_LABEL_GAP, KnobArc, KnobSpec, knob_dial, stacked_compact_stack};
+pub(crate) use slktr_ui::meter::{
+    segmented_horizontal, segmented_horizontal_flex, segmented_vertical,
+};
+pub(super) use slktr_ui::popover::{
+    POPOVER_DROPDOWN_H, palette_swatches, popover_divider, popover_section_header,
+};
+#[cfg(test)]
+use slktr_ui::wheel::WHEEL_FINE;
+use slktr_ui::wheel::WHEEL_STEP;
+pub(super) use slktr_ui::wheel::{wheel_moved, wheel_notches};
 
-static KNOB_SCALE: Icon = Icon {
-    name: "slktr-knob-scale",
-    view: 32.0,
-    body: r#"<path d="M5.7 26.3 A14.6 14.6 0 1 1 26.3 26.3 M16 0.9V3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>"#,
-};
-static KNOB_FACE: Icon = Icon {
-    name: "slktr-knob-face",
-    view: 32.0,
-    body: r#"<circle cx="16" cy="16" r="11.4" fill="currentColor"/>"#,
-};
-static KNOB_POINTER: Icon = Icon {
-    name: "slktr-knob-pointer",
-    view: 32.0,
-    body: r#"<path d="M16 7.5V15" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="round"/>"#,
-};
-
-/// Which selector chevron a step button or field trigger draws.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChevronDirection {
-    Left,
-    Right,
-    Down,
+pub(crate) fn dense_chip<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    slktr_ui::button::dense_chip(p, key, caption, active, accent, on_press)
 }
 
-impl ChevronDirection {
-    fn icon(self) -> &'static Icon {
-        match self {
-            Self::Left => &CHEVRON_LEFT,
-            Self::Right => &CHEVRON_RIGHT,
-            Self::Down => &CHEVRON_DOWN,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Left => "Previous preset",
-            Self::Right => "Next preset",
-            Self::Down => "Open preset menu",
-        }
-    }
+pub(crate) fn tiny_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    slktr_ui::button::tiny_button(p, key, caption, active, accent, on_press)
 }
 
-fn chevron(direction: ChevronDirection, size: f32, color: Color) -> El {
-    icon(direction.icon(), size).color(color)
+pub(super) fn deck_state_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    disabled: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    slktr_ui::button::deck_state_button(p, key, caption, active, disabled, accent, on_press)
 }
 
-/// Shared down-pointing selector chevron for compact toolbar triggers.
-pub(super) fn down_chevron(size: f32, color: Color) -> El {
-    chevron(ChevronDirection::Down, size, color)
+pub(crate) fn tiny_button_tx<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut rune::Tx) + 'static,
+{
+    slktr_ui::button::tiny_button_tx(p, key, caption, active, accent, on_press)
+}
+
+pub(crate) fn momentary_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &'static str,
+    active: bool,
+    accent: Color,
+    font_size: f32,
+    on_change: F,
+) -> El
+where
+    F: Fn(&mut State, bool) + 'static,
+{
+    slktr_ui::button::momentary_button(p, key, caption, active, accent, font_size, on_change)
+}
+
+pub(crate) fn icon_momentary_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    label: &'static str,
+    glyph: &'static rune::Icon,
+    active: bool,
+    accent: Color,
+    on_change: F,
+) -> El
+where
+    F: Fn(&mut State, bool) + 'static,
+{
+    slktr_ui::button::icon_momentary_button(p, key, label, glyph, active, accent, on_change)
+}
+
+pub(super) fn popover_segmented_button<F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    slktr_ui::popover::popover_segmented_button(p, key, caption, active, accent, on_press)
 }
 
 const PRESET_CONTROL_H: f32 = 23.0;
@@ -116,78 +188,6 @@ where
         .child(chevron(direction, ICON_SM, p.muted))
 }
 
-fn button_label(p: &Palette, caption: &'static str, active: bool, size: f32) -> El {
-    super::theme::label(caption, size, 750.0, if active { p.bg } else { p.muted })
-}
-
-fn button_face(
-    p: &Palette,
-    key: impl Into<String>,
-    label: &str,
-    active: bool,
-    accent: Color,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-}
-
-fn labeled_icon_button_impl(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: &'static Icon,
-    active: bool,
-    accent: Color,
-    trailing: bool,
-) -> El {
-    let symbol = icon(glyph, ICON_SM)
-        .color(if active { p.bg } else { p.muted })
-        .shrink_by(0.0);
-    let label = button_label(p, caption, active, TYPE_BUTTON);
-    let content = if trailing {
-        [label, symbol]
-    } else {
-        [symbol, label]
-    };
-    button_face(p, key, caption, active, accent)
-        .px(7.0)
-        .min_h(CONTROL_H_SMALL)
-        .center()
-        .child(row().items_center().gap(4.0).children(content))
-}
-
-/// A dense transport or utility control with a symbol alongside its visible label.
-pub(super) fn labeled_icon_button(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: &'static Icon,
-    active: bool,
-    accent: Color,
-) -> El {
-    labeled_icon_button_impl(p, key, caption, glyph, active, accent, false)
-}
-
-/// Same as [`labeled_icon_button`], but places the icon after the caption (e.g. `NEXT ▶|`).
-pub(super) fn labeled_icon_button_trailing(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: &'static Icon,
-    active: bool,
-    accent: Color,
-) -> El {
-    labeled_icon_button_impl(p, key, caption, glyph, active, accent, true)
-}
-
 /// Square enable switch used beside rack and master insert titles.
 pub(super) fn power_button(
     p: &Palette,
@@ -211,241 +211,6 @@ pub(super) fn power_button(
                 p.muted
             }),
         )
-}
-
-/// A tighter button for deck rows and dense module headers.
-pub(crate) fn dense_chip<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(7.0)
-        .py(4.0)
-        .center()
-        .min_h(CONTROL_H_SMALL)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(button_label(p, caption, active, TYPE_BUTTON))
-}
-
-pub(crate) fn tiny_button<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(6.0)
-        .py(3.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(button_label(p, caption, active, TYPE_BUTTON_SMALL))
-}
-
-/// Color treatment for the shared three-state deck toggle/action buttons: available (accent
-/// outline and ink on a dark face), active (solid accent face with dark ink), and disabled
-/// (muted grey outline and ink on a dark face).
-pub(super) struct DeckButtonColors {
-    pub(super) fill: Color,
-    pub(super) border: Color,
-    pub(super) ink: Color,
-    pub(super) hover_fill: Color,
-    pub(super) hover_border: Color,
-}
-
-pub(super) fn deck_button_colors(
-    p: &Palette,
-    accent: Color,
-    active: bool,
-    disabled: bool,
-) -> DeckButtonColors {
-    if disabled {
-        DeckButtonColors {
-            fill: p.panel_hi,
-            border: p.line,
-            ink: p.dim,
-            hover_fill: p.panel_hi,
-            hover_border: p.line,
-        }
-    } else if active {
-        DeckButtonColors {
-            fill: accent,
-            border: accent,
-            ink: p.bg,
-            hover_fill: accent,
-            hover_border: accent,
-        }
-    } else {
-        DeckButtonColors {
-            fill: p.panel_hi,
-            border: accent,
-            ink: accent,
-            hover_fill: p.control_hover,
-            hover_border: accent,
-        }
-    }
-}
-
-/// Compact deck toggle/action button with the unified three-state treatment.
-pub(super) fn deck_state_button<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    disabled: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    let colors = deck_button_colors(p, accent, active, disabled);
-    let mut button = el()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(6.0)
-        .py(3.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(colors.fill)
-        .border(1.0, colors.border)
-        .hover_fill(colors.hover_fill)
-        .hover_border(colors.hover_border)
-        .disabled(disabled)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(super::theme::label(
-            caption,
-            TYPE_BUTTON_SMALL,
-            750.0,
-            colors.ink,
-        ));
-    if !disabled {
-        button = button.cursor(Cursor::Pointer);
-    }
-    button
-}
-
-pub(crate) fn tiny_button_tx<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State, &mut rune::Tx) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(6.0)
-        .py(3.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State, tx: &mut rune::Tx| on_press(state, tx))
-        .child(button_label(p, caption, active, TYPE_BUTTON_SMALL))
-}
-
-pub(crate) fn momentary_button<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    active: bool,
-    accent: Color,
-    font_size: f32,
-    on_change: F,
-) -> El
-where
-    F: Fn(&mut State, bool) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .px(8.0)
-        .py(4.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_drag(
-            move |state: &mut State, drag: &mut Drag, _| match drag.phase {
-                Phase::Down => on_change(state, true),
-                Phase::Up => on_change(state, false),
-                Phase::Move => {}
-            },
-        )
-        .child(button_label(p, caption, active, font_size))
-}
-
-/// A square momentary button whose face is a vector icon rather than a text glyph. Used by the
-/// NUDGE pair, where the old `-`/`+` characters read like terminal text on a hardware face.
-pub(crate) fn icon_momentary_button<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    label: &'static str,
-    glyph: &'static Icon,
-    active: bool,
-    accent: Color,
-    on_change: F,
-) -> El
-where
-    F: Fn(&mut State, bool) + 'static,
-{
-    button_face(p, key, label, active, accent)
-        .size(CONTROL_H_SMALL, CONTROL_H_SMALL)
-        .shrink_by(0.0)
-        .center()
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .on_drag(
-            move |state: &mut State, drag: &mut Drag, _| match drag.phase {
-                Phase::Down => on_change(state, true),
-                Phase::Up => on_change(state, false),
-                Phase::Move => {}
-            },
-        )
-        .child(icon(glyph, ICON_MD).color(if active { p.bg } else { p.muted }))
 }
 
 /// A tooltip that names the current choice and explains it with `id`'s localized text.
@@ -511,36 +276,6 @@ fn param_tooltip(element: El, id: ParamId) -> El {
         _ => return element.dynamic_tooltip(id.name(), None),
     };
     element.tooltip(tip)
-}
-
-/// Control travel per wheel notch: 50 notches cover the full range.
-const WHEEL_STEP: f32 = 0.02;
-/// Shift makes each notch this much smaller.
-const WHEEL_FINE: f32 = 0.1;
-/// Touchpad scroll distance that counts as one wheel notch.
-const WHEEL_NOTCH_POINTS: f32 = 100.0;
-
-/// Notches the wheel turned, positive for up, already scaled for Shift.
-pub(super) fn wheel_notches(event: &WheelEvent) -> f32 {
-    // Windows turns Shift + wheel sideways; `ticks` and `unrouted_dy` keep the vertical turn.
-    let notches = event
-        .ticks
-        .unwrap_or_else(|| event.unrouted_dy.unwrap_or(event.dy) / WHEEL_NOTCH_POINTS);
-    if !notches.is_finite() {
-        0.0
-    } else if event.mods.shift {
-        notches * WHEEL_FINE
-    } else {
-        notches
-    }
-}
-
-/// Moves `value` by `delta` inside `min..=max`. The result sits on a fine decimal grid, so
-/// stepping away from a centre or unity mark and back lands on it exactly.
-pub(super) fn wheel_moved(value: f32, delta: f32, min: f32, max: f32) -> f32 {
-    const GRID: f32 = 1.0e5;
-    // Adding zero turns a rounded -0.0 into 0.0, which would otherwise read "-0.00".
-    (((value + delta) * GRID).round() / GRID + 0.0).clamp(min, max)
 }
 
 /// Mouse-wheel editing for knobs and faders.
@@ -631,69 +366,6 @@ impl WheelControl for El {
     }
 }
 
-/// The one vertical gap every knob uses between its ring, silkscreen caption and value
-/// readout. Keeping this in one place makes every knob size share the same rhythm.
-const KNOB_LABEL_GAP: f32 = 3.0;
-
-pub(super) enum KnobLayout {
-    Stacked(f32),
-    /// Compact stacked dial for dense toolbars: tighter caption and 9 pt value readout.
-    StackedCompact(f32, f32),
-    SideLabel {
-        dial_slot: f32,
-        dial_on_right: bool,
-    },
-}
-
-/// The rotary sweep shared by every knob: 270 degrees centred on twelve o'clock.
-const KNOB_SWEEP: f32 = std::f32::consts::FRAC_PI_4 * 3.0;
-
-/// The shared matte rotary dial face: scale ring, raised face and accent pointer. Learn mode
-/// passes `p.learn` as the accent so the scale ring lights with the pointer.
-fn knob_dial(p: &Palette, angle: f32, accent: Color, size: f32) -> El {
-    el().size(size, size)
-        .shrink_by(0.0)
-        .child(
-            icon(&KNOB_SCALE, size)
-                .color(if accent == p.learn {
-                    p.learn
-                } else {
-                    p.muted.alpha(0.6)
-                })
-                .absolute(0.0, 0.0),
-        )
-        .child(icon(&KNOB_FACE, size).color(p.panel_hi).absolute(0.0, 0.0))
-        .child(
-            icon(&KNOB_POINTER, size)
-                .color(accent)
-                .absolute(0.0, 0.0)
-                .origin(0.5, 0.5)
-                .rotate(angle),
-        )
-}
-
-/// The vertical rhythm shared by the compact stacked knobs.
-fn stacked_compact_stack(
-    p: &Palette,
-    dial: El,
-    caption: &'static str,
-    value_text: String,
-    slot_width: f32,
-) -> El {
-    col()
-        .w(slot_width)
-        .shrink_by(0.0)
-        .items_center()
-        .gap(1.0)
-        .child(dial)
-        .child(
-            super::theme::label(caption, TYPE_KNOB - 2.0, 700.0, p.muted)
-                .truncate()
-                .max_w(slot_width),
-        )
-        .child(super::theme::mono(value_text, 9.0, 600.0, p.dim))
-}
-
 pub(super) fn knob(
     state: &State,
     key: impl Into<String>,
@@ -736,10 +408,18 @@ where
     let spec = id.spec();
     let value = state.param(id);
     let fraction = spec.normalize(value);
-    let angle = (fraction * 2.0 - 1.0) * KNOB_SWEEP;
     let learning = state.learn.is_selected(id);
-    let accent = if learning { p.learn } else { accent };
-    let dial = knob_dial(p, angle, accent, size);
+    let dial = knob_dial::<State>(
+        p,
+        KnobSpec {
+            fraction,
+            accent,
+            size,
+            arc: KnobArc::None,
+            center_detent: false,
+            learning,
+        },
+    );
 
     let caption_el = super::theme::label(caption, TYPE_KNOB, 700.0, p.muted);
     let value_size = if matches!(layout, KnobLayout::SideLabel { .. }) {
@@ -768,7 +448,7 @@ where
             } else {
                 dial
             };
-            stacked_compact_stack(p, dial, caption, value_text, width)
+            stacked_compact_stack::<State>(p, dial, caption, value_text, width)
         }
         KnobLayout::SideLabel {
             dial_slot,
@@ -916,9 +596,8 @@ pub(super) fn custom_stacked_compact_knob(
     on_reset: impl Fn(&mut State) + 'static,
 ) -> El {
     let fraction = fraction.clamp(0.0, 1.0);
-    let angle = (fraction * 2.0 - 1.0) * KNOB_SWEEP;
-    let dial = knob_dial(p, angle, accent, dial_size);
-    stacked_compact_stack(p, dial, caption, value_text.into(), slot_width)
+    let dial = knob_dial::<State>(p, KnobSpec::new(fraction, accent, dial_size));
+    stacked_compact_stack::<State>(p, dial, caption, value_text.into(), slot_width)
         .key(key)
         .role("slider")
         .label(caption)
@@ -934,234 +613,6 @@ pub(super) fn custom_stacked_compact_knob(
         .on_double_press(move |state: &mut State| on_reset(state))
 }
 
-/// Fallback drag sensitivity for a band fader. The live meter is published on a 0..200 point
-/// scale, so the LED ladder is bottom-anchored in its well.
-pub(crate) const BAND_FADER_TRAVEL: f32 = 200.0;
-const BAND_FADER_MIN_H: f32 = 48.0;
-const BAND_FILL_X: f32 = 15.0;
-const BAND_FILL_W: f32 = 8.0;
-const BAND_THUMB_X: f32 = 6.0;
-const BAND_THUMB_W: f32 = 28.0;
-const BAND_THUMB_H: f32 = 10.0;
-const BAND_FILL_FLOOR: f32 = 0.004;
-
-/// The three ballistics zones shared by every segmented ladder: the bottom half is the normal
-/// zone, the middle 28% is warning, and the top 22% is hot.
-const SEGMENT_ZONES: [f32; 3] = [0.50, 0.28, 0.22];
-/// One dark seam per LED cell inside each zone. Counts follow the zone height so the pitch stays
-/// close to the hardware ladder's discrete segments without needing a live per-cell value.
-const SEGMENT_CELLS: [usize; 3] = [9, 5, 4];
-
-fn segment_accent(p: &Palette, zone: usize) -> Color {
-    match zone {
-        0 => p.green,
-        1 => p.amber,
-        _ => p.red,
-    }
-}
-
-fn zone_block<F>(p: &Palette, weight: f32, accent: Color, cells: usize, live: F) -> El
-where
-    F: FnOnce(El) -> El,
-{
-    let fill = live(el().w_full().h_full().fill(accent).origin(0.5, 1.0));
-    let seams = col()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .children((0..cells).map(|_| {
-            el().w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], p.well)
-        }));
-    col()
-        .w_full()
-        .grow(weight)
-        .min_h(0.0)
-        .justify_end()
-        .fill(p.panel_hi)
-        .child(fill)
-        .child(seams)
-}
-
-/// One vertical three-zone segmented LED ladder in a recessed well: green low, amber mid and red
-/// hot blocks separated by crisp 1 px gaps, with a bright peak-hold cap bound straight to the
-/// live peak. `height` may be overridden by the caller (`h_full`) when the ladder stretches.
-pub(crate) fn segmented_vertical(p: &Palette, meter: &SegmentMeter, width: f32, height: f32) -> El {
-    let mut segments = col().w_full().h_full().padding(1.0).gap(1.0);
-    // Hardware order, bottom to top: green low, amber mid, red hot. The reversed iteration
-    // paints hot first while every block still grows upward from its own bottom edge.
-    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate().rev() {
-        let accent = segment_accent(p, zone);
-        let live = match zone {
-            0 => &meter.low,
-            1 => &meter.mid,
-            _ => &meter.hot,
-        };
-        segments = segments.child(zone_block(p, weight, accent, SEGMENT_CELLS[zone], |fill| {
-            fill.live_h_frac(live)
-        }));
-    }
-    el().w(width)
-        .h(height)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .radius(HARDWARE_RADIUS)
-        .clip_y()
-        .child(segments)
-        .child(
-            // The childless bordered box is itself live-scaled, so its top hairline is the cap.
-            col()
-                .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
-                .justify_end()
-                .child(
-                    el().w_full()
-                        .h_full()
-                        .origin(0.5, 1.0)
-                        .live_h_frac(&meter.peak)
-                        .border_sides([2.0, 0.0, 0.0, 0.0], p.ink),
-                ),
-        )
-}
-
-fn zone_row<F>(p: &Palette, weight: f32, accent: Color, cells: usize, live: F) -> El
-where
-    F: FnOnce(El) -> El,
-{
-    let fill = live(el().h_full().w_full().fill(accent).origin(0.0, 0.5));
-    let seams = row()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .children((0..cells).map(|_| {
-            el().h_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .border_sides([0.0, 1.0, 0.0, 0.0], p.well)
-        }));
-    row()
-        .h_full()
-        .grow(weight)
-        .min_w(0.0)
-        .justify_start()
-        .fill(p.panel_hi)
-        .child(fill)
-        .child(seams)
-}
-
-/// The horizontal twin of [`segmented_vertical`], for the compact GR ladder and inline returns.
-/// Bar-sized ladders (under 14 pt) drop the recessed frame so all three zones still read.
-pub(crate) fn segmented_horizontal(
-    p: &Palette,
-    meter: &SegmentMeter,
-    width: f32,
-    height: f32,
-) -> El {
-    let framed = height >= 14.0;
-    let pad = if framed { 1.0 } else { 0.0 };
-    let mut segments = row().w_full().h_full().gap(1.0);
-    if framed {
-        segments = segments.padding(1.0);
-    }
-    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate() {
-        let accent = segment_accent(p, zone);
-        let live = match zone {
-            0 => &meter.low,
-            1 => &meter.mid,
-            _ => &meter.hot,
-        };
-        segments = segments.child(zone_row(p, weight, accent, SEGMENT_CELLS[zone], |fill| {
-            fill.live_w_frac(live)
-        }));
-    }
-    let mut well = el()
-        .w(width)
-        .h(height)
-        .fill(p.well)
-        .clip_x()
-        .child(segments)
-        .child(
-            // Left-anchored childless box: its own right hairline is the live peak cap.
-            row()
-                .pin(Some(pad), Some(pad), Some(pad), Some(pad))
-                .justify_start()
-                .child(
-                    el().h_full()
-                        .w_full()
-                        .origin(0.0, 0.5)
-                        .live_w_frac(&meter.peak)
-                        .border_sides([0.0, 2.0, 0.0, 0.0], p.ink),
-                ),
-        );
-    if framed {
-        well = well.border(1.0, p.line).radius(HARDWARE_RADIUS);
-    }
-    well
-}
-
-/// Flexible-width horizontal twin of [`segmented_horizontal`] for the LIVE deck's bottom docked
-/// stereo meters. Uses the same green/amber/red ballistics, dim unlit backing, 1 px seams and
-/// peak-hold cap, but with finer LED cells and a softened nominal green so the meters stay
-/// subordinate to the scrolling waveform and match the Master/FX ladder feel.
-pub(crate) fn segmented_horizontal_flex(p: &Palette, meter: &SegmentMeter, height: f32) -> El {
-    /// Finer cells than the large vertical ladders, tuned to stay ~7-10 px wide on deck widths.
-    const LIVE_SEGMENT_CELLS: [usize; 3] = [24, 14, 11];
-    let mut segments = row().w_full().h_full().gap(1.0).padding(1.0);
-    for (zone, &weight) in SEGMENT_ZONES.iter().enumerate() {
-        let accent = match zone {
-            0 => p.green.alpha(0.66),
-            1 => p.amber,
-            _ => p.red,
-        };
-        let live = match zone {
-            0 => &meter.low,
-            1 => &meter.mid,
-            _ => &meter.hot,
-        };
-        let fill = el()
-            .h_full()
-            .w_full()
-            .fill(accent)
-            .origin(0.0, 0.5)
-            .live_w_frac(live);
-        let seams = row()
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .children((0..LIVE_SEGMENT_CELLS[zone]).map(|_| {
-                el().h_full()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .border_sides([0.0, 1.0, 0.0, 0.0], p.well)
-            }));
-        segments = segments.child(
-            row()
-                .h_full()
-                .grow(weight)
-                .min_w(0.0)
-                .justify_start()
-                .fill(p.panel_hi.alpha(0.55))
-                .child(fill)
-                .child(seams),
-        );
-    }
-    el().w_full()
-        .h(height)
-        .grow(1.0)
-        .min_w(0.0)
-        .fill(p.well)
-        .clip_x()
-        .child(segments)
-        .child(
-            // Left-anchored childless box: its own right hairline is the live peak cap.
-            row()
-                .pin(Some(1.0), Some(0.0), Some(1.0), Some(0.0))
-                .justify_start()
-                .child(
-                    el().h_full()
-                        .w_full()
-                        .origin(0.0, 0.5)
-                        .live_w_frac(&meter.peak)
-                        .border_sides([0.0, 2.0, 0.0, 0.0], p.ink),
-                ),
-        )
-}
-
 pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let p = super::theme::palette(state.settings.theme);
     let live = state.live_controls();
@@ -1173,57 +624,10 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     } else {
         p.band_colors[index]
     };
-    let track = el()
-        .absolute(14.0, 0.0)
-        .w(10.0)
-        .h_full()
-        .fill(p.well)
-        .border(1.0, p.line);
-
-    let fill = el()
-        .absolute(BAND_FILL_X, 0.0)
-        .w(BAND_FILL_W)
-        .h_full()
-        .origin(0.5, 1.0)
-        .live_h_frac(&live.band_fill[deck][index])
-        .fill(accent.alpha(0.72));
-    let thumb = el()
-        .absolute(BAND_THUMB_X, 0.0)
-        .size(BAND_THUMB_W, BAND_THUMB_H)
-        .fill(p.panel_hi)
-        .border(1.0, accent)
-        .live_rect(&live.band_thumb[deck][index]);
-
-    let unity_mark = col()
-        .absolute(24.0, 0.0)
-        .w(8.0)
-        .h_full()
-        .justify_end()
-        .child(
-            col()
-                .w_full()
-                .h_frac(GAIN_UNITY_FADER)
-                .justify_start()
-                .child(el().w_full().h(1.0).fill(p.ink.alpha(0.42))),
-        );
-
-    let unity_label = col()
-        .absolute(34.0, 0.0)
-        .w(20.0)
-        .h_full()
-        .justify_end()
-        .child(
-            col()
-                .w_full()
-                .h_frac(GAIN_UNITY_FADER)
-                .justify_start()
-                .child(
-                    text("0dB")
-                        .font(TextStyle::new(TYPE_VALUE, 650.0))
-                        .color(p.muted)
-                        .truncate(),
-                ),
-        );
+    let track = vertical_fader_slot(p);
+    let fill = vertical_fader_fill(accent, &live.band_fill[deck][index]);
+    let thumb = vertical_fader_thumb(p, accent, &live.band_thumb[deck][index]);
+    let [unity_mark, unity_label] = vertical_fader_unity_marks(p, GAIN_UNITY_FADER);
 
     let meter = segmented_vertical(p, &state.live_band_segments[deck][index], 6.0, 48.0).h_full();
 
@@ -1334,52 +738,8 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         .child(super::theme::mono(caption.to_owned(), 9.0, 800.0, p.muted).shrink_by(0.0))
 }
 
-/// Crossfader toolbar widget height, end-button size, and gap.
-const CROSSFADER_WIDGET_H: f32 = 38.0;
-const CROSSFADER_BUTTON_SIZE: f32 = 26.0;
-const CROSSFADER_GAP: f32 = 6.0;
-const CROSSFADER_TOTAL_W: f32 = super::dj_master::PANEL_WIDTH - 16.0;
-const CROSSFADER_SLIDER_H: f32 = 18.0;
-const CROSSFADER_HANDLE_W: f32 = 26.0;
-const CROSSFADER_HANDLE_H: f32 = 16.0;
-
-fn crossfader_travel() -> f32 {
-    CROSSFADER_TOTAL_W - 2.0 * (CROSSFADER_BUTTON_SIZE + CROSSFADER_GAP)
-}
-
-fn crossfader_thumb_rect(fraction: f32) -> [f32; 4] {
-    let fraction = if fraction.is_finite() {
-        fraction.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let handle_left = fraction * (crossfader_travel() - CROSSFADER_HANDLE_W);
-    let handle_y = (CROSSFADER_SLIDER_H - CROSSFADER_HANDLE_H) * 0.5;
-    [
-        handle_left,
-        handle_y,
-        CROSSFADER_HANDLE_W,
-        CROSSFADER_HANDLE_H,
-    ]
-}
-
 fn band_thumb_rect(height: f32, fraction: f32) -> [f32; 4] {
-    let height = if height.is_finite() {
-        height.max(0.0)
-    } else {
-        BAND_FADER_MIN_H
-    };
-    let fill = if fraction.is_finite() {
-        fraction.clamp(0.0, 1.0).max(BAND_FILL_FLOOR)
-    } else {
-        BAND_FILL_FLOOR
-    };
-    [
-        BAND_THUMB_X,
-        height * (1.0 - fill) - BAND_THUMB_H * 0.5,
-        BAND_THUMB_W,
-        BAND_THUMB_H,
-    ]
+    fader_thumb_rect(height, fraction)
 }
 
 /// Latest-wins presentation handles for the continuous controls AutoDJ moves. The handles live
@@ -1553,14 +913,8 @@ pub(super) fn crossfader_widget(state: &State) -> El {
     let total_width = CROSSFADER_TOTAL_W;
     let travel = crossfader_travel();
     let slider_h = CROSSFADER_SLIDER_H;
-    let track_h = 6.0;
-    let track_y = (slider_h - track_h) * 0.5;
-    let handle_w = CROSSFADER_HANDLE_W;
-    let handle_h = CROSSFADER_HANDLE_H;
-    let handle_left = fraction * (travel - handle_w);
-    let handle_y = (slider_h - handle_h) * 0.5;
 
-    let mut slider = el()
+    let slider = el()
         .learn_area(super::learn::selection(state, ParamId::CROSSFADER))
         .key("crossfader")
         .role("slider")
@@ -1579,51 +933,13 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .wheel_param(ParamId::CROSSFADER)
         .tooltip(TooltipId::MixerCrossfader)
         .on_double_press(State::reset_crossfader)
-        .child(
-            el().absolute(0.0, track_y)
-                .size(travel, track_h)
-                .radius(1.0)
-                .fill(p.well)
-                .border(1.0, p.line),
-        );
-    if auto_dir.is_some() {
-        slider = slider.child(
-            el().absolute(1.0, track_y + 1.0)
-                .size((travel - 2.0).max(0.0), (track_h - 2.0).max(0.0))
-                .radius(1.0)
-                .fill(p.green.alpha(0.28)),
-        );
-    }
-    // Sparse calibration ticks sit just above the slot; the centre detent is twice as wide and
-    // runs the full slot height so it stays readable as the cap travels away from centre.
-    for step in 0..=6 {
-        let x = handle_w * 0.5 + (travel - handle_w) * step as f32 / 6.0;
-        let centre = step == 3;
-        slider = slider.child(
-            el().absolute(x - if centre { 1.0 } else { 0.5 }, track_y - 4.0)
-                .size(
-                    if centre { 2.0 } else { 1.0 },
-                    if centre { 12.0 } else { 4.0 },
-                )
-                .fill(if centre { p.ink } else { p.muted }),
-        );
-    }
-    // Thumb is the last child so ticks and the slot never paint over or obstruct it.
-    let (thumb_fill, thumb_border, thumb_center) = if auto_owns {
-        (p.green.alpha(0.26), p.green, p.ink)
-    } else {
-        (p.panel_hi, p.muted, p.ink)
-    };
-    slider = slider.child(
-        el().absolute(handle_left, handle_y)
-            .size(handle_w, handle_h)
-            .center()
-            .radius(HARDWARE_RADIUS)
-            .fill(thumb_fill)
-            .border(1.0, thumb_border)
-            .live_rect(&live.crossfader_thumb)
-            .child(el().size(2.0, 12.0).fill(thumb_center)),
-    );
+        .children(crossfader_track_children::<State>(
+            p,
+            fraction,
+            auto_dir.is_some(),
+            auto_owns,
+            &live.crossfader_thumb,
+        ));
 
     let mut center = col()
         .w(travel)
@@ -1742,28 +1058,7 @@ fn dropdown_height(row_count: usize) -> f32 {
 /// Five representative colours for one skin: the faceplate background plus the four isolator
 /// LED accents. `Theme::ALL` order matters only for the row order, not for this palette.
 fn skin_palette_preview(theme: Theme) -> [Color; 5] {
-    let p = super::theme::palette(theme);
-    [
-        p.bg,
-        p.band_colors[0],
-        p.band_colors[1],
-        p.band_colors[2],
-        p.band_colors[3],
-    ]
-}
-
-/// A compact five-chip palette preview. The border keeps the dark background chip visible
-/// against the menu surface.
-fn palette_swatches(p: &Palette, colors: [Color; 5], size: f32, gap: f32) -> El {
-    row()
-        .items_center()
-        .gap(gap)
-        .children(colors.into_iter().map(move |color| {
-            el().size(size, size)
-                .radius(1.0)
-                .fill(color)
-                .border(1.0, p.line)
-        }))
+    slktr_ui::popover::skin_palette_preview(super::theme::theme_id(theme))
 }
 
 fn module_accent(p: &Palette, module: ModuleKind) -> Color {
@@ -1831,82 +1126,9 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
     }
 }
 
-/// A hardware selector face: current value on the left, vector chevron on the right. It shares
-/// the preset trigger's raised `panel_hi` surface, hairline, hover face and open accent. The root
-/// overlay anchors its menu to this control's window rect.
-/// Shared popover section header typography and segmented control height.
-pub(super) const POPOVER_SECTION_FONT: f32 = 10.0;
-pub(super) const POPOVER_SEGMENT_H: f32 = 24.0;
-pub(super) const POPOVER_DROPDOWN_H: f32 = 26.0;
-
 /// Unified elevated shell for header popovers (`AUTO`, `MIX`, `Settings`).
-/// Uses `p.panel`, a crisp visible outer border (`p.control_hover_line`), a soft drop shadow,
-/// uniform `12 px` outer padding, and `10 px` section spacing.
 pub(super) fn popover_shell(key: &'static str, p: &Palette, width: f32) -> El {
-    col()
-        .key(key)
-        .w(width)
-        .min_w(width)
-        .padding(12.0)
-        .gap(10.0)
-        .fill(p.panel.alpha(1.0))
-        .border(1.0, p.control_hover_line)
-        .radius(HARDWARE_RADIUS)
-        .shadow(6.0, 22.0, Color::BLACK.alpha(0.55))
-        .on_press(|_: &mut State| {})
-}
-
-/// Uniform uppercase muted section header (`10 px`, bold, `p.muted`) for header popovers.
-pub(super) fn popover_section_header(p: &Palette, caption: &str) -> El {
-    super::theme::label(caption, POPOVER_SECTION_FONT, 800.0, p.muted)
-}
-
-/// Uniform `1 px` full-width divider for header popovers.
-pub(super) fn popover_divider(p: &Palette) -> El {
-    super::theme::divider(p)
-}
-
-/// Unified segmented choice button (`24 px` tall) shared by `STYLE`, `LENGTH`, `BPM MATCH`,
-/// `CROSSFADER`, and popover toggle pills: recessed dark well when inactive, subtle tinted
-/// surface + crisp accent border + bright text when active.
-pub(super) fn popover_segmented_button<F>(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &str,
-    active: bool,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .h(POPOVER_SEGMENT_H)
-        .min_h(POPOVER_SEGMENT_H)
-        .px(7.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent.alpha(0.16) } else { p.well })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active {
-            accent.alpha(0.22)
-        } else {
-            p.control_hover
-        })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(super::theme::label(
-            caption,
-            10.0,
-            800.0,
-            if active { accent } else { p.muted },
-        ))
+    slktr_ui::popover::popover_shell::<State>(key, p, width)
 }
 
 /// Uniform `26 px` recessed dropdown trigger for popover routing rows (`MAIN / MASTER OUT`,

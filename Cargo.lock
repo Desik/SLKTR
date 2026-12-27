@@ -4251,6 +4251,7 @@ dependencies = [
  "serde_json",
  "slktr-core",
  "slktr-ipc",
+ "slktr-ui",
  "winres",
 ]
 
@@ -4301,6 +4302,13 @@ dependencies = [
  "serde_json",
  "slktr-core",
  "slktr-ipc",
+]
+
+[[package]]
+name = "slktr-ui"
+version = "0.2.0"
+dependencies = [
+ "rune",
 ]
 
 [[package]]
