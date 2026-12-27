@@ -42,7 +42,7 @@ use slktr_ui::fader::{
     vertical_fader_thumb, vertical_fader_unity_marks,
 };
 pub(super) use slktr_ui::knob::KnobLayout;
-use slktr_ui::knob::{KNOB_LABEL_GAP, KnobArc, KnobSpec, knob_dial, stacked_compact_stack};
+use slktr_ui::knob::{KnobArc, KnobSpec, knob_dial, stacked_compact_stack};
 pub(crate) use slktr_ui::meter::{
     segmented_horizontal, segmented_horizontal_flex, segmented_vertical,
 };
@@ -527,13 +527,13 @@ where
     let value_text = format(value);
     let value_el = super::theme::mono(value_text.clone(), value_size, 600.0, value_color);
     let control = match layout {
-        KnobLayout::Stacked(width) => col()
-            .w(width)
-            .items_center()
-            .gap(KNOB_LABEL_GAP)
-            .child(dial)
-            .child(caption_el.truncate().max_w(width))
-            .child(value_el),
+        KnobLayout::Stacked(width) => col().w(width).items_center().gap(2.0).child(dial).child(
+            col()
+                .items_center()
+                .gap(0.0)
+                .child(caption_el.truncate().max_w(width))
+                .child(value_el),
+        ),
         KnobLayout::StackedCompact(width, slot_height) => {
             let dial = if slot_height > size {
                 el().w_full().h(slot_height).center().child(dial)

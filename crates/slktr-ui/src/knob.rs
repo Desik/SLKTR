@@ -341,11 +341,16 @@ pub fn stacked_compact_stack<S: 'static>(
         .gap(1.0)
         .child(dial)
         .child(
-            label(caption, TYPE_KNOB - 2.0, 700.0, p.muted)
-                .truncate()
-                .max_w(slot_width),
+            col()
+                .items_center()
+                .gap(0.0)
+                .child(
+                    label(caption, TYPE_KNOB - 2.0, 700.0, p.muted)
+                        .truncate()
+                        .max_w(slot_width),
+                )
+                .child(mono(value_text, 9.0, 600.0, p.dim)),
         )
-        .child(mono(value_text, 9.0, 600.0, p.dim))
 }
 
 /// Pure visual assembly of a complete knob: dial plus caption and value readout in the chosen
@@ -373,13 +378,13 @@ pub fn knob_layout_view<S: 'static>(
     };
     let value_el = mono(value_text.clone(), value_size, 600.0, value_color);
     match layout {
-        KnobLayout::Stacked(width) => col()
-            .w(width)
-            .items_center()
-            .gap(KNOB_LABEL_GAP)
-            .child(dial)
-            .child(caption_el.truncate().max_w(width))
-            .child(value_el),
+        KnobLayout::Stacked(width) => col().w(width).items_center().gap(2.0).child(dial).child(
+            col()
+                .items_center()
+                .gap(0.0)
+                .child(caption_el.truncate().max_w(width))
+                .child(value_el),
+        ),
         KnobLayout::StackedCompact(width, slot_height) => {
             let dial = if slot_height > size {
                 el().w_full().h(slot_height).center().child(dial)

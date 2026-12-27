@@ -111,7 +111,7 @@ where
         ))
 }
 
-/// Height below a `stacked_knob` dial (two 3 pt stack gaps, caption and value readout).
+/// Height below a `stacked_knob` dial (2 pt dial-to-label gap, caption and value readout).
 /// Offsetting a side control's bottom padding by this amount lifts its center onto the dial
 /// centerline.
 fn stacked_knob_under_height(caption: &str, value: &str) -> f32 {
@@ -125,7 +125,7 @@ fn stacked_knob_under_height(caption: &str, value: &str) -> f32 {
         None,
     )
     .1;
-    6.0 + caption_h + value_h
+    2.0 + caption_h + value_h
 }
 
 /// Top-align the title and preset controls, leaving a second line for return meters.
@@ -794,7 +794,7 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     let sync = state.params.get_bool(ParamId::ECHO_SYNC);
     let ping_pong = state.params.get_bool(ParamId::ECHO_PING_PONG);
     let division = state.params.get_choice(ParamId::ECHO_DIVISION);
-    let compact_dial = (dial - 4.0).max(20.0);
+    let compact_dial = dial.max(20.0);
     let slot_w = (compact_dial + 24.0).max(46.0);
     let green_accent = p.green;
     let violet_accent = p.violet;
@@ -975,7 +975,7 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     let enabled = state.params.get_bool(ParamId::REVERB_ENABLED);
     let spring = state.params.get_choice(ParamId::REVERB_TYPE) == 0;
     let return_kill = state.params.get_bool(ParamId::FX_RETURN_KILL);
-    let compact_dial = (dial - 2.0).max(20.0);
+    let compact_dial = dial.max(20.0);
     let slot_w = (compact_dial + 24.0).max(48.0);
     let violet_accent = p.violet;
     let amber_accent = p.amber;
@@ -1174,7 +1174,8 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
     let mode = state.params.get_choice(ParamId::FILTER_MODE).min(2);
     let master = state.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
     let knob_accent = p.amber;
-    let knob_spacing = super::controls::compact_knob_width(dial) + 16.0;
+    let filter_dial = (dial + 4.0).min(72.0);
+    let knob_spacing = super::controls::compact_knob_width(filter_dial) + 16.0;
     let mode_width = 26.0;
     let group_width = 3.0 * mode_width + 2.0 * 3.0;
     let route_width = 48.0;
@@ -1187,7 +1188,7 @@ fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
                     .w_full()
                     .items_center()
                     .justify_center()
-                    .child(filter_knobs(state, knob_accent, dial))],
+                    .child(filter_knobs(state, knob_accent, filter_dial))],
             ),
             card_row(
                 dial,
