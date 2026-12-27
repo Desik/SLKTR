@@ -210,18 +210,13 @@ pub fn is_fx_scoped(id: ParamId) -> bool {
 pub enum Theme {
     #[default]
     Matte,
-    Rasta,
+    Reggae,
     Preamp,
-    VintageRasta,
+    Roots,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [
-        Theme::Matte,
-        Theme::Rasta,
-        Theme::Preamp,
-        Theme::VintageRasta,
-    ];
+    pub const ALL: [Theme; 4] = [Theme::Matte, Theme::Reggae, Theme::Preamp, Theme::Roots];
 
     pub fn index(self) -> usize {
         self as usize
@@ -230,20 +225,56 @@ impl Theme {
     pub fn key(self) -> &'static str {
         match self {
             Self::Matte => "matte",
-            Self::Rasta => "rasta",
+            Self::Reggae => "reggae",
             Self::Preamp => "preamp",
-            Self::VintageRasta => "vintage_rasta",
+            Self::Roots => "roots",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Matte => "MATTE",
-            Self::Rasta => "RASTA",
+            Self::Reggae => "REGGAE",
             Self::Preamp => "PREAMP",
-            Self::VintageRasta => "ROOTS",
+            Self::Roots => "ROOTS",
         }
     }
+}
+
+/// Skin-independent waveform colour preset identifier persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformColorPresetId {
+    #[default]
+    RgbClassic,
+    Rekordbox3Band,
+    DubSoundSystem,
+    CoolSpectrum,
+    InfraredPop,
+}
+
+impl WaveformColorPresetId {
+    pub const ALL: [Self; 5] = [
+        Self::RgbClassic,
+        Self::Rekordbox3Band,
+        Self::DubSoundSystem,
+        Self::CoolSpectrum,
+        Self::InfraredPop,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::RgbClassic => "rgb_classic",
+            Self::Rekordbox3Band => "rekordbox_3_band",
+            Self::DubSoundSystem => "dub_sound_system",
+            Self::CoolSpectrum => "cool_spectrum",
+            Self::InfraredPop => "infrared_pop",
+        }
+    }
+}
+
+fn default_waveform_ghost_opacity_pct() -> u8 {
+    25
 }
 
 /// How many decks the rack shows at once. Persisted in `settings.json`.
@@ -491,6 +522,15 @@ pub struct AppSettings {
     /// Empty by default so header favorite pills stay hidden until the user stars a preset.
     #[serde(default)]
     pub fx_preset_favorites: BTreeMap<String, Vec<String>>,
+    /// Skin-independent waveform color preset for 3-band and stem modes.
+    #[serde(default)]
+    pub waveform_color_preset: WaveformColorPresetId,
+    /// Optional per-preset 4-layer sRGB `[r, g, b]` overrides keyed by `WaveformColorPresetId::key()`.
+    #[serde(default)]
+    pub waveform_custom_colors: BTreeMap<String, [[u8; 3]; 4]>,
+    /// Opacity percentage (`0..=60`, default `25`) for ghosted muted waveform layers.
+    #[serde(default = "default_waveform_ghost_opacity_pct")]
+    pub waveform_ghost_opacity_pct: u8,
 }
 
 impl Default for AppSettings {
@@ -517,6 +557,9 @@ impl Default for AppSettings {
             tooltip_mode: TooltipMode::default(),
             locale: Locale::default(),
             fx_preset_favorites: BTreeMap::new(),
+            waveform_color_preset: WaveformColorPresetId::default(),
+            waveform_custom_colors: BTreeMap::new(),
+            waveform_ghost_opacity_pct: default_waveform_ghost_opacity_pct(),
         }
     }
 }
@@ -2598,10 +2641,9 @@ mod tests {
         };
         let defaults = AppSettings::default;
 
-        for (theme, name) in
-            Theme::ALL
-                .into_iter()
-                .zip(["matte", "rasta", "preamp", "vintage_rasta"])
+        for (theme, name) in Theme::ALL
+            .into_iter()
+            .zip(["matte", "reggae", "preamp", "roots"])
         {
             assert_eq!(serde_json::to_value(theme).unwrap(), json!(name));
             assert_eq!(theme.key(), name);
@@ -2746,7 +2788,7 @@ mod tests {
         for version in [1, SETTINGS_SCHEMA_VERSION] {
             let legacy = json!({
                 "schema_version": version,
-                "theme": "rasta",
+                "theme": "reggae",
                 "layout": "single_deck",
                 "output_device": null,
                 "deck_a_input_device": null,
@@ -2823,7 +2865,7 @@ mod tests {
         let path = dir.join("settings.json");
         let legacy = json!({
             "schema_version": 1,
-            "theme": "rasta",
+            "theme": "reggae",
             "layout": "single_deck",
             "output_device": "Speakers (Realtek)",
             "deck_a_input_device": "Line In 1/2",
@@ -2834,7 +2876,7 @@ mod tests {
         let migrated = load_settings_file(&path).unwrap().unwrap();
         assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
         assert_eq!(migrated.output_device, None);
-        assert_eq!(migrated.theme, Theme::Rasta);
+        assert_eq!(migrated.theme, Theme::Reggae);
         assert_eq!(migrated.layout, LayoutMode::SingleDeck);
         assert_eq!(migrated.deck_a_input_device.as_deref(), Some("Line In 1/2"));
 
@@ -2860,7 +2902,7 @@ mod tests {
         let load = |phones: serde_json::Value| {
             let legacy = json!({
                 "schema_version": SETTINGS_SCHEMA_VERSION,
-                "theme": "rasta",
+                "theme": "reggae",
                 "layout": "dual_deck",
                 "output_device": "Interface",
                 "deck_a_input_device": "Line A",
@@ -2905,7 +2947,7 @@ mod tests {
         // Main and phones on one stereo device: drop the cue, keep the other settings.
         let clash = load(json!({ "device": "Interface" }));
         assert_eq!(clash.audio_routing.cue, None);
-        assert_eq!(clash.theme, Theme::Rasta);
+        assert_eq!(clash.theme, Theme::Reggae);
         let _ = std::fs::remove_dir_all(dir);
     }
 

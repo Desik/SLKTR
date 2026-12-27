@@ -9,27 +9,27 @@ use rune::{Color, El, TextStyle, col, el, text};
 pub enum ThemeId {
     #[default]
     Matte,
-    Rasta,
+    Reggae,
     Preamp,
-    VintageRasta,
+    Roots,
 }
 
 impl ThemeId {
     /// Every palette in menu order.
     pub const ALL: [ThemeId; 4] = [
         ThemeId::Matte,
-        ThemeId::Rasta,
+        ThemeId::Reggae,
         ThemeId::Preamp,
-        ThemeId::VintageRasta,
+        ThemeId::Roots,
     ];
 
     /// Human-readable palette name.
     pub fn name(self) -> &'static str {
         match self {
             Self::Matte => "Matte",
-            Self::Rasta => "Rasta",
+            Self::Reggae => "Reggae",
             Self::Preamp => "Preamp",
-            Self::VintageRasta => "Vintage Rasta",
+            Self::Roots => "Roots",
         }
     }
 }
@@ -167,8 +167,9 @@ pub struct Palette {
     pub deck_b: Color,
     pub slot_accents: [Color; 4],
     pub band_colors: [Color; 4],
-    /// Waveform layer colours: `[Low / Drums, Mid / Bass, High / Vocals, Aux / Other]`. The first
-    /// three drive `WaveformMode::Freq3Band`; all four drive the 4-stem modes and FX-layer tints.
+    /// Optional skin-tuned waveform layer colours: `[Low / Drums, Mid / Bass, High / Vocals, Aux / Other]`.
+    /// Kept for compatibility only; the canonical source for waveform layer colours across every
+    /// faceplate is [`crate::waveform::WaveformColorPreset::colors`].
     pub layers: [Color; 4],
 }
 
@@ -207,8 +208,8 @@ pub static MATTE: Palette = Palette {
     ],
 };
 
-/// Bright pitch-black sound-system hardware with a strict red/yellow/green vocabulary.
-pub static RASTA: Palette = Palette {
+/// Bright pitch-black reggae sound-system hardware with a strict red/yellow/green vocabulary.
+pub static REGGAE: Palette = Palette {
     // `#070709` — true pitch-black faceplate.
     bg: lin(0.002_125, 0.002_125, 0.002_732),
     // `#0E0F11` — sub-panel plate.
@@ -335,8 +336,8 @@ pub static PREAMP: Palette = Palette {
     ],
 };
 
-/// Aged 1970s Rasta hardware: warm anodized steel with red/yellow/green only.
-pub static VINTAGE_RASTA: Palette = Palette {
+/// Aged 1970s roots hardware: warm anodized steel with red/yellow/green only.
+pub static ROOTS: Palette = Palette {
     // `#171411` — warm dark anodized steel faceplate.
     bg: lin(0.008_568, 0.006_995, 0.005_605),
     // `#201C18` — sub-panel plate.
@@ -403,9 +404,9 @@ pub static VINTAGE_RASTA: Palette = Palette {
 pub fn palette(theme: ThemeId) -> &'static Palette {
     match theme {
         ThemeId::Matte => &MATTE,
-        ThemeId::Rasta => &RASTA,
+        ThemeId::Reggae => &REGGAE,
         ThemeId::Preamp => &PREAMP,
-        ThemeId::VintageRasta => &VINTAGE_RASTA,
+        ThemeId::Roots => &ROOTS,
     }
 }
 
@@ -453,6 +454,17 @@ mod tests {
     fn hue_distance(a: Color, b: Color) -> f32 {
         let delta = (hue_degrees(a) - hue_degrees(b)).abs() % 360.0;
         delta.min(360.0 - delta)
+    }
+
+    #[test]
+    fn theme_ids_use_the_reggae_and_roots_names() {
+        let names: Vec<&str> = ThemeId::ALL.into_iter().map(ThemeId::name).collect();
+        assert_eq!(names, ["Matte", "Reggae", "Preamp", "Roots"]);
+        assert_eq!(ThemeId::default(), ThemeId::Matte);
+        assert_eq!(palette(ThemeId::Reggae).bg, REGGAE.bg);
+        assert_eq!(palette(ThemeId::Roots).bg, ROOTS.bg);
+        assert_eq!(palette(ThemeId::Matte).bg, MATTE.bg);
+        assert_eq!(palette(ThemeId::Preamp).bg, PREAMP.bg);
     }
 
     #[test]

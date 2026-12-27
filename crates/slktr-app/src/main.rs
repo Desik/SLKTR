@@ -1530,7 +1530,7 @@ impl State {
             deck_waveform_cache,
             deck_visual_playhead,
             waveform_mode: slktr_ui::waveform::WaveformMode::Mono,
-            waveform_style: slktr_ui::waveform::WaveformStyle::Continuous,
+            waveform_style: slktr_ui::waveform::WaveformStyle::Bars,
             deck_quantize: [false; 2],
             loop_beats: [4; 2],
             beat_jump_size: [4, 4],
@@ -3306,6 +3306,45 @@ impl State {
         self.waveform_style = style;
         self.live_zoom_wave_rev[0].bump();
         self.live_zoom_wave_rev[1].bump();
+    }
+
+    /// Sets the active skin-independent waveform color preset, persists settings, and repaints.
+    pub fn set_waveform_color_preset(&mut self, preset: preset::WaveformColorPresetId) {
+        self.settings.waveform_color_preset = preset;
+        let _ = preset::save_settings(&self.settings);
+        self.live_zoom_wave_rev[0].bump();
+        self.live_zoom_wave_rev[1].bump();
+    }
+
+    pub fn active_waveform_color_preset(&self) -> slktr_ui::waveform::WaveformColorPreset {
+        use preset::WaveformColorPresetId as Id;
+        use slktr_ui::waveform::WaveformColorPreset as Preset;
+        match self.settings.waveform_color_preset {
+            Id::RgbClassic => Preset::RgbClassic,
+            Id::Rekordbox3Band => Preset::Rekordbox3Band,
+            Id::DubSoundSystem => Preset::DubSoundSystem,
+            Id::CoolSpectrum => Preset::CoolSpectrum,
+            Id::InfraredPop => Preset::InfraredPop,
+        }
+    }
+
+    pub fn active_waveform_layer_colors(&self) -> [rune::Color; 4] {
+        let key = self.settings.waveform_color_preset.key();
+        if let Some(custom) = self.settings.waveform_custom_colors.get(key) {
+            return custom.map(|[r, g, b]| rune::Color {
+                r: srgb_channel_to_linear(r),
+                g: srgb_channel_to_linear(g),
+                b: srgb_channel_to_linear(b),
+                a: 1.0,
+            });
+        }
+        self.active_waveform_color_preset().colors()
+    }
+
+    pub fn waveform_ghost_alpha(&self) -> f32 {
+        slktr_ui::waveform::clamp_ghost_alpha(
+            f32::from(self.settings.waveform_ghost_opacity_pct) / 100.0,
+        )
     }
 
     pub fn deck_wave_zoom(&self, deck: usize) -> f32 {
@@ -9226,13 +9265,22 @@ fn settings_from_env(mut settings: AppSettings) -> AppSettings {
     if let Ok(theme) = std::env::var("SLKTR_THEME") {
         settings.theme = match theme.to_ascii_lowercase().as_str() {
             "matte" => Theme::Matte,
-            "rasta" | "pitch_black" => Theme::Rasta,
+            "reggae" => Theme::Reggae,
             "preamp" => Theme::Preamp,
-            "vintage" | "vintage_rasta" | "roots" => Theme::VintageRasta,
+            "roots" => Theme::Roots,
             _ => settings.theme,
         };
     }
     settings
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let s = f32::from(channel) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// Snapshot / verification hook: `SLKTR_SAMPLE_KIT=<0..5>` decodes and installs a bundled

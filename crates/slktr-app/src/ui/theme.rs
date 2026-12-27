@@ -15,9 +15,9 @@ pub(crate) use slktr_ui::theme::{DECK_A, DECK_B};
 pub(crate) const fn theme_id(theme: Theme) -> ThemeId {
     match theme {
         Theme::Matte => ThemeId::Matte,
-        Theme::Rasta => ThemeId::Rasta,
+        Theme::Reggae => ThemeId::Reggae,
         Theme::Preamp => ThemeId::Preamp,
-        Theme::VintageRasta => ThemeId::VintageRasta,
+        Theme::Roots => ThemeId::Roots,
     }
 }
 

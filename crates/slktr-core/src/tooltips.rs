@@ -75,7 +75,7 @@ tooltip_ids! {
     ConsoleMaster, ThemeToggle, MidiLearn, AutoDjToggle, AutoDjSettings, MixToggle, MixSettings,
     FullscreenToggle, WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
-    PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle,
+    PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle, WaveformColorPreset,
     // Decks
     DeckPlay, DeckCue, DeckSync, DeckKeyLock, DeckPitchFader, DeckPitchReset, DeckPitchRange,
     DeckNudgeBack, DeckNudgeForward, DeckBeatJumpBack, DeckBeatJumpForward, DeckBeatJumpSize,
@@ -629,6 +629,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::WaveformStyle => tip(
             "Waveform drawing style",
             "Switch between a smooth continuous silhouette and classic vertical bars.",
+        ),
+        Id::WaveformColorPreset => tip(
+            "Waveform color preset",
+            "Choose the 3-band and stem color palette used on deck waveforms.",
         ),
     }
 }

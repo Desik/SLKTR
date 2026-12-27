@@ -1020,7 +1020,44 @@ fn waveform_row(state: &State, p: &Palette) -> El {
                 .min_w(0.0),
         )
         .children(mode_pills)
+        .child(el().w(1.0).h(14.0).shrink_by(0.0).fill(p.line))
         .children(style_pills)
+}
+
+/// Compact one-row waveform color preset selector (`RGB` / `RBX` / `DUB` / `COOL` / `IR`)
+/// inside the hamburger menu's GENERAL section.
+fn waveform_colors_row(state: &State, p: &Palette) -> El {
+    use crate::preset::WaveformColorPresetId as Preset;
+    let pills = [
+        (Preset::RgbClassic, "RGB", "hamburger-wave-color-rgb"),
+        (Preset::Rekordbox3Band, "RBX", "hamburger-wave-color-rbx"),
+        (Preset::DubSoundSystem, "DUB", "hamburger-wave-color-dub"),
+        (Preset::CoolSpectrum, "COOL", "hamburger-wave-color-cool"),
+        (Preset::InfraredPop, "IR", "hamburger-wave-color-ir"),
+    ]
+    .into_iter()
+    .map(|(preset, caption, key)| {
+        super::controls::popover_segmented_button(
+            p,
+            key,
+            caption,
+            state.settings.waveform_color_preset == preset,
+            p.violet,
+            move |state: &mut State| state.set_waveform_color_preset(preset),
+        )
+        .tooltip(TooltipId::WaveformColorPreset)
+    });
+    row()
+        .key("hamburger-wave-colors-row")
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .child(
+            label("WAVE COLORS", TYPE_BUTTON_SMALL, 700.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(pills)
 }
 
 /// Hamburger audio/routing & general settings popover anchored beneath `[ ☰ ]`.
@@ -1087,6 +1124,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         .child(super::tooltip::tooltip_mode_row(state, p))
         .child(language_row(state, p))
         .child(waveform_row(state, p))
+        .child(waveform_colors_row(state, p))
         .child(
             menu_action_row(
                 p,
@@ -1180,7 +1218,16 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
                     state.close_hamburger();
                 },
             )
-            .tooltip(TooltipId::HelpManual),
+            .tooltip(TooltipId::HelpManual)
+            .child(
+                el().px(5.0)
+                    .py(1.0)
+                    .shrink_by(0.0)
+                    .radius(HARDWARE_RADIUS)
+                    .fill(p.panel_hi)
+                    .border(1.0, p.line)
+                    .child(label("OPEN", 8.0, 800.0, p.muted)),
+            ),
         );
 
     let library_section = col()

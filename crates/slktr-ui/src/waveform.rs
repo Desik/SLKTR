@@ -8,11 +8,14 @@
 //! - [`WaveformMode::Mono`]: one mirrored full-band envelope in `spec.accent`.
 //! - [`WaveformMode::Freq3Band`]: Low / Mid / High layers in the same lane using `spec.layers[0..3]`.
 //! - [`WaveformMode::StemComposite`]: four stem layers overlaid in the same lane.
-//! - [`WaveformMode::StemSplit`]: four stacked micro-lanes with `line` dividers and a flat `M`
-//!   badge on each lane.
+//! - [`WaveformMode::StemSplit`]: four stacked micro-lanes with `line` dividers and side-by-side
+//!   `[M]` / `[S]` badges plus a ghost-opacity readout on dimmed lanes.
 //!
-//! Every layer paints a translucent outer peak silhouette with a brighter RMS core on top.
-//! Muted layers either disappear or ghost at [`GHOST_MUTED_ALPHA`], and columns to the left of
+//! Every layer paints a crisp outer peak silhouette with a brighter RMS core on top. In the
+//! multi-layer single-lane modes the outer peak silhouette takes the dominant layer's colour on
+//! each column so overlapping peaks never turn muddy grey, while the RMS cores paint in layer
+//! order with full contrast. Muted and solo-dimmed layers either disappear or ghost at
+//! [`WaveformSpec::ghost_alpha`] (clamped by [`clamp_ghost_alpha`]), and columns to the left of
 //! `playhead_fraction` are dimmed.
 //!
 //! Both styles are painted as batches of ready-made triangles whose shared interior edges are cut
@@ -20,17 +23,21 @@
 //! column centers (no per-column overlap seams and no double-blended translucent hairlines), and
 //! the bars style is a batch of spaced flat-topped hardware bars.
 
+use crate::theme::{AMBER, RED};
 use rune::{Color, LineCap, Shape};
 
-/// Opacity of a muted layer when [`WaveformSpec::ghost_muted`] is true: a readable ghost
+/// Default opacity of a muted layer when [`WaveformSpec::ghost_muted`] is true: a readable ghost
 /// silhouette that still shows the track timing and where the layer would return on unmute.
-pub const GHOST_MUTED_ALPHA: f32 = 0.15;
+pub const GHOST_MUTED_ALPHA: f32 = 0.25;
+/// Highest accepted ghost opacity for [`WaveformSpec::ghost_alpha`].
+pub const GHOST_ALPHA_MAX: f32 = 0.60;
 
-/// Outer peak silhouette opacity for an active, unplayed layer.
-const PEAK_ALPHA: f32 = 0.42;
-/// Inner RMS core opacity for an active, unplayed layer; higher than the peak so the core reads
-/// brighter and higher-contrast against the recessed well.
-const RMS_ALPHA: f32 = 0.95;
+/// Outer peak silhouette opacity for an active, unplayed layer. Only one layer's colour is
+/// painted per column on the outer silhouette, so peaks stay clean and saturated without blending.
+const PEAK_ALPHA: f32 = 0.62;
+/// Inner RMS core opacity for an active, unplayed layer: fully opaque so each core reads at full
+/// contrast against the recessed well.
+const RMS_ALPHA: f32 = 1.0;
 /// Opacity multiplier applied to the played side of the playhead.
 const PLAYED_DIM: f32 = 0.45;
 /// Spaced bar width as a fraction of the column pitch in the bars style.
@@ -43,6 +50,115 @@ const LANE_DIVIDER_H: f32 = 1.0;
 const STEM_LANES: usize = 4;
 /// Highest per-layer gain accepted by [`scaled_amplitude`].
 const MAX_GAIN: f32 = 2.0;
+/// Horizontal padding before the `[M]` / `[S]` badges and before the right-aligned readout.
+const STEM_BADGE_PADDING: f32 = 6.0;
+/// Gap between the `[M]` and `[S]` badges on one lane.
+const STEM_BADGE_GAP: f32 = 2.0;
+
+/// Linear-sRGB colour helper for the skin-independent waveform presets.
+const fn lin(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+/// Skin-independent colour presets for [`WaveformMode::Freq3Band`], [`WaveformMode::StemComposite`]
+/// and [`WaveformMode::StemSplit`].
+///
+/// Each preset returns `[Low / Drums, Mid / Bass, High / Vocals, Aux / Other]` in linear sRGB.
+/// Every colour keeps at least 4.5:1 contrast against all four faceplate wells (`Matte`,
+/// `Reggae`, `Preamp` and `Roots`), independent of the active skin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaveformColorPreset {
+    /// Classic DJ red, amber-gold and cyan-blue with a violet auxiliary layer.
+    #[default]
+    RgbClassic,
+    /// Deep blue low, warm amber-orange mid and crisp ice-white high with a violet aux.
+    Rekordbox3Band,
+    /// Roots crimson low, gold amber mid and bright roots green high with a warm cream aux.
+    DubSoundSystem,
+    /// Indigo-cobalt low, teal-cyan mid and ice-sky high with a lavender aux.
+    CoolSpectrum,
+    /// Magenta-crimson low, hot coral-orange mid and electric gold-cream high with a cyan aux.
+    InfraredPop,
+}
+
+impl WaveformColorPreset {
+    /// Every preset in menu order.
+    pub const ALL: [Self; 5] = [
+        Self::RgbClassic,
+        Self::Rekordbox3Band,
+        Self::DubSoundSystem,
+        Self::CoolSpectrum,
+        Self::InfraredPop,
+    ];
+
+    /// Human-readable preset name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RgbClassic => "RGB Classic",
+            Self::Rekordbox3Band => "Rekordbox 3-Band",
+            Self::DubSoundSystem => "Dub Sound System",
+            Self::CoolSpectrum => "Cool Spectrum",
+            Self::InfraredPop => "Infrared Pop",
+        }
+    }
+
+    /// Layer colours `[Low / Drums, Mid / Bass, High / Vocals, Aux / Other]` in linear sRGB,
+    /// each tuned for at least 4.5:1 contrast against every faceplate well.
+    pub fn colors(self) -> [Color; 4] {
+        match self {
+            Self::RgbClassic => [
+                // `#FF5548` — classic DJ red.
+                lin(1.000_000, 0.090_842, 0.064_803),
+                // `#FFB43C` — amber gold.
+                lin(1.000_000, 0.456_411, 0.045_186),
+                // `#45D6FF` — cyan blue.
+                lin(0.059_511, 0.672_443, 1.000_000),
+                // `#A593FF` — violet aux.
+                lin(0.376_262, 0.291_771, 1.000_000),
+            ],
+            Self::Rekordbox3Band => [
+                // `#447BFF` — deep blue low.
+                lin(0.057_805, 0.198_069, 1.000_000),
+                // `#FF9A3D` — warm amber orange mid.
+                lin(1.000_000, 0.323_143, 0.046_665),
+                // `#E6F4FF` — crisp ice-white high.
+                lin(0.791_298, 0.904_661, 1.000_000),
+                // `#9B8CFF` — violet aux.
+                lin(0.327_778, 0.262_251, 1.000_000),
+            ],
+            Self::DubSoundSystem => [
+                // `#F0423F` — roots crimson low.
+                lin(0.871_367, 0.054_480, 0.049_707),
+                // `#FFC13A` — gold amber mid.
+                lin(1.000_000, 0.533_276, 0.042_311),
+                // `#5FE86A` — bright roots green high.
+                lin(0.114_435, 0.806_952, 0.144_128),
+                // `#F2E3BE` — warm cream aux.
+                lin(0.887_923, 0.768_151, 0.514_918),
+            ],
+            Self::CoolSpectrum => [
+                // `#5A78FF` — indigo cobalt low.
+                lin(0.102_242, 0.187_821, 1.000_000),
+                // `#38D9D0` — teal cyan mid.
+                lin(0.039_546, 0.693_872, 0.630_757),
+                // `#D7F0FF` — ice-sky white high.
+                lin(0.679_542, 0.871_367, 1.000_000),
+                // `#C4A6FF` — lavender aux.
+                lin(0.552_011, 0.381_326, 1.000_000),
+            ],
+            Self::InfraredPop => [
+                // `#FF4F8A` — magenta crimson low.
+                lin(1.000_000, 0.078_187, 0.254_152),
+                // `#FF6E42` — hot coral orange mid.
+                lin(1.000_000, 0.155_926, 0.054_480),
+                // `#FFE66B` — electric gold-cream high.
+                lin(1.000_000, 0.791_298, 0.147_027),
+                // `#48D8FF` — cyan aux.
+                lin(0.064_803, 0.686_685, 1.000_000),
+            ],
+        }
+    }
+}
 
 /// Which waveform layout to paint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,9 +219,16 @@ pub struct WaveformSpec<'a> {
     /// Per-layer mute flags. In `Freq3Band`, indices `0..3` correspond to Low/Mid/High
     /// (matching `columns[i].peaks[1..4]`), or `muted[0..4]` for 4-stem modes.
     pub muted: [bool; 4],
-    /// When true, muted layers render as a ~15% opacity ghost silhouette so timing/unmute cues
-    /// remain readable; when false, muted layers are hidden.
+    /// Per-lane solo flags used by [`WaveformMode::StemSplit`]. When any lane is soloed, every
+    /// non-soloed lane is dimmed as if muted (ghosted when `ghost_muted` is true).
+    pub soloed: [bool; 4],
+    /// When true, muted (and solo-dimmed) layers render as a ghost silhouette at
+    /// [`Self::ghost_alpha`] opacity so timing/unmute cues remain readable; when false they are
+    /// hidden.
     pub ghost_muted: bool,
+    /// Ghost opacity in `0.0..=0.60` (clamped by [`clamp_ghost_alpha`]); defaults to
+    /// [`GHOST_MUTED_ALPHA`] (`0.25`).
+    pub ghost_alpha: f32,
     pub accent: Color,
     pub layers: [Color; 4],
     pub ink: Color,
@@ -148,20 +271,40 @@ pub fn scaled_amplitude(raw: u8, gain: f32) -> f32 {
     (perceptual * gain).clamp(0.0, 1.0)
 }
 
+/// Clamps a requested ghost opacity to `0.0..=0.60`. Non-finite values fall back to
+/// [`GHOST_MUTED_ALPHA`].
+pub fn clamp_ghost_alpha(alpha: f32) -> f32 {
+    if alpha.is_finite() {
+        alpha.clamp(0.0, GHOST_ALPHA_MAX)
+    } else {
+        GHOST_MUTED_ALPHA
+    }
+}
+
 /// Resolves one layer's paint opacity from its base opacity, mute state, ghost switch and
 /// whether the column lies on the played side of the playhead.
 ///
 /// - Muted layers are hidden (`0.0`) unless `ghost_muted` is true, in which case they return
-///   [`GHOST_MUTED_ALPHA`].
+///   `ghost_alpha` clamped by [`clamp_ghost_alpha`] (default [`GHOST_MUTED_ALPHA`]).
 /// - Active layers keep `base_alpha` on the future side and dim to `base_alpha * PLAYED_DIM` on
 ///   the played side.
 /// - Non-finite or non-positive base opacities return `0.0`.
-pub fn layer_alpha(base_alpha: f32, muted: bool, ghost_muted: bool, played: bool) -> f32 {
+pub fn layer_alpha(
+    base_alpha: f32,
+    muted: bool,
+    ghost_muted: bool,
+    played: bool,
+    ghost_alpha: f32,
+) -> f32 {
     if !base_alpha.is_finite() || base_alpha <= 0.0 {
         return 0.0;
     }
     if muted {
-        return if ghost_muted { GHOST_MUTED_ALPHA } else { 0.0 };
+        return if ghost_muted {
+            clamp_ghost_alpha(ghost_alpha)
+        } else {
+            0.0
+        };
     }
     let base = base_alpha.clamp(0.0, 1.0);
     if played {
@@ -212,12 +355,17 @@ fn bands_are_zero(column: &WaveformColumn) -> bool {
     column.peaks[1..4].iter().all(|&peak| peak == 0) && column.rms[1..4].iter().all(|&rms| rms == 0)
 }
 
-/// One resolved layer: its source slice, gain, mute flag and paint colour.
+/// One resolved layer: its source slice, gain, mute/solo state and paint colour.
 #[derive(Clone, Copy)]
 struct Layer {
     source: LayerSource,
     gain: f32,
+    /// Hard mute flag (shows the red `[M]` badge and mutes or ghosts the layer).
     muted: bool,
+    /// Solo flag (shows the amber `[S]` badge).
+    soloed: bool,
+    /// True when the layer is muted or excluded by another lane's solo in `StemSplit`.
+    dimmed: bool,
     color: Color,
 }
 
@@ -227,38 +375,34 @@ fn layers_for(spec: &WaveformSpec<'_>) -> ([Layer; 4], usize) {
         source: LayerSource::Mono,
         gain: 1.0,
         muted: false,
+        soloed: false,
+        dimmed: false,
         color: spec.accent,
     };
     let mut layers = [empty; 4];
+    let solo_active = spec.mode == WaveformMode::StemSplit && spec.soloed.iter().any(|&solo| solo);
+    let build = |source: LayerSource, index: usize, color: Color| Layer {
+        source,
+        gain: spec.gains[index],
+        muted: spec.muted[index],
+        soloed: spec.soloed[index],
+        dimmed: spec.muted[index] || (solo_active && !spec.soloed[index]),
+        color,
+    };
     match spec.mode {
         WaveformMode::Mono => {
-            layers[0] = Layer {
-                source: LayerSource::Mono,
-                gain: spec.gains[0],
-                muted: spec.muted[0],
-                color: spec.accent,
-            };
+            layers[0] = build(LayerSource::Mono, 0, spec.accent);
             (layers, 1)
         }
         WaveformMode::Freq3Band => {
             for (band, slot) in layers.iter_mut().enumerate().take(3) {
-                *slot = Layer {
-                    source: LayerSource::Band(band),
-                    gain: spec.gains[band],
-                    muted: spec.muted[band],
-                    color: spec.layers[band],
-                };
+                *slot = build(LayerSource::Band(band), band, spec.layers[band]);
             }
             (layers, 3)
         }
         WaveformMode::StemComposite | WaveformMode::StemSplit => {
             for (stem, slot) in layers.iter_mut().enumerate() {
-                *slot = Layer {
-                    source: LayerSource::Stem(stem),
-                    gain: spec.gains[stem],
-                    muted: spec.muted[stem],
-                    color: spec.layers[stem],
-                };
+                *slot = build(LayerSource::Stem(stem), stem, spec.layers[stem]);
             }
             (layers, STEM_LANES)
         }
@@ -290,6 +434,7 @@ struct LaneContext<'a> {
     playhead_x: Option<f32>,
     columns: &'a [WaveformColumn],
     ghost_muted: bool,
+    ghost_alpha: f32,
 }
 
 impl LaneContext<'_> {
@@ -305,6 +450,7 @@ impl LaneContext<'_> {
         columns: &[WaveformColumn],
         style: WaveformStyle,
         ghost_muted: bool,
+        ghost_alpha: f32,
     ) -> LaneContext<'_> {
         let bar_w = (col_w * BAR_WIDTH_FRACTION).max(MIN_BAR_WIDTH);
         LaneContext {
@@ -320,6 +466,7 @@ impl LaneContext<'_> {
             playhead_x,
             columns,
             ghost_muted,
+            ghost_alpha,
         }
     }
 
@@ -404,8 +551,20 @@ fn paint_pass(
     base_alpha: f32,
     use_rms: bool,
 ) -> Shape {
-    let future_alpha = layer_alpha(base_alpha, layer.muted, ctx.ghost_muted, false);
-    let played_alpha = layer_alpha(base_alpha, layer.muted, ctx.ghost_muted, true);
+    let future_alpha = layer_alpha(
+        base_alpha,
+        layer.dimmed,
+        ctx.ghost_muted,
+        false,
+        ctx.ghost_alpha,
+    );
+    let played_alpha = layer_alpha(
+        base_alpha,
+        layer.dimmed,
+        ctx.ghost_muted,
+        true,
+        ctx.ghost_alpha,
+    );
     if future_alpha <= 0.0 && played_alpha <= 0.0 {
         return shape;
     }
@@ -486,37 +645,379 @@ fn paint_pass(
     shape
 }
 
-/// Paints every layer of one lane: active layers first (all peak silhouettes, then the brighter
-/// RMS cores on top), followed by any muted ghost layers so a ghosted band stays readable over
-/// the active ones instead of hiding underneath them.
+/// Resolves a layer's paint colour at `x`, applying that layer's mute/ghost/played opacity.
+fn layer_color_at(ctx: &LaneContext<'_>, layer: Layer, base_alpha: f32, x: f32) -> Color {
+    let alpha = layer_alpha(
+        base_alpha,
+        layer.dimmed,
+        ctx.ghost_muted,
+        ctx.is_played(x),
+        ctx.ghost_alpha,
+    );
+    layer.color.alpha(alpha)
+}
+
+/// Paints one non-overlapping peak silhouette for a multi-layer lane.
+///
+/// On each column the tallest selected layer (active layers when `ghost` is false, muted or
+/// solo-dimmed layers when `ghost` is true) supplies both the union peak height and its colour.
+/// Because every column paints a single colour, overlapping peaks never blend into muddy grey.
+/// Where adjacent columns switch dominant layer in the continuous style the trapezoid is split at
+/// the column boundary so the colour change stays crisp without any jagged seam.
+fn paint_composite_pass(
+    shape: Shape,
+    ctx: &LaneContext<'_>,
+    layers: &[Layer],
+    ghost: bool,
+    base_alpha: f32,
+) -> Shape {
+    if ghost && (!ctx.ghost_muted || clamp_ghost_alpha(ctx.ghost_alpha) <= 0.0) {
+        return shape;
+    }
+    if !layers.iter().any(|layer| layer.dimmed == ghost) {
+        return shape;
+    }
+    let sample = |column: &WaveformColumn| -> (f32, usize) {
+        let mut best_half = 0.0_f32;
+        let mut best_index = layers
+            .iter()
+            .position(|layer| layer.dimmed == ghost)
+            .unwrap_or(0);
+        for (index, layer) in layers.iter().enumerate() {
+            if layer.dimmed != ghost {
+                continue;
+            }
+            let half = sample_half(column, *layer, false, ctx.max_half);
+            if half > best_half {
+                best_half = half;
+                best_index = index;
+            }
+        }
+        (best_half, best_index)
+    };
+
+    let mut batch = TriangleBatch::new(ctx.center_y, (ctx.end + 1) * 2);
+    match ctx.style {
+        WaveformStyle::Continuous => {
+            let mut knots: Vec<(f32, f32, usize)> = Vec::with_capacity(ctx.end + 2);
+            let mut right_edge: Option<(f32, f32, usize)> = None;
+            for (index, column) in ctx.columns.iter().take(ctx.end).enumerate() {
+                let x = column_x(index, ctx.col_w, ctx.subpixel);
+                if x >= ctx.width || x + ctx.col_w <= 0.0 {
+                    continue;
+                }
+                let center_x = x + ctx.col_w * 0.5;
+                let (half, layer_index) = sample(column);
+                if knots.is_empty() {
+                    knots.push((0.0, half, layer_index));
+                }
+                if center_x <= 0.0 {
+                    knots[0] = (0.0, half, layer_index);
+                } else if center_x < ctx.width {
+                    knots.push((center_x, half, layer_index));
+                } else {
+                    let (last_x, last_half, _) = *knots.last().unwrap_or(&(0.0, half, layer_index));
+                    let span = center_x - last_x;
+                    let t = if span > 0.0 {
+                        ((ctx.width - last_x) / span).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    right_edge = Some((ctx.width, last_half + (half - last_half) * t, layer_index));
+                    break;
+                }
+            }
+            if let Some(edge) = right_edge {
+                knots.push(edge);
+            } else if let Some(&(last_x, last_half, last_index)) = knots.last()
+                && last_x < ctx.width
+            {
+                knots.push((ctx.width, last_half, last_index));
+            }
+            for pair in knots.windows(2) {
+                let (x0, h0, index0) = pair[0];
+                let (x1, h1, index1) = pair[1];
+                if x1 <= x0 {
+                    continue;
+                }
+                if index0 == index1 {
+                    let mid_x = (x0 + x1) * 0.5;
+                    let color = layer_color_at(ctx, layers[index0], base_alpha, mid_x);
+                    batch.push_quad(x0, x1, h0, h1, color);
+                } else {
+                    let split_x = (x0 + x1) * 0.5;
+                    let split_h = (h0 + h1) * 0.5;
+                    let left_color =
+                        layer_color_at(ctx, layers[index0], base_alpha, (x0 + split_x) * 0.5);
+                    let right_color =
+                        layer_color_at(ctx, layers[index1], base_alpha, (split_x + x1) * 0.5);
+                    batch.push_quad(x0, split_x, h0, split_h, left_color);
+                    batch.push_quad(split_x, x1, split_h, h1, right_color);
+                }
+            }
+        }
+        WaveformStyle::Bars => {
+            for (index, column) in ctx.columns.iter().take(ctx.end).enumerate() {
+                let x = column_x(index, ctx.col_w, ctx.subpixel);
+                if x >= ctx.width || x + ctx.col_w <= 0.0 {
+                    continue;
+                }
+                let (half, layer_index) = sample(column);
+                if half <= 0.0 {
+                    continue;
+                }
+                let left = x + ctx.bar_inset;
+                let right = left + ctx.bar_w;
+                let color =
+                    layer_color_at(ctx, layers[layer_index], base_alpha, x + ctx.col_w * 0.5);
+                batch.push_quad(left, right, half, half, color);
+            }
+        }
+    }
+    batch.paint(shape)
+}
+
+/// Paints every layer of one lane cleanly:
+///
+/// - Active layers: one dominant-colour outer peak silhouette (or a single layer's silhouette in
+///   single-layer modes), then crisp RMS cores painted in layer order.
+/// - Muted / solo-dimmed layers: one ghost silhouette at the configured `ghost_alpha` painted
+///   after the active layers so the ghost stays readable over them. Ghost layers paint a single
+///   silhouette pass so they never double-blend with themselves.
 fn paint_lane(mut shape: Shape, ctx: &LaneContext<'_>, layers: &[Layer]) -> Shape {
-    for pass_ghost in [false, true] {
-        for layer in layers {
-            if layer.muted == pass_ghost {
+    let active_count = layers.iter().filter(|layer| !layer.dimmed).count();
+    let ghost_count = layers.len() - active_count;
+
+    if active_count > 0 {
+        if active_count > 1 {
+            shape = paint_composite_pass(shape, ctx, layers, false, PEAK_ALPHA);
+        } else {
+            for layer in layers.iter().filter(|layer| !layer.dimmed) {
                 shape = paint_pass(shape, ctx, *layer, PEAK_ALPHA, false);
             }
         }
-        for layer in layers {
-            if layer.muted == pass_ghost {
-                shape = paint_pass(shape, ctx, *layer, RMS_ALPHA, true);
+        for layer in layers.iter().filter(|layer| !layer.dimmed) {
+            shape = paint_pass(shape, ctx, *layer, RMS_ALPHA, true);
+        }
+    }
+
+    if ghost_count > 0 && ctx.ghost_muted && clamp_ghost_alpha(ctx.ghost_alpha) > 0.0 {
+        if ghost_count > 1 {
+            shape = paint_composite_pass(shape, ctx, layers, true, PEAK_ALPHA);
+        } else {
+            for layer in layers.iter().filter(|layer| layer.dimmed) {
+                shape = paint_pass(shape, ctx, *layer, PEAK_ALPHA, false);
             }
         }
     }
     shape
 }
 
-/// Paints the flat `M` mute badge on the left edge of one stem-split lane.
+/// One crisp 1 px bordered badge tile: a border-coloured outer plate with a 1 px inset face so
+/// the border stays visible around all four sides on every lane.
+fn draw_stem_tile(
+    mut shape: Shape,
+    x0: f32,
+    y0: f32,
+    size: f32,
+    fill: Color,
+    border: Color,
+) -> Shape {
+    shape = shape.rounded_rect([x0, y0, size, size], 1.0, border);
+    shape = shape.rounded_rect([x0 + 1.0, y0 + 1.0, size - 2.0, size - 2.0], 0.5, fill);
+    shape
+}
+
+/// Stroke width and inner inset for the `[M]` / `[S]` badge glyphs at badge `size`.
+fn stem_glyph_metrics(size: f32) -> (f32, f32) {
+    let stroke = (size * 0.14).max(1.0);
+    let pad = (size * 0.18).max(1.6);
+    (stroke, pad + stroke * 0.5)
+}
+
+/// Draws the flat `M` glyph inside the badge tile at `(x0, y0)`.
+fn draw_m_glyph(shape: Shape, x0: f32, y0: f32, size: f32, color: Color) -> Shape {
+    let (stroke, inset) = stem_glyph_metrics(size);
+    let left_x = x0 + inset;
+    let right_x = x0 + size - inset;
+    let top_y = y0 + inset;
+    let bottom_y = y0 + size - inset;
+    let trough_y = top_y + (bottom_y - top_y) * 0.68;
+    let mid_x = x0 + size * 0.5;
+    shape
+        .line(
+            [left_x, top_y],
+            [left_x, bottom_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [right_x, top_y],
+            [right_x, bottom_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [left_x, top_y],
+            [mid_x, trough_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [right_x, top_y],
+            [mid_x, trough_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+}
+
+/// Draws the flat five-stroke `S` glyph inside the badge tile at `(x0, y0)`.
+fn draw_s_glyph(shape: Shape, x0: f32, y0: f32, size: f32, color: Color) -> Shape {
+    let (stroke, inset) = stem_glyph_metrics(size);
+    let left_x = x0 + inset;
+    let right_x = x0 + size - inset;
+    let top_y = y0 + inset;
+    let bottom_y = y0 + size - inset;
+    let mid_y = (top_y + bottom_y) * 0.5;
+    shape
+        .line(
+            [right_x, top_y],
+            [left_x, top_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [left_x, top_y],
+            [left_x, mid_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [left_x, mid_y],
+            [right_x, mid_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [right_x, mid_y],
+            [right_x, bottom_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+        .line(
+            [right_x, bottom_y],
+            [left_x, bottom_y],
+            stroke,
+            LineCap::Butt,
+            color,
+        )
+}
+
+/// 3x5 pixel glyph rows for digits `0..=9` (bit 2 is the left column).
+const DIGIT_GLYPHS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+/// 3x5 pixel glyph rows for `%`.
+const PERCENT_GLYPH: [u8; 5] = [0b101, 0b001, 0b010, 0b100, 0b101];
+
+/// Draws a right-aligned crisp pixel readout of the active ghost opacity (for example `25%`) on
+/// a muted or solo-dimmed `StemSplit` lane.
+fn draw_stem_opacity(
+    mut shape: Shape,
+    lane_top: f32,
+    lane_h: f32,
+    width: f32,
+    color: Color,
+    ghost_alpha: f32,
+) -> Shape {
+    if lane_h < 12.0 {
+        return shape;
+    }
+    let scale = if lane_h >= 26.0 { 2.0 } else { 1.0 };
+    let percent = (clamp_ghost_alpha(ghost_alpha) * 100.0)
+        .round()
+        .clamp(0.0, 999.0) as u32;
+    let mut chars = [0_u8; 4];
+    let mut count = 0;
+    if percent >= 100 {
+        chars[count] = b'0' + (percent / 100 % 10) as u8;
+        count += 1;
+    }
+    if percent >= 10 {
+        chars[count] = b'0' + (percent / 10 % 10) as u8;
+        count += 1;
+    }
+    chars[count] = b'0' + (percent % 10) as u8;
+    count += 1;
+    chars[count] = b'%';
+    count += 1;
+
+    let cells_w = count * 4 - 1;
+    let pixel_w = cells_w as f32 * scale;
+    let start_x = (width - STEM_BADGE_PADDING - pixel_w).round();
+    if start_x < STEM_BADGE_PADDING {
+        return shape;
+    }
+    let top_y = (lane_top + (lane_h - 5.0 * scale) * 0.5).round();
+    for (slot, &ch) in chars.iter().take(count).enumerate() {
+        let rows = if ch == b'%' {
+            PERCENT_GLYPH
+        } else {
+            DIGIT_GLYPHS[(ch - b'0') as usize]
+        };
+        let char_x = start_x + slot as f32 * 4.0 * scale;
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) != 0 {
+                    shape = shape.rect(
+                        [
+                            char_x + col as f32 * scale,
+                            top_y + row as f32 * scale,
+                            scale,
+                            scale,
+                        ],
+                        color,
+                    );
+                }
+            }
+        }
+    }
+    shape
+}
+
+/// Paints the side-by-side `[M]` and `[S]` badges on the left edge of one stem-split lane, plus a
+/// right-aligned ghost-opacity percentage on dimmed or muted lanes.
 ///
-/// Active lanes show a recessed `well` plate with a hairline `line` rim and a layer-colored `M`.
-/// Muted lanes invert to a solid layer-colored plate with a knocked-out `well` `M`, so the
-/// muted channel stays readable even when the waveform itself is hidden.
+/// `[M]` fills red when the lane is muted and `[S]` fills amber when it is soloed, both with a
+/// knocked-out `well` glyph. Inactive badges stay as recessed `well` tiles with a crisp 1 px
+/// border and layer-coloured glyph. Badges start at `STEM_BADGE_PADDING` (`6 pt`) and clear the
+/// right readout so neither side clips on any lane.
 fn draw_stem_badge(
     mut shape: Shape,
     lane_top: f32,
     lane_h: f32,
+    width: f32,
     layer: Layer,
+    ghost_alpha: f32,
     well: Color,
-    line: Color,
 ) -> Shape {
     if lane_h < 11.0 {
         return shape;
@@ -525,57 +1026,46 @@ fn draw_stem_badge(
     if size < 7.0 {
         return shape;
     }
-    let x0 = 4.0;
-    let y0 = lane_top + (lane_h - size) * 0.5;
-    let radius = 1.0;
-    let (plate, glyph) = if layer.muted {
-        (layer.color.alpha(0.96), well)
+    let x0 = STEM_BADGE_PADDING;
+    if width < x0 + size * 2.0 + STEM_BADGE_GAP + STEM_BADGE_PADDING {
+        return shape;
+    }
+    let y0 = (lane_top + (lane_h - size) * 0.5).round();
+    let (inactive_glyph, inactive_border) = if layer.dimmed {
+        (layer.color.alpha(0.48), layer.color.alpha(0.32))
     } else {
-        shape = shape.rounded_rect([x0, y0, size, size], radius, line);
-        (well, layer.color.alpha(0.88))
+        (layer.color.alpha(0.92), layer.color.alpha(0.62))
     };
-    shape = shape.rounded_rect([x0, y0, size, size], radius, plate);
-    if !layer.muted {
-        shape = shape.rounded_rect([x0 + 1.0, y0 + 1.0, size - 2.0, size - 2.0], radius, plate);
+
+    let mute_x = x0;
+    if layer.muted {
+        shape = draw_stem_tile(shape, mute_x, y0, size, RED, RED);
+        shape = draw_m_glyph(shape, mute_x, y0, size, well);
+    } else {
+        shape = draw_stem_tile(shape, mute_x, y0, size, well, inactive_border);
+        shape = draw_m_glyph(shape, mute_x, y0, size, inactive_glyph);
     }
 
-    let stroke = (size * 0.14).max(1.0);
-    let pad = (size * 0.24).max(2.0);
-    let left_x = x0 + pad + stroke * 0.5;
-    let right_x = x0 + size - pad - stroke * 0.5;
-    let top_y = y0 + pad;
-    let bottom_y = y0 + size - pad;
-    let trough_y = top_y + (bottom_y - top_y) * 0.72;
-    let mid_x = x0 + size * 0.5;
+    let solo_x = mute_x + size + STEM_BADGE_GAP;
+    if layer.soloed {
+        shape = draw_stem_tile(shape, solo_x, y0, size, AMBER, AMBER);
+        shape = draw_s_glyph(shape, solo_x, y0, size, well);
+    } else {
+        shape = draw_stem_tile(shape, solo_x, y0, size, well, inactive_border);
+        shape = draw_s_glyph(shape, solo_x, y0, size, inactive_glyph);
+    }
+
+    if layer.dimmed {
+        shape = draw_stem_opacity(
+            shape,
+            lane_top,
+            lane_h,
+            width,
+            layer.color.alpha(0.95),
+            ghost_alpha,
+        );
+    }
     shape
-        .line(
-            [left_x, top_y],
-            [left_x, bottom_y],
-            stroke,
-            LineCap::Butt,
-            glyph,
-        )
-        .line(
-            [right_x, top_y],
-            [right_x, bottom_y],
-            stroke,
-            LineCap::Butt,
-            glyph,
-        )
-        .line(
-            [left_x, top_y],
-            [mid_x, trough_y],
-            stroke,
-            LineCap::Butt,
-            glyph,
-        )
-        .line(
-            [right_x, top_y],
-            [mid_x, trough_y],
-            stroke,
-            LineCap::Butt,
-            glyph,
-        )
 }
 
 /// Paints the crisp `ink` playhead rule at `playhead_x`.
@@ -605,10 +1095,12 @@ fn draw_playhead(
 ///
 /// `Continuous` paints tight touching columns as one seamless ribbed silhouette through the
 /// column centers; `Bars` paints centered `max(col_w * 0.68, 1.0)` hardware bars. Every layer
-/// paints a translucent peak silhouette with a brighter RMS core on top. `StemSplit` stacks four
-/// equal micro-lanes with 1 px `line` dividers and an `M` badge at the left edge of each lane.
-/// When `playhead_fraction` is `Some`, columns left of the playhead dim and a crisp `ink`
-/// playhead rule is painted last.
+/// paints a crisp outer peak silhouette with a brighter RMS core on top; multi-layer single-lane
+/// modes colour each column's outer silhouette from its dominant layer so peaks never muddy.
+/// `StemSplit` stacks four equal micro-lanes with 1 px `line` dividers, side-by-side `[M]` / `[S]`
+/// badges on the left and a ghost-opacity percentage readout on dimmed lanes. When
+/// `playhead_fraction` is `Some`, columns left of the playhead dim and a crisp `ink` playhead rule
+/// is painted last.
 pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformSpec<'_>) -> Shape {
     if !width.is_finite()
         || !height.is_finite()
@@ -661,6 +1153,7 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
                     spec.columns,
                     spec.style,
                     spec.ghost_muted,
+                    spec.ghost_alpha,
                 );
                 shape = paint_lane(shape, &ctx, std::slice::from_ref(layer));
             }
@@ -670,11 +1163,18 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
                     shape = shape.rect([0.0, y, width, divider], spec.line);
                 }
             }
-            if width >= 18.0 {
-                for (lane, layer) in layers.iter().enumerate() {
-                    let lane_top = lane as f32 * (lane_h + divider);
-                    shape = draw_stem_badge(shape, lane_top, lane_h, *layer, spec.well, spec.line);
-                }
+            let ghost_alpha = clamp_ghost_alpha(spec.ghost_alpha);
+            for (lane, layer) in layers.iter().enumerate() {
+                let lane_top = lane as f32 * (lane_h + divider);
+                shape = draw_stem_badge(
+                    shape,
+                    lane_top,
+                    lane_h,
+                    width,
+                    *layer,
+                    ghost_alpha,
+                    spec.well,
+                );
             }
         }
         return draw_playhead(shape, width, height, playhead_x, spec.ink);
@@ -697,6 +1197,7 @@ pub fn draw_waveform(mut shape: Shape, width: f32, height: f32, spec: &WaveformS
         spec.columns,
         spec.style,
         spec.ghost_muted,
+        spec.ghost_alpha,
     );
     shape = paint_lane(shape, &ctx, layers);
     draw_playhead(shape, width, height, playhead_x, spec.ink)
@@ -746,9 +1247,11 @@ mod tests {
             style,
             gains: [1.0; 4],
             muted: [false; 4],
+            soloed: [false; 4],
             ghost_muted: true,
+            ghost_alpha: GHOST_MUTED_ALPHA,
             accent: p.green,
-            layers: p.layers,
+            layers: WaveformColorPreset::default().colors(),
             ink: p.ink,
             well: p.well,
             line: p.line,
@@ -841,32 +1344,149 @@ mod tests {
     #[test]
     fn layer_alpha_combines_mute_ghost_and_played_dimming() {
         let base = 0.8;
-        assert!(close(layer_alpha(base, false, false, false), base));
-        let played = layer_alpha(base, false, false, true);
+        let ghost = GHOST_MUTED_ALPHA;
+        assert!(close(layer_alpha(base, false, false, false, ghost), base));
+        let played = layer_alpha(base, false, false, true, ghost);
         assert!(played > 0.0 && played < base);
         assert!(close(played, base * PLAYED_DIM));
         assert_eq!(
-            layer_alpha(base, false, true, false),
-            layer_alpha(base, false, false, false)
+            layer_alpha(base, false, true, false, ghost),
+            layer_alpha(base, false, false, false, ghost)
         );
 
-        assert_eq!(layer_alpha(base, true, false, false), 0.0);
-        assert_eq!(layer_alpha(base, true, false, true), 0.0);
-        assert!(close(
-            layer_alpha(base, true, true, false),
-            GHOST_MUTED_ALPHA
-        ));
-        assert!(close(
-            layer_alpha(base, true, true, true),
-            GHOST_MUTED_ALPHA
-        ));
-        assert!(close(GHOST_MUTED_ALPHA, 0.15));
+        assert_eq!(layer_alpha(base, true, false, false, ghost), 0.0);
+        assert_eq!(layer_alpha(base, true, false, true, ghost), 0.0);
+        assert!(close(layer_alpha(base, true, true, false, ghost), ghost));
+        assert!(close(layer_alpha(base, true, true, true, ghost), ghost));
+        assert!(close(GHOST_MUTED_ALPHA, 0.25));
 
-        assert_eq!(layer_alpha(f32::NAN, false, false, false), 0.0);
-        assert_eq!(layer_alpha(-0.2, false, false, false), 0.0);
-        assert_eq!(layer_alpha(0.0, true, true, false), 0.0);
-        assert_eq!(layer_alpha(1.5, false, false, false), 1.0);
-        assert_eq!(layer_alpha(1.5, false, false, true), PLAYED_DIM);
+        // A caller-provided ghost alpha is clamped into 0.0..=0.60.
+        assert!(close(layer_alpha(base, true, true, false, 0.45), 0.45));
+        assert_eq!(layer_alpha(base, true, true, false, 2.0), GHOST_ALPHA_MAX);
+        assert_eq!(layer_alpha(base, true, true, false, -1.0), 0.0);
+        assert_eq!(
+            layer_alpha(base, true, true, false, f32::NAN),
+            GHOST_MUTED_ALPHA
+        );
+
+        assert_eq!(layer_alpha(f32::NAN, false, false, false, ghost), 0.0);
+        assert_eq!(layer_alpha(-0.2, false, false, false, ghost), 0.0);
+        assert_eq!(layer_alpha(0.0, true, true, false, ghost), 0.0);
+        assert_eq!(layer_alpha(1.5, false, false, false, ghost), 1.0);
+        assert_eq!(layer_alpha(1.5, false, false, true, ghost), PLAYED_DIM);
+    }
+
+    #[test]
+    fn ghost_alpha_clamps_to_supported_range() {
+        assert_eq!(GHOST_ALPHA_MAX, 0.60);
+        assert_eq!(clamp_ghost_alpha(0.25), 0.25);
+        assert_eq!(clamp_ghost_alpha(0.0), 0.0);
+        assert_eq!(clamp_ghost_alpha(-0.5), 0.0);
+        assert_eq!(clamp_ghost_alpha(0.60), 0.60);
+        assert_eq!(clamp_ghost_alpha(1.5), 0.60);
+        assert_eq!(clamp_ghost_alpha(f32::NAN), GHOST_MUTED_ALPHA);
+        assert_eq!(clamp_ghost_alpha(f32::INFINITY), GHOST_MUTED_ALPHA);
+        assert_eq!(clamp_ghost_alpha(f32::NEG_INFINITY), GHOST_MUTED_ALPHA);
+
+        // Custom ghost opacity changes the painted ghost while out-of-range values stay safe.
+        let columns = sample_columns();
+        let mut wave = spec(&columns, WaveformMode::StemComposite, WaveformStyle::Bars);
+        wave.muted = [true, true, false, false];
+        wave.ghost_muted = true;
+        wave.ghost_alpha = 0.15;
+        let faint = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+        wave.ghost_alpha = 0.45;
+        let strong = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+        assert_ne!(faint, strong, "ghost_alpha must drive ghost opacity");
+        for ghost_alpha in [-1.0, 0.0, 2.5, f32::NAN, f32::INFINITY] {
+            wave.ghost_alpha = ghost_alpha;
+            let _ = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+        }
+    }
+
+    #[test]
+    fn waveform_color_presets_keep_contrast_on_every_faceplate_well() {
+        fn contrast(a: Color, b: Color) -> f32 {
+            let (la, lb) = (a.luminance(), b.luminance());
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        assert_eq!(
+            WaveformColorPreset::default(),
+            WaveformColorPreset::RgbClassic
+        );
+        assert_eq!(WaveformColorPreset::ALL.len(), 5);
+        let mut names = Vec::new();
+        for preset in WaveformColorPreset::ALL {
+            let name = preset.name();
+            assert!(!name.is_empty());
+            assert!(!names.contains(&name), "duplicate preset name {name}");
+            names.push(name);
+            let colors = preset.colors();
+            for (layer, color) in colors.iter().enumerate() {
+                assert_eq!(color.a, 1.0);
+                for theme in ThemeId::ALL {
+                    let well = palette(theme).well;
+                    let ratio = contrast(*color, well);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} layer {layer} contrast on {:?} well is {ratio:.3}",
+                        theme
+                    );
+                }
+            }
+            for a in 0..colors.len() {
+                for b in (a + 1)..colors.len() {
+                    assert_ne!(
+                        colors[a], colors[b],
+                        "{name}: layers {a} and {b} must stay distinct"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stem_split_solo_dims_non_soloed_lanes_only_in_stem_split() {
+        let columns = sample_columns();
+        let mut wave = spec(&columns, WaveformMode::StemSplit, WaveformStyle::Bars);
+        wave.muted = [false, true, false, false];
+        wave.soloed = [false, true, false, false];
+
+        let (layers, count) = layers_for(&wave);
+        assert_eq!(count, 4);
+        assert!(layers[0].dimmed && !layers[0].muted && !layers[0].soloed);
+        assert!(layers[1].dimmed && layers[1].muted && layers[1].soloed);
+        assert!(layers[2].dimmed && !layers[2].muted && !layers[2].soloed);
+        assert!(layers[3].dimmed && !layers[3].muted && !layers[3].soloed);
+
+        // Without a solo, only hard mutes dim.
+        wave.soloed = [false; 4];
+        let (layers, _) = layers_for(&wave);
+        assert!(!layers[0].dimmed);
+        assert!(layers[1].dimmed);
+        assert!(!layers[2].dimmed && !layers[3].dimmed);
+
+        // Solo is ignored outside StemSplit.
+        let mut composite = spec(&columns, WaveformMode::StemComposite, WaveformStyle::Bars);
+        composite.soloed = [true, false, false, false];
+        let (layers, _) = layers_for(&composite);
+        assert!(layers.iter().all(|layer| !layer.dimmed));
+
+        // Painting changes with a solo, and ghosting vs hiding changes dimmed lanes.
+        wave.soloed = [false, true, false, false];
+        wave.muted = [false; 4];
+        wave.ghost_muted = true;
+        let soloed = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+        wave.soloed = [false; 4];
+        let unsoloed = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+        assert_ne!(soloed, unsoloed);
+
+        wave.soloed = [false, true, false, false];
+        wave.ghost_muted = false;
+        let solo_hidden = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+        assert_ne!(soloed, solo_hidden);
     }
 
     #[test]

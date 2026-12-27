@@ -639,5 +639,9 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Estilo de onda",
             "Alterna entre silueta continua suave y barras verticales clásicas.",
         )),
+        Id::WaveformColorPreset => Some(tip(
+            "Preajuste de color de onda",
+            "Elige la paleta de colores de 3 bandas y stems usada en las ondas de los decks.",
+        )),
     }
 }

@@ -42,7 +42,8 @@ use slktr_ui::theme::{
     TYPE_PANEL_TITLE, ThemeId,
 };
 use slktr_ui::waveform::{
-    WaveformColumn, WaveformMode, WaveformSpec, WaveformStyle, clamp_subpixel_offset, draw_waveform,
+    GHOST_ALPHA_MAX, GHOST_MUTED_ALPHA, WaveformColorPreset, WaveformColumn, WaveformMode,
+    WaveformSpec, WaveformStyle, clamp_ghost_alpha, clamp_subpixel_offset, draw_waveform,
 };
 use slktr_ui::wheel::{WHEEL_STEP, wheel_edit, wheel_moved};
 use std::sync::OnceLock;
@@ -55,10 +56,10 @@ const FADER_HEIGHT: f32 = 212.0;
 const LIST_ROWS: usize = 20;
 const LIST_ROW_H: f32 = 26.0;
 
-// Waveforms tab layout: toolbar (48) + gap (10) + stage (182) + gap (10) + two card rows
-// (190 each, 12 apart) = 640, matching `BODY_H` exactly.
-const WAVE_TOOLBAR_H: f32 = 48.0;
-const WAVE_STAGE_H: f32 = 182.0;
+// Waveforms tab layout: two-row toolbar (74) + gap (10) + stage (156) + gap (10) + two card
+// rows (190 each, 10 apart) = 640, matching `BODY_H` exactly.
+const WAVE_TOOLBAR_H: f32 = 74.0;
+const WAVE_STAGE_H: f32 = 156.0;
 const WAVE_CARD_H: f32 = 190.0;
 const WAVE_CARD_W: f32 = 658.0;
 const WAVE_STAGE_INFO_W: f32 = 206.0;
@@ -69,6 +70,10 @@ const WAVE_SCROLL_SLIDER_W: f32 = 136.0;
 const WAVE_SCROLL_SLIDER_H: f32 = 20.0;
 const WAVE_SCROLL_THUMB_W: f32 = 10.0;
 const WAVE_SCROLL_THUMB_H: f32 = 14.0;
+const WAVE_GHOST_SLIDER_W: f32 = 96.0;
+const WAVE_GHOST_SLIDER_H: f32 = 20.0;
+const WAVE_GHOST_THUMB_W: f32 = 8.0;
+const WAVE_GHOST_THUMB_H: f32 = 12.0;
 /// Gentle automatic scroll speed in columns per second (one column pitch sweeps in ~7 s).
 const WAVE_AUTO_SPEED: f64 = 0.14;
 /// Sub-pixel steps per column pitch for the automatic scroll: 200 steps keep the motion smooth
@@ -87,11 +92,15 @@ struct Gallery {
     wave_mode: WaveformMode,
     wave_style: WaveformStyle,
     wave_muted: [bool; 4],
+    wave_soloed: [bool; 4],
+    wave_color_preset: WaveformColorPreset,
+    wave_colors: [Color; 4],
     wave_ghost: bool,
+    wave_ghost_alpha: f32,
     wave_scroll: f32,
     wave_auto: bool,
     theme: ThemeId,
-    knobs: [f32; 5],
+    knobs: [f32; 6],
     compact: [f32; 2],
     faders: [f32; 3],
     fader_fill: [Live<f32>; 3],
@@ -116,21 +125,18 @@ struct Gallery {
     auto_crossfade: bool,
 }
 
-fn initial_theme() -> ThemeId {
-    match std::env::var("SLKTR_GALLERY_THEME")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("rasta") => ThemeId::Rasta,
+fn parse_theme(value: Option<&str>) -> ThemeId {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("reggae") => ThemeId::Reggae,
         Some("preamp") => ThemeId::Preamp,
-        Some("vintage-rasta" | "vintagerasta" | "vintage_rasta" | "vintage rasta") => {
-            ThemeId::VintageRasta
-        }
+        Some("roots") => ThemeId::Roots,
         _ => ThemeId::Matte,
     }
+}
+
+fn initial_theme() -> ThemeId {
+    let raw = std::env::var("SLKTR_GALLERY_THEME").ok();
+    parse_theme(raw.as_deref())
 }
 
 fn initial_tab() -> GalleryTab {
@@ -153,13 +159,17 @@ impl Default for Gallery {
         let gallery = Self {
             tab: initial_tab(),
             wave_mode: WaveformMode::Mono,
-            wave_style: WaveformStyle::Continuous,
+            wave_style: WaveformStyle::Bars,
             wave_muted: [false; 4],
+            wave_soloed: [false; 4],
+            wave_color_preset: WaveformColorPreset::RgbClassic,
+            wave_colors: WaveformColorPreset::RgbClassic.colors(),
             wave_ghost: true,
+            wave_ghost_alpha: GHOST_MUTED_ALPHA,
             wave_scroll: 0.35,
             wave_auto: true,
             theme: initial_theme(),
-            knobs: [0.62, 0.68, 0.66, 0.50, 0.42],
+            knobs: [0.62, 0.68, 0.66, 0.50, 0.42, 0.58],
             compact: [0.36, 0.50],
             faders,
             fader_fill: std::array::from_fn(|index| {
@@ -367,6 +377,26 @@ fn toolbar_section_label(p: &Palette, caption: &str) -> El {
     theme::label(caption, 9.0, 800.0, p.dim).shrink_by(0.0)
 }
 
+const WAVE_PRESETS: [(WaveformColorPreset, &str, &str); 5] = [
+    (
+        WaveformColorPreset::RgbClassic,
+        "rgb-classic",
+        "RGB CLASSIC",
+    ),
+    (
+        WaveformColorPreset::Rekordbox3Band,
+        "rekordbox",
+        "REKORDBOX",
+    ),
+    (
+        WaveformColorPreset::DubSoundSystem,
+        "dub-sound",
+        "DUB SOUND",
+    ),
+    (WaveformColorPreset::CoolSpectrum, "cool", "COOL"),
+    (WaveformColorPreset::InfraredPop, "infrared", "INFRARED"),
+];
+
 fn waveform_toolbar(state: &Gallery, p: &Palette) -> El {
     let modes = WAVE_MODES.into_iter().map(|(mode, slug, caption)| {
         popover_segmented_button::<Gallery, _>(
@@ -394,6 +424,68 @@ fn waveform_toolbar(state: &Gallery, p: &Palette) -> El {
         )
     });
     let mutes = (0..4).map(|index| wave_mute_button(state, p, index));
+    let solos = (0..4).map(|index| wave_solo_button(state, p, index));
+    let presets = WAVE_PRESETS.into_iter().map(|(preset, slug, caption)| {
+        popover_segmented_button::<Gallery, _>(
+            p,
+            format!("gallery-wave-color-{slug}"),
+            caption,
+            state.wave_color_preset == preset,
+            p.violet,
+            move |s: &mut Gallery| {
+                s.wave_color_preset = preset;
+                s.wave_colors = preset.colors();
+            },
+        )
+    });
+    let swatches = (0..4).map(|index| wave_color_swatch(state, p, index));
+    let overridden = state.wave_colors != state.wave_color_preset.colors();
+
+    let top_row = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(toolbar_section_label(p, "MODE"))
+        .child(row().items_center().gap(4.0).children(modes))
+        .child(toolbar_divider(p))
+        .child(toolbar_section_label(p, "STYLE"))
+        .child(row().items_center().gap(4.0).children(styles))
+        .child(toolbar_divider(p))
+        .child(toolbar_section_label(p, "MUTE"))
+        .child(row().items_center().gap(4.0).children(mutes))
+        .child(toolbar_section_label(p, "SOLO"))
+        .child(row().items_center().gap(4.0).children(solos))
+        .child(toolbar_divider(p))
+        .child(popover_segmented_button::<Gallery, _>(
+            p,
+            "gallery-wave-ghost",
+            "GHOST MUTED",
+            state.wave_ghost,
+            p.amber,
+            |s: &mut Gallery| s.wave_ghost = !s.wave_ghost,
+        ))
+        .child(wave_ghost_control(state, p));
+
+    let bottom_row = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(toolbar_section_label(p, "COLORS"))
+        .child(row().items_center().gap(4.0).children(presets))
+        .child(toolbar_divider(p))
+        .child(toolbar_section_label(p, "LAYERS"))
+        .child(row().items_center().gap(4.0).children(swatches))
+        .child(popover_segmented_button::<Gallery, _>(
+            p,
+            "gallery-wave-reset",
+            "RESET",
+            overridden,
+            p.amber,
+            |s: &mut Gallery| s.wave_colors = s.wave_color_preset.colors(),
+        ))
+        .child(spacer())
+        .child(toolbar_divider(p))
+        .child(wave_scroll_control(state, p));
 
     theme::panel_col(p)
         .key("gallery-wave-toolbar")
@@ -401,40 +493,25 @@ fn waveform_toolbar(state: &Gallery, p: &Palette) -> El {
         .h(WAVE_TOOLBAR_H)
         .shrink_by(0.0)
         .px(12.0)
-        .py(9.0)
-        .gap(8.0)
-        .items_center()
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(toolbar_section_label(p, "MODE"))
-                .child(row().items_center().gap(4.0).children(modes))
-                .child(toolbar_divider(p))
-                .child(toolbar_section_label(p, "STYLE"))
-                .child(row().items_center().gap(4.0).children(styles))
-                .child(toolbar_divider(p))
-                .child(toolbar_section_label(p, "MUTE"))
-                .child(row().items_center().gap(4.0).children(mutes))
-                .child(toolbar_divider(p))
-                .child(popover_segmented_button::<Gallery, _>(
-                    p,
-                    "gallery-wave-ghost",
-                    "GHOST MUTED",
-                    state.wave_ghost,
-                    p.amber,
-                    |s: &mut Gallery| s.wave_ghost = !s.wave_ghost,
-                ))
-                .child(spacer())
-                .child(toolbar_divider(p))
-                .child(wave_scroll_control(state, p)),
-        )
+        .py(7.0)
+        .gap(6.0)
+        .child(top_row)
+        .child(bottom_row)
 }
 
-fn wave_mute_button(state: &Gallery, p: &Palette, index: usize) -> El {
-    let muted = state.wave_muted[index];
-    let accent = p.layers[index];
+/// One `[M]` or `[S]` toggle button for lane `index` of the waveform toolbar.
+#[allow(clippy::too_many_arguments)]
+fn wave_flag_button(
+    state: &Gallery,
+    p: &Palette,
+    index: usize,
+    slug: &'static str,
+    letter: &'static str,
+    active: bool,
+    accent: Color,
+    on_press: impl Fn(&mut Gallery) + 'static,
+) -> El {
+    let layer_color = state.wave_colors[index.min(3)];
     let layer_name = match state.wave_mode {
         WaveformMode::Mono => "full band",
         WaveformMode::Freq3Band => ["low", "mid", "high", "aux"][index],
@@ -442,39 +519,186 @@ fn wave_mute_button(state: &Gallery, p: &Palette, index: usize) -> El {
             ["drums", "bass", "vocals", "aux"][index]
         }
     };
-    el().key(format!("gallery-wave-mute-{}", index + 1))
+    let verb = if letter == "M" { "Mute" } else { "Solo" };
+    el().key(format!("gallery-wave-{slug}-{}", index + 1))
         .role("button")
-        .label(format!("Mute layer {} ({layer_name})", index + 1))
-        .checked(muted)
+        .label(format!("{verb} lane {} ({layer_name})", index + 1))
+        .checked(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .h(24.0)
         .min_h(24.0)
-        .px(6.0)
+        .px(5.0)
         .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
-        .fill(if muted { accent } else { p.well })
-        .border(1.0, if muted { accent } else { p.line })
-        .hover_fill(if muted { accent } else { p.control_hover })
-        .hover_border(if muted { accent } else { p.control_hover_line })
-        .on_press(move |s: &mut Gallery| s.wave_muted[index] = !s.wave_muted[index])
+        .fill(if active { accent } else { p.well })
+        .border(1.0, if active { accent } else { p.line })
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .on_press(move |s: &mut Gallery| on_press(s))
         .child(
             row()
                 .items_center()
-                .gap(4.0)
+                .gap(3.0)
                 .child(
                     el().size(6.0, 6.0)
+                        .shrink_by(0.0)
                         .radius(1.0)
-                        .fill(if muted { p.bg } else { accent }),
+                        .fill(if active { p.well } else { layer_color }),
                 )
                 .child(theme::label(
-                    &format!("{}", index + 1),
-                    10.0,
+                    &format!("{letter}{}", index + 1),
+                    9.5,
                     800.0,
-                    if muted { p.bg } else { p.ink },
+                    if active { p.well } else { p.ink },
                 )),
         )
+}
+
+fn wave_mute_button(state: &Gallery, p: &Palette, index: usize) -> El {
+    let muted = state.wave_muted[index];
+    wave_flag_button(
+        state,
+        p,
+        index,
+        "mute",
+        "M",
+        muted,
+        theme::RED,
+        move |s: &mut Gallery| s.wave_muted[index] = !s.wave_muted[index],
+    )
+}
+
+fn wave_solo_button(state: &Gallery, p: &Palette, index: usize) -> El {
+    let soloed = state.wave_soloed[index];
+    wave_flag_button(
+        state,
+        p,
+        index,
+        "solo",
+        "S",
+        soloed,
+        theme::AMBER,
+        move |s: &mut Gallery| s.wave_soloed[index] = !s.wave_soloed[index],
+    )
+}
+
+/// Next preset colour for `layer`, cycling through all five presets for that layer.
+fn next_preset_layer_color(layer: usize, current: Color) -> Color {
+    let index = layer.min(3);
+    let mut colors = [Color::TRANSPARENT; 5];
+    for (slot, preset) in WaveformColorPreset::ALL.iter().enumerate() {
+        colors[slot] = preset.colors()[index];
+    }
+    let position = colors
+        .iter()
+        .position(|&color| color == current)
+        .unwrap_or(4);
+    colors[(position + 1) % colors.len()]
+}
+
+/// Clickable per-layer colour swatch: shows the resolved layer colour and cycles through the
+/// matching layer colour of each preset.
+fn wave_color_swatch(state: &Gallery, p: &Palette, index: usize) -> El {
+    let color = state.wave_colors[index];
+    let layer_name = match state.wave_mode {
+        WaveformMode::Mono => "full band",
+        WaveformMode::Freq3Band => ["low", "mid", "high", "aux"][index],
+        WaveformMode::StemComposite | WaveformMode::StemSplit => {
+            ["drums", "bass", "vocals", "aux"][index]
+        }
+    };
+    el().key(format!("gallery-wave-swatch-{}", index + 1))
+        .role("button")
+        .label(format!("Cycle layer {} color ({layer_name})", index + 1))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(color)
+        .border(1.0, p.line)
+        .hover_border(p.ink)
+        .center()
+        .on_press(move |s: &mut Gallery| {
+            s.wave_colors[index] = next_preset_layer_color(index, s.wave_colors[index]);
+        })
+        .child(theme::label(&format!("{}", index + 1), 9.0, 800.0, p.well))
+}
+
+/// Compact slider for the ghost muted opacity, `0..=60%` with a `25%` default. Drag or wheel
+/// changes the value; double-click resets it to [`GHOST_MUTED_ALPHA`].
+fn wave_ghost_control(state: &Gallery, p: &Palette) -> El {
+    let alpha = clamp_ghost_alpha(state.wave_ghost_alpha);
+    let fraction = (alpha / GHOST_ALPHA_MAX).clamp(0.0, 1.0);
+    let track_y = (WAVE_GHOST_SLIDER_H - 4.0) * 0.5;
+    let fill_w = ((WAVE_GHOST_SLIDER_W - 2.0) * fraction).max(0.0);
+    let thumb_x = fraction * (WAVE_GHOST_SLIDER_W - WAVE_GHOST_THUMB_W);
+    let thumb_y = (WAVE_GHOST_SLIDER_H - WAVE_GHOST_THUMB_H) * 0.5;
+    let slider = el()
+        .key("gallery-wave-ghost-alpha")
+        .role("slider")
+        .label("Ghost muted opacity")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(WAVE_GHOST_SLIDER_W, WAVE_GHOST_SLIDER_H)
+        .shrink_by(0.0)
+        .on_drag(|state: &mut Gallery, drag: &mut Drag, _| {
+            if drag.w > 0.0 && drag.x.is_finite() {
+                let fraction = (drag.x / drag.w).clamp(0.0, 1.0);
+                state.wave_ghost_alpha = clamp_ghost_alpha(fraction * GHOST_ALPHA_MAX);
+            }
+        })
+        .on_double_press(|state: &mut Gallery| {
+            state.wave_ghost_alpha = GHOST_MUTED_ALPHA;
+        })
+        .child(
+            el().absolute(0.0, track_y)
+                .size(WAVE_GHOST_SLIDER_W, 4.0)
+                .radius(1.0)
+                .fill(p.well)
+                .border(1.0, p.line),
+        )
+        .child(
+            el().absolute(1.0, track_y + 1.0)
+                .size(fill_w, 2.0)
+                .radius(1.0)
+                .fill(p.amber.alpha(0.75)),
+        )
+        .child(
+            el().absolute(thumb_x, thumb_y)
+                .size(WAVE_GHOST_THUMB_W, WAVE_GHOST_THUMB_H)
+                .radius(HARDWARE_RADIUS)
+                .fill(p.panel_hi)
+                .border(1.0, p.muted)
+                .hover_fill(p.control_hover)
+                .hover_border(p.ink)
+                .center()
+                .child(el().size(2.0, 6.0).fill(p.ink)),
+        );
+    let slider = wheel_edit::<Gallery>(
+        slider,
+        |_| false,
+        |_| {},
+        |state: &mut Gallery, notches: f32| {
+            let fraction =
+                (clamp_ghost_alpha(state.wave_ghost_alpha) / GHOST_ALPHA_MAX).clamp(0.0, 1.0);
+            let moved = wheel_moved(fraction, notches * WHEEL_STEP, 0.0, 1.0);
+            state.wave_ghost_alpha = clamp_ghost_alpha(moved * GHOST_ALPHA_MAX);
+        },
+    );
+    row()
+        .items_center()
+        .gap(6.0)
+        .child(toolbar_section_label(p, "OPACITY"))
+        .child(slider)
+        .child(theme::mono(
+            format!("{:.0}%", alpha * 100.0),
+            9.0,
+            600.0,
+            p.amber,
+        ))
 }
 
 fn wave_scroll_control(state: &Gallery, p: &Palette) -> El {
@@ -585,22 +809,35 @@ fn mode_layer_count(mode: WaveformMode) -> usize {
     }
 }
 
-fn wave_layer_color(p: &Palette, mode: WaveformMode, index: usize) -> Color {
+fn wave_layer_color(p: &Palette, mode: WaveformMode, index: usize, layers: [Color; 4]) -> Color {
     match mode {
         WaveformMode::Mono => p.green,
-        _ => p.layers[index.min(3)],
+        _ => layers[index.min(3)],
     }
 }
 
-fn wave_legend(p: &Palette, mode: WaveformMode, muted: [bool; 4]) -> El {
+fn wave_legend(
+    p: &Palette,
+    mode: WaveformMode,
+    muted: [bool; 4],
+    layers: [Color; 4],
+    soloed: [bool; 4],
+) -> El {
     let names = wave_layer_names(mode);
     let entries: Vec<(Color, String, bool)> = names
         .iter()
         .enumerate()
         .map(|(index, name)| {
+            let flag = if muted[index] {
+                " MUTE"
+            } else if mode == WaveformMode::StemSplit && soloed[index] {
+                " SOLO"
+            } else {
+                ""
+            };
             (
-                wave_layer_color(p, mode, index),
-                format!("{} {name}", index + 1),
+                wave_layer_color(p, mode, index, layers),
+                format!("{} {name}{flag}", index + 1),
                 muted[index],
             )
         })
@@ -617,11 +854,6 @@ fn wave_legend(p: &Palette, mode: WaveformMode, muted: [bool; 4]) -> El {
         .children(entries.chunks(per_row).map(|chunk| {
             row().items_center().gap(10.0).children(chunk.iter().map(
                 |(color, caption, is_muted)| {
-                    let caption = if *is_muted {
-                        format!("{caption} MUTE")
-                    } else {
-                        caption.clone()
-                    };
                     row()
                         .items_center()
                         .gap(4.0)
@@ -632,7 +864,7 @@ fn wave_legend(p: &Palette, mode: WaveformMode, muted: [bool; 4]) -> El {
                                 .fill(if *is_muted { p.line } else { *color }),
                         )
                         .child(theme::label(
-                            &caption,
+                            caption,
                             8.5,
                             700.0,
                             if *is_muted { p.dim } else { p.muted },
@@ -657,7 +889,10 @@ fn wave_stage(state: &Gallery, p: &Palette) -> El {
             mode: state.wave_mode,
             style: state.wave_style,
             muted: state.wave_muted,
+            soloed: state.wave_soloed,
             ghost_muted: state.wave_ghost,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
     let mode_title = wave_mode_title(state.wave_mode);
@@ -670,12 +905,17 @@ fn wave_stage(state: &Gallery, p: &Palette) -> El {
 
     let active_layers = mode_layer_count(state.wave_mode);
     let any_muted = state.wave_muted[..active_layers].iter().any(|muted| *muted);
-    let state_hint = if any_muted && state.wave_ghost {
-        "Muted layers ghost at 15% opacity."
+    let any_solo =
+        state.wave_mode == WaveformMode::StemSplit && state.wave_soloed.iter().any(|solo| *solo);
+    let ghost_percent = clamp_ghost_alpha(state.wave_ghost_alpha) * 100.0;
+    let state_hint = if any_solo {
+        "Solo dims non-soloed lanes.".to_owned()
+    } else if any_muted && state.wave_ghost {
+        format!("Muted layers ghost at {ghost_percent:.0}% opacity.")
     } else if any_muted {
-        "Muted layers are hidden."
+        "Muted layers are hidden.".to_owned()
     } else {
-        "Playhead dims the played side."
+        "Playhead dims the played side.".to_owned()
     };
     let info = col()
         .key("gallery-wave-stage-info")
@@ -714,9 +954,15 @@ fn wave_stage(state: &Gallery, p: &Palette) -> El {
             600.0,
             p.dim,
         ))
-        .child(wave_legend(p, state.wave_mode, state.wave_muted))
+        .child(wave_legend(
+            p,
+            state.wave_mode,
+            state.wave_muted,
+            state.wave_colors,
+            state.wave_soloed,
+        ))
         .child(spacer())
-        .child(theme::label(state_hint, 8.5, 600.0, p.dim));
+        .child(theme::label(&state_hint, 8.5, 600.0, p.dim));
 
     theme::panel_col(p)
         .key("gallery-wave-stage")
@@ -790,7 +1036,10 @@ fn waveform_showcase_row1(state: &Gallery, p: &Palette) -> El {
             mode: WaveformMode::Mono,
             style: WaveformStyle::Continuous,
             muted: [false; 4],
+            soloed: [false; 4],
             ghost_muted: true,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
     let mono_bars = wave_canvas(
@@ -803,7 +1052,10 @@ fn waveform_showcase_row1(state: &Gallery, p: &Palette) -> El {
             mode: WaveformMode::Mono,
             style: WaveformStyle::Bars,
             muted: [false; 4],
+            soloed: [false; 4],
             ghost_muted: true,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
     let freq_full = wave_canvas(
@@ -816,7 +1068,10 @@ fn waveform_showcase_row1(state: &Gallery, p: &Palette) -> El {
             mode: WaveformMode::Freq3Band,
             style: WaveformStyle::Continuous,
             muted: [false; 4],
+            soloed: [false; 4],
             ghost_muted: true,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
     let mut killed_mutes = [false; 4];
@@ -831,9 +1086,16 @@ fn waveform_showcase_row1(state: &Gallery, p: &Palette) -> El {
             mode: WaveformMode::Freq3Band,
             style: WaveformStyle::Continuous,
             muted: killed_mutes,
+            soloed: [false; 4],
             ghost_muted: true,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
+    let ghost_percent = clamp_ghost_alpha(state.wave_ghost_alpha) * 100.0;
+    let killed_hint = format!("MID MUTED · GHOST {ghost_percent:.0}%");
+    let killed_label =
+        format!("3-band waveform with the mid band muted as a {ghost_percent:.0} percent ghost");
 
     let mono_card = wave_card(
         p,
@@ -868,7 +1130,7 @@ fn waveform_showcase_row1(state: &Gallery, p: &Palette) -> El {
         p,
         "gallery-wave-card-freq",
         "FREQ 3-BAND",
-        "full vs mid killed · ghost_muted = true",
+        "dominant peak · RMS cores · mid muted",
     )
     .child(wave_pair_row(
         wave_mini_col(
@@ -883,13 +1145,8 @@ fn waveform_showcase_row1(state: &Gallery, p: &Palette) -> El {
         ),
         wave_mini_col(
             p,
-            "MID MUTED · GHOST 15%",
-            wave_well(
-                p,
-                "gallery-wave-freq-killed",
-                "3-band waveform with the mid band muted as a 15 percent ghost",
-                freq_killed,
-            ),
+            &killed_hint,
+            wave_well(p, "gallery-wave-freq-killed", killed_label, freq_killed),
         ),
     ));
 
@@ -915,7 +1172,10 @@ fn waveform_showcase_row2(state: &Gallery, p: &Palette) -> El {
             mode: WaveformMode::StemComposite,
             style: state.wave_style,
             muted: state.wave_muted,
+            soloed: [false; 4],
             ghost_muted: state.wave_ghost,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
     let split = wave_canvas(
@@ -928,7 +1188,10 @@ fn waveform_showcase_row2(state: &Gallery, p: &Palette) -> El {
             mode: WaveformMode::StemSplit,
             style: state.wave_style,
             muted: state.wave_muted,
+            soloed: state.wave_soloed,
             ghost_muted: state.wave_ghost,
+            ghost_alpha: state.wave_ghost_alpha,
+            layers: state.wave_colors,
         },
     );
     let style_word = match state.wave_style {
@@ -957,13 +1220,13 @@ fn waveform_showcase_row2(state: &Gallery, p: &Palette) -> El {
         p,
         "gallery-wave-card-split",
         "STEM SPLIT",
-        "4 micro-lanes · 1 px dividers · M badges",
+        "[M] mute · [S] solo · 4 micro-lanes",
     )
     .child(
         wave_well(
             p,
             "gallery-wave-stem-split",
-            "Stem split waveform, four micro-lanes with mute badges",
+            "Stem split waveform, four micro-lanes with mute and solo badges",
             split,
         )
         .w_full()
@@ -990,7 +1253,10 @@ struct WaveParams {
     mode: WaveformMode,
     style: WaveformStyle,
     muted: [bool; 4],
+    soloed: [bool; 4],
     ghost_muted: bool,
+    ghost_alpha: f32,
+    layers: [Color; 4],
 }
 
 fn wave_canvas(theme: ThemeId, params: WaveParams) -> El {
@@ -1005,9 +1271,11 @@ fn wave_canvas(theme: ThemeId, params: WaveParams) -> El {
             style: params.style,
             gains: [1.0; 4],
             muted: params.muted,
+            soloed: params.soloed,
             ghost_muted: params.ghost_muted,
+            ghost_alpha: params.ghost_alpha,
             accent: p.green,
-            layers: p.layers,
+            layers: params.layers,
             ink: p.ink,
             well: p.well,
             line: p.line,
@@ -1407,7 +1675,7 @@ fn knobs_panel(state: &Gallery, p: &Palette) -> El {
                         spec,
                         caption,
                         value,
-                        KnobLayout::Stacked(102.0),
+                        KnobLayout::Stacked(88.0),
                     );
                     let study = if learn {
                         slktr_ui::learn::learn_overlay(study, p.learn)
@@ -1461,7 +1729,7 @@ fn knobs_panel(state: &Gallery, p: &Palette) -> El {
         .gap(3.0)
         .child(theme::label("KNOB SPEC", 9.5, 800.0, p.muted))
         .child(theme::label(
-            "KnobArc::None matches v0.2.0. Arcs, detents and the learn overlay are opt-in.",
+            "Arcs, detents and learn are opt-in over the v0.2.0 dial.",
             9.0,
             600.0,
             p.dim,
