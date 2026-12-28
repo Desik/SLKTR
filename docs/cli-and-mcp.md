@@ -24,7 +24,7 @@ All `slktr-cli` commands accept these global options:
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | File, library, analysis, or connection error |
+| `1` | File, library, analysis or connection error, or a setting value the app rejects |
 | `2` | Invalid arguments or connection settings (including `mic set`, `fx set`, `audio set`, `dvs set`, `midi set` or `settings set` with nothing to change) |
 | `3` | SLKTR is not running, or is still starting |
 | `4` | SLKTR refused the command, timed out, was busy, or rejected the token |
@@ -148,6 +148,7 @@ slktr-cli audio devices                   # names, IDs, channels, rates and buff
 slktr-cli audio devices --refresh         # scan the hardware again
 slktr-cli audio status
 slktr-cli audio set --output "My Interface" --master 1/2 --cue 3/4 --booth 5/6
+slktr-cli audio set --rate 44100
 slktr-cli audio set --buffer 256 --booth-gain-db -6
 slktr-cli audio set --deck-a-in-device "My Interface" --deck-a-in 1/2
 slktr-cli audio set --cue off
@@ -285,7 +286,7 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | FX | `fx.set` | Partial `FxSetParams` | At least one field; validates ranges and returns the resulting FX status. |
 | Audio | `audio.devices` | `{ refresh?: bool }` | 10 s timeout. `refresh` starts a background scan and returns at once with `generation` and the cached `devices`. Call again for the finished list. |
 | Audio | `audio.status` | `{}` | Streams, routing, hot-plug state, `xruns`, `device_generation` and optional `last_error`. |
-| Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. `sample_rate` accepts `44100` or `48000` and is refused while a recording is running. |
+| Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. `sample_rate` accepts `44100` or `48000`, and a rate change is refused while a recording is running. |
 | DVS | `dvs.status` | `{}` | `{ dvs_enabled, deck_a, deck_b }`. Each deck includes mode, effective mode, format, RIAA, gain, threshold, `lead_in_seconds`, `lead_in_offset_secs`, channel swap, signal-loss policy, hold time, auto-relock, lock state, signal quality and calibration state. |
 | DVS | `dvs.set` | `{ deck, ... }` | At least one setting besides `deck`. `dvs_enabled` applies to the whole app; `false` returns both decks to `int`. A mode other than `int` is rejected while DVS is off unless the same call sets `dvs_enabled: true`. `lead_in_offset_secs` is `0` to `3600` (values outside the range are limited to the nearest end) and affects ABS only. Returns the deck's status. |
 | DVS | `dvs.calibrate` | `{ deck, action?: "start" \| "cancel" \| "reset" }` | Returns at once; follow progress with `dvs.status`. |
@@ -358,7 +359,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_deck_load` waits for decode completion and returns decode failures directly (`isError: true`) without replacing the active track, and exposes `load_error` in `slktr_deck_status`.
 - `slktr_library_analyze` never redoes the whole library at once; it only re-analyzes named tracks when `redo: true` is explicitly passed.
 - `slktr_mic_set` and `slktr_fx_set` validate all ranges atomically before applying changes and return the updated status.
-- `slktr_audio_set` refuses routing changes that would interrupt a playing deck, including a deck on **LIVE**, in `THRU` or moved by timecode. `force: true` applies the change anyway, so use it only when the user agrees. A change to the booth gain alone always applies. Applying a change fades active outputs over 8 ms to prevent clicks.
+- `slktr_audio_set` refuses routing changes that would interrupt a playing deck, including a deck on **LIVE**, in `THRU` or moved by timecode. `force: true` applies the change anyway, so use it only when the user agrees. A change to the booth gain alone always applies. Applying a change fades active outputs over 8 ms to prevent clicks. `sample_rate` accepts `44100` or `48000`; a rate change is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.
 - `slktr_dvs_set` requires at least one setting besides `deck`. DVS is off by default; a mode other than `int` is rejected unless `dvs_enabled` is true (send `dvs_enabled: true` in the same call to turn it on and choose a mode together). `lead_in_offset_secs` sets the Sticker Lock zero point (`0` to `3600`; values outside the range are limited to the nearest end) for ABS only.
 - `slktr_dvs_calibrate` and `slktr_midi_learn_start` return at once. Follow them with `slktr_dvs_status` and `slktr_midi_learn_status`.
 - `slktr_midi_preset_load` replaces the current mapping. Save it first with `slktr_midi_preset_save`, which refuses to replace a saved preset unless `overwrite` is `true`.

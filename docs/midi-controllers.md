@@ -16,8 +16,8 @@ If it does nothing, load a preset or assign the controls yourself.
 
 ## Load a ready-made setup
 
-1. Click **MIDI** in the top bar, or press `F6`. The MIDI bar opens at the bottom.
-2. Click the preset name until you see the one you want.
+1. Click **MIDI** in the top bar, or press `F6`. The MIDI Learn bar opens in one row at the bottom of the window, left of **REC**. The panels do not move.
+2. Click the preset list in the bar and choose the one you want. The list shows the built-in presets and the ones you saved.
 3. Click **EXIT**.
 
 | Preset | For |
@@ -37,11 +37,11 @@ Choosing a preset replaces your current setup. Export yours first if you want to
 
 SLKTR saves each one at once, and your controller keeps working while you assign.
 
-To remove an assignment, click the control on screen and press `Backspace`.
+While the **MIDI** bar is open, click the control on screen and press `Backspace` to remove its assignment.
 
 ![The MIDI bar with five numbered controls](images/midi-learn.webp)
 
-1. **Preset.** Click for the next one.
+1. **Preset.** Click to open the list and choose a setup.
 2. **PICKUP.** When this is on, a knob does nothing until it reaches the value on screen. Turn it on if values jump when you change presets or decks.
 3. **LED.** Lets SLKTR switch the lights on your controller.
 4. **CLEAR.** Removes the assignment from the control you selected.
@@ -113,7 +113,7 @@ slktr-cli midi learn bind param:echo_feedback --cc 20 --relative twos_complement
 | `binary_offset` | More than `64` for up, less than `64` for down |
 | `sign_magnitude` | `1` to `63` for up, `65` to `127` for down |
 
-Your controller's manual tells you which one it uses. Add `--sensitivity` (`0.05` to `8`) to change how fast it moves, or `--invert` to reverse it.
+Your controller's manual tells you which one it uses. Add `--sensitivity` (`0.01` to `10`) to change how fast it moves, or `--invert` to reverse it. When SLKTR loads the mapping again, the sensitivity is limited to `0.05` to `8`.
 
 ### Controller lights
 

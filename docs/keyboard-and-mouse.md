@@ -24,6 +24,8 @@ Shortcuts do not work while you type in a box. Press `Esc` or click somewhere el
 | Copy the track to the other deck | `Alt` + `→` | `Alt` + `←` |
 | Mix to the next track at the next bar | `F3` | `F4` |
 
+`L` and `O` repeat the whole track. The middle loop button on a deck repeats the chosen number of beats.
+
 ## Sound bands
 
 The keys go from the deepest bass to the highest sounds.
@@ -100,6 +102,19 @@ These controls do something extra:
 | Beat jump size | | Go to the previous size |
 | Sample pad | Select it without playing | Select it without playing |
 | **MIX** | | Next style |
+
+### Effect presets
+
+**TAPE ECHO**, **REVERB**, **DUB FILTER** and **DUB SIREN** each have one preset button in the header. It shows the name of the preset in use, or **PRESET** when none is chosen.
+
+| Action | How |
+| --- | --- |
+| Open the list of presets | Click the preset button |
+| Next preset | Right-click the preset button |
+| Previous preset | `Shift` + right-click the preset button |
+| Next or previous preset | Turn the mouse wheel over the preset button |
+
+A small diamond beside the preset name means you changed the sound after you chose the preset. Choose **Default** from the list to reset that effect.
 
 ## Keys you hold
 
