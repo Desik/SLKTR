@@ -14,13 +14,25 @@ Your decks, microphone, siren and sample pads all share one echo and one reverb.
 
 - **FX** at the top of a deck's mixer column sends that deck through the effects. When **FX** is off, you still hear the deck, without effects.
 - Hold **HOLD** to switch a deck's effects the other way for a moment.
-- Each effect has a power button beside its name.
-- Click **PRESET** for a ready-made sound, or use the arrows beside it to try the next one. A **\*** after the name means you changed it.
+- Each effect has a power button beside its name. When **TAPE ECHO**, **REVERB**, **DUB FILTER** or **DUB SIREN** is off, its panel is dimmed.
 - Double-click a knob to return it to normal.
 
 To set how much echo and reverb each deck gets, switch its mixer column from **ISO** to **FX**.
 
 ![Tape echo and reverb with nine numbered controls](images/screen-echo-reverb.webp)
+
+## Effect presets
+
+**TAPE ECHO**, **REVERB**, **DUB FILTER** and **DUB SIREN** each have one preset button. It shows the name of the preset, or **PRESET** when you have not chosen one.
+
+![The list of tape echo presets, with Classic Dub as favorite number 1](images/effect-presets.webp)
+
+- **Choose a preset:** click the button to open the list. **Default** resets the effect.
+- **Go to the next one:** right-click the button. Hold `Shift` and right-click for the previous one, or turn the mouse wheel over it.
+- **Make a favorite:** click the star beside a preset. A numbered button appears beside the effect's name. Click it to use that preset. You can keep 3 favorites for **TAPE ECHO** and 4 for each of the others. SLKTR remembers them.
+- **Remove a favorite:** click its number in the list.
+
+A small diamond beside the name means you changed the sound after you chose the preset.
 
 ## Tape echo
 
@@ -30,7 +42,7 @@ To set how much echo and reverb each deck gets, switch its mixer column from **I
 2. Turn on **SYNC** so the repeats land on the beat.
 3. Hold `D` just for the snare. Let go and listen to the repeats.
 
-To follow the **MASTER** deck without tapping, turn on **CLK**.
+To follow the **MASTER** deck without tapping, click **CLK** in the header beside the preset button.
 
 | Control | What it does |
 | --- | --- |
@@ -43,6 +55,8 @@ To follow the **MASTER** deck without tapping, turn on **CLK**.
 | **→VERB** | Sends the echo into the reverb. |
 | **PP** | Bounces the repeats between left and right. |
 | **RET** | How loud the echo is. |
+
+The **SYNC** and beat buttons, **TAP**, and **PP** sit together in a block of four at the lower right of the echo panel.
 
 > **If the echo gets too loud:** press **FX KILL** in the reverb panel. The music keeps playing.
 
@@ -66,9 +80,11 @@ Three controls here change the echo **and** the reverb together:
 
 ## Dub filter
 
-1. Turn on **DUB FILTER**.
-2. Choose **LP** to keep the low sounds, **HP** to keep the high sounds or **BP** to keep the middle.
-3. Turn **CUT** to sweep. Turn **RES** up for a sharper sound.
+**DUB FILTER** starts on, but it does not change the sound until you turn **CUT**. At the start, **CUT** is at `20 kHz`.
+
+1. Choose **LP** to keep the low sounds, **HP** to keep the high sounds or **BP** to keep the middle.
+2. Turn **CUT** to sweep. Turn **RES** up for a sharper sound.
+3. To turn the filter off, click the power button beside **DUB FILTER**.
 
 **MUSIC** filters the music and leaves the echoes alone. Click it to change to **MASTER**, which filters the echoes too. Your voice is never filtered.
 
@@ -81,20 +97,20 @@ The two **PUNCH** buttons do the same as `D` and `F`. The knobs beside them shap
 
 ## Dub siren
 
-Hold **FIRE** or `S`. To keep it going without holding, turn on **LATCH**. Then press once to start and again to stop.
+Hold **FIRE** or `S`. To keep it going without holding, turn on **LATCH**, the small button below **FIRE**. Then press once to start and again to stop.
 
 - **PITCH** sets how high it is. **RATE** and **DEPTH** set how fast and how far it wobbles.
-- The first **SINE** button changes the basic sound. The one under **LFO** changes the wobble.
+- The wave buttons are in the lower right, under the labels **OSC** and **LFO**. **OSC** changes the basic sound (**SINE**, **SQR**, **SAW**, **TRI** or **REED**). **LFO** changes the wobble (**SINE**, **SQR**, **DOWN**, **UP**, **CHOP** or **CLASH**).
 - **DRY**, **ECHO** and **VERB** set how loud it is, and how much goes to the effects.
 
-SLKTR has 20 siren presets, from **Lickshot** to **Submarine Ping**.
+The **DUB SIREN** list starts with **Default**, then 20 siren sounds, from **Lickshot (Classic Yard)** to **War Cry**.
 
 ## Color and glue
 
 Close the library with `Tab` to see two more effects beside the big sound band faders.
 
-- **COLOR:** one knob for quick sweeps. Turn **SWEEP** left to remove high sounds, or right to remove low sounds. The center does nothing.
-- **GLUE:** evens out the loud and quiet parts of the whole mix. **THRESH** sets when it starts to work and **MIX** sets how much you hear.
+- **COLOR:** turn **SWEEP** left to remove high sounds, or right to remove low sounds. The center does nothing. **RES** makes the sweep sharper. The power button turns it on or off.
+- **GLUE:** evens out the loud and quiet parts of the whole mix. **THRESH** sets when it starts to work and **MIX** sets how much you hear. The power button turns it on or off.
 
 See [the picture of this view](the-screen.md#isolator-view).
 
@@ -157,7 +173,7 @@ Drop a sound file on a pad, or click an empty pad to choose one.
 To change a pad without playing it, right-click it. You can also turn on **EDIT PAD** and click pads one after another. Then use the controls in the middle:
 
 - **1-SHOT** plays the sound once. **LOOP** repeats it until you press the pad again.
-- Drag on the waveform to choose where the sound starts. Double-click to start from the beginning.
+- Drag on the waveform, or turn **START**, to choose where the sound starts. Double-click the waveform to start from the beginning.
 - **GAIN**, **ECHO** and **VERB** set the level and effects.
 - **CUE** plays the pad in your headphones only.
 
@@ -179,7 +195,7 @@ A kit remembers where your sound files are. If you move the files, SLKTR cannot 
 - **DIRECT** sends the pads straight to the speakers.
 - **THRU KILLS** sends them through Deck A's sound bands, so cutting a band also cuts it from the pads.
 
-**STOP ALL** stops every pad. It does not stop the decks.
+**STOP PADS** stops every pad. It does not stop the decks.
 
 ## Record your mix
 

@@ -41,7 +41,7 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
   |                             Wet Return HPF -> FX LVL -> FX KILL   |            |   |
   |  =================================================================|=========   |   |
   |                                                                   v            |   |
-  |  Dub Filter (Music-only or Master) -> Colour Filter (bipolar LP/HP)            |   |
+  |  Dub Filter (Music-only or Master) -> Color Filter (bipolar LP/HP)             |   |
   |                                                                   |            |   |
   |  [Mic Capture] -> Gain -> HPF -> 2-Band EQ -> Mute/PTT Gate       |            |   |
   |    * Envelope Follower -> Talkover Ducking Gain (above)           |            |   |
@@ -62,7 +62,7 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
 ## Decks A/B and LIVE inputs
 
 - Each deck runs either decoded file audio (**FILE**) or a dedicated live capture stream (**LIVE**) through a deck gain stage, a 4-way Linkwitz-Riley (LR4) isolator (**Sub**, **Bass**, **Mids**, **Tops**) with latching kills and momentary holds, and a per-deck filter.
-- Turning **FX OFF** on a deck routes that deck straight to **Clean Bypass**: it stays audible through the crossfader and still ducks under Mic Talkover, while its echo/reverb sends, punch taps, Dub Filter, and Colour Filter are bypassed.
+- Turning **FX OFF** on a deck routes that deck straight to **Clean Bypass**: it stays audible through the crossfader and still ducks under Mic Talkover, while its echo/reverb sends, punch taps, Dub Filter, and Color Filter are bypassed.
 - **Headphone Cue** taps each deck post-isolator, pre-crossfader, and pre-FX gate, mixed with headphone-only sampler pad cue audition.
 
 ## Mic Channel
@@ -83,7 +83,7 @@ The Mic Channel uses its own capture slot (`CaptureState`), isolated from Deck A
 ### Key Mic routing rules
 
 1. **Talkover ducks music only.** Decks A and B (including FX-OFF Clean Bypass) and Sampler dry audio duck under the MC. **Mic Direct**, **Dub Siren**, and **FX Returns** are never ducked, so echo/reverb tails and siren hits ring out naturally over speech.
-2. **Mic Direct stays clear of music filters.** Mic Direct rejoins *after* the Dub Filter and Colour Filter, and *before* Bus Glue and the Lookahead Limiter. Sweeping the music filters never muffles the MC's voice, and the Mic is always protected by the limiter and captured in master recordings.
+2. **Mic Direct stays clear of music filters.** Mic Direct rejoins *after* the Dub Filter and Color Filter, and *before* Bus Glue and the Lookahead Limiter. Sweeping the music filters never muffles the MC's voice, and the Mic is always protected by the limiter and captured in master recordings.
 3. **Tails decay naturally.** Because Mic FX sends tap post-mute, muting the Mic or releasing **PTT** stops new input cleanly while existing echo and reverb tails fade out naturally.
 4. **Live meters.** The strip displays real-time post-EQ/post-gate **Peak** and **RMS** levels plus active **Talkover** attenuation in dB.
 
@@ -110,6 +110,13 @@ Decks A and B, Aux Punch (bandpass-filtered), Sampler pads, Dub Siren, and the M
 - **Return Level (`FX LVL`):** Master wet return gain (`0%–100%`, default `100%`).
 - **Return Kill (`FX KILL`):** Click-free mute/bypass for the entire wet FX return bus.
 - **Global Stop (`Shift+Backspace`):** Immediately flushes all Tape Echo, Spring/Room Reverb, pre-delay, and return filter tails in place.
+
+## Dub Filter
+
+- **Start state:** SLKTR starts with **DUB FILTER** on at its neutral setting: **LP** mode, **CUT** at `20 kHz`, **RES** at `0.7` and **MUSIC** routing. It does not change the sound until you turn **CUT**.
+- **Cutoff and resonance:** **CUT** goes from `40 Hz` to `20 kHz`; **RES** goes from `0.2` to `12`.
+- **Modes:** **LP** (low-pass), **HP** (high-pass) and **BP** (band-pass).
+- **Routing:** **MUSIC** filters the dry music bus (decks with **FX** on, sampler and siren) and leaves the wet FX returns alone. **MASTER** filters the dry music bus and the wet FX returns together. With either routing, Clean Bypass (deck **FX** off) and Mic Direct stay unfiltered.
 
 ## Color, glue and the limiter
 
