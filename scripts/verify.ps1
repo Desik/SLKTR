@@ -1,5 +1,7 @@
 param(
-    [switch]$Release
+    [switch]$Release,
+    # Also compiles the classic ASIO backend. Needs LLVM/Clang and the Steinberg ASIO SDK.
+    [switch]$AsioLegacy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,6 +10,11 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path $cargoBin)) {
     $env:PATH = "$cargoBin;$env:PATH"
+}
+
+$features = @()
+if ($AsioLegacy) {
+    $features = @('--features', 'slktr/asio')
 }
 
 Push-Location $appRoot
@@ -23,7 +30,7 @@ try {
     if (-not $env:RUST_TEST_THREADS) {
         $env:RUST_TEST_THREADS = [Math]::Min(8, [Environment]::ProcessorCount)
     }
-    & cargo test --workspace --locked
+    & cargo test --workspace --locked @features
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     & cargo check -p slktr-ui --example gallery --locked
@@ -32,14 +39,14 @@ try {
     & cargo fmt --all -- --check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & cargo clippy --workspace --all-targets --locked -- -D warnings
+    & cargo clippy --workspace --all-targets --locked @features -- -D warnings
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if ($Release) {
-        & (Join-Path $PSScriptRoot 'build-release.ps1')
+        & (Join-Path $PSScriptRoot 'build-release.ps1') -AsioLegacy:$AsioLegacy
         $exe = Join-Path $appRoot 'target\release\slktr.exe'
     } else {
-        & cargo build --locked
+        & cargo build --locked @features
         $exe = Join-Path $appRoot 'target\debug\slktr.exe'
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
