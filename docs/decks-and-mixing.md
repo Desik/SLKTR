@@ -40,6 +40,12 @@ You can play WAV, MP3, FLAC, M4A, AAC, Ogg, Opus and AIFF files. A track can be 
 
 On a Mac, use `Cmd` instead of `Ctrl`.
 
+### Change the waveform view
+
+Open the menu (`☰`). In the **GENERAL** section, the **WAVEFORM** row switches between **MONO** (one color) and **3-BAND** (low, mid and high colors), and between **CONT** (a smooth outline) and **BARS**. The **WAVE COLORS** row chooses the colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
+
+The first time, SLKTR shows **MONO** and **BARS**. After that, it remembers your choices. In **3-BAND**, a band you cut with **KILL** or **HOLD** dims in the waveform.
+
 ## Match the speed
 
 ### Let SLKTR do it

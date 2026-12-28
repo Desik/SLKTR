@@ -104,9 +104,9 @@ SLKTR keeps these details in its own library. Your music file stays the same.
 
 ## Plan your set with the queue
 
-The queue is the list of tracks that play next. It is the same list as **PREPARE**.
+The queue is the list of tracks that play next. Click **QUEUE** in the sidebar, or the **QUEUE** button above the library, to show the queue panel.
 
-- **Add:** click **+P** beside a track, or drag it to the queue.
+- **Add:** click **+Q** beside a track, right-click it and choose **Add to Queue**, or drag it to the queue.
 - **Change the order:** drag a track up or down.
 - **Remove:** click the **×** beside a track, or **CLEAR** to empty the whole list.
 - **Play now:** click **NEXT** or press `F5`.
