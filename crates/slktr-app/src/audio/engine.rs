@@ -3490,6 +3490,7 @@ pub(crate) struct Dsp {
     mic_bus: InputBus,
     mic: MicChannel,
     deck_gains: [Smoothed; DECK_COUNT],
+    deck_faders: [Smoothed; DECK_COUNT],
     crossfade: [Smoothed; DECK_COUNT],
     cue_gains: [Smoothed; DECK_COUNT],
     cue_mix: Smoothed,
@@ -3590,6 +3591,7 @@ impl Dsp {
             mic_bus,
             mic: MicChannel::new(rate),
             deck_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
+            deck_faders: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
             crossfade: std::array::from_fn(|_| {
                 Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002)
             }),
@@ -3698,6 +3700,7 @@ impl Dsp {
             .deck_gains
             .iter_mut()
             .chain(&mut self.crossfade)
+            .chain(&mut self.deck_faders)
             .chain(&mut self.cue_gains)
             .chain(self.band_gains.iter_mut().flatten())
             .chain(&mut self.deck_echo_sends)
@@ -4083,8 +4086,10 @@ impl Dsp {
             keylock_using[deck] = using;
             keylock_owns_loop[deck] = owns_loop;
         }
-        for deck in 0..DECK_COUNT {
+        let fader_targets = ParamId::DECK_FADERS.map(|id| db_to_gain(params.get(id)));
+        for (deck, &fader_target) in fader_targets.iter().enumerate() {
             self.deck_gains[deck].set(db_to_gain(params.get(ParamId::DECK_GAINS[deck])));
+            self.deck_faders[deck].set(fader_target);
             self.cue_gains[deck].set(if params.get_bool(ParamId::DECK_MONITOR_CUES[deck]) {
                 1.0
             } else {
@@ -4099,9 +4104,8 @@ impl Dsp {
             let fx_held = shared.fx_hold[deck].load(ORDER);
             self.deck_fx_gates[deck].set(if fx_enabled ^ fx_held { 1.0 } else { 0.0 });
             for band in 0..BAND_COUNT {
-                let gain = db_to_gain(params.get(ParamId::BAND_GAINS[deck][band]));
-                let killed = params.get_bool(ParamId::BAND_KILLS[deck][band])
-                    || params.get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band]);
+                let gain = db_to_gain(params.effective_band_db(deck, band));
+                let killed = params.effective_band_killed(deck, band);
                 self.band_gains[deck][band].set(gain);
                 self.band_kill_gains[deck][band].set(if killed { 0.0 } else { 1.0 });
             }
@@ -4301,6 +4305,8 @@ impl Dsp {
 
         let mut peaks_a = [0.0f32; BAND_COUNT];
         let mut peaks_b = [0.0f32; BAND_COUNT];
+        let mut low_peak_a = 0.0f32;
+        let mut low_peak_b = 0.0f32;
         let mut siren_peak = 0.0f32;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
@@ -4465,17 +4471,20 @@ impl Dsp {
             let split_b_left = self.crossovers[1][0].split(deck_input[1][0]);
             let split_b_right = self.crossovers[1][1].split(deck_input[1][1]);
 
-            // The crossfader is the first post-isolator stage. Its smoothed weights gate the
-            // dry signal, the per-deck aux sends and the deck-fed punch taps together, so a
-            // deck parked fully on the far side cannot leak dry or wet signal into the master.
+            // The crossfader and channel faders are the first post-isolator stages. Their
+            // combined smoothed weights gate the dry signal, the per-deck aux sends and the
+            // deck-fed punch taps together, so a deck parked fully on the far side or with its
+            // fader down cannot leak dry or wet signal into the master.
             let xfade = [self.crossfade[0].next(), self.crossfade[1].next()];
+            let fader = [self.deck_faders[0].next(), self.deck_faders[1].next()];
+            let channel = [xfade[0] * fader[0], xfade[1] * fader[1]];
             // The universal per-deck FX gate gates the sends, punch taps and the deck's dry
             // path together. The inverse feeds a clean bypass that rejoins after the inserts.
             let fx_gate = [self.deck_fx_gates[0].next(), self.deck_fx_gates[1].next()];
 
             // Punch sends tap the pre-kill sum of both deck isolators, so a punched slice can
             // still reach the FX while the dry bands are muted. Each deck's tap follows that
-            // deck's crossfader weight so the muted deck contributes nothing.
+            // deck's crossfader and channel fader weights so a muted deck contributes nothing.
             let punch_a = [
                 split_a_left.iter().sum::<f32>(),
                 split_a_right.iter().sum::<f32>(),
@@ -4485,12 +4494,14 @@ impl Dsp {
                 split_b_right.iter().sum::<f32>(),
             ];
             let music_punch = [
-                punch_a[0] * xfade[0] * fx_gate[0] + punch_b[0] * xfade[1] * fx_gate[1],
-                punch_a[1] * xfade[0] * fx_gate[0] + punch_b[1] * xfade[1] * fx_gate[1],
+                punch_a[0] * channel[0] * fx_gate[0] + punch_b[0] * channel[1] * fx_gate[1],
+                punch_a[1] * channel[0] * fx_gate[0] + punch_b[1] * channel[1] * fx_gate[1],
             ];
 
             let mut post_a = [0.0f32; 2];
             let mut post_b = [0.0f32; 2];
+            let mut low_a = [0.0f32; 2];
+            let mut low_b = [0.0f32; 2];
             let mut sample_filtered = [0.0f32; 2];
             let mut sample_send_gate = 0.0f32;
 
@@ -4509,6 +4520,14 @@ impl Dsp {
                 post_b[0] += left_b;
                 post_b[1] += right_b;
 
+                // LOW in Standard mode is bands 0 and 1 summed after gain and kill.
+                if band < 2 {
+                    low_a[0] += left_a;
+                    low_a[1] += right_a;
+                    low_b[0] += left_b;
+                    low_b[1] += right_b;
+                }
+
                 // The sampler's through-kills mode follows Deck A's isolator strip.
                 sample_filtered[0] += sample_split_left[band] * gain_a * kill_a;
                 sample_filtered[1] += sample_split_right[band] * gain_a * kill_a;
@@ -4517,6 +4536,8 @@ impl Dsp {
                 peaks_a[band] = peaks_a[band].max(left_a.abs().max(right_a.abs()));
                 peaks_b[band] = peaks_b[band].max(left_b.abs().max(right_b.abs()));
             }
+            low_peak_a = low_peak_a.max(low_a[0].abs().max(low_a[1].abs()));
+            low_peak_b = low_peak_b.max(low_b[0].abs().max(low_b[1].abs()));
 
             let cue_gain = [self.cue_gains[0].next(), self.cue_gains[1].next()];
             let deck_echo = [
@@ -4539,28 +4560,28 @@ impl Dsp {
             let post_a = self.deck_filters[0].process(post_a);
             let post_b = self.deck_filters[1].process(post_b);
             let mut dry = [
-                post_a[0] * xfade[0] * fx_gate[0] + post_b[0] * xfade[1] * fx_gate[1],
-                post_a[1] * xfade[0] * fx_gate[0] + post_b[1] * xfade[1] * fx_gate[1],
+                post_a[0] * channel[0] * fx_gate[0] + post_b[0] * channel[1] * fx_gate[1],
+                post_a[1] * channel[0] * fx_gate[0] + post_b[1] * channel[1] * fx_gate[1],
             ];
             // A deck with FX OFF leaves the filtered colour path entirely; this clean signal is
             // summed back in immediately before Bus Glue, master gain and the limiter.
             let bypass = [
-                clean_a[0] * xfade[0] * (1.0 - fx_gate[0])
-                    + clean_b[0] * xfade[1] * (1.0 - fx_gate[1]),
-                clean_a[1] * xfade[0] * (1.0 - fx_gate[0])
-                    + clean_b[1] * xfade[1] * (1.0 - fx_gate[1]),
+                clean_a[0] * channel[0] * (1.0 - fx_gate[0])
+                    + clean_b[0] * channel[1] * (1.0 - fx_gate[1]),
+                clean_a[1] * channel[0] * (1.0 - fx_gate[0])
+                    + clean_b[1] * channel[1] * (1.0 - fx_gate[1]),
             ];
             let mut echo_input = [
-                post_a[0] * deck_echo[0] * xfade[0] * fx_gate[0]
-                    + post_b[0] * deck_echo[1] * xfade[1] * fx_gate[1],
-                post_a[1] * deck_echo[0] * xfade[0] * fx_gate[0]
-                    + post_b[1] * deck_echo[1] * xfade[1] * fx_gate[1],
+                post_a[0] * deck_echo[0] * channel[0] * fx_gate[0]
+                    + post_b[0] * deck_echo[1] * channel[1] * fx_gate[1],
+                post_a[1] * deck_echo[0] * channel[0] * fx_gate[0]
+                    + post_b[1] * deck_echo[1] * channel[1] * fx_gate[1],
             ];
             let mut reverb_input = [
-                post_a[0] * deck_reverb[0] * xfade[0] * fx_gate[0]
-                    + post_b[0] * deck_reverb[1] * xfade[1] * fx_gate[1],
-                post_a[1] * deck_reverb[0] * xfade[0] * fx_gate[0]
-                    + post_b[1] * deck_reverb[1] * xfade[1] * fx_gate[1],
+                post_a[0] * deck_reverb[0] * channel[0] * fx_gate[0]
+                    + post_b[0] * deck_reverb[1] * channel[1] * fx_gate[1],
+                post_a[1] * deck_reverb[0] * channel[0] * fx_gate[0]
+                    + post_b[1] * deck_reverb[1] * channel[1] * fx_gate[1],
             ];
 
             // Direct mode bypasses the isolator; through-kills routes the sample's dry signal
@@ -4854,6 +4875,13 @@ impl Dsp {
             }
             shared.fader_muted[deck].store(silent, ORDER);
         }
+        // Finish the deck fader tail the same way; a closed fader must be exact zero. This is
+        // independent of `fader_muted`, which tracks the crossfader alone for AutoDJ cleanup.
+        for (fader, target) in self.deck_faders.iter_mut().zip(fader_targets) {
+            if target == 0.0 && fader.current() < 1.0e-5 {
+                fader.snap(0.0);
+            }
+        }
         let limiter_gain_reduction_db = if limiter_min_gain < 1.0 {
             -20.0 * limiter_min_gain.max(1.0e-6).log10()
         } else {
@@ -4868,6 +4896,7 @@ impl Dsp {
         shared.meters.publish(MeterFrame {
             bands: peaks_a,
             bands_b: peaks_b,
+            low: [low_peak_a, low_peak_b],
             pads: self.sampler.take_peaks(),
             siren: siren_peak,
             peak_l,
@@ -5107,6 +5136,29 @@ mod tests {
         }
         let incoming = level(1, false, None);
         assert!(incoming > 0.01 && (level(1, true, None) - incoming).abs() < 0.001);
+    }
+
+    #[test]
+    fn closed_deck_fader_snaps_to_zero_without_setting_the_crossfader_muted_flag() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        shared.params.set(ParamId::CROSSFADER, 0.0);
+        shared.params.set(ParamId::DECK_FADERS[0], -60.0);
+        Engine::publish_track(&shared, 0, test_sine_track(1), true, false).unwrap();
+        let mut output = vec![0.0f32; 512 * 2];
+        for _ in 0..24 {
+            dsp.render(&shared, &mut output, 2);
+        }
+        assert_eq!(
+            dsp.deck_faders[0].current(),
+            0.0,
+            "a closed fader must finish at exact zero"
+        );
+        assert!(
+            !shared.fader_muted[0].load(ORDER) && !shared.fader_muted[1].load(ORDER),
+            "only the crossfader sets fader_muted"
+        );
     }
 
     #[test]

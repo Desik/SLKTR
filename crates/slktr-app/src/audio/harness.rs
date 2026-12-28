@@ -220,7 +220,7 @@ mod tests {
     use super::*;
     use crate::audio::siren::{Siren, SirenLfoShape, SirenWaveform};
     use crate::audio::track::{ENGINE_RATES, TRACK_OVERVIEW_BUCKETS};
-    use crate::params::ParamId;
+    use crate::params::{IsolatorMode, ParamId};
     use crate::preset::{ModuleKind, factory_presets};
     use std::f32::consts::TAU;
 
@@ -998,6 +998,122 @@ mod tests {
         }
     }
 
+    /// Renders one deck with its channel fader closed and every deck-fed route armed: dry, FX
+    /// sends, aux punch and cue. The deck starts paused so every smoother settles before playback.
+    fn fader_closed_case(deck: usize, fx_enabled: bool) -> Vec<f32> {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+        graph
+            .params
+            .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
+        graph.params.set(ParamId::CROSSFADER_CURVE, 1.0);
+        graph.params.set(ParamId::DECK_FADERS[deck], -60.0);
+        graph.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+        graph.params.set_bool(ParamId::ECHO_ENABLED, true);
+        graph.params.set_bool(ParamId::REVERB_ENABLED, true);
+        graph.params.set(ParamId::ECHO_SEND, 1.0);
+        graph.params.set(ParamId::REVERB_SEND, 1.0);
+        graph.params.set(ParamId::ECHO_RETURN, 1.0);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        graph.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        graph.params.set(ParamId::ECHO_TIME_MS, 60.0);
+        graph.params.set_bool(ParamId::ECHO_SYNC, false);
+        graph.params.set(ParamId::REVERB_DECAY, 0.8);
+        graph.params.set_bool(ParamId::ECHO_PUNCH, true);
+        graph.params.set_bool(ParamId::REVERB_PUNCH, true);
+
+        graph.set_deck_track(
+            deck,
+            sine_track_amp(1_000.0, 6.0, CROSSFADER_EDGE_AMPLITUDE),
+        );
+        graph.params.set(ParamId::DECK_ECHO_SENDS[deck], 1.0);
+        graph.params.set(ParamId::DECK_REVERB_SENDS[deck], 1.0);
+        graph
+            .params
+            .set_bool(ParamId::DECK_FX_ENABLED[deck], fx_enabled);
+        graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        graph
+            .params
+            .set_bool(ParamId::DECK_MONITOR_CUES[deck], true);
+        graph.params.set(ParamId::CUE_MIX, 0.0);
+
+        graph.pause_deck(deck);
+        let _ = graph.render_seconds(0.5);
+        graph.play_deck(deck);
+        graph.render_seconds(0.8)
+    }
+
+    #[test]
+    fn a_closed_deck_fader_silences_its_paths_but_keeps_cue() {
+        for deck in 0..2 {
+            for fx_enabled in [true, false] {
+                let context = format!("deck {deck} fx {fx_enabled}");
+                let output = fader_closed_case(deck, fx_enabled);
+                assert!(
+                    output.iter().all(|sample| sample.is_finite()),
+                    "{context} produced a non-finite sample"
+                );
+                let (frames, remainder) = output.as_chunks::<2>();
+                assert!(remainder.is_empty(), "{context} output ended mid-frame");
+                assert!(
+                    frames.iter().all(|frame| frame[0] == 0.0),
+                    "{context} leaked into the master: peak {:.3e}",
+                    frames
+                        .iter()
+                        .fold(0.0f32, |peak, frame| peak.max(frame[0].abs()))
+                );
+                let settled = (0.2 * ENGINE_RATE as f32) as usize;
+                let cue: Vec<f32> = frames.iter().skip(settled).map(|frame| frame[1]).collect();
+                let cue_rms = rms(&cue);
+                let expected = CROSSFADER_EDGE_AMPLITUDE * std::f32::consts::FRAC_1_SQRT_2;
+                assert!(
+                    (cue_rms - expected).abs() < 0.01,
+                    "{context} cue should stay at {expected:.4}, got RMS {cue_rms:.5}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_changes_cue_level_while_the_channel_fader_does_not() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(dc_track(0.1, 4.0));
+        graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+        graph.params.set_bool(ParamId::DECK_MONITOR_CUES[0], true);
+        graph.params.set(ParamId::CUE_MIX, 0.0);
+        graph.play();
+        let _ = graph.render_seconds(0.5);
+        let (_, cue) = settled_levels(&graph.render_seconds(0.2), 0.1);
+        assert!(
+            (cue - 0.1).abs() < 0.005,
+            "unity cue should be 0.1, got {cue:.4}"
+        );
+
+        graph.params.set(ParamId::DECK_GAINS[0], -6.0);
+        let _ = graph.render_seconds(0.2);
+        let (_, trimmed) = settled_levels(&graph.render_seconds(0.2), 0.1);
+        let expected = 0.1 * 10.0f32.powf(-6.0 / 20.0);
+        assert!(
+            (trimmed - expected).abs() < 0.005,
+            "trim should set the cue to {expected:.4}, got {trimmed:.4}"
+        );
+
+        graph.params.set(ParamId::DECK_GAINS[0], 0.0);
+        graph.params.set(ParamId::DECK_FADERS[0], -12.0);
+        let _ = graph.render_seconds(0.2);
+        let (master, fader_cue) = settled_levels(&graph.render_seconds(0.2), 0.1);
+        assert!(
+            (fader_cue - 0.1).abs() < 0.005,
+            "a channel fader must not change the cue, got {fader_cue:.4}"
+        );
+        assert!(
+            (master - 0.1 * 10.0f32.powf(-12.0 / 20.0)).abs() < 0.005,
+            "the channel fader should still set the master, got {master:.4}"
+        );
+    }
+
     #[test]
     fn meters_report_deck_a_and_deck_b_band_peaks_independently() {
         let mut graph = OfflineGraph::new();
@@ -1034,6 +1150,60 @@ mod tests {
             (frame.bands_b[3] - 0.2).abs() < 0.02,
             "Deck B tops should track its own amplitude, got {}",
             frame.bands_b[3]
+        );
+    }
+
+    #[test]
+    fn standard_low_meter_sums_bands_zero_and_one_per_deck() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.apply_isolator_mode(IsolatorMode::Standard);
+        graph.set_deck_track(0, sine_track_amp(100.0, 2.0, 0.2));
+        graph.set_deck_track(1, sine_track_amp(100.0, 2.0, 0.1));
+        graph.play_deck(0);
+        graph.play_deck(1);
+        let _ = graph.render_seconds(0.15);
+        let _ = graph.meters();
+        let _ = graph.render_seconds(0.1);
+        let frame = graph.meters();
+        assert!(
+            frame.bands[0] > 0.05 && frame.bands[1] > 0.08,
+            "100 Hz should split energy across bands 0 and 1: {:?}",
+            frame.bands
+        );
+        assert!(
+            (frame.low[0] - 0.2).abs() < 0.02,
+            "Deck A LOW should sum bands 0 and 1 to 0.2, got {} from {:?}",
+            frame.low[0],
+            frame.bands
+        );
+        assert!(
+            frame.low[0] > frame.bands[0].max(frame.bands[1]) * 1.2,
+            "LOW must be the summed peak, not the larger single band: low {} bands {:?}",
+            frame.low[0],
+            frame.bands
+        );
+        assert!(
+            (frame.low[1] - 0.1).abs() < 0.015,
+            "Deck B LOW should track its own level of 0.1, got {}",
+            frame.low[1]
+        );
+
+        // Killing LOW kills both low bands on Deck A and leaves Deck B untouched.
+        graph.params.set_bool(ParamId::BAND_KILLS[0][1], true);
+        let _ = graph.render_seconds(0.1);
+        let _ = graph.meters();
+        let _ = graph.render_seconds(0.1);
+        let killed = graph.meters();
+        assert!(
+            killed.low[0] < 0.005,
+            "a LOW kill should clear the Deck A LOW meter, got {}",
+            killed.low[0]
+        );
+        assert!(
+            (killed.low[1] - 0.1).abs() < 0.015,
+            "Deck B LOW should survive a Deck A kill, got {}",
+            killed.low[1]
         );
     }
 
@@ -1506,6 +1676,36 @@ mod tests {
         assert!(
             peak < 1.0e-4,
             "through-kills sample escaped the isolator: peak {peak}"
+        );
+    }
+
+    #[test]
+    fn sampler_thru_kills_follows_a_low_kill_in_standard_mode() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.params.apply_isolator_mode(IsolatorMode::Standard);
+        graph.params.set_bool(ParamId::SAMPLER_THROUGH_KILLS, true);
+        graph.params.set(ParamId::SAMPLE_ECHO_SEND[0], 0.0);
+        graph.params.set(ParamId::SAMPLE_REVERB_SEND[0], 0.0);
+        graph.set_sample(0, sine_track_amp(30.0, 2.0, 0.5));
+        let _ = graph.render_seconds(0.4);
+        graph.trigger_sample(0);
+        let open = graph.render_seconds(0.2);
+        assert!(
+            rms(&open) > 0.1,
+            "THRU sample should sound while LOW is open, got {}",
+            rms(&open)
+        );
+
+        graph.params.set_bool(ParamId::BAND_KILLS[0][1], true);
+        let _ = graph.render_seconds(0.05);
+        let killed = graph.render_seconds(0.2);
+        let peak = killed
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            peak < 1.0e-3,
+            "a Standard LOW kill should mute THRU samples, peak {peak}"
         );
     }
 
@@ -2607,6 +2807,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn switching_to_and_from_club_while_playing_is_click_free_and_bounded() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_track(sine_track_amp(120.0, 8.0, 0.05));
+        graph.play();
+        let settled = graph.render_seconds(0.5);
+        assert_finite_bounded(&settled, "isolator mode settle");
+        let mut previous = settled[settled.len() - 2];
+        let mut peak_step = 0.0f32;
+        let mut output = Vec::new();
+        for index in 0..12 {
+            if index % 2 == 0 {
+                graph.params.apply_isolator_mode(IsolatorMode::Club);
+            } else {
+                graph.params.apply_isolator_mode(IsolatorMode::SoundSystem);
+            }
+            let block = graph.render_frames(1_024);
+            for sample in block.iter().step_by(2) {
+                peak_step = peak_step.max((sample - previous).abs());
+                previous = *sample;
+            }
+            output.extend(block);
+        }
+        graph.params.apply_isolator_mode(IsolatorMode::Standard);
+        let block = graph.render_frames(1_024);
+        for sample in block.iter().step_by(2) {
+            peak_step = peak_step.max((sample - previous).abs());
+            previous = *sample;
+        }
+        output.extend(block);
+        assert_finite_bounded(&output, "isolator mode switching");
+        assert!(
+            peak_step < 0.02,
+            "mode switching stepped by {peak_step}, expected a de-clicked crossover change"
+        );
     }
 
     #[test]

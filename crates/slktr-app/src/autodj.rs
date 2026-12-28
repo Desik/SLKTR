@@ -9,7 +9,7 @@
 use crate::State;
 use crate::audio::Engine;
 use crate::audio::track::{ENGINE_RATE, ENGINE_RATES, ZOOM_PEAK_STRIDE_FRAMES};
-use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
+use crate::params::{GAIN_MIN_DB, IsolatorMode, ParamId, ParamStore};
 use crate::track_meta::{
     HotCue, ImportedPlaylist, ImportedTrack, LibraryRowId, TrackAnalysis, is_valid_bpm,
     path_cache_key,
@@ -987,8 +987,19 @@ fn transition_outro_buffer_seconds(mode: EffectiveMode) -> f32 {
 struct SavedEq {
     source_deck: usize,
     target_deck: usize,
+    bands: &'static [usize],
     source_lows: [f32; 2],
     target_lows: [f32; 2],
+}
+
+/// Bands Bass Swap dips and swaps for the isolator mode at transition start. In Club, band 1 is
+/// LO-MID (250 to 1,000 Hz), so only band 0 takes part. Standard and Sound System keep both low
+/// bands.
+fn bass_swap_bands(params: &ParamStore) -> &'static [usize] {
+    match params.isolator_mode() {
+        IsolatorMode::Club => &[0],
+        IsolatorMode::SoundSystem | IsolatorMode::Standard => &[0, 1],
+    }
 }
 
 /// Values temporarily overridden by a macro. Restoration happens from the post-mute cleanup path
@@ -998,7 +1009,7 @@ struct SavedParams {
     crossfader_curve: Option<f32>,
     eq: Option<SavedEq>,
     echo_send: Option<(usize, f32)>,
-    source_gain: Option<(usize, f32)>,
+    source_fader: Option<(usize, f32)>,
 }
 
 impl SavedParams {
@@ -1007,20 +1018,24 @@ impl SavedParams {
             write_param_if_changed(params, ParamId::CROSSFADER_CURVE, curve);
         }
         if let Some(eq) = self.eq.as_ref() {
-            for (deck, lows) in [
-                (eq.source_deck, eq.source_lows),
-                (eq.target_deck, eq.target_lows),
-            ] {
-                for (band, value) in lows.into_iter().enumerate() {
-                    write_param_if_changed(params, ParamId::BAND_GAINS[deck][band], value);
-                }
+            for (position, &band) in eq.bands.iter().enumerate() {
+                write_param_if_changed(
+                    params,
+                    ParamId::BAND_GAINS[eq.source_deck][band],
+                    eq.source_lows[position],
+                );
+                write_param_if_changed(
+                    params,
+                    ParamId::BAND_GAINS[eq.target_deck][band],
+                    eq.target_lows[position],
+                );
             }
         }
         if let Some((deck, send)) = self.echo_send {
             write_param_if_changed(params, ParamId::DECK_ECHO_SENDS[deck], send);
         }
-        if let Some((deck, gain)) = self.source_gain {
-            write_param_if_changed(params, ParamId::DECK_GAINS[deck], gain);
+        if let Some((deck, fader)) = self.source_fader {
+            write_param_if_changed(params, ParamId::DECK_FADERS[deck], fader);
         }
     }
 }
@@ -1074,7 +1089,7 @@ impl MacroRuntime {
         };
         // Style macros glide with the engine's equal-power Blend curve. Fade Out / Cut In forces
         // the Cut curve at centre so both decks stay at full gain while only the outgoing deck
-        // gain fades. The user's curve returns in post-mute cleanup.
+        // fader fades. The user's curve returns in post-mute cleanup.
         let forced_curve = match mode {
             EffectiveMode::FadeOutCutIn => 1.0,
             EffectiveMode::Style(_) | EffectiveMode::BackToBack => 0.0,
@@ -1082,22 +1097,27 @@ impl MacroRuntime {
         write_param_if_changed(params, ParamId::CROSSFADER_CURVE, forced_curve);
         match mode {
             EffectiveMode::Style(TransitionStyle::BassSwap) => {
-                let source_lows = [
-                    params.get(ParamId::BAND_GAINS[source_deck][0]),
-                    params.get(ParamId::BAND_GAINS[source_deck][1]),
-                ];
-                let target_lows = [
-                    params.get(ParamId::BAND_GAINS[target_deck][0]),
-                    params.get(ParamId::BAND_GAINS[target_deck][1]),
-                ];
+                let bands = bass_swap_bands(params);
+                let mut source_lows = [0.0; 2];
+                let mut target_lows = [0.0; 2];
+                for (position, &band) in bands.iter().enumerate() {
+                    source_lows[position] = params.get(ParamId::BAND_GAINS[source_deck][band]);
+                    target_lows[position] = params.get(ParamId::BAND_GAINS[target_deck][band]);
+                }
                 saved.eq = Some(SavedEq {
                     source_deck,
                     target_deck,
+                    bands,
                     source_lows,
                     target_lows,
                 });
-                write_param_if_changed(params, ParamId::BAND_GAINS[target_deck][0], BASS_DIP_DB);
-                write_param_if_changed(params, ParamId::BAND_GAINS[target_deck][1], BASS_DIP_DB);
+                for &band in bands {
+                    write_param_if_changed(
+                        params,
+                        ParamId::BAND_GAINS[target_deck][band],
+                        BASS_DIP_DB,
+                    );
+                }
             }
             EffectiveMode::Style(TransitionStyle::EchoOut) => {
                 saved.echo_send = Some((
@@ -1106,8 +1126,8 @@ impl MacroRuntime {
                 ));
             }
             EffectiveMode::FadeOutCutIn => {
-                saved.source_gain =
-                    Some((source_deck, params.get(ParamId::DECK_GAINS[source_deck])));
+                saved.source_fader =
+                    Some((source_deck, params.get(ParamId::DECK_FADERS[source_deck])));
             }
             EffectiveMode::Style(
                 TransitionStyle::Blend | TransitionStyle::FilterWash | TransitionStyle::QuickCut,
@@ -1150,26 +1170,18 @@ impl MacroRuntime {
             EffectiveMode::Style(TransitionStyle::BassSwap) => {
                 if !self.bass_swapped && progress + 1.0e-6 >= self.swap_fraction {
                     if let Some(eq) = self.saved.eq.as_ref() {
-                        write_param_if_changed(
-                            params,
-                            ParamId::BAND_GAINS[eq.source_deck][0],
-                            BASS_DIP_DB,
-                        );
-                        write_param_if_changed(
-                            params,
-                            ParamId::BAND_GAINS[eq.source_deck][1],
-                            BASS_DIP_DB,
-                        );
-                        write_param_if_changed(
-                            params,
-                            ParamId::BAND_GAINS[eq.target_deck][0],
-                            eq.target_lows[0],
-                        );
-                        write_param_if_changed(
-                            params,
-                            ParamId::BAND_GAINS[eq.target_deck][1],
-                            eq.target_lows[1],
-                        );
+                        for (position, &band) in eq.bands.iter().enumerate() {
+                            write_param_if_changed(
+                                params,
+                                ParamId::BAND_GAINS[eq.source_deck][band],
+                                BASS_DIP_DB,
+                            );
+                            write_param_if_changed(
+                                params,
+                                ParamId::BAND_GAINS[eq.target_deck][band],
+                                eq.target_lows[position],
+                            );
+                        }
                     }
                     self.bass_swapped = true;
                 }
@@ -1196,9 +1208,9 @@ impl MacroRuntime {
                 blend_position(self.origin, self.target_deck, progress)
             }
             EffectiveMode::FadeOutCutIn => {
-                if let Some((deck, saved_db)) = self.saved.source_gain {
+                if let Some((deck, saved_db)) = self.saved.source_fader {
                     let db = lerp(saved_db, GAIN_MIN_DB, smoothstep(progress));
-                    write_param_if_changed(params, ParamId::DECK_GAINS[deck], db);
+                    write_param_if_changed(params, ParamId::DECK_FADERS[deck], db);
                 }
                 if progress >= 1.0 { target_side } else { 0.0 }
             }
@@ -1867,6 +1879,27 @@ impl AutoDjEngine {
         self.active_transition.is_some()
     }
 
+    /// Warns that the incoming deck's channel fader is turned down. AutoDJ never moves it.
+    pub fn incoming_fader_warning(&self, params: &ParamStore) -> Option<String> {
+        let target = self.active_transition.as_ref()?.runtime.target_deck;
+        let db = params.get(ParamId::DECK_FADERS[target]);
+        let deck = if target == 0 { "A" } else { "B" };
+        if db <= GAIN_MIN_DB {
+            Some(format!(
+                "AutoDJ: {deck} VOL is all the way down, so Deck {deck} is silent."
+            ))
+        } else {
+            (db <= -0.05).then(|| format!("AutoDJ: {deck} VOL is turned down ({db:.0} dB)."))
+        }
+    }
+
+    /// The deck whose channel fader AutoDJ is fading out, until it puts the fader back.
+    pub fn fading_deck(&self) -> Option<usize> {
+        let transition = self.active_transition.as_ref().map(|t| &t.runtime.saved);
+        let saved = transition.or(self.cleanup.as_ref().map(|c| &c.restore.saved))?;
+        saved.source_fader.map(|(deck, _)| deck)
+    }
+
     pub fn is_cleanup_pending(&self) -> bool {
         self.cleanup.is_some()
     }
@@ -2318,6 +2351,10 @@ impl AutoDjEngine {
             candidate,
         });
         self.invalidate_label_cache();
+        // Set last, so nothing on this start path overwrites it.
+        if let Some(warning) = self.incoming_fader_warning(&state.params) {
+            state.status = warning;
+        }
     }
 
     /// MIX armed A/B trigger. Only valid while MIX is armed and for target Deck A (0) or B (1).
@@ -4847,45 +4884,49 @@ mod tests {
             "RMS intro/outro bounds",
         );
 
-        // Fade Out / Cut In: Cut curve at centre, outgoing gain ramps to silence while incoming
-        // gain is never touched, and cleanup restores the outgoing gain and user curve.
+        // Fade Out / Cut In: Cut curve at centre, outgoing channel fader ramps to silence while
+        // the incoming fader is never touched, and cleanup restores the outgoing fader and curve.
         let params = ParamStore::new();
         params.set(ParamId::CROSSFADER, -1.0);
         params.set(ParamId::CROSSFADER_CURVE, 2.0);
-        params.set(ParamId::DECK_GAINS[0], 3.0);
-        params.set(ParamId::DECK_GAINS[1], -1.5);
+        params.set(ParamId::DECK_FADERS[0], -6.0);
+        params.set(ParamId::DECK_FADERS[1], -1.5);
         let mut fade =
             MacroRuntime::start_mode(&params, EffectiveMode::FadeOutCutIn, 0, 1, 4.0, 0.5);
         assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 1.0);
         fade.apply(&params, 0.0);
-        assert_close(params.get(ParamId::DECK_GAINS[0]), 3.0, "fade start gain");
+        assert_close(
+            params.get(ParamId::DECK_FADERS[0]),
+            -6.0,
+            "fade start level",
+        );
         assert_close(params.get(ParamId::CROSSFADER), 0.0, "fade start fader");
         fade.apply(&params, 0.5);
         assert_close(
-            params.get(ParamId::DECK_GAINS[0]),
-            lerp(3.0, GAIN_MIN_DB, smoothstep(0.5)),
-            "fade mid gain",
+            params.get(ParamId::DECK_FADERS[0]),
+            lerp(-6.0, GAIN_MIN_DB, smoothstep(0.5)),
+            "fade mid level",
         );
         assert_close(params.get(ParamId::CROSSFADER), 0.0, "fade mid fader");
         assert_eq!(
-            params.get(ParamId::DECK_GAINS[1]),
+            params.get(ParamId::DECK_FADERS[1]),
             -1.5,
-            "incoming gain is never ramped"
+            "incoming fader is never ramped"
         );
         let saved_fade = fade.saved.clone();
         fade.apply(&params, 1.0);
         assert_close(
-            params.get(ParamId::DECK_GAINS[0]),
+            params.get(ParamId::DECK_FADERS[0]),
             GAIN_MIN_DB,
-            "fade end gain",
+            "fade end level",
         );
         assert_close(params.get(ParamId::CROSSFADER), 1.0, "fade end fader");
-        assert_eq!(params.get(ParamId::DECK_GAINS[1]), -1.5);
+        assert_eq!(params.get(ParamId::DECK_FADERS[1]), -1.5);
         saved_fade.restore(&params);
         assert_close(
-            params.get(ParamId::DECK_GAINS[0]),
-            3.0,
-            "restored outgoing gain",
+            params.get(ParamId::DECK_FADERS[0]),
+            -6.0,
+            "restored outgoing fader",
         );
         assert_eq!(params.get(ParamId::CROSSFADER_CURVE), 2.0, "restored curve");
         assert_close(params.get(ParamId::CROSSFADER), 1.0, "parked fader stays");
@@ -4894,7 +4935,7 @@ mod tests {
         let params = ParamStore::new();
         params.set(ParamId::CROSSFADER, -1.0);
         params.set(ParamId::CROSSFADER_CURVE, 2.0);
-        params.set(ParamId::DECK_GAINS[0], 2.0);
+        params.set(ParamId::DECK_FADERS[0], -3.0);
         let mut cut = MacroRuntime::start_mode(&params, EffectiveMode::BackToBack, 0, 1, 4.0, 0.5);
         for progress in [0.0, 0.25, 1.0] {
             cut.apply(&params, progress);
@@ -4904,9 +4945,9 @@ mod tests {
                 "back-to-back immediate target side",
             );
             assert_eq!(
-                params.get(ParamId::DECK_GAINS[0]),
-                2.0,
-                "back-to-back leaves gains untouched"
+                params.get(ParamId::DECK_FADERS[0]),
+                -3.0,
+                "back-to-back leaves faders untouched"
             );
         }
         let saved_cut = cut.saved.clone();
@@ -5010,20 +5051,20 @@ mod tests {
     }
 
     #[test]
-    fn manual_takeover_restores_fade_out_gain_curve_wash_and_cleanup_target() {
+    fn manual_takeover_restores_fade_out_fader_curve_wash_and_cleanup_target() {
         let mut state = State::new();
         state.settings.layout = crate::LayoutMode::DualDeck;
         state.sync_single_deck_audio();
         state.params.set(ParamId::CROSSFADER, -1.0);
         state.params.set(ParamId::CROSSFADER_CURVE, 2.0);
-        state.params.set(ParamId::DECK_GAINS[0], 2.5);
-        state.params.set(ParamId::DECK_GAINS[1], -1.5);
+        state.params.set(ParamId::DECK_FADERS[0], -2.5);
+        state.params.set(ParamId::DECK_FADERS[1], -1.5);
 
-        // Active FadeOutCutIn transition: the source gain is near -60 dB and the curve is forced.
+        // Active FadeOutCutIn transition: the source fader is near -60 dB and the curve is forced.
         let mut runtime =
             MacroRuntime::start_mode(&state.params, EffectiveMode::FadeOutCutIn, 0, 1, 4.0, 0.5);
         runtime.apply(&state.params, 0.95);
-        assert!(state.params.get(ParamId::DECK_GAINS[0]) < -40.0);
+        assert!(state.params.get(ParamId::DECK_FADERS[0]) < -40.0);
         assert_eq!(state.params.get(ParamId::CROSSFADER_CURVE), 1.0);
         state.autodj.config.auto_enabled = true;
         state.autodj.active_transition = Some(ActiveTransition {
@@ -5040,14 +5081,14 @@ mod tests {
 
         assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
         assert_close(
-            state.params.get(ParamId::DECK_GAINS[0]),
-            2.5,
-            "active takeover gain restore",
+            state.params.get(ParamId::DECK_FADERS[0]),
+            -2.5,
+            "active takeover fader restore",
         );
         assert_close(
-            state.params.get(ParamId::DECK_GAINS[1]),
+            state.params.get(ParamId::DECK_FADERS[1]),
             -1.5,
-            "incoming gain untouched",
+            "incoming fader untouched",
         );
         assert_eq!(state.params.get(ParamId::CROSSFADER_CURVE), 2.0);
         assert_eq!(state.engine.transition_highpass_hz(0), 0.0);
@@ -5058,7 +5099,7 @@ mod tests {
         assert!(!state.autodj.config.auto_enabled);
 
         // Pending post-mute cleanup in 1 DECK: takeover finalizes the cleanup, restores the
-        // FadeOutCutIn gain/curve and hands 1 DECK visibility and audio lock to Deck B.
+        // FadeOutCutIn fader/curve and hands 1 DECK visibility and audio lock to Deck B.
         state.settings.layout = crate::LayoutMode::SingleDeck;
         state.visible_single_deck = 0;
         state.crate_deck = 0;
@@ -5066,15 +5107,15 @@ mod tests {
         state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
         state.params.set(ParamId::CROSSFADER, -1.0);
         state.params.set(ParamId::CROSSFADER_CURVE, 2.0);
-        state.params.set(ParamId::DECK_GAINS[0], 2.5);
-        state.params.set(ParamId::DECK_GAINS[1], -1.5);
+        state.params.set(ParamId::DECK_FADERS[0], -2.5);
+        state.params.set(ParamId::DECK_FADERS[1], -1.5);
         let mut runtime =
             MacroRuntime::start_mode(&state.params, EffectiveMode::FadeOutCutIn, 0, 1, 4.0, 0.5);
         runtime.apply(&state.params, 1.0);
         assert_close(
-            state.params.get(ParamId::DECK_GAINS[0]),
+            state.params.get(ParamId::DECK_FADERS[0]),
             GAIN_MIN_DB,
-            "faded source gain",
+            "faded source fader",
         );
         assert_eq!(state.params.get(ParamId::CROSSFADER_CURVE), 1.0);
         let saved = runtime.saved.clone();
@@ -5106,14 +5147,14 @@ mod tests {
         );
 
         assert_close(
-            state.params.get(ParamId::DECK_GAINS[0]),
-            2.5,
-            "cleanup takeover gain restore",
+            state.params.get(ParamId::DECK_FADERS[0]),
+            -2.5,
+            "cleanup takeover fader restore",
         );
         assert_close(
-            state.params.get(ParamId::DECK_GAINS[1]),
+            state.params.get(ParamId::DECK_FADERS[1]),
             -1.5,
-            "incoming gain untouched",
+            "incoming fader untouched",
         );
         assert_eq!(state.params.get(ParamId::CROSSFADER_CURVE), 2.0);
         assert_eq!(state.engine.transition_highpass_hz(0), 0.0);
@@ -5378,5 +5419,115 @@ mod tests {
         assert!(cached.single_deck_mix.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn club_bass_swap_keeps_lo_mid_and_mid_mix_mode_change_restores_every_dipped_band() {
+        let params = ParamStore::new();
+        params.apply_isolator_mode(IsolatorMode::Club);
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::BAND_GAINS[0][0], -1.0);
+        params.set(ParamId::BAND_GAINS[0][1], 2.5);
+        params.set(ParamId::BAND_GAINS[1][0], 3.0);
+        params.set(ParamId::BAND_GAINS[1][1], -4.0);
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::BassSwap, 0, 1, 4.0, 0.5);
+        runtime.apply(&params, 0.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), BASS_DIP_DB);
+        assert_eq!(
+            params.get(ParamId::BAND_GAINS[1][1]),
+            -4.0,
+            "Club keeps LO-MID untouched"
+        );
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), 2.5);
+        runtime.apply(&params, 0.5);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), BASS_DIP_DB);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), 3.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), 2.5);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), -4.0);
+        let saved = runtime.saved.clone();
+        saved.restore(&params);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), 3.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), 2.5);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), -4.0);
+
+        // Switching the mode mid-mix must not leave the other band cut: the bands were fixed
+        // when the transition started, so the restore still covers band 1.
+        let params = ParamStore::new();
+        params.apply_isolator_mode(IsolatorMode::Standard);
+        params.set(ParamId::CROSSFADER, -1.0);
+        params.set(ParamId::BAND_GAINS[0][0], -1.0);
+        params.set(ParamId::BAND_GAINS[0][1], 2.0);
+        params.set(ParamId::BAND_GAINS[1][0], 4.0);
+        params.set(ParamId::BAND_GAINS[1][1], -2.0);
+        let mut runtime = MacroRuntime::start(&params, TransitionStyle::BassSwap, 0, 1, 4.0, 0.5);
+        runtime.apply(&params, 0.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), BASS_DIP_DB);
+        params.apply_isolator_mode(IsolatorMode::Club);
+        runtime.apply(&params, 0.5);
+        runtime.apply(&params, 1.0);
+        let saved = runtime.saved.clone();
+        saved.restore(&params);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -1.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][1]), 2.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][0]), 4.0);
+        assert_eq!(params.get(ParamId::BAND_GAINS[1][1]), -2.0);
+    }
+
+    #[test]
+    fn transition_start_warns_about_a_down_incoming_fader_without_moving_it() {
+        for target_deck in 0..2 {
+            let mut state = State::new();
+            state.settings.layout = crate::LayoutMode::DualDeck;
+            let label = if target_deck == 0 { "A" } else { "B" };
+            let source_deck = 1 - target_deck;
+            let (fader_db, warning) = if target_deck == 0 {
+                (-6.0, "turned down (-6 dB)")
+            } else {
+                (GAIN_MIN_DB, "silent")
+            };
+            state
+                .params
+                .set(ParamId::DECK_FADERS[target_deck], fader_db);
+            state.status = "AutoDJ: ON.".into();
+            let mut dj = AutoDjEngine::default();
+            dj.config.automix_type = AutomixType::Smart;
+            dj.config.style = TransitionStyle::Blend;
+            dj.config.length = TransitionLength::Seconds(4.0);
+            dj.begin_transition(&mut state, source_deck, target_deck, None);
+            assert!(dj.is_transitioning());
+            assert!(
+                state.status.contains(&format!("{label} VOL")) && state.status.contains(warning),
+                "expected a {label} VOL warning, got {:?}",
+                state.status
+            );
+            assert_eq!(
+                state.params.get(ParamId::DECK_FADERS[target_deck]),
+                fader_db,
+                "the warning must never move the fader"
+            );
+            dj.tick_with_ended(&mut state, 0.1, [false, false]);
+            assert!(
+                state.status.contains(&format!("{label} VOL")),
+                "a later transition tick overwrote the warning: {:?}",
+                state.status
+            );
+            assert_eq!(
+                state.params.get(ParamId::DECK_FADERS[target_deck]),
+                fader_db
+            );
+
+            // A fader just inside the threshold (0.04 dB below unity) produces no warning.
+            let mut state = State::new();
+            state.settings.layout = crate::LayoutMode::DualDeck;
+            state.params.set(ParamId::DECK_FADERS[target_deck], -0.04);
+            state.status = "AutoDJ: ON.".into();
+            let mut dj = AutoDjEngine::default();
+            dj.config.automix_type = AutomixType::Smart;
+            dj.config.style = TransitionStyle::Blend;
+            dj.config.length = TransitionLength::Seconds(4.0);
+            dj.begin_transition(&mut state, source_deck, target_deck, None);
+            assert_eq!(state.status, "AutoDJ: ON.");
+        }
     }
 }
