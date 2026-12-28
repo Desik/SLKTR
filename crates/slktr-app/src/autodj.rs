@@ -1365,14 +1365,14 @@ fn prepare_meta(state: &State, path: &Path) -> PrepareMeta {
     let key = path_cache_key(path);
     // Indexed O(1) title lookup across local entries and imported virtual tracks.
     let title = state.library.title_for_path(path);
-    // Local entries are never missing; only imported virtual tracks can carry the flag. Avoid
-    // `all_tracks()` allocations and only normalize paths of tracks that are actually missing.
-    let missing = state.library.virtual_crates.iter().any(|virtual_crate| {
-        virtual_crate
-            .playlists
-            .iter()
-            .any(|playlist| playlist_has_missing_path(playlist, &key))
-    });
+    // Folder tracks are marked missing by the file check; imported tracks carry their own flag.
+    let missing = state.library.missing_files.contains(&key)
+        || state.library.virtual_crates.iter().any(|virtual_crate| {
+            virtual_crate
+                .playlists
+                .iter()
+                .any(|playlist| playlist_has_missing_path(playlist, &key))
+        });
     PrepareMeta {
         title,
         missing,
@@ -1420,7 +1420,7 @@ fn queue_rows(state: &State, source: usize) -> impl Iterator<Item = QueueRow> + 
                     (
                         entry.path.clone(),
                         normalize_title(&entry.title, &entry.path),
-                        false,
+                        state.library.is_file_missing(&entry.path),
                     )
                 }
                 LibraryRowId::Virtual {
@@ -1458,7 +1458,7 @@ fn fallback_library_rows<'a>(
         QueueRow {
             path: entry.path.clone(),
             title: entry.title.clone(),
-            missing: false,
+            missing: state.library.is_file_missing(&entry.path),
             played: state.library.played_tracks.contains(&key),
             active: active_keys.contains(&key),
         }
@@ -4571,6 +4571,58 @@ mod tests {
         assert_eq!(
             format_next_label(&fallback),
             "NEXT: Fallback Song (PREPARE)"
+        );
+    }
+
+    #[test]
+    fn autodj_skips_a_missing_folder_track() {
+        let mut state = State::new();
+        state.settings.layout = crate::LayoutMode::DualDeck;
+        let gone = PathBuf::from("Music/a-gone.wav");
+        let present = PathBuf::from("Music/b-present.wav");
+        let entry = |path: &PathBuf, title: &str| crate::crate_list::CrateEntry {
+            path: path.clone(),
+            title: title.into(),
+            artist: None,
+            format: "WAV".into(),
+            duration: None,
+            media_kind: crate::crate_list::MediaKind::Audio,
+            thumb_hash: None,
+        };
+        state.library.entries = vec![entry(&gone, "A Gone"), entry(&present, "B Present")];
+        state.library.invalidate_indexes();
+        state.library.set_missing_files(std::slice::from_ref(&gone));
+        state.rebuild_library_cache();
+
+        assert!(prepare_meta(&state, &gone).missing);
+        let rows: Vec<_> = queue_rows(&state, 0).collect();
+        assert!(rows.iter().any(|row| row.path == gone && row.missing));
+        assert!(rows.iter().any(|row| row.path == present && !row.missing));
+        let active = HashSet::new();
+        let failed = HashSet::new();
+        let (chosen, _) = select_candidate_ref(
+            std::slice::from_ref(&gone),
+            |path| prepare_meta(&state, path),
+            queue_rows(&state, 0),
+            &active,
+            &failed,
+        );
+        assert_eq!(
+            chosen.unwrap().path,
+            present,
+            "missing prepare entry skipped"
+        );
+        let (fallback, _) = select_candidate_ref(
+            &[],
+            |path| prepare_meta(&state, path),
+            fallback_library_rows(&state, &active),
+            &active,
+            &failed,
+        );
+        assert_eq!(
+            fallback.unwrap().path,
+            present,
+            "missing library row skipped"
         );
     }
 

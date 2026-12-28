@@ -5,6 +5,7 @@
 use rusqlite::Connection;
 use slktr_core::crate_list::{CrateEntry, CrateList, MediaKind, VirtualCrate};
 use slktr_core::db::{LibraryDb, LibrarySnapshot, SCHEMA_VERSION};
+use slktr_core::importers::TrackMove;
 use slktr_core::library::{CustomCrate, LibraryState};
 use slktr_core::smart_crate::{
     MatchMode, SmartCrate, SmartCrateRule, TextMatchOp, evaluate_smart_crate,
@@ -123,6 +124,13 @@ fn rich(path: &str, title: &str, artist: &str, duration: f64, art: &str) -> Crat
 
 fn empty() -> LibrarySnapshot {
     LibrarySnapshot::default()
+}
+
+fn apply_moves(snapshot: &mut LibrarySnapshot, moves: &[TrackMove]) {
+    snapshot.library.move_tracks(moves);
+    snapshot.decks[0].move_tracks(moves);
+    snapshot.decks[1].move_tracks(moves);
+    snapshot.analysis.move_tracks(moves);
 }
 
 /// Everything the database persists must match; runtime-only fields are ignored. Excluded
@@ -1280,4 +1288,264 @@ fn saving_a_smart_crate_creates_updates_and_renames() {
             .is_err()
     );
     assert_eq!(db.load().unwrap().library.smart_crates, before);
+}
+
+// ── Decks and relink moves ────────────────────────────────────────────────────────────────
+
+#[test]
+fn move_tracks_keeps_row_data_children_and_order_across_reload() {
+    let dir = TempDir::new("move-keeps");
+    let mut db = open(&dir);
+    db.sync(&empty(), &fixture()).unwrap();
+    let raw = raw(&dir);
+    raw.execute(
+        "UPDATE tracks SET play_count = 4, last_played_at = 1700, added_at = 123
+         WHERE path_key = ?1",
+        [key(ZULU)],
+    )
+    .unwrap();
+    let old_rowid: i64 = raw
+        .query_row(
+            "SELECT rowid FROM tracks WHERE path_key = ?1",
+            [key(ZULU)],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let moved_path = "/moved/zulu.mp3";
+    let fingerprint = FileFingerprint {
+        size: 9_000_000,
+        modified_unix_ms: Some(1_800_000_000_000),
+    };
+    let moves = [TrackMove {
+        old: p(ZULU),
+        new: p(moved_path),
+        fingerprint,
+    }];
+    assert_eq!(db.move_tracks(&moves).unwrap(), 1);
+
+    assert_eq!(rows_of(&raw, "tracks", ZULU), 0);
+    let row: (i64, i64, i64, i64, i64, i64, String) = raw
+        .query_row(
+            "SELECT rowid, added_at, play_count, last_played_at, file_size, file_mtime, path
+             FROM tracks WHERE path_key = ?1",
+            [key(moved_path)],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row.0, old_rowid, "the row is updated in place");
+    assert_eq!((row.1, row.2, row.3), (123, 4, 1700));
+    assert_eq!(row.4, 9_000_000);
+    assert_eq!(row.5, 1_800_000_000_000);
+    assert_eq!(row.6, moved_path);
+    assert_eq!(rows_of(&raw, "track_tags", moved_path), 2);
+    assert_eq!(rows_of(&raw, "crate_tracks", moved_path), 1);
+    assert_eq!(rows_of(&raw, "prepare_tracks", moved_path), 1);
+    assert_eq!(rows_of(&raw, "deck_tracks", moved_path), 1);
+    drop(raw);
+
+    let loaded = db.load().unwrap();
+    let paths: Vec<_> = loaded.library.entries.iter().map(|e| &e.path).collect();
+    assert_eq!(
+        paths,
+        [&p(moved_path), &p(ALPHA), &p(CLIP), &p(MID), &p(BARE)]
+    );
+    let entry = &loaded.library.entries[0];
+    assert_eq!(entry.title, "Zulu");
+    assert_eq!(entry.artist.as_deref(), Some("Z Artist"));
+    assert_eq!(entry.format, "MP3");
+    assert_eq!(entry.duration, Some(201.5));
+    assert_eq!(entry.thumb_hash.as_deref(), Some("abc123"));
+    assert_eq!(
+        loaded.library.custom_crates[0].tracks,
+        [p(moved_path), p(ALPHA), p(GHOST)]
+    );
+    assert_eq!(loaded.library.prepare, [p(CLIP), p(moved_path), p(GHOST)]);
+    assert_eq!(
+        loaded.decks[0].selected_entry().unwrap().path,
+        p(moved_path)
+    );
+    assert_eq!(
+        loaded.decks[0]
+            .loaded
+            .map(|index| loaded.decks[0].entries[index].path.clone()),
+        Some(p(MID))
+    );
+    assert!(loaded.analysis.get(&p(ZULU)).is_none());
+    let analysis = loaded.analysis.get(&p(moved_path)).unwrap();
+    assert_eq!(analysis.hot_cues.len(), 2);
+    assert!(analysis.beat_grid.is_some());
+    assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Double);
+    assert_eq!(analysis.genre.as_deref(), Some("Dancehall"));
+    assert_eq!(analysis.riddim.as_deref(), Some("Fever"));
+    assert_eq!(analysis.tags, ["dub", "heavy"]);
+    assert_eq!(
+        loaded.analysis.fingerprint(&p(moved_path)),
+        Some(fingerprint)
+    );
+
+    drop(db);
+    let reopened = open(&dir).load().unwrap();
+    assert_same(&reopened, &loaded);
+}
+
+#[test]
+fn failed_move_persists_nothing_and_missing_old_rows_are_skipped() {
+    let dir = TempDir::new("move-failed");
+    let mut db = open(&dir);
+    db.sync(&empty(), &fixture()).unwrap();
+    let before = db.load().unwrap();
+    let skipped = [TrackMove {
+        old: p("/gone/old.wav"),
+        new: p("/moved/new.wav"),
+        fingerprint: FileFingerprint::default(),
+    }];
+    assert_eq!(db.move_tracks(&skipped).unwrap(), 0);
+    assert_same(&db.load().unwrap(), &before);
+
+    let raw = raw(&dir);
+    raw.execute_batch(
+        "CREATE TRIGGER fail_move BEFORE UPDATE OF path_key ON tracks
+         WHEN NEW.path_key = '/boom.mp3'
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .unwrap();
+    let fingerprint = FileFingerprint {
+        size: 77,
+        modified_unix_ms: Some(88),
+    };
+    let moves = [
+        TrackMove {
+            old: p(ZULU),
+            new: p("/moved/zulu.mp3"),
+            fingerprint,
+        },
+        TrackMove {
+            old: p(ALPHA),
+            new: p("/boom.mp3"),
+            fingerprint,
+        },
+    ];
+    assert!(db.move_tracks(&moves).is_err());
+    assert_same(&db.load().unwrap(), &before);
+    assert_eq!(rows_of(&raw, "tracks", "/moved/zulu.mp3"), 0);
+    assert_eq!(rows_of(&raw, "tracks", ZULU), 1);
+    assert_eq!(rows_of(&raw, "track_tags", ZULU), 2);
+    assert_eq!(rows_of(&raw, "crate_tracks", ZULU), 1);
+    assert_eq!(rows_of(&raw, "prepare_tracks", ZULU), 1);
+    assert_eq!(rows_of(&raw, "deck_tracks", ZULU), 1);
+}
+
+#[test]
+fn move_onto_an_existing_row_keeps_the_old_track_and_collapses_references() {
+    let dir = TempDir::new("move-existing");
+    let mut db = open(&dir);
+    let duplicate = "/music/zulu-duplicate.mp3";
+    let mut saved = fixture();
+    saved
+        .library
+        .entries
+        .insert(1, entry(duplicate, "Duplicate"));
+    saved.library.custom_crates[0].tracks.push(p(duplicate));
+    saved.library.prepare.push(p(duplicate));
+    let bare_fingerprint = FileFingerprint {
+        size: 11,
+        modified_unix_ms: Some(22),
+    };
+    let mut bare = TrackAnalysis::new(bare_fingerprint);
+    bare.bpm = Some(90.0);
+    saved.analysis.insert(p(duplicate), bare_fingerprint, bare);
+    db.sync(&empty(), &saved).unwrap();
+    let raw = raw(&dir);
+    raw.execute(
+        "UPDATE tracks SET play_count = 6, added_at = 55 WHERE path_key = ?1",
+        [key(ZULU)],
+    )
+    .unwrap();
+    let fingerprint = FileFingerprint {
+        size: 6_000_000,
+        modified_unix_ms: Some(1_900_000_000_000),
+    };
+    let moves = [TrackMove {
+        old: p(ZULU),
+        new: p(duplicate),
+        fingerprint,
+    }];
+    assert_eq!(db.move_tracks(&moves).unwrap(), 1);
+
+    let loaded = db.load().unwrap();
+    let paths: Vec<_> = loaded.library.entries.iter().map(|e| &e.path).collect();
+    assert_eq!(
+        paths,
+        [&p(duplicate), &p(ALPHA), &p(CLIP), &p(MID), &p(BARE)]
+    );
+    assert_eq!(loaded.library.entries[0].title, "Zulu");
+    assert_eq!(loaded.library.entries[0].duration, Some(201.5));
+    assert_eq!(
+        loaded.library.custom_crates[0].tracks,
+        [p(duplicate), p(ALPHA), p(GHOST)]
+    );
+    assert_eq!(loaded.library.prepare, [p(CLIP), p(duplicate), p(GHOST)]);
+    assert_eq!(rows_of(&raw, "tracks", ZULU), 0);
+    assert_eq!(rows_of(&raw, "track_tags", duplicate), 2);
+    assert_eq!(rows_of(&raw, "crate_tracks", duplicate), 1);
+    assert_eq!(rows_of(&raw, "prepare_tracks", duplicate), 1);
+    let row: (i64, i64) = raw
+        .query_row(
+            "SELECT added_at, play_count FROM tracks WHERE path_key = ?1",
+            [key(duplicate)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (55, 6));
+    let analysis = loaded.analysis.get(&p(duplicate)).unwrap();
+    assert_eq!(analysis.hot_cues.len(), 2, "old analysis is kept");
+    assert_eq!(analysis.bpm, Some(128.0), "bare new analysis is dropped");
+    assert_eq!(analysis.tags, ["dub", "heavy"]);
+    assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Double);
+    assert_eq!(analysis.genre.as_deref(), Some("Dancehall"));
+    assert_eq!(analysis.riddim.as_deref(), Some("Fever"));
+
+    let mut expected = saved.clone();
+    apply_moves(&mut expected, &moves);
+    assert_same(&loaded, &expected);
+}
+
+#[test]
+fn sync_after_a_move_writes_nothing_extra_and_moves_are_repeatable() {
+    let dir = TempDir::new("move-sync");
+    let mut db = open(&dir);
+    db.sync(&empty(), &fixture()).unwrap();
+    let before = db.load().unwrap();
+    let moves = [TrackMove {
+        old: p(ZULU),
+        new: p("/moved/zulu.mp3"),
+        fingerprint: FileFingerprint {
+            size: 4_000_000,
+            modified_unix_ms: Some(1_700_000_000_999),
+        },
+    }];
+    let mut moved_baseline = before.clone();
+    apply_moves(&mut moved_baseline, &moves);
+    let mut moved_memory = before.clone();
+    apply_moves(&mut moved_memory, &moves);
+
+    assert_eq!(db.move_tracks(&moves).unwrap(), 1);
+    assert_eq!(db.sync(&moved_baseline, &moved_memory).unwrap(), 0);
+    assert_same(&db.load().unwrap(), &moved_memory);
+
+    apply_moves(&mut moved_memory, &moves);
+    apply_moves(&mut moved_baseline, &moves);
+    assert_eq!(db.sync(&moved_baseline, &moved_memory).unwrap(), 0);
+    assert_same(&db.load().unwrap(), &moved_memory);
 }

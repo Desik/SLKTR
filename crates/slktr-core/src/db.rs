@@ -11,6 +11,7 @@
 use crate::crate_list::{
     CrateEntry, CrateList, DURATION_TOLERANCE, MediaKind, VirtualCrate, duration_changed,
 };
+use crate::importers::TrackMove;
 use crate::library::{CustomCrate, LibraryState};
 use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule};
 use crate::track_meta::{
@@ -552,6 +553,143 @@ impl LibraryDb {
         self.write(|tx| Ok(exec(tx, "DELETE FROM tracks WHERE path_key = ?1", [key])? > 0))
     }
 
+    /// Moves local track rows to new paths in one transaction. The old row is updated in place,
+    /// so `added_at`, `play_count`, `last_played_at`, analysis and rowid order survive. Tags,
+    /// crates, PREPARE and decks follow the path. Moves whose old row is gone are skipped.
+    /// Returns how many moves were applied. On error nothing is written.
+    pub fn move_tracks(&mut self, moves: &[TrackMove]) -> Result<usize, String> {
+        self.write(|tx| {
+            tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+                .ctx("defer foreign keys")?;
+            let mut moved = 0;
+            for track_move in moves {
+                let (Some(old_key), Some(new_key)) =
+                    (key_of(&track_move.old), key_of(&track_move.new))
+                else {
+                    continue;
+                };
+                let exists: Option<i64> = tx
+                    .prepare_cached("SELECT 1 FROM tracks WHERE path_key = ?1")
+                    .and_then(|mut s| s.query_row([old_key.as_str()], |row| row.get(0)).optional())
+                    .ctx("read track")?;
+                if exists.is_none() {
+                    continue;
+                }
+                let mtime = track_move.fingerprint.modified_unix_ms.map(|ms| ms as i64);
+                let size = track_move.fingerprint.size as i64;
+                if old_key == new_key {
+                    exec(
+                        tx,
+                        "UPDATE tracks SET path = ?2, file_mtime = ?3, file_size = ?4
+                         WHERE path_key = ?1",
+                        params![old_key, lossy(&track_move.new), mtime, size],
+                    )?;
+                    moved += 1;
+                    continue;
+                }
+                let new_row: Option<i64> = tx
+                    .prepare_cached("SELECT 1 FROM tracks WHERE path_key = ?1")
+                    .and_then(|mut s| s.query_row([new_key.as_str()], |row| row.get(0)).optional())
+                    .ctx("read track")?;
+                let mut keep_crates: Vec<(i64, i64)> = Vec::new();
+                let mut keep_prepare: Option<i64> = None;
+                let mut keep_decks: Vec<i64> = Vec::new();
+                if new_row.is_some() {
+                    keep_crates = query_params(
+                        tx,
+                        "SELECT ct.crate_id, ct.position FROM crate_tracks ct
+                         WHERE ct.path_key = ?1
+                           AND NOT EXISTS (SELECT 1 FROM crate_tracks o
+                                           WHERE o.crate_id = ct.crate_id AND o.path_key = ?2)",
+                        params![new_key.as_str(), old_key.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    keep_prepare = tx
+                        .prepare_cached(
+                            "SELECT p.position FROM prepare_tracks p
+                             WHERE p.path_key = ?1
+                               AND NOT EXISTS (SELECT 1 FROM prepare_tracks o
+                                               WHERE o.path_key = ?2)",
+                        )
+                        .and_then(|mut s| {
+                            s.query_row(params![new_key.as_str(), old_key.as_str()], |row| {
+                                row.get(0)
+                            })
+                            .optional()
+                        })
+                        .ctx("read prepare")?;
+                    keep_decks = query_params(
+                        tx,
+                        "SELECT d.deck FROM deck_tracks d
+                         WHERE d.path_key = ?1
+                           AND NOT EXISTS (SELECT 1 FROM deck_tracks o
+                                           WHERE o.deck = d.deck AND o.path_key = ?2)",
+                        params![new_key.as_str(), old_key.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    // The old row takes the new path; drop the duplicate row and its child rows
+                    // first so the key updates below cannot collide.
+                    exec(tx, "DELETE FROM tracks WHERE path_key = ?1", [&new_key])?;
+                }
+                for sql in [
+                    "UPDATE track_tags SET path_key = ?2 WHERE path_key = ?1",
+                    "UPDATE crate_tracks SET path_key = ?2 WHERE path_key = ?1",
+                    "UPDATE prepare_tracks SET path_key = ?2 WHERE path_key = ?1",
+                    "UPDATE deck_tracks SET path_key = ?2 WHERE path_key = ?1",
+                ] {
+                    exec(tx, sql, params![old_key.as_str(), new_key.as_str()])?;
+                }
+                exec(
+                    tx,
+                    "UPDATE decks SET selected_key = ?2 WHERE selected_key = ?1",
+                    params![old_key.as_str(), new_key.as_str()],
+                )?;
+                exec(
+                    tx,
+                    "UPDATE decks SET loaded_key = ?2 WHERE loaded_key = ?1",
+                    params![old_key.as_str(), new_key.as_str()],
+                )?;
+                exec(
+                    tx,
+                    "UPDATE tracks SET path_key = ?2, path = ?3, file_mtime = ?4, file_size = ?5
+                     WHERE path_key = ?1",
+                    params![
+                        old_key,
+                        new_key.as_str(),
+                        lossy(&track_move.new),
+                        mtime,
+                        size
+                    ],
+                )?;
+                for (crate_id, position) in keep_crates {
+                    exec(
+                        tx,
+                        "INSERT OR IGNORE INTO crate_tracks (crate_id, path_key, position)
+                         VALUES (?1, ?2, ?3)",
+                        params![crate_id, new_key.as_str(), position],
+                    )?;
+                }
+                if let Some(position) = keep_prepare {
+                    exec(
+                        tx,
+                        "INSERT OR REPLACE INTO prepare_tracks (path_key, position)
+                         VALUES (?1, ?2)",
+                        params![new_key.as_str(), position],
+                    )?;
+                }
+                for deck in keep_decks {
+                    exec(
+                        tx,
+                        "INSERT OR IGNORE INTO deck_tracks (deck, path_key) VALUES (?1, ?2)",
+                        params![deck, new_key.as_str()],
+                    )?;
+                }
+                moved += 1;
+            }
+            Ok(moved)
+        })
+    }
+
     /// Stores the length of an existing row and changes nothing else. Returns whether it changed.
     pub fn set_duration(&mut self, path: &Path, seconds: f64) -> Result<bool, String> {
         let Some(key) = key_of(path) else {
@@ -838,8 +976,17 @@ fn query<T>(
     sql: &str,
     map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> R<Vec<T>> {
+    query_params(conn, sql, [], map)
+}
+
+fn query_params<T, P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> R<Vec<T>> {
     conn.prepare_cached(sql)
-        .and_then(|mut statement| statement.query_map([], map)?.collect())
+        .and_then(|mut statement| statement.query_map(params, map)?.collect())
         .map_err(|error| sql_error(sql, error))
 }
 

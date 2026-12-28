@@ -6,6 +6,7 @@
 //! played set) is skipped by serde and is never persisted to `library.db`.
 
 use crate::crate_list::{CrateEntry, CrateReference, MediaKind, VirtualCrate, duration_changed};
+use crate::importers::{MovePlan, TrackMove};
 use crate::smart_crate::{SmartCrate, SmartCrateRule, evaluate_smart_crate, make_smart_crate_id};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, HarmonicMatch, ImportedPlaylist, KeyNotation, LibraryRowId,
@@ -64,6 +65,9 @@ pub struct LibraryState {
     /// Runtime-only normalized `path_cache_key` set of tracks played this session.
     #[serde(skip)]
     pub played_tracks: HashSet<String>,
+    /// Runtime-only normalized `path_cache_key` set of local tracks whose file is missing.
+    #[serde(skip)]
+    pub missing_files: HashSet<String>,
     /// Runtime-only sidebar expansion state for imported trees and folder nodes.
     #[serde(skip)]
     pub expanded_nodes: HashSet<LibrarySidebarSelection>,
@@ -110,6 +114,7 @@ impl Clone for LibraryState {
             custom_crates: self.custom_crates.clone(),
             smart_crates: self.smart_crates.clone(),
             played_tracks: self.played_tracks.clone(),
+            missing_files: self.missing_files.clone(),
             expanded_nodes: self.expanded_nodes.clone(),
             selection: self.selection.clone(),
             sort_column: self.sort_column,
@@ -491,6 +496,7 @@ impl LibraryState {
         self.virtual_crates.clear();
         self.prepare.clear();
         self.played_tracks.clear();
+        self.missing_files.clear();
         self.expanded_nodes.clear();
         self.selection = LibrarySidebarSelection::AllTracks;
         self.search_text.clear();
@@ -736,10 +742,85 @@ impl LibraryState {
             .any(|path| path_cache_key(path) == path_key)
     }
 
+    /// Replaces the missing file set. Returns whether it changed and refreshes a STATUS sort.
+    pub fn set_missing_files(&mut self, paths: &[PathBuf]) -> bool {
+        let next: HashSet<String> = paths
+            .iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path_cache_key(path))
+            .collect();
+        if next == self.missing_files {
+            return false;
+        }
+        self.missing_files = next;
+        self.bump_revision(|view| view.sort_column == LibrarySortColumn::Status);
+        true
+    }
+
+    pub fn is_file_missing(&self, path: &Path) -> bool {
+        !path.as_os_str().is_empty() && self.missing_files.contains(&path_cache_key(path))
+    }
+
     pub fn mark_played(&mut self, path: &Path) {
         if !path.as_os_str().is_empty() && self.played_tracks.insert(path_cache_key(path)) {
             self.bump_revision(|view| view.sort_column == LibrarySortColumn::Status);
         }
+    }
+
+    pub fn clear_played(&mut self) {
+        if !self.played_tracks.is_empty() {
+            self.played_tracks.clear();
+            self.bump_revision(|view| view.sort_column == LibrarySortColumn::Status);
+        }
+    }
+
+    /// The analysis an imported crate brought along for `path`.
+    pub fn imported_analysis(&self, path: &Path) -> Option<&TrackAnalysis> {
+        let key = path_cache_key(path);
+        self.ensure_indexes();
+        let (crate_idx, playlist, track) = {
+            let indexes = self.indexes.borrow();
+            let entry = indexes
+                .virtual_entries
+                .get(*indexes.virtual_by_key.get(&key)?)?;
+            (entry.crate_idx, entry.playlist.clone(), entry.track)
+        };
+        let virtual_crate = self.virtual_crates.get(crate_idx)?;
+        let playlist = virtual_playlist_ref(virtual_crate, &playlist)?;
+        playlist.tracks.get(track).map(|track| &track.analysis)
+    }
+
+    /// Moves local entries, crate and queue references, played markers and missing flags to
+    /// their new paths. Applying the same moves again changes nothing.
+    pub fn move_tracks(&mut self, moves: &[TrackMove]) {
+        let plan = MovePlan::new(moves);
+        let mut paths = plan
+            .apply(self.entries.iter().map(|entry| &entry.path))
+            .into_iter();
+        self.entries
+            .retain_mut(|entry| match paths.next().flatten() {
+                Some(path) => {
+                    entry.path = path;
+                    true
+                }
+                None => false,
+            });
+        let lists = self
+            .custom_crates
+            .iter_mut()
+            .map(|custom| &mut custom.tracks);
+        for list in lists.chain([&mut self.prepare]) {
+            *list = plan.apply(list.iter()).into_iter().flatten().collect();
+        }
+        for (step, old_key) in moves.iter().map(|step| (step, path_cache_key(&step.old))) {
+            let new_key = path_cache_key(&step.new);
+            self.missing_files.remove(&old_key);
+            self.missing_files.remove(&new_key);
+            if self.played_tracks.remove(&old_key) {
+                self.played_tracks.insert(new_key);
+            }
+        }
+        self.invalidate_indexes();
     }
 
     pub fn is_played(&self, path: &Path) -> bool {
@@ -1321,7 +1402,7 @@ impl LibraryState {
                     key_text,
                     key,
                     duration: entry.duration,
-                    missing: false,
+                    missing: self.is_file_missing(&entry.path),
                 }
             }
             LibraryRowId::Virtual {
@@ -2217,7 +2298,7 @@ impl<'a> ViewFilter<'a> {
                 self.deck_keys,
                 &self.library.played_tracks,
                 &indexed.path_key,
-                false,
+                self.library.missing_files.contains(&indexed.path_key),
             ))),
             LibrarySortColumn::Title => CandidateSortKey::Text(sort_text(&indexed.title_lower)),
             LibrarySortColumn::Artist => CandidateSortKey::Text(sort_text(artist_lower)),
@@ -2803,6 +2884,7 @@ fn fixture_bpm(genre: usize, rng: &mut FixtureRng) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::track_meta::FileFingerprint;
 
     fn local_entry(
         path: &str,
@@ -3751,5 +3833,57 @@ mod tests {
         assert!(library.folders.is_empty());
         assert!(library.custom_crates.is_empty());
         assert!(library.prepare.is_empty());
+    }
+
+    #[test]
+    fn missing_files_are_runtime_only_and_follow_moved_tracks() {
+        let mut library = LibraryState::new();
+        let old = PathBuf::from("Music/old.wav");
+        let new = PathBuf::from("Moved/old.wav");
+        let other = PathBuf::from("Music/other.wav");
+        library.entries = vec![
+            local_entry("Music/old.wav", "Old", "A", "WAV", Some(10.0)),
+            local_entry("Music/other.wav", "Other", "B", "WAV", None),
+        ];
+        library.folders = vec![PathBuf::from("Music")];
+        library.custom_crates.push(CustomCrate {
+            name: "Set".into(),
+            tracks: vec![old.clone(), other.clone()],
+        });
+        library.prepare = vec![old.clone()];
+        library.mark_played(&old);
+
+        let revision = library.data_revision;
+        assert!(library.set_missing_files(std::slice::from_ref(&old)));
+        assert!(library.data_revision != revision);
+        let clone = library.clone();
+        assert!(clone.is_file_missing(&old));
+        assert!(!library.set_missing_files(std::slice::from_ref(&old)));
+        assert!(!library.is_file_missing(&other));
+
+        let moves = [TrackMove {
+            old: old.clone(),
+            new: new.clone(),
+            fingerprint: FileFingerprint {
+                size: 10,
+                modified_unix_ms: Some(1),
+            },
+        }];
+        library.move_tracks(&moves);
+        assert!(!library.is_file_missing(&old));
+        assert!(!library.is_file_missing(&new));
+        assert!(library.is_played(&new));
+        assert!(!library.is_played(&old));
+        assert_eq!(library.prepare, vec![new.clone()]);
+        assert_eq!(library.custom_crates[0].tracks, vec![new.clone(), other]);
+        assert_eq!(library.entries[0].path, new);
+        library.move_tracks(&moves);
+        assert_eq!(library.entries[0].path, new);
+
+        let json = serde_json::to_vec(&library).unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("missing_files"));
+        assert!(library.set_missing_files(std::slice::from_ref(&new)));
+        library.reset();
+        assert!(library.missing_files.is_empty());
     }
 }

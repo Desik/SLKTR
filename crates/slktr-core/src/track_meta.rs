@@ -6,6 +6,7 @@
 //! limited to reading fingerprints, path-key helpers and the lazy embedded-art resolver.
 
 use crate::art_cache::{ArtCache, CachedArt, art_thumb_hash, normalize_art_bytes};
+use crate::importers::TrackMove;
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::picture::{Picture, PictureType};
 use lofty::prelude::TaggedFileExt;
@@ -977,6 +978,23 @@ impl TrackAnalysisCache {
         let before = entries.len();
         entries.retain(|key, _| keep.contains(key));
         before - entries.len()
+    }
+
+    /// Moves cached analyses to their new paths and fingerprints. Applying the same moves again
+    /// changes nothing.
+    pub fn move_tracks(&mut self, moves: &[TrackMove]) {
+        for track_move in moves {
+            let old_key = path_cache_key(&track_move.old);
+            let new_key = path_cache_key(&track_move.new);
+            let Some(entry) = Arc::make_mut(&mut self.entries).remove(&old_key) else {
+                continue;
+            };
+            let mut cached = Arc::try_unwrap(entry).unwrap_or_else(|shared| (*shared).clone());
+            cached.path = track_move.new.clone();
+            cached.fingerprint = track_move.fingerprint;
+            cached.analysis.fingerprint = track_move.fingerprint;
+            Arc::make_mut(&mut self.entries).insert(new_key, Arc::new(cached));
+        }
     }
 
     pub fn clear(&mut self) {

@@ -4,6 +4,7 @@
 //! (pure in-memory trees, never rescanned). Persistence lives in `library.db`
 //! (`crate::db`), which rebuilds lists through `from_parts_with_virtual_crates`.
 
+use crate::importers::{MovePlan, TrackMove};
 use crate::track_meta::{
     AnalysisSource, FileFingerprint, ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack,
     MusicalKey, TrackAnalysis, TrackAnalysisCache, bpm_matches_window, path_cache_key,
@@ -741,6 +742,38 @@ impl CrateList {
         self.selected_virtual = None;
         self.loaded_virtual = None;
         self.query.clear();
+    }
+
+    /// Moves local entries to their new paths, keeping the selected and loaded tracks correct.
+    /// Applying the same moves again changes nothing.
+    pub fn move_tracks(&mut self, moves: &[TrackMove]) {
+        let paths = MovePlan::new(moves).apply(self.entries.iter().map(|entry| &entry.path));
+        let path_at = |index: usize| {
+            // A dropped duplicate gave way to the moved track with the same path.
+            let kept = paths.get(index)?.clone();
+            kept.or_else(|| self.entries.get(index).map(|entry| entry.path.clone()))
+        };
+        let (selected, loaded) = (path_at(self.selected), self.loaded.and_then(path_at));
+        let mut paths = paths.into_iter();
+        self.entries
+            .retain_mut(|entry| match paths.next().flatten() {
+                Some(path) => {
+                    entry.path = path;
+                    true
+                }
+                None => false,
+            });
+        let index_of = |path: Option<PathBuf>| {
+            let key = path_cache_key(&path?);
+            self.entries
+                .iter()
+                .position(|entry| path_cache_key(&entry.path) == key)
+        };
+        let (selected, loaded) = (index_of(selected), index_of(loaded));
+        self.selected = selected.unwrap_or(0);
+        self.loaded = loaded;
+        self.path_index.invalidate();
+        self.sync_selection();
     }
 
     pub fn select(&mut self, index: usize) {
