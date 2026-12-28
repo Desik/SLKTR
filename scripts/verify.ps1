@@ -30,8 +30,20 @@ try {
     if (-not $env:RUST_TEST_THREADS) {
         $env:RUST_TEST_THREADS = [Math]::Min(8, [Environment]::ProcessorCount)
     }
-    & cargo test --workspace --locked @features
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # Some tests load and save settings. Give them an empty folder, so they never touch the user's
+    # own SLKTR settings and those never change a result.
+    $userAppData = $env:APPDATA
+    $testAppData = Join-Path ([IO.Path]::GetTempPath()) "slktr-verify-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $testAppData | Out-Null
+    try {
+        $env:APPDATA = $testAppData
+        & cargo test --workspace --locked @features
+        $testExit = $LASTEXITCODE
+    } finally {
+        $env:APPDATA = $userAppData
+        Remove-Item -LiteralPath $testAppData -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($testExit -ne 0) { exit $testExit }
 
     & cargo check -p slktr-ui --example gallery --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
