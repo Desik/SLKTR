@@ -625,7 +625,8 @@ const DROPOUT_BLOCK_FRACTION: f64 = 0.75;
 /// A silence this long is a computer waking up or a stalled driver: one dropout, then start over.
 const STALL_NS: u64 = 1_000_000_000;
 
-/// Finds lost buffers from callback times, for a host that never reports them.
+/// Finds lost buffers from callback times on ASIO, which never reports them. WASAPI needs
+/// [`PlayedDropoutDetector`] instead, because its buffer size changes all the time.
 ///
 /// `cpal`'s built-in ASIO host always passes `xrun = false` and ignores the driver's OVERLOAD
 /// message. Its callback time is the driver's system clock, not a sample counter. The offset
@@ -699,20 +700,205 @@ impl DropoutDetector {
     }
 }
 
-/// Counts dropouts for one stream. `cpal`'s own flag wins; the detector only fills in for a host
+/// Windows a [`PlayedDropoutDetector`] can look back: five seconds.
+const PLAYED_HISTORY: usize = 10;
+/// Smallest loss `cpal`'s WASAPI clock can prove. It is exact to 0.03 ms, and a clock drift of
+/// 1000 ppm adds 0.5 ms per window.
+const DEVICE_CLOCK_FLOOR_NS: f64 = 2_000_000.0;
+/// Smallest loss Rune's queue length can prove. Windows takes audio from the queue 10 ms at a
+/// time, so depending on when a callback looks, the played position is up to 10 ms off, and can
+/// stay off for seconds. Only a larger shift is lost audio for certain.
+const QUEUE_ESTIMATE_FLOOR_NS: f64 = 13_000_000.0;
+
+/// Finds lost audio from a clock and the audio played so far, for Windows shared mode, where no
+/// host reports it.
+///
+/// While audio plays, `time - played` stays level. When the queue runs dry, time goes on and
+/// `played` stops, so the offset rises for good. A late callback that only shortens the queue
+/// leaves it alone, which the offset to the audio *written* would not. Each window's lowest offset
+/// is compared with the lowest of the windows before it.
+///
+/// The clock takes a few callbacks to show all of a loss, so after counting one the detector skips
+/// a window and starts a new reference: losses within about a second count once. The first window
+/// is skipped too, because the queue fills unevenly at the start.
+#[derive(Debug)]
+struct PlayedDropoutDetector {
+    floor_ns: f64,
+    /// How many earlier windows form the reference, up to [`PLAYED_HISTORY`]. A longer look back
+    /// adds up small losses; a shorter one is safe from clock drift with a small floor.
+    look_back: usize,
+    last: Option<(u64, i128)>,
+    offset_ns: f64,
+    lowest_ns: f64,
+    window_ns: f64,
+    skip_window: bool,
+    history: [f64; PLAYED_HISTORY],
+}
+
+impl PlayedDropoutDetector {
+    fn new(floor_ns: f64, look_back: usize) -> Self {
+        Self {
+            floor_ns,
+            look_back: look_back.clamp(1, PLAYED_HISTORY),
+            last: None,
+            offset_ns: 0.0,
+            lowest_ns: f64::INFINITY,
+            window_ns: 0.0,
+            skip_window: true,
+            history: [f64::INFINITY; PLAYED_HISTORY],
+        }
+    }
+
+    /// For `cpal`, whose played position comes from the device clock.
+    fn device_clock() -> Self {
+        Self::new(DEVICE_CLOCK_FLOOR_NS, 1)
+    }
+
+    /// For Rune, whose played position is worked out from its queue length.
+    fn queue_estimate() -> Self {
+        Self::new(QUEUE_ESTIMATE_FLOOR_NS, PLAYED_HISTORY)
+    }
+
+    /// Forgets everything without counting, after a pause or a device change.
+    fn restart(&mut self) {
+        *self = Self::new(self.floor_ns, self.look_back);
+    }
+
+    /// Takes the time and the audio played so far, in nanoseconds. Returns true for a dropout.
+    fn observe(&mut self, time_ns: u64, played_ns: i128) -> bool {
+        let Some((last_time_ns, last_played_ns)) = self.last.replace((time_ns, played_ns)) else {
+            return false;
+        };
+        // A clock that goes back was reset, and proves nothing.
+        let gap_ns = time_ns.checked_sub(last_time_ns);
+        if gap_ns.is_none_or(|gap| gap >= STALL_NS) {
+            self.restart();
+            self.last = Some((time_ns, played_ns));
+            return gap_ns.is_some();
+        }
+        let gap_ns = gap_ns.unwrap_or(0) as f64;
+        self.offset_ns += gap_ns - (played_ns - last_played_ns) as f64;
+        self.lowest_ns = self.lowest_ns.min(self.offset_ns);
+        self.window_ns += gap_ns;
+        if self.window_ns < DROPOUT_WINDOW_NS {
+            return false;
+        }
+
+        let lowest = std::mem::replace(&mut self.lowest_ns, f64::INFINITY);
+        self.window_ns = 0.0;
+        if std::mem::take(&mut self.skip_window) {
+            return false;
+        }
+        let reference = self.history[..self.look_back]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        if lowest - reference > self.floor_ns {
+            self.history = [f64::INFINITY; PLAYED_HISTORY];
+            self.skip_window = true;
+            return true;
+        }
+        self.history.rotate_right(1);
+        self.history[0] = lowest;
+        false
+    }
+}
+
+/// Finds dropouts for the Rune System Default stream from its render callback timing. Rune gives
+/// a written frame index, its own latency estimate and a discontinuity flag instead of a device
+/// clock, so the played position is `frame_index - latency_frames`.
+///
+/// A discontinuity (underrun, pause, flush or device handoff), a frame index that goes backwards
+/// or a new sample rate starts over without counting. Losses of up to 10 ms cannot be told apart
+/// from the way Windows empties the queue, so the count is a minimum: several short losses within
+/// five seconds add up to one.
+#[derive(Debug)]
+struct RuneDropoutDetector {
+    last_frame_index: Option<u64>,
+    sample_rate: u32,
+    played: PlayedDropoutDetector,
+}
+
+impl Default for RuneDropoutDetector {
+    fn default() -> Self {
+        Self {
+            last_frame_index: None,
+            sample_rate: 0,
+            played: PlayedDropoutDetector::queue_estimate(),
+        }
+    }
+}
+
+impl RuneDropoutDetector {
+    /// Takes one render callback's clock time in nanoseconds, Rune's frame counters and gap mark.
+    /// Returns true when a dropout is found.
+    fn observe(
+        &mut self,
+        time_ns: u64,
+        frame_index: u64,
+        latency_frames: u64,
+        sample_rate: u32,
+        discontinuity: bool,
+    ) -> bool {
+        if sample_rate == 0 {
+            return false;
+        }
+        let backwards = self.last_frame_index.is_some_and(|last| frame_index < last);
+        if discontinuity || backwards || sample_rate != self.sample_rate {
+            // Pause, underrun retry, device handoff or a rate change: start over without counting.
+            self.last_frame_index = Some(frame_index);
+            self.sample_rate = sample_rate;
+            self.played.restart();
+            return false;
+        }
+        self.last_frame_index = Some(frame_index);
+        let played_frames = i128::from(frame_index) - i128::from(latency_frames);
+        let played_ns = played_frames * 1_000_000_000 / i128::from(sample_rate);
+        self.played.observe(time_ns, played_ns)
+    }
+}
+
+/// How a `cpal` stream finds dropouts that its host never puts in `CallbackInfo::xrun`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DropoutMode {
+    /// Only `cpal`'s own `xrun` flag is used.
+    #[default]
+    XrunOnly,
+    /// ASIOnew keeps the written-frame clock that needs the original ASIO detector.
+    WrittenFrames,
+    /// WASAPI reports no render-side xrun; compare the clock with audio actually played.
+    PlayedAudio,
+}
+
+/// Counts dropouts for one stream. `cpal`'s own flag wins; a detector only fills in for a host
 /// that never sets it, and retires if that host ever does, so no dropout counts twice.
 struct CallbackXruns {
     health: Arc<StreamHealth>,
     generation: u64,
-    detector: Option<DropoutDetector>,
+    /// Frames handed to callbacks before the current one, for the played-audio detector.
+    frames_written: u64,
+    detector: Option<GapDetector>,
+}
+
+enum GapDetector {
+    Written(DropoutDetector),
+    Played(PlayedDropoutDetector),
 }
 
 impl CallbackXruns {
-    fn new(health: Arc<StreamHealth>, generation: u64, detect_gaps: bool) -> Self {
+    fn new(health: Arc<StreamHealth>, generation: u64, mode: DropoutMode) -> Self {
+        let detector = match mode {
+            DropoutMode::XrunOnly => None,
+            DropoutMode::WrittenFrames => Some(GapDetector::Written(DropoutDetector::default())),
+            DropoutMode::PlayedAudio => {
+                Some(GapDetector::Played(PlayedDropoutDetector::device_clock()))
+            }
+        };
         Self {
             health,
             generation,
-            detector: detect_gaps.then(DropoutDetector::default),
+            frames_written: 0,
+            detector,
         }
     }
 
@@ -722,24 +908,63 @@ impl CallbackXruns {
             self.detector = None;
             true
         } else {
-            self.detector.as_mut().is_some_and(|detector| {
-                let nanos = info.timestamp().callback.as_nanos();
-                detector.observe(u64::try_from(nanos).unwrap_or(0), frames, sample_rate)
-            })
+            let timestamp = info.timestamp();
+            match self.detector.as_mut() {
+                Some(GapDetector::Written(detector)) => {
+                    let nanos = timestamp.callback.as_nanos();
+                    detector.observe(u64::try_from(nanos).unwrap_or(0), frames, sample_rate)
+                }
+                Some(GapDetector::Played(detector)) => {
+                    played_callback(detector, timestamp, self.frames_written, sample_rate)
+                }
+                None => false,
+            }
         };
+        self.frames_written = self.frames_written.saturating_add(u64::from(frames));
         if lost {
             self.health.record(self.generation, StreamErrorKind::Xrun);
         }
     }
 }
 
-/// `cpal`'s asio-new host always passes `xrun = false` and ignores OVERLOAD, so only it needs
-/// timestamp gap detection. Legacy `asio` already fills `CallbackInfo::xrun`, and all other
-/// hosts keep using the flag directly.
-fn uses_gap_dropout_detection(endpoint: &cpal::Device) -> bool {
-    endpoint
-        .id()
-        .is_ok_and(|id| AudioBackend::from_device_id(&id.to_string()) == AudioBackend::AsioNew)
+/// Gives the played-audio detector one `cpal` WASAPI callback. `frames_written` is the audio
+/// handed to callbacks before this one; `device - callback` is the audio still queued when the
+/// callback ran plus the stream's fixed latency. The fixed part is a constant offset and does not
+/// matter, so played = written - (device - callback). `i128` keeps this exact over many hours.
+fn played_callback(
+    detector: &mut PlayedDropoutDetector,
+    timestamp: cpal::StreamTimestamp,
+    frames_written: u64,
+    sample_rate: u32,
+) -> bool {
+    if sample_rate == 0 {
+        return false;
+    }
+    let callback_ns = timestamp.callback.as_nanos();
+    let device_ns = timestamp.device.as_nanos();
+    let queued_ns = device_ns.saturating_sub(callback_ns);
+    let written_ns = i128::from(frames_written) * 1_000_000_000 / i128::from(sample_rate);
+    let played_ns = written_ns - i128::try_from(queued_ns).unwrap_or(i128::MAX);
+    let time_ns = u64::try_from(callback_ns).unwrap_or(0);
+    detector.observe(time_ns, played_ns)
+}
+
+/// Picks the detector for a `cpal` device ID, classified the same way as the rest of the app.
+/// ASIOnew never sets `xrun` and keeps the written-frame detector. WASAPI exposes no render-side
+/// xrun either, so on Windows it uses the played-audio detector. Legacy ASIO already fills
+/// `CallbackInfo::xrun`, and every other host keeps using the flag directly.
+fn dropout_mode_for_id(id: &str) -> DropoutMode {
+    match AudioBackend::from_device_id(id) {
+        AudioBackend::AsioNew => DropoutMode::WrittenFrames,
+        AudioBackend::Wasapi if cfg!(windows) => DropoutMode::PlayedAudio,
+        AudioBackend::Wasapi | AudioBackend::AsioLegacy => DropoutMode::XrunOnly,
+    }
+}
+
+fn dropout_mode(endpoint: &cpal::Device) -> DropoutMode {
+    endpoint.id().map_or(DropoutMode::XrunOnly, |id| {
+        dropout_mode_for_id(&id.to_string())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -763,11 +988,7 @@ fn start_stream(
     mut mix: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<cpal::Stream, String> {
     let sample_rate = config.sample_rate;
-    let mut xruns = CallbackXruns::new(
-        health.clone(),
-        generation,
-        uses_gap_dropout_detection(endpoint),
-    );
+    let mut xruns = CallbackXruns::new(health.clone(), generation, dropout_mode(endpoint));
     let on_error = move |error: cpal::Error| health.record(generation, classify(error.kind()));
     let mut on_callback = move |info: &cpal::CallbackInfo, frames: u32| {
         xruns.on_callback(info, frames, sample_rate);
@@ -852,24 +1073,62 @@ fn rune_spec(sample_rate: u32) -> AudioOutputSpec {
     AudioOutputSpec::new(rune::SampleFormat::F32, sample_rate, 2)
 }
 
+/// State owned by one Rune render thread. Rune asks for a shared callback, so the mixer lease
+/// and the dropout detector share the one `Mutex` that only the render thread ever `try_lock`s.
+struct RuneRenderState {
+    lease: RenderLease,
+    detector: RuneDropoutDetector,
+}
+
+/// Builds the System Default render spec. Any dropout found on Windows is recorded in `health`
+/// with `generation`; `monitor` is set once the sink is known to be a real device, so the silent
+/// sink never detects dropouts.
 fn rune_render_spec(
     shared: Arc<Shared>,
     core: Box<RenderCore>,
     control: Arc<RampControl>,
+    health: Arc<StreamHealth>,
+    generation: u64,
+    monitor: Arc<AtomicBool>,
 ) -> (AudioOutputSpec, DspReturn) {
     let sample_rate = core.dsp.sample_rate();
     let (lease, retire) = RenderLease::new(StreamDsp { shared, core });
     // Rune asks for a shared callback. Only its one render thread ever locks this, so the lock
-    // always succeeds and never waits.
-    let lease = Mutex::new(lease);
+    // always succeeds and never waits. The dropout detector sits in that same locked state.
+    let state = Mutex::new(RuneRenderState {
+        lease,
+        detector: RuneDropoutDetector::default(),
+    });
     let output_ramp = OutputRamp::new(sample_rate);
+    let start = Instant::now();
     let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
         let channels = usize::from(info.channels()).max(1);
+        // Do not observe once the ramp is silent: `OutputRamp` becomes silent only after the
+        // controller asked this stream to fade out and it reached zero on its way out, so the
+        // stream is about to be dropped. Watching the dry queue after that would count a
+        // deliberate stop as a dropout; the stream is never reused, so continuity does not break.
         if output_ramp.is_silent() {
             output.fill(0.0);
         } else {
-            match lease.try_lock() {
-                Ok(mut lease) => lease.render(output, channels),
+            match state.try_lock() {
+                Ok(mut state) => {
+                    if cfg!(windows)
+                        && monitor.load(ORDER)
+                        && state.detector.observe(
+                            u64::try_from(
+                                Instant::now().saturating_duration_since(start).as_nanos(),
+                            )
+                            .unwrap_or(u64::MAX),
+                            info.frame_index(),
+                            info.latency_frames(),
+                            info.sample_rate(),
+                            info.discontinuity(),
+                        )
+                    {
+                        health.record(generation, StreamErrorKind::Xrun);
+                    }
+                    state.lease.render(output, channels);
+                }
                 Err(_) => output.fill(0.0),
             }
             output_ramp.apply(output, channels, &control);
@@ -921,20 +1180,33 @@ fn rates_from(rate: u32) -> [u32; 2] {
 }
 
 /// Opens System Default at `rate`, or at the other engine rate when the device refuses that one.
-/// Without a device the mixer runs on a silent clock, so the app still works.
+/// Without a device the mixer runs on a silent clock, so the app still works. Every attempt uses
+/// the caller's `health`, so the stream that finally plays reports to the counter that is read.
 fn open_rune_default(
     shared: Arc<Shared>,
     mut core: Box<RenderCore>,
     ramp: Arc<RampControl>,
     rate: u32,
+    health: Arc<StreamHealth>,
+    generation: u64,
 ) -> RuneOpened {
     let rates = rates_from(rate);
     let mut problem = String::new();
     for rate in rates {
         core.retune(&shared, rate);
-        let (spec, retire) = rune_render_spec(shared.clone(), core, Arc::clone(&ramp));
+        let monitor = Arc::new(AtomicBool::new(false));
+        let (spec, retire) = rune_render_spec(
+            shared.clone(),
+            core,
+            Arc::clone(&ramp),
+            health.clone(),
+            generation,
+            monitor.clone(),
+        );
         match open_default_sink(spec) {
             Ok(output) => {
+                // Only a real device can drop out; the silent sink has no device to watch.
+                monitor.store(output.backend() != rune::AudioBackend::Silent, ORDER);
                 output.play();
                 return RuneOpened {
                     output,
@@ -953,7 +1225,14 @@ fn open_rune_default(
         core = recovered;
     }
     core.retune(&shared, rates[0]);
-    let (spec, retire) = rune_render_spec(shared, core, ramp);
+    let (spec, retire) = rune_render_spec(
+        shared,
+        core,
+        ramp,
+        health,
+        generation,
+        Arc::new(AtomicBool::new(false)),
+    );
     match AudioOutput::open_silent(spec) {
         Ok(output) => {
             output.play();
@@ -1532,8 +1811,16 @@ impl OutputController {
             self.note = "Audio unavailable: previous output stream is still retiring".to_owned();
             return;
         };
+        let health = Arc::new(StreamHealth::default());
         let ramp = Arc::new(RampControl::new());
-        let opened = open_rune_default(shared.clone(), core, Arc::clone(&ramp), self.wanted_rate());
+        let opened = open_rune_default(
+            shared.clone(),
+            core,
+            Arc::clone(&ramp),
+            self.wanted_rate(),
+            health.clone(),
+            generation,
+        );
         self.engine_rate = shared.sample_rate();
         self.main_retire = opened.retire;
         self.idle = opened.idle;
@@ -1541,7 +1828,7 @@ impl OutputController {
         self.main = Some(MainStream {
             backend: Backend::Rune(opened.output),
             generation,
-            health: Arc::default(),
+            health,
             ramp,
             selected: None,
             endpoint,
@@ -2111,7 +2398,8 @@ impl OutputController {
             .chain(separate.map(|stream| &*stream.health))
     }
 
-    /// Dropouts reported by `cpal` since the app started, on all outputs.
+    /// Dropouts counted since the app started, on all outputs. This includes dropouts detected on
+    /// hosts that never report them: ASIOnew, `cpal` WASAPI and Rune System Default on Windows.
     pub(crate) fn xrun_count(&self) -> u64 {
         let live: u64 = self
             .healths()
@@ -2813,16 +3101,485 @@ mod tests {
             };
             cpal::CallbackInfo::new(timestamp, xrun)
         };
-        for detect_gaps in [false, true] {
+        for mode in [
+            DropoutMode::XrunOnly,
+            DropoutMode::WrittenFrames,
+            DropoutMode::PlayedAudio,
+        ] {
             let health = Arc::new(StreamHealth::default());
-            let mut xruns = CallbackXruns::new(health.clone(), 1, detect_gaps);
+            let mut xruns = CallbackXruns::new(health.clone(), 1, mode);
             xruns.on_callback(&info(1_000_000, false), 480, 48_000);
-            // A two-second stall: only the detector can see it.
+            // A two-second stall: only a detector can see it.
             xruns.on_callback(&info(2_001_000_000, false), 480, 48_000);
-            assert_eq!(health.xruns.load(ORDER), u32::from(detect_gaps));
+            let detected = u32::from(mode != DropoutMode::XrunOnly);
+            assert_eq!(health.xruns.load(ORDER), detected, "{mode:?}");
+            // `cpal`'s own flag still counts, and retires the detector so nothing counts twice.
             xruns.on_callback(&info(2_011_000_000, true), 480, 48_000);
             xruns.on_callback(&info(9_000_000_000, false), 480, 48_000);
-            assert_eq!(health.xruns.load(ORDER), 1 + u32::from(detect_gaps));
+            assert_eq!(health.xruns.load(ORDER), 1 + detected, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn cpal_hosts_choose_the_written_played_or_flag_detector() {
+        assert_eq!(
+            dropout_mode_for_id("asionew:{driver}"),
+            DropoutMode::WrittenFrames
+        );
+        assert_eq!(dropout_mode_for_id("asio:Driver"), DropoutMode::XrunOnly);
+        let wasapi = if cfg!(windows) {
+            DropoutMode::PlayedAudio
+        } else {
+            DropoutMode::XrunOnly
+        };
+        assert_eq!(dropout_mode_for_id("wasapi:{device}"), wasapi);
+        assert_eq!(dropout_mode_for_id("wasapi_winrt:{device}"), wasapi);
+    }
+
+    const SIM_START_NS: u64 = 7_000_000_000;
+
+    /// Repeatable noise in 0..1.
+    fn sim_noise(n: u64) -> f64 {
+        (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0
+    }
+
+    #[derive(Debug, Default)]
+    struct SimResult {
+        played: u32,
+        written: u32,
+        dry_ns: f64,
+    }
+
+    /// Runs simulated callbacks `(time_ns, block_frames)` through a device that plays only what
+    /// is queued, at `rate` frames per second times `1 + ppm * 1e-6`. Each callback observes the
+    /// clock and the audio played before its block is added to the queue, as WASAPI's timestamp
+    /// does. The same callbacks feed the ASIO written-frames detector, for comparison.
+    fn simulate(rate: u32, ppm: f64, callbacks: impl IntoIterator<Item = (u64, u32)>) -> SimResult {
+        let frames_per_ns = f64::from(rate) * (1.0 + ppm * 1.0e-6) / 1.0e9;
+        let mut played_detector = PlayedDropoutDetector::device_clock();
+        let mut written_detector = DropoutDetector::default();
+        let mut result = SimResult::default();
+        let mut queue_frames = 0.0f64;
+        let mut played_frames = 0.0f64;
+        let mut last_time: Option<u64> = None;
+        for (time_ns, block_frames) in callbacks {
+            if let Some(last) = last_time {
+                let elapsed = time_ns.saturating_sub(last) as f64;
+                let wanted = elapsed * frames_per_ns;
+                if wanted > queue_frames {
+                    result.dry_ns += (wanted - queue_frames) / frames_per_ns;
+                    played_frames += queue_frames;
+                    queue_frames = 0.0;
+                } else {
+                    queue_frames -= wanted;
+                    played_frames += wanted;
+                }
+            }
+            last_time = Some(time_ns);
+            let played_ns = (played_frames * 1.0e9 / f64::from(rate)) as i128;
+            result.played += u32::from(played_detector.observe(time_ns, played_ns));
+            result.written += u32::from(written_detector.observe(time_ns, block_frames, rate));
+            queue_frames += f64::from(block_frames);
+        }
+        result
+    }
+
+    /// Simulated callbacks whose blocks refill the queue: a priming block, then each callback
+    /// writes the frames the device consumed since the previous one, rounded from a running
+    /// total so drift stays exact. Intervals in nanoseconds come from `interval_ns`.
+    fn refill_schedule(
+        rate: u32,
+        ppm: f64,
+        prime_frames: u32,
+        count: u64,
+        interval_ns: impl Fn(u64) -> f64,
+    ) -> Vec<(u64, u32)> {
+        let frames_per_ns = f64::from(rate) * (1.0 + ppm * 1.0e-6) / 1.0e9;
+        let mut schedule = Vec::with_capacity(count as usize + 1);
+        let mut time = SIM_START_NS;
+        schedule.push((time, prime_frames));
+        let mut promised = 0.0f64;
+        let mut written = 0u64;
+        for n in 0..count {
+            let next = time + interval_ns(n).round() as u64;
+            promised += (next - time) as f64 * frames_per_ns;
+            let total = promised.round() as u64;
+            let block = total.saturating_sub(written).min(u64::from(u32::MAX)) as u32;
+            written += u64::from(block);
+            time = next;
+            schedule.push((time, block));
+        }
+        schedule
+    }
+
+    /// Callbacks every 10 ms with fixed 10 ms blocks at 48 kHz, so the queue drains exactly
+    /// between callbacks. Any extra delay in `extra_ns` leaves the device dry for that time.
+    fn fixed_schedule(count: u64, extra_ns: impl Fn(u64) -> f64) -> Vec<(u64, u32)> {
+        let mut schedule = Vec::with_capacity(count as usize + 1);
+        let mut time = SIM_START_NS;
+        schedule.push((time, 480));
+        for n in 0..count {
+            time += 10_000_000 + extra_ns(n).round() as u64;
+            schedule.push((time, 480));
+        }
+        schedule
+    }
+
+    #[test]
+    fn played_clock_steady_jittered_bursty_and_drifting_playback_has_no_dropouts() {
+        let rate = 48_000;
+        let steady = refill_schedule(rate, 0.0, 2_400, 6_000, |_| 10_000_000.0);
+        let result = simulate(rate, 0.0, steady);
+        assert_eq!(result.played, 0, "steady playback");
+        assert!(
+            result.dry_ns < 1_000.0,
+            "steady playback went dry: {}",
+            result.dry_ns
+        );
+
+        let jittered = refill_schedule(rate, 0.0, 2_400, 6_000, |n| {
+            10_000_000.0 + (sim_noise(n) - 0.5) * 3_000_000.0
+        });
+        let first = jittered[1].1;
+        assert!(
+            jittered.iter().skip(1).any(|(_, block)| *block != first),
+            "jittered blocks must vary"
+        );
+        let result = simulate(rate, 0.0, jittered);
+        assert_eq!(result.played, 0, "jittered playback");
+        assert!(
+            result.dry_ns < 1_000.0,
+            "jittered playback went dry: {}",
+            result.dry_ns
+        );
+
+        let bursty = refill_schedule(rate, 0.0, 2_400, 6_000, |n| match n % 3 {
+            0 => 4_000_000.0,
+            1 => 6_000_000.0,
+            _ => 20_000_000.0,
+        });
+        let first = bursty[1].1;
+        assert!(
+            bursty.iter().skip(1).any(|(_, block)| *block != first),
+            "bursty blocks must vary"
+        );
+        let result = simulate(rate, 0.0, bursty);
+        assert_eq!(result.played, 0, "bursty playback");
+        assert!(
+            result.dry_ns < 1_000.0,
+            "bursty playback went dry: {}",
+            result.dry_ns
+        );
+
+        for ppm in [-1_000.0, 1_000.0] {
+            let drifting = refill_schedule(rate, ppm, 2_400, 720_000, |_| 10_000_000.0);
+            let result = simulate(rate, ppm, drifting);
+            assert_eq!(result.played, 0, "{ppm} ppm for two hours");
+            assert!(
+                result.dry_ns < 1_000.0,
+                "{ppm} ppm went dry: {}",
+                result.dry_ns
+            );
+        }
+    }
+
+    #[test]
+    fn played_clock_late_callback_that_only_shortens_the_queue_is_clean() {
+        let rate = 48_000;
+        // Prime 50 ms of queue, then 10 ms callbacks writing 10 ms blocks. One callback arrives
+        // 25 ms late (35 ms after the previous one), as in the measured 25 ms case.
+        let mut callbacks = Vec::new();
+        let mut time = SIM_START_NS;
+        callbacks.push((time, 2_400));
+        for n in 0..6_000u64 {
+            let gap_ns = if n == 350 { 35_000_000 } else { 10_000_000 };
+            time += gap_ns;
+            callbacks.push((time, 480));
+        }
+        let result = simulate(rate, 0.0, callbacks);
+        assert_eq!(result.played, 0, "a late callback did not lose audio");
+        assert!(
+            result.dry_ns < 1_000.0,
+            "only the queue shortened, it did not run dry: {}",
+            result.dry_ns
+        );
+        assert_eq!(
+            result.written, 1,
+            "the written-frames formula would have counted the late callback"
+        );
+    }
+
+    #[test]
+    fn played_clock_real_losses_count_once_each() {
+        let rate = 48_000;
+        for loss_ms in [3.0, 8.0, 28.0, 188.0] {
+            let loss_ns = loss_ms * 1_000_000.0;
+            let callbacks = fixed_schedule(6_000, |n| if n == 300 { loss_ns } else { 0.0 });
+            let result = simulate(rate, 0.0, callbacks);
+            assert_eq!(result.played, 1, "{loss_ms} ms lost once");
+            assert!(
+                (result.dry_ns - loss_ns).abs() < 50_000.0,
+                "{loss_ms} ms: dry for {} ns",
+                result.dry_ns
+            );
+        }
+    }
+
+    #[test]
+    fn played_clock_counts_separate_losses_once_and_merges_losses_in_one_window() {
+        let rate = 48_000;
+        // Five 12 ms losses four seconds apart.
+        let losses = [180u64, 580, 980, 1_380, 1_780];
+        let callbacks = fixed_schedule(6_000, |n| {
+            if losses.contains(&n) {
+                12_000_000.0
+            } else {
+                0.0
+            }
+        });
+        let result = simulate(rate, 0.0, callbacks);
+        assert_eq!(result.played, 5);
+        assert!((result.dry_ns - 5.0 * 12_000_000.0).abs() < 50_000.0);
+
+        // Two 8 ms losses 100 ms apart, both inside the same half-second window.
+        let losses = [270u64, 280];
+        let callbacks = fixed_schedule(6_000, |n| {
+            if losses.contains(&n) {
+                8_000_000.0
+            } else {
+                0.0
+            }
+        });
+        let result = simulate(rate, 0.0, callbacks);
+        assert_eq!(result.played, 1);
+        assert!((result.dry_ns - 2.0 * 8_000_000.0).abs() < 50_000.0);
+    }
+
+    #[test]
+    fn played_clock_start_up_priming_counts_nothing() {
+        let rate = 48_000;
+        // The first callback writes 10 ms, and the next arrives 18 ms later: the device runs dry
+        // for 8 ms during the skipped first window. After that, priming blocks vary and settle
+        // into steady 10 ms playback.
+        let mut callbacks = vec![(SIM_START_NS, 480)];
+        let mut time = SIM_START_NS;
+        for n in 0..6_000u64 {
+            let (gap_ns, block) = if n == 0 {
+                (18_000_000, 480)
+            } else if n < 10 {
+                (10_000_000, 480 + 48 * n as u32)
+            } else {
+                (10_000_000, 480)
+            };
+            time += gap_ns;
+            callbacks.push((time, block));
+        }
+        let result = simulate(rate, 0.0, callbacks);
+        assert_eq!(result.played, 0, "start-up priming was counted");
+    }
+
+    #[test]
+    fn played_clock_sleep_of_an_hour_counts_once() {
+        let rate = 48_000;
+        let mut callbacks = Vec::new();
+        let mut time = SIM_START_NS;
+        callbacks.push((time, 480));
+        for n in 0..6_000u64 {
+            let gap_ns = if n == 500 {
+                3_600_000_000_000
+            } else {
+                10_000_000
+            };
+            time += gap_ns;
+            callbacks.push((time, 480));
+        }
+        let result = simulate(rate, 0.0, callbacks);
+        assert_eq!(result.played, 1, "an hour asleep is one dropout");
+    }
+
+    /// Simulated Rune System Default stream. Time and `frame_index` advance together so the
+    /// played position (`frame_index - latency_frames`) moves at the stream rate unless a test
+    /// changes it on purpose.
+    struct RuneSim {
+        rate: u32,
+        latency_frames: u64,
+        time_ns: f64,
+        frame_index: u64,
+        detector: RuneDropoutDetector,
+        dropouts: u32,
+    }
+
+    impl RuneSim {
+        fn new(rate: u32) -> Self {
+            Self {
+                rate,
+                latency_frames: u64::from(rate) * 12 / 1_000,
+                time_ns: SIM_START_NS as f64,
+                frame_index: 0,
+                detector: RuneDropoutDetector::default(),
+                dropouts: 0,
+            }
+        }
+
+        fn observe(&mut self, discontinuity: bool) {
+            let lost = self.detector.observe(
+                self.time_ns.round() as u64,
+                self.frame_index,
+                self.latency_frames,
+                self.rate,
+                discontinuity,
+            );
+            self.dropouts += u32::from(lost);
+        }
+
+        /// One normal callback: about 6 ms of audio accepted and played.
+        fn tick(&mut self) {
+            let frames = (f64::from(self.rate) * 0.006).round() as u64;
+            self.frame_index += frames;
+            self.time_ns += frames as f64 * 1.0e9 / f64::from(self.rate);
+            self.observe(false);
+        }
+
+        fn ticks(&mut self, count: u32) {
+            for _ in 0..count {
+                self.tick();
+            }
+        }
+    }
+
+    #[test]
+    fn rune_clock_start_up_discontinuity_backwards_and_rate_change_count_nothing() {
+        let mut sim = RuneSim::new(48_000);
+        // Start-up priming: the first callbacks ask for bigger blocks and report uneven latency.
+        sim.latency_frames = 0;
+        sim.observe(false);
+        for _ in 0..5 {
+            sim.frame_index += 1_056;
+            sim.time_ns += 6.0e6;
+            sim.latency_frames = 576;
+            sim.observe(false);
+        }
+        sim.ticks(10_000);
+        assert_eq!(sim.dropouts, 0, "start-up priming or steady playback");
+
+        // Pause marked by a discontinuity: two seconds pass without audio, then playback resumes.
+        sim.time_ns += 2.0e9;
+        sim.latency_frames = 0;
+        sim.observe(true);
+        sim.latency_frames = 576;
+        sim.ticks(1_000);
+        assert_eq!(
+            sim.dropouts, 0,
+            "discontinuity must start over without counting"
+        );
+
+        // A frame_index that goes backwards starts over without counting.
+        sim.frame_index = sim.frame_index.saturating_sub(4_800);
+        sim.tick();
+        sim.ticks(1_000);
+        assert_eq!(sim.dropouts, 0, "backwards frame_index must start over");
+
+        // A sample-rate change starts over without counting, even when the frame counter would
+        // otherwise move the played clock across rates.
+        let mut changed = RuneSim::new(44_100);
+        changed.ticks(500);
+        changed.rate = 48_000;
+        changed.latency_frames = 576;
+        changed.tick();
+        changed.ticks(1_000);
+        assert_eq!(changed.dropouts, 0, "sample-rate change must count nothing");
+
+        // After those restarts the detector still counts a real loss exactly once.
+        sim.time_ns += 20.0e6;
+        sim.ticks(1_000);
+        assert_eq!(sim.dropouts, 1, "a real loss still counts once");
+    }
+
+    /// Measured on Windows: Rune's queue length can read one 10 ms device period off for seconds
+    /// and then come back, and steps back a little at nearly every callback.
+    #[test]
+    fn rune_clock_counts_only_what_its_queue_estimate_can_prove() {
+        let mut sim = RuneSim::new(48_000);
+        let steady = sim.latency_frames;
+        for tick in 0..20_000_u64 {
+            let off_by_a_period = tick / 300 % 3 == 1;
+            sim.latency_frames = steady + tick % 2 * 60 + u64::from(off_by_a_period) * 480;
+            sim.tick();
+        }
+        assert_eq!(
+            sim.dropouts, 0,
+            "a queue estimate that moves is not lost audio"
+        );
+
+        sim.latency_frames = steady;
+        sim.ticks(1_000);
+        sim.time_ns += 8.0e6;
+        sim.ticks(2_000);
+        assert_eq!(sim.dropouts, 0, "one 8 ms loss cannot be proven");
+        for _ in 0..2 {
+            sim.time_ns += 8.0e6;
+            sim.ticks(200);
+        }
+        sim.ticks(1_000);
+        assert_eq!(sim.dropouts, 1, "two within five seconds can");
+    }
+
+    #[test]
+    fn played_clock_counts_a_loss_that_shows_over_two_windows_once() {
+        let mut detector = PlayedDropoutDetector::device_clock();
+        let mut dropouts = 0;
+        // The device clock shows a 200 ms loss in ten steps, across a window's end.
+        for start in 290..310_u64 {
+            for n in 0..1_000_u64 {
+                let lost = n.saturating_sub(start).min(10) * 20_000_000;
+                let time = SIM_START_NS + (start * 1_000 + n) * 10_000_000;
+                let played = i128::from(time) - i128::from(lost);
+                dropouts += u32::from(detector.observe(time, played));
+            }
+            detector.restart();
+        }
+        assert_eq!(dropouts, 20);
+    }
+
+    #[test]
+    fn cpal_wasapi_played_clock_uses_timestamps_and_frames_written() {
+        let rate = 48_000;
+        // One 8 ms loss after three seconds of steady 10 ms callbacks.
+        let schedule = refill_schedule(rate, 0.0, 480, 600, |n| {
+            10_000_000.0 + if n == 299 { 8_000_000.0 } else { 0.0 }
+        });
+        let frames_per_ns = f64::from(rate) / 1.0e9;
+        let health = Arc::new(StreamHealth::default());
+        let mut xruns = CallbackXruns::new(health.clone(), 3, DropoutMode::PlayedAudio);
+        let mut queue = 0.0f64;
+        let mut played = 0.0f64;
+        let mut frames_written = 0u64;
+        let mut last_time: Option<u64> = None;
+        for (time_ns, block_frames) in schedule {
+            if let Some(last) = last_time {
+                let wanted = (time_ns - last) as f64 * frames_per_ns;
+                let drained = queue.min(wanted);
+                queue -= drained;
+                played += drained;
+            }
+            last_time = Some(time_ns);
+            let written_ns = i128::from(frames_written) * 1_000_000_000 / i128::from(rate);
+            let played_ns = (played * 1.0e9 / f64::from(rate)) as i128;
+            // A fixed 12 ms stream latency plus the audio still queued.
+            let buffered_ns = u64::try_from((written_ns - played_ns).max(0)).unwrap_or(0);
+            let device_ns = time_ns + buffered_ns + 12_000_000;
+            let info = cpal::CallbackInfo::new(
+                cpal::StreamTimestamp {
+                    callback: cpal::StreamInstant::from_nanos(time_ns),
+                    device: cpal::StreamInstant::from_nanos(device_ns),
+                },
+                false,
+            );
+            xruns.on_callback(&info, block_frames, rate);
+            frames_written += u64::from(block_frames);
+            queue += f64::from(block_frames);
+        }
+        assert_eq!(health.xruns.load(ORDER), 1, "one 8 ms loss");
+        assert_eq!(xruns.frames_written, frames_written);
     }
 }
