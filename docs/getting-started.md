@@ -98,3 +98,5 @@ If the echo gets out of hand, press **FX KILL**.
 - [Decks and Mixing](decks-and-mixing.md) covers cues, loops and headphones.
 - [Audio Setup](audio-setup.md) helps with interfaces and headphones.
 - [Keyboard and Mouse](keyboard-and-mouse.md) lists every shortcut.
+
+For the whole manual on your computer, open the menu (`☰`) and choose **HELP / MANUAL** in the **GENERAL** section. SLKTR opens `Manual.html`. If that file is missing, it opens the online manual.

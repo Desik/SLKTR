@@ -14,7 +14,7 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 ![The SLKTR window with ten numbered areas](images/screen-overview.webp)
 
-1. **Top bar.** Layouts, automatic mixing and the panels you want to see.
+1. **Top bar.** The menu, layouts, automatic mixing, the panels, sound presets, skin and MIDI.
 2. **Deck A.** Plays one track. Its color is green.
 3. **Mixer.** Shapes the sound of both decks and sets your volume.
 4. **Deck B.** Plays the other track. Its color is blue.
@@ -31,7 +31,7 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 ![The left side of the top bar with seven numbered controls](images/screen-header.webp)
 
-1. **Menu.** Audio devices, timecode vinyl, tooltips, language and updates.
+1. **Menu.** Audio devices, tooltips, language, waveform settings, updates and **HELP / MANUAL**.
 2. **1 DECK / 2 DECK.** Show one large deck, or both side by side. Press `\` to switch.
 3. **SELECTOR / DJ MODE.** Chooses what the mixer columns show first. Selector shows each deck's effects. DJ mode shows the sound bands.
 4. **BLEND.** How sharply the crossfader changes from one deck to the other.
@@ -45,8 +45,20 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 1. **LIBRARY, CONSOLE, MIC and SAMPLER.** Show or hide each panel. A filled button means the panel is open.
 2. **PRESET.** Save or recall a set of sound settings.
-3. **Skin.** Change the colors. Press `/` to try the next one.
+3. **Skin.** Choose **MATTE**, **REGGAE**, **PREAMP** or **ROOTS**. Press `/` to try the next one.
 4. **MIDI.** Assign a button or knob on your controller. See [MIDI Controllers](midi-controllers.md).
+
+### The menu
+
+![The menu with seven numbered areas](images/main-menu.webp)
+
+1. **AUDIO OUTPUTS.** Your speakers, headphones and microphone.
+2. **LANGUAGE.** The language of the tooltips, English or Spanish.
+3. **WAVEFORM.** One color (**MONO**) or three (**3-BAND**), and a smooth outline (**CONT**) or **BARS**.
+4. **WAVE COLORS.** The colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
+5. **AUDIO I/O & CHANNEL MATRIX.** All your sound devices and their settings. See [Audio Setup](audio-setup.md).
+6. **ENABLE DVS.** Turns on control with timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md).
+7. **HELP / MANUAL.** Opens this manual, also without the internet.
 
 ## A deck
 
@@ -125,7 +137,7 @@ Press `Tab` again to bring the library back.
 1. **Search.** Type a title, artist or crate. Press `Ctrl` + `F` to start.
 2. **KEY MATCH and ±6% BPM.** Show only tracks that fit the key or speed of the **MASTER** deck.
 3. **ALL TRACKS.** Everything in your library.
-4. **PREPARE.** The tracks you set aside to play. The queue uses this list.
+4. **QUEUE.** The tracks waiting to play.
 5. **Smart crates.** Press **+** to make a crate that fills itself using your rules.
 6. **Crates.** Your own lists. Click one to open it.
 7. **Column headings.** Click to sort. Click again to reverse the order.
@@ -139,20 +151,20 @@ Press `Tab` again to bring the library back.
 2. **IMPORT.** Bring in crates and playlists from other DJ apps.
 3. **ANALYZE.** Finds the speed, key and loudness of your tracks.
 4. **QUEUE.** Shows or hides the queue.
-5. **A, B and +P.** Load a track on Deck A or Deck B, or add it to **PREPARE**.
+5. **A, B and +Q.** Load a track on Deck A or Deck B, or add it to the **QUEUE**.
 6. **NEXT.** Starts the change to the next track now.
 7. **CLEAR.** Empties the queue. Your music files are not deleted.
 
 ## Effects
 
-Each effect has a power button beside its name and its own **PRESET** list.
+Each effect has a power button beside its name. **TAPE ECHO**, **REVERB**, **DUB FILTER** and **DUB SIREN** also have one preset button. It shows the name of the preset in use, or **PRESET** when none is chosen. Click it to open the list. Right-click it for the next preset, or hold `Shift` and right-click for the previous one. You can also turn the mouse wheel over it. A small diamond beside the preset name means you changed the sound after you chose the preset. An effect that is off is dimmed.
 
 ![Tape echo and reverb with nine numbered controls](images/screen-echo-reverb.webp)
 
 1. **TAPE ECHO.** Turns the repeating echo on or off.
 2. **TIME.** The gap between repeats.
 3. **FB (feedback).** How many times the echo repeats.
-4. **TAP.** Tap it in time with the music to set the echo's speed. **SYNC** and **CLK** follow the tempo for you.
+4. **SYNC, 1/8D, TAP and PP.** **SYNC** locks the echo time to the beat, and the beat-length button beside it cycles through 1/4, 1/8D and 1/8. **TAP** sets the tempo in time with the music. **PP** bounces the repeats between the left and right speakers. **CLK**, in the header beside the preset, follows the tempo of the master clock.
 5. **RET (return).** How loud the echo is.
 6. **REVERB.** Turns the room-like reverb on or off.
 7. **DECAY.** How long the reverb lasts.
@@ -161,14 +173,14 @@ Each effect has a power button beside its name and its own **PRESET** list.
 
 ![Dub filter, aux punch and dub siren with eight numbered controls](images/screen-filter-siren.webp)
 
-1. **DUB FILTER.** Turns the sweeping filter on or off.
-2. **CUT.** Sweeps the filter from low sounds to high sounds.
-3. **LP, HP and BP.** Let through the low, high or middle sounds.
+1. **DUB FILTER.** Turns the sweeping filter on or off. It starts on at 20 kHz, which does not change the sound until you turn **CUT**.
+2. **CUT.** Sweeps the filter from low sounds to high sounds. **RES** makes the sweep sharper.
+3. **LP, HP and BP.** Let through the low, high or middle sounds. The button beside them shows **MUSIC** or **MASTER** and sets what the filter changes: the music only, or the whole master mix.
 4. **AUX PUNCH.** Turns on the two punch buttons.
 5. **PUNCH.** Hold to send a short burst into the echo or reverb. Press `D` for echo and `F` for reverb.
 6. **DUB SIREN.** Turns the siren on or off.
-7. **PITCH, RATE and DEPTH.** How high the siren is, how fast it wobbles and how far.
-8. **FIRE and LATCH.** Hold **FIRE** or `S` to play the siren. With **LATCH** on, press once to start and again to stop.
+7. **PITCH, RATE and DEPTH.** How high the siren is, how fast it wobbles and how far. **DRY, ECHO and VERB** set how loud the siren is and how much of it goes to the echo and reverb.
+8. **FIRE and LATCH.** Hold **FIRE** or `S` to play the siren. With **LATCH** on, press once to start and again to stop. Below them, **OSC** chooses the siren's wave shape and **LFO** chooses the shape of the wobble. Click either button to try the next shape.
 
 To use them, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md). For the full path of the sound, see [Signal Flow](signal-flow-and-fx.md).
 
@@ -184,11 +196,13 @@ To use them, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md). 
 6. **1-SHOT / LOOP.** Play the sound once, or repeat it.
 7. **GAIN, START, ECHO and VERB.** The pad's volume, starting point and effects.
 
-At the top right, **ROUTE** sends the pads straight to the speakers, or through Deck A's sound bands. **STOP ALL** stops every pad.
+At the top right, **ROUTE** switches between **DIRECT** (the pads go straight to the speakers, past the sound-band cuts) and **THRU KILLS** (the pads go through Deck A's sound bands). **STOP PADS** stops every pad that is playing.
 
 ## Status bar
 
-The bottom line shows messages on the left, and your MIDI and audio status on the right.
+The bottom line shows messages on the left, your MIDI and audio status, and the recording and stop buttons on the right.
 
 - **REC.** Records your mix. Press `M` to start or stop.
 - **STOP AUDIO.** Stops every sound at once. SLKTR asks you to confirm.
+
+When you turn on **MIDI** in the top bar, or press `F6`, the MIDI Learn row appears in this bottom line, left of **REC**. The panels above stay where they are. The row has a controller preset list, **PICKUP**, **LED**, **CLEAR**, the buttons **DEF**, **SAV**, **LOD**, **EXP** and **IMP**, and **EXIT**. See [MIDI Controllers](midi-controllers.md).
