@@ -200,3 +200,56 @@ fn n_switches_the_beat_loop_of_one_deck_and_waits_behind_a_dialog() {
     press(&mut state, n(), false);
     assert_eq!(loops(&state), [false, false], "the deck on screen");
 }
+
+/// Gap 30. AutoDJ skips played tracks, so only tracks that really played may count.
+#[test]
+fn played_starts_with_play_and_can_be_cleared() {
+    let dir = TempDir::new("played");
+    let (one, two) = (dir.wav("one.wav", 30), dir.wav("two.wav", 30));
+    let mut state = state_with(&[&one, &two]);
+    state.load_track(0, one.clone());
+    state.wait_for_deck_loads();
+    state.mark_playing_tracks();
+    assert_eq!(state.played_count(), 0, "loading is not playing");
+
+    state.engine.play_deck(0);
+    state.mark_playing_tracks();
+    assert!(state.library.is_played(&one));
+    state.engine.pause_deck(0);
+    state.load_track(0, two.clone());
+    state.wait_for_deck_loads();
+    state.engine.play_deck(0);
+    state.mark_playing_tracks();
+    assert_eq!(state.played_count(), 2);
+
+    state.clear_played();
+    assert!(!state.library.is_played(&one));
+    assert!(state.library.is_played(&two), "still playing");
+}
+
+/// Gap 7. The menu acts on the library rows, not on the hidden crate selection.
+#[test]
+fn halving_the_bpm_changes_the_chosen_tracks_and_is_saved() {
+    let dir = TempDir::new("bpm-choice");
+    let file = dir.0.join("library.db");
+    let tracks = ["a.wav", "b.wav", "c.wav"].map(|name| dir.wav(name, 1));
+    let mut state = State::with_library(Some(file.clone()));
+    use_library(&mut state, &tracks.each_ref());
+    for path in &tracks[..2] {
+        let mut analysis = TrackAnalysis::new(FileFingerprint::from_path(path).unwrap());
+        analysis.set_bpm(140.0, 1.0);
+        state
+            .analysis_cache
+            .insert(path.clone(), analysis.fingerprint, analysis);
+    }
+    assert_eq!(state.library_bpm_multiplier(&tracks[2]), None);
+    state.library_set_bpm_multiplier(&tracks[1..], BpmMultiplier::Half);
+    let row = state.library_row_view(row_of(&state, &tracks[1])).unwrap();
+    assert_eq!(row.bpm_text, "70", "{}", state.status);
+    assert!(state.flush_library_save_now(), "{}", state.status);
+    let saved = LibraryDb::open(&file).unwrap().load().unwrap().analysis;
+    let stored = |path| saved.get(path).map(|analysis| analysis.bpm_multiplier);
+    assert_eq!(stored(&tracks[0]), Some(BpmMultiplier::Normal));
+    assert_eq!(stored(&tracks[1]), Some(BpmMultiplier::Half));
+    assert_eq!(stored(&tracks[2]), None);
+}

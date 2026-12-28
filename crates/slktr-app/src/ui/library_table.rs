@@ -12,7 +12,8 @@ use super::theme::{
 use super::tooltip::TooltipExt;
 use crate::drop_files::{DropTarget, TrackDragPayload, accepts_folder_or_audio};
 use crate::track_meta::{
-    HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus, SortDirection,
+    BpmMultiplier, HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus,
+    SortDirection,
 };
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
@@ -807,6 +808,71 @@ fn track_menu(
             state.library_action(LibraryAction::AddToPrepare(paths));
         },
     ));
+    let bpm_path = path.to_path_buf();
+    let current_bpm = state.library_bpm_multiplier(path);
+    let bpm_known = current_bpm.is_some();
+    let bpm_buttons = [
+        (
+            "library-menu-bpm-half",
+            "×0.5",
+            "BPM ×0.5",
+            BpmMultiplier::Half,
+        ),
+        (
+            "library-menu-bpm-normal",
+            "×1",
+            "BPM ×1",
+            BpmMultiplier::Normal,
+        ),
+        (
+            "library-menu-bpm-double",
+            "×2",
+            "BPM ×2",
+            BpmMultiplier::Double,
+        ),
+    ]
+    .into_iter()
+    .map(|(key, caption, accessible, multiplier)| {
+        let target = bpm_path.clone();
+        let mut button = super::controls::popover_segmented_button(
+            p,
+            key,
+            caption,
+            current_bpm == Some(multiplier),
+            p.amber,
+            move |state: &mut State| {
+                let paths = state.menu_paths(&target);
+                state.library_set_bpm_multiplier(&paths, multiplier);
+            },
+        )
+        .h(20.0)
+        .min_h(20.0)
+        .px(5.0)
+        .label(accessible);
+        if bpm_known {
+            button = button.tooltip(TooltipId::LibraryBpmMultiplier);
+        } else {
+            button = button
+                .disabled(true)
+                .opacity(0.42)
+                .tooltip_with_note(TooltipId::LibraryBpmMultiplier, "Analyze the track first.");
+        }
+        button
+    });
+    rows.push(
+        row()
+            .key("library-menu-bpm")
+            .role("group")
+            .label("BPM")
+            .w_full()
+            .h(MENU_ROW_H)
+            .min_h(MENU_ROW_H)
+            .px(8.0)
+            .gap(4.0)
+            .items_center()
+            .child(label("BPM", TYPE_META, 750.0, p.muted).grow(1.0).min_w(0.0))
+            .children(bpm_buttons),
+    );
     let submenu = path.to_path_buf();
     rows.push(
         menu_item(

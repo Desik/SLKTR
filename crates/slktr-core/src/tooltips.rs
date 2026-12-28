@@ -76,7 +76,7 @@ tooltip_ids! {
     FullscreenToggle, WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
     PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle, WaveformColorPreset,
-    IsolatorMode,
+    IsolatorMode, KeyNotation,
     // Decks
     DeckPlay, DeckCue, DeckSync, DeckKeyLock, DeckPitchFader, DeckPitchReset, DeckPitchRange,
     DeckNudgeBack, DeckNudgeForward, DeckBeatJumpBack, DeckBeatJumpForward, DeckBeatJumpSize,
@@ -91,9 +91,9 @@ tooltip_ids! {
     MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
     LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryEnterTarget,
-    LibraryQueueToggle, LibraryNewCrate, LibraryNewSmartCrate,
+    LibraryBpmMultiplier, LibraryQueueToggle, LibraryNewCrate, LibraryNewSmartCrate,
     LibraryCrateItem, LibraryAnalyze, LibrarySortColumn, QueueAutoDjNext, QueueClear,
-    QueueRemoveItem, SamplerPad, SamplerPadClear, SamplerGain, SamplerBank,
+    QueueClearPlayed, QueueRemoveItem, SamplerPad, SamplerPadClear, SamplerGain, SamplerBank,
     // Sound system FX rack
     FxTapeEchoToggle, FxTapeEchoTime, FxTapeEchoFeedback, FxTapeEchoMix, FxTapeEchoFilter,
     FxReverbToggle, FxReverbDecay, FxReverbDamp, FxReverbMix, FxDubFilterToggle, FxDubFilterFreq,
@@ -463,6 +463,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Choose which deck loads the selected track when you press Enter. Click to switch decks.",
             "Enter",
         ),
+        Id::LibraryBpmMultiplier => tip(
+            "BPM half or double",
+            "Correct a tempo that SLKTR found at half or double speed. Sync and loops use it too.",
+        ),
         Id::LibraryQueueToggle => key(
             "Show queue",
             "Open or close the list of tracks waiting to play.",
@@ -492,6 +496,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "F5",
         ),
         Id::QueueClear => tip("Clear queue", "Remove every track waiting in the queue."),
+        Id::QueueClearPlayed => tip(
+            "Clear played tracks",
+            "Let AutoDJ pick tracks marked PLAYED again.",
+        ),
         Id::QueueRemoveItem => tip("Remove from queue", "Take this track out of the queue."),
         Id::SamplerPad => key(
             "Sample pad",
@@ -691,6 +699,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::IsolatorMode => tip(
             "Isolator mode",
             "Choose the sound bands of both decks. System has four bands and the most boost, Club has four bands, and Standard has three bands and a filter.",
+        ),
+        Id::KeyNotation => tip(
+            "Key notation",
+            "Choose how SLKTR shows musical keys: STANDARD, CAMELOT or OPEN KEY.",
         ),
     }
 }

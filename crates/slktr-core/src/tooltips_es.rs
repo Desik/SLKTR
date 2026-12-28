@@ -379,6 +379,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Elige qué plato carga la pista seleccionada al pulsar ENTER. Haz clic para cambiar de plato.",
             "Enter",
         )),
+        Id::LibraryBpmMultiplier => Some(tip(
+            "BPM a la mitad o al doble",
+            "Corrige un tempo que SLKTR detectó a la mitad o al doble. La sincronización y los bucles también lo usan.",
+        )),
         Id::LibraryQueueToggle => Some(key(
             "Mostrar cola",
             "Abre o cierra la lista de pistas que esperan para sonar.",
@@ -414,6 +418,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         Id::QueueClear => Some(tip(
             "Vaciar cola",
             "Quita todas las pistas que esperan en la cola.",
+        )),
+        Id::QueueClearPlayed => Some(tip(
+            "Borrar pistas reproducidas",
+            "Permite que AutoDJ vuelva a elegir las pistas marcadas como reproducidas.",
         )),
         Id::QueueRemoveItem => Some(tip("Quitar de la cola", "Saca esta pista de la cola.")),
         Id::SamplerPad => Some(key(
@@ -699,6 +707,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         Id::IsolatorMode => Some(tip(
             "Modo del aislador",
             "Elige las bandas de sonido de los dos platos. System tiene cuatro bandas y el mayor realce, Club tiene cuatro bandas y Standard tiene tres bandas y un filtro.",
+        )),
+        Id::KeyNotation => Some(tip(
+            "Notación de tonalidad",
+            "Elige cómo SLKTR muestra las tonalidades: STANDARD, CAMELOT u OPEN KEY.",
         )),
     }
 }

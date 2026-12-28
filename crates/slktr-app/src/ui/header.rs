@@ -16,6 +16,7 @@ use super::tooltip::TooltipExt;
 use crate::overlays::HamburgerPane;
 use crate::params::{IsolatorMode, ParamId};
 use crate::preset::{ConsoleMode, LayoutMode};
+use crate::track_meta::KeyNotation;
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
 use slktr_core::tooltips::{Locale, TooltipId};
@@ -1005,6 +1006,38 @@ fn isolator_row(state: &State, p: &Palette) -> El {
         .children(pills)
 }
 
+/// `KEYS  STANDARD | CAMELOT | OPEN KEY`, for the General section of the main menu.
+fn keys_row(state: &State, p: &Palette) -> El {
+    let pills = [
+        (KeyNotation::Standard, "hamburger-keys-standard"),
+        (KeyNotation::Camelot, "hamburger-keys-camelot"),
+        (KeyNotation::OpenKey, "hamburger-keys-open"),
+    ]
+    .map(|(notation, key)| {
+        super::controls::popover_segmented_button(
+            p,
+            key,
+            notation.label(),
+            state.settings.key_notation == notation,
+            p.violet,
+            move |state: &mut State| state.set_key_notation(notation),
+        )
+        .label(format!("Key notation: {}", notation.label()))
+        .tooltip(TooltipId::KeyNotation)
+    });
+    row()
+        .key("hamburger-keys-row")
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .child(
+            label("KEYS", TYPE_BUTTON_SMALL, 700.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(pills)
+}
+
 /// Compact one-row waveform color mode (`MONO` / `3-BAND`) and drawing style (`CONT` / `BARS`)
 /// selector inside the hamburger menu's GENERAL section.
 fn waveform_row(state: &State, p: &Palette) -> El {
@@ -1105,7 +1138,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
     let pane = state.hamburger_pane()?;
     let p = palette(state.settings.theme);
     let anchor = state.hamburger_anchor();
-    let [window_w, _window_h] = state.window_size();
+    let [window_w, window_h] = state.window_size();
     let menu_x = if anchor[2] > 0.0 {
         anchor[0].clamp(6.0, (window_w - MENU_W - 6.0).max(6.0))
     } else {
@@ -1156,12 +1189,15 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             p.violet,
         ));
 
+    // Tighter rows on a short window, so the whole menu shows without scrolling.
+    let row_gap = if window_h < 760.0 { 4.0 } else { 6.0 };
     let general_section = col()
         .w_full()
-        .gap(6.0)
+        .gap(row_gap)
         .child(super::controls::popover_section_header(p, "GENERAL"))
         .child(super::autodj_popover::curve_controls(state))
         .child(isolator_row(state, p))
+        .child(keys_row(state, p))
         .child(super::tooltip::tooltip_mode_row(state, p))
         .child(language_row(state, p))
         .child(waveform_row(state, p))
@@ -1290,7 +1326,12 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
             .tooltip(TooltipId::ResetLibrary)
         });
 
+    // If the window is still too short, the card scrolls instead of running past the bottom.
+    let max_h = (window_h - menu_y - 6.0).max(0.0);
     let card = super::controls::popover_shell("hamburger-menu-popover", p, MENU_W)
+        .max_h(max_h)
+        .shrink_by(0.0)
+        .scroll(rune::ScrollSpec::default())
         .child(audio_section)
         .child(super::controls::popover_divider(p))
         .child(general_section)

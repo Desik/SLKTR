@@ -45,8 +45,8 @@ use crate::art_cache::ArtCache;
 #[cfg(test)]
 use crate::crate_list::CrateEntry;
 use crate::crate_list::{
-    CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
-    DEFAULT_BPM_WINDOW_PCT, VirtualTrackId, scan_folder,
+    CrateList, CrateReference, CrateRow, CrateScanResult, CrateSort, DEFAULT_BPM_WINDOW_PCT,
+    VirtualTrackId, scan_folder,
 };
 use crate::db::{LibraryDb, LibrarySnapshot};
 use crate::drop_files::{
@@ -56,7 +56,8 @@ use crate::drop_files::{
 };
 use crate::track_meta::{
     ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
-    ImportedCrate, ImportedPlaylist, TrackAnalysis, TrackAnalysisCache, path_cache_key,
+    ImportedCrate, ImportedPlaylist, KeyNotation, TrackAnalysis, TrackAnalysisCache,
+    path_cache_key,
 };
 #[cfg(test)]
 use crate::track_meta::{BeatGrid, ImportSource, ImportedTrack};
@@ -6429,77 +6430,51 @@ impl State {
         crate_list.analysis_for_row_with(&self.analysis_cache, row)
     }
 
-    /// Analysis for the drawer's selected row. Pure; safe during rendering.
-    pub fn selected_analysis(&self, deck: usize) -> Option<&TrackAnalysis> {
-        let deck = self.crate_deck_target(deck);
-        let list = self.crate_for(deck);
-        let reference = self.crate_reference_for(deck);
-        let row = list.selected_target_row(&self.analysis_cache, reference)?;
-        self.analysis_for_row(list, &row)
+    /// The half/double choice of a library track, or `None` while its BPM is unknown.
+    pub fn library_bpm_multiplier(&self, path: &Path) -> Option<BpmMultiplier> {
+        self.analysis_cache
+            .get(path)
+            .or_else(|| self.library.imported_analysis(path))
+            .filter(|analysis| analysis.bpm.is_some())
+            .map(|analysis| analysis.bpm_multiplier)
     }
 
-    /// The selected row's BPM override for the drawer button. Pure.
-    pub fn selected_bpm_multiplier(&self, deck: usize) -> BpmMultiplier {
-        self.selected_analysis(deck)
-            .map_or(BpmMultiplier::Normal, |analysis| analysis.bpm_multiplier)
-    }
-
-    /// Cycles the selected track's 0.5x / 1x / 2x override in the shared cache. This is a user
-    /// action, so reading the fingerprint here is allowed.
-    pub fn cycle_selected_bpm_multiplier(&mut self, deck: usize) {
-        let deck = deck.min(1);
-        let Some((path, virtual_id, missing)) = self.selected_crate_target(deck) else {
-            self.status = "Select a track before changing its BPM multiplier.".into();
-            return;
-        };
-        if missing {
-            self.status = "Can't change BPM for a missing file.".into();
-            return;
-        }
-        if self.analysis_cache.get(&path).is_none() {
-            let Some(fingerprint) = FileFingerprint::from_path(&path) else {
-                self.status = format!("Could not read {} for BPM analysis.", path.display());
-                return;
-            };
-            let mut analysis = virtual_id
-                .as_ref()
-                .and_then(|id| self.crate_for(deck).virtual_track_analysis(id).cloned())
-                .unwrap_or_default();
-            analysis.fingerprint = fingerprint;
-            self.analysis_cache
-                .insert(path.clone(), fingerprint, analysis);
-        }
-        if let Some(analysis) = self.analysis_cache.get_mut(&path) {
-            let multiplier = analysis.cycle_bpm_multiplier();
-            let bpm = analysis.bpm_text();
-            self.republish_analysis_for_path(&path);
-            self.library.invalidate_indexes();
-            self.save_crate();
-            self.status = if bpm == "—" {
-                format!("BPM multiplier: {}.", multiplier.label())
-            } else {
-                format!("BPM multiplier: {} ({bpm} BPM).", multiplier.label())
-            };
-            return;
-        }
-        if let Some(id) = virtual_id {
-            let multiplier = self
-                .crate_for_mut(deck)
-                .virtual_track_analysis_mut(&id)
-                .map(TrackAnalysis::cycle_bpm_multiplier);
-            if let Some(multiplier) = multiplier {
-                self.library.invalidate_indexes();
-                self.save_crate();
-                self.status = format!("BPM multiplier: {}.", multiplier.label());
-                return;
+    /// Halves, doubles or restores the BPM of library tracks. Tracks without a BPM are left out.
+    /// This is a user action, so reading a fingerprint here is allowed.
+    pub fn library_set_bpm_multiplier(&mut self, paths: &[PathBuf], multiplier: BpmMultiplier) {
+        let mut changed = 0;
+        for path in paths {
+            if self.library_bpm_multiplier(path).is_none() {
+                continue;
+            }
+            if self.analysis_cache.get(path).is_none() {
+                // Only the imported crate knows this BPM so far.
+                let imported = self.library.imported_analysis(path).cloned();
+                let Some((analysis, fingerprint)) = imported.zip(FileFingerprint::from_path(path))
+                else {
+                    continue;
+                };
+                self.analysis_cache
+                    .insert(path.clone(), fingerprint, analysis);
+            }
+            if let Some(analysis) = self.analysis_cache.get_mut(path) {
+                analysis.bpm_multiplier = multiplier;
+                self.republish_analysis_for_path(path);
+                changed += 1;
             }
         }
-        self.status = "No analysis is available for this track yet.".into();
+        if changed == 0 {
+            self.status = "Analyze the track before changing its BPM.".into();
+            return;
+        }
+        self.library.invalidate_indexes();
+        self.save_crate();
+        self.status = format!("BPM {} on {changed} track(s).", multiplier.label());
     }
 
-    pub fn cycle_key_notation(&mut self) {
-        self.settings.key_notation = self.settings.key_notation.next();
-        let label = self.settings.key_notation.label();
+    pub fn set_key_notation(&mut self, notation: KeyNotation) {
+        self.settings.key_notation = notation;
+        let label = notation.label();
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => format!("Key notation: {label}."),
             Err(error) => format!("Key notation: {label}; could not save settings: {error}"),
@@ -6753,26 +6728,6 @@ impl State {
         }
         self.bulk_analysis = Some(job);
         false
-    }
-
-    fn selected_crate_target(
-        &self,
-        deck: usize,
-    ) -> Option<(PathBuf, Option<VirtualTrackId>, bool)> {
-        let deck = self.crate_deck_target(deck);
-        let list = self.crate_for(deck);
-        let reference = self.crate_reference_for(deck);
-        let row = list.selected_target_row(&self.analysis_cache, reference)?;
-        match row.kind {
-            CrateRowKind::Track { index } => list
-                .entries
-                .get(index)
-                .map(|entry| (entry.path.clone(), None, false)),
-            CrateRowKind::VirtualTrack { id } => list
-                .virtual_track(&id)
-                .map(|track| (track.path.clone(), Some(id), track.missing)),
-            _ => None,
-        }
     }
 
     /// Imports a Rekordbox XML, Serato crate or M3U on a worker thread. The file dialog and

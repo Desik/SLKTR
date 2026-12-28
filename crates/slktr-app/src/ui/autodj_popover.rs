@@ -191,6 +191,33 @@ fn auto_card(state: &State, p: &Palette) -> El {
             ),
         );
 
+    let played = state.played_count();
+    let played_caption = format!("PLAYED ({played})");
+    let clear_played = popover_segmented_button(
+        p,
+        "autodj-clear-played",
+        "CLEAR",
+        false,
+        p.amber,
+        |state: &mut State| state.clear_played(),
+    )
+    .min_w(44.0);
+    let clear_played = if played == 0 {
+        clear_played
+            .disabled(true)
+            .opacity(0.42)
+            .tooltip_with_note(TooltipId::QueueClearPlayed, "No played tracks yet.")
+    } else {
+        clear_played.tooltip(TooltipId::QueueClearPlayed)
+    };
+    let played_row = row()
+        .key("autodj-played-row")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(popover_section_header(p, &played_caption).grow(1.0))
+        .child(clear_played);
+
     let next_label = state.autodj.next_label(state);
     let footer = row().w_full().items_center().gap(6.0).child(
         mono(next_label.clone(), 9.0, 700.0, p.ink)
@@ -203,6 +230,7 @@ fn auto_card(state: &State, p: &Palette) -> El {
     popover_shell("auto-popover", p, POPOVER_W)
         .child(type_list)
         .child(trim_row)
+        .child(played_row)
         .child(popover_divider(p))
         .child(footer)
 }
