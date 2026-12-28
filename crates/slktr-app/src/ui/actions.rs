@@ -70,15 +70,15 @@ pub(crate) fn choose_crate_folder(tx: &mut Tx) {
     });
 }
 
-/// Chooses a search folder for missing virtual-track relinking. The directory walk runs on a
+/// Chooses the folder to search for missing tracks. The directory walk runs on a
 /// `State` worker thread; this callback only forwards the selected folder.
 pub(crate) fn relink_crate(tx: &mut Tx) {
     let options = FileDialogOptions {
-        title: "Relink missing virtual tracks".into(),
+        title: "Find missing tracks in this folder".into(),
         ..Default::default()
     };
     tx.open_folder(options, |state: &mut State, result, _| match result {
-        Ok(Some(path)) => state.relink_active_crate_missing(path),
+        Ok(Some(path)) => state.relink_missing(path),
         Ok(None) => state.status = "Relink folder selection cancelled.".into(),
         Err(error) => state.status = format!("Relink folder dialog error: {error}"),
     });

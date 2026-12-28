@@ -2,6 +2,7 @@
 //! when that thread dies.
 
 use super::*;
+use crate::importers::TrackMove;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -89,10 +90,24 @@ pub(crate) fn open_library(
     Ok((db, snapshot))
 }
 
+/// Checks which paths are gone on a named thread, so a dead or slow drive never blocks the UI
+/// or the save thread. Sends back the paths that do not exist.
+pub(crate) fn check_files(paths: Vec<PathBuf>) -> std::io::Result<Receiver<Vec<PathBuf>>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("slktr-file-check".to_owned())
+        .spawn(move || {
+            let missing = paths.into_iter().filter(|path| !path.exists()).collect();
+            let _ = sender.send(missing);
+        })?;
+    Ok(receiver)
+}
+
 pub(crate) enum LibraryJob {
     Loaded(usize, u64, PathBuf),
     SetDuration(PathBuf, f64),
     Validate(ValidationBatch),
+    MoveTracks(Vec<TrackMove>),
     Save(u64, Box<LibrarySnapshot>),
     /// Save this state, then re-read the database. The result stays a candidate baseline.
     Reload {
@@ -108,6 +123,7 @@ pub(crate) enum LibraryJob {
 pub(crate) enum LibraryResult {
     Loaded(usize, u64, PathBuf, Option<FileFingerprint>),
     Invalid(ValidationBatch),
+    Moved(Result<Vec<TrackMove>, String>),
     Saved(u64, Result<(), String>),
     Reloaded {
         version: u64,
@@ -150,10 +166,33 @@ impl LibraryWorker {
                             continue;
                         }
                         LibraryJob::Validate(mut paths) => {
+                            // A missing file is not a changed one: keep its analysis and hot cues
+                            // until RELINK finds it again.
                             paths.retain(|(path, expected)| {
-                                FileFingerprint::from_path(path) != Some(*expected)
+                                FileFingerprint::from_path(path)
+                                    .is_some_and(|current| current != *expected)
                             });
                             LibraryResult::Invalid(paths)
+                        }
+                        LibraryJob::MoveTracks(moves) => {
+                            candidate = None;
+                            let result = match store.as_ref() {
+                                None => Err(unavailable()),
+                                Some(store) => {
+                                    let mut store = lock(store);
+                                    match store.db.move_tracks(&moves) {
+                                        Ok(_) => {
+                                            store.baseline.library.move_tracks(&moves);
+                                            store.baseline.decks[0].move_tracks(&moves);
+                                            store.baseline.decks[1].move_tracks(&moves);
+                                            store.baseline.analysis.move_tracks(&moves);
+                                            Ok(moves)
+                                        }
+                                        Err(error) => Err(error),
+                                    }
+                                }
+                            };
+                            LibraryResult::Moved(result)
                         }
                         LibraryJob::Save(version, snapshot) => {
                             candidate = None;
@@ -459,7 +498,8 @@ impl State {
                 }
             };
         }
-        if self.persistence.save.is_due(Instant::now()) {
+        // Memory still has the old paths until the answer to a RELINK arrives.
+        if self.persistence.save.is_due(Instant::now()) && !self.relink_saving() {
             changed |= !self.start_library_save();
         }
         changed
@@ -515,6 +555,7 @@ impl State {
             format!("The library worker stopped ({fault}). It restarts when needed.")
         };
         self.fail_ipc_reload("Library worker stopped");
+        self.finish_relink(Err("the library worker stopped".into()));
         // It may have died before answering for a freshly loaded deck.
         for deck in 0..2 {
             if let Some(path) = self.deck_track_paths[deck].as_deref() {
@@ -531,6 +572,10 @@ impl State {
         }
         // A worker that died unnoticed must not take this save with it.
         self.poll_library_io();
+        if self.relink_saving() {
+            let _ = self.persistence.send(LibraryJob::Barrier);
+            self.drain_library_worker();
+        }
         self.persistence.edited(Duration::ZERO);
         if self.start_library_save() {
             let _ = self.persistence.send(LibraryJob::Barrier);

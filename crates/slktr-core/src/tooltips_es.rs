@@ -379,6 +379,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Elige qué plato carga la pista seleccionada al pulsar ENTER. Haz clic para cambiar de plato.",
             "Enter",
         )),
+        Id::LibraryRelink => Some(tip(
+            "Volver a vincular pistas faltantes",
+            "Elige la carpeta donde ahora está tu música. SLKTR busca cada pista faltante por su nombre de archivo.",
+        )),
         Id::LibraryBpmMultiplier => Some(tip(
             "BPM a la mitad o al doble",
             "Corrige un tempo que SLKTR detectó a la mitad o al doble. La sincronización y los bucles también lo usan.",

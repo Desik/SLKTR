@@ -253,3 +253,88 @@ fn halving_the_bpm_changes_the_chosen_tracks_and_is_saved() {
     assert_eq!(stored(&tracks[1]), Some(BpmMultiplier::Half));
     assert_eq!(stored(&tracks[2]), None);
 }
+
+/// Gap 2. A folder moved on disk: nothing the DJ made may be lost, before or after RELINK.
+#[test]
+fn relink_finds_moved_folder_tracks_and_keeps_everything_about_them() {
+    let dir = TempDir::new("relink-folder");
+    let (before, after) = (dir.0.join("before"), dir.0.join("after"));
+    std::fs::create_dir_all(&before).unwrap();
+    std::fs::create_dir_all(&after).unwrap();
+    let place = |name: &str| {
+        let path = before.join(name);
+        std::fs::rename(dir.wav(name, 1), &path).unwrap();
+        path
+    };
+    let (kept, lost) = (place("kept.wav"), place("lost.wav"));
+    let file = dir.0.join("library.db");
+    let mut state = State::with_library(Some(file.clone()));
+    use_library(&mut state, &[&kept, &lost]);
+    let mut analysis = TrackAnalysis::new(FileFingerprint::from_path(&kept).unwrap());
+    analysis.set_bpm(140.0, 1.0);
+    analysis.tags = vec!["steppers".into()];
+    analysis.hot_cues = vec![HotCue {
+        position_seconds: 0.5,
+        ..HotCue::default()
+    }];
+    state
+        .analysis_cache
+        .insert(kept.clone(), analysis.fingerprint, analysis);
+    state.library.prepare = vec![lost.clone(), kept.clone()];
+    state.library_action(LibraryAction::CreateCrate("Dubs".into()));
+    state
+        .library
+        .add_tracks_to_crate("Dubs", vec![kept.clone()]);
+    state.save_crate();
+
+    state.library_select_sidebar(track_meta::LibrarySidebarSelection::AllTracks);
+
+    let moved = after.join("kept.wav");
+    std::fs::rename(&kept, &moved).unwrap();
+    std::fs::remove_file(&lost).unwrap();
+    // A rescan used to throw the cues away here.
+    state.validate_analysis_cache_under(&before);
+    state.start_file_check();
+    poll_until(&mut state, "file check", |state| {
+        state.file_check.is_none() && state.library.is_file_missing(&kept)
+    });
+    assert!(state.analysis_cache.get(&kept).is_some());
+    assert!(
+        state
+            .library_row_view(row_of(&state, &kept))
+            .unwrap()
+            .missing
+    );
+
+    state.relink_missing(after.clone());
+    poll_until(&mut state, "relink", |state| state.relink_job.is_none());
+    assert_eq!(
+        state.status,
+        "Relinked 1 track(s). 1 not found in that folder."
+    );
+    assert!(
+        !state
+            .library_row_view(row_of(&state, &moved))
+            .unwrap()
+            .missing
+    );
+    assert!(
+        state
+            .library_row_view(row_of(&state, &lost))
+            .unwrap()
+            .missing
+    );
+
+    assert!(state.flush_library_save_now(), "{}", state.status);
+    let saved = LibraryDb::open(&file).unwrap().load().unwrap();
+    let cues = |analysis: &TrackAnalysis| (analysis.hot_cues.len(), analysis.tags.len());
+    assert_eq!(saved.analysis.get(&moved).map(cues), Some((1, 1)));
+    assert!(saved.analysis.get(&kept).is_none());
+    assert_eq!(saved.library.prepare, [lost.clone(), moved.clone()]);
+    assert_eq!(
+        saved.library.custom_crates[0].tracks,
+        std::slice::from_ref(&moved)
+    );
+    let paths: Vec<_> = saved.library.entries.iter().map(|e| &e.path).collect();
+    assert_eq!(paths, [&moved, &lost]);
+}

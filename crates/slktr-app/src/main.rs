@@ -412,14 +412,52 @@ struct ManualAnalysisEdits {
     hot_cues: bool,
 }
 
+/// What a RELINK search found below the chosen folder.
 struct RelinkResult {
-    crates: Vec<(String, ImportedCrate)>,
+    /// Imported crates of decks A and B, by crate id.
+    crates: [Vec<(String, ImportedCrate)>; 2],
     fingerprints: HashMap<PathBuf, FileFingerprint>,
+    /// Tracks that came from a folder.
+    local: importers::RelinkSearch,
 }
 
-struct RelinkJob {
-    deck: usize,
-    receiver: Receiver<Result<RelinkResult, String>>,
+/// RELINK runs in two steps: a search on its own thread, then one database write. Memory changes
+/// only after that write, and no other save starts before it.
+enum RelinkJob {
+    Searching(Receiver<RelinkResult>),
+    Saving(RelinkReport),
+}
+
+/// Counts for the message at the end.
+#[derive(Default)]
+struct RelinkReport {
+    relinked: usize,
+    not_found: usize,
+    /// No file fits for certain, so none was chosen.
+    ambiguous: usize,
+    /// The file is in the library already, with cues, tags or a crate of its own.
+    occupied: usize,
+    /// The folder was too large to search completely.
+    incomplete: bool,
+}
+
+impl RelinkReport {
+    fn text(&self) -> String {
+        let mut text = format!("Relinked {} track(s).", self.relinked);
+        for (count, note) in [
+            (self.not_found, "not found in that folder"),
+            (self.ambiguous, "skipped: no certain match"),
+            (self.occupied, "skipped: already in the library"),
+        ] {
+            if count > 0 {
+                text.push_str(&format!(" {count} {note}."));
+            }
+        }
+        if self.incomplete {
+            text.push_str(" The folder is very large. Choose a smaller one to search the rest.");
+        }
+        text
+    }
 }
 
 #[derive(Clone)]
@@ -938,6 +976,10 @@ pub struct State {
     import_rx: Option<Receiver<Result<ImportedCrate, String>>>,
     pending_import_deck: usize,
     relink_job: Option<RelinkJob>,
+    /// Looks for tracks whose file is gone, on its own thread.
+    file_check: Option<Receiver<Vec<PathBuf>>>,
+    /// The library changed during a check, so another one follows.
+    file_check_again: bool,
     pub(crate) bulk_analysis: Option<BulkAnalysisJob>,
     /// The file on each deck, used to republish clock analysis. A load in progress keeps its own
     /// path in its [`DeckLoad`] and replaces this one only when it lands.
@@ -1629,6 +1671,8 @@ impl State {
             import_rx: None,
             pending_import_deck: 0,
             relink_job: None,
+            file_check: None,
+            file_check_again: false,
             bulk_analysis: None,
             deck_track_paths: [None, None],
             drag_hover: DropHover::default(),
@@ -1835,6 +1879,7 @@ impl State {
         if let Some(notice) = state.engine.take_skipped_asio_notice() {
             state.status = notice;
         }
+        state.start_file_check();
         state.sync_single_deck_audio();
         state.rebuild_library_cache();
         for deck in 0..2 {
@@ -3113,7 +3158,7 @@ impl State {
             return;
         };
         if row.missing {
-            self.status = format!("Track missing on disk: {}", row.title);
+            self.status = format!("{} is missing. Use RELINK to find it.", row.title);
             return;
         }
         self.load_track(deck, row.path);
@@ -3518,7 +3563,7 @@ impl State {
 
     pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
         if let Some(row) = self.library_row_view(index) {
-            self.status = format!("Choose folder to relink missing track: {}", row.title);
+            self.status = format!("Choose the folder where {} is now.", row.title);
         }
         ui::actions::relink_crate(tx);
     }
@@ -6538,35 +6583,53 @@ impl State {
         self.bulk_analysis.is_some()
     }
 
-    /// Drawer RELINK entry point: searches every virtual crate in the active deck's crate for
-    /// missing tracks below `root` on a worker thread, then applies results on the UI thread.
-    pub fn relink_active_crate_missing(&mut self, root: PathBuf) {
+    /// True from sending moved tracks to the database until memory has them too. A save in between
+    /// would write the old paths back.
+    pub(crate) fn relink_saving(&self) -> bool {
+        matches!(self.relink_job, Some(RelinkJob::Saving(_)))
+    }
+
+    /// RELINK: looks below `root` for every missing track, from folders and from imported crates.
+    pub fn relink_missing(&mut self, root: PathBuf) {
         if self.relink_job.is_some() {
             self.status = "Wait for the current relink to finish.".into();
             return;
         }
-        let deck = self.active_crate_deck();
-        if !self.crate_for(deck).has_missing_virtual_tracks() {
-            self.status = format!(
-                "Crate {} has no missing virtual tracks to relink.",
-                if deck == 0 { "A" } else { "B" }
-            );
+        let missing: Vec<_> = self
+            .library
+            .entries
+            .iter()
+            .filter(|entry| self.library.is_file_missing(&entry.path))
+            .map(|entry| importers::MissingTrack {
+                path: entry.path.clone(),
+                size: self
+                    .analysis_cache
+                    .fingerprint(&entry.path)
+                    .filter(|stored| !stored.is_empty())
+                    .map(|stored| stored.size),
+                duration: entry.duration,
+            })
+            .collect();
+        let lists = [&self.crate_a, &self.crate_b];
+        if missing.is_empty() && !lists.iter().any(|list| list.has_missing_virtual_tracks()) {
+            self.status = "No tracks are missing.".into();
             return;
         }
-        let snapshots = self.crate_for(deck).virtual_relink_snapshots();
+        let mut crates = lists.map(CrateList::virtual_relink_snapshots);
         let (sender, receiver) = mpsc::channel();
-        self.relink_job = Some(RelinkJob { deck, receiver });
-        self.library_visible = true;
-        self.crate_deck = deck;
-        self.status = format!("Relinking missing tracks below {}…", root.display());
+        self.status = format!("Looking for missing tracks in {}…", root.display());
         let spawned = std::thread::Builder::new()
             .name("slktr-relink".to_owned())
             .spawn(move || {
-                let mut relinked = Vec::with_capacity(snapshots.len());
+                let files = importers::FileIndex::below(&root);
+                // The drive may be back since the last check.
+                let mut missing = missing;
+                missing.retain(|track: &importers::MissingTrack| !track.path.exists());
+                let local = importers::find_moved_tracks(&missing, &files);
                 let mut fingerprints = HashMap::new();
-                for (crate_id, mut imported) in snapshots {
+                for (_, imported) in crates.iter_mut().flatten() {
                     let missing: Vec<_> = imported.all_tracks().iter().map(|t| t.missing).collect();
-                    importers::relink_missing_tracks(&mut imported, Some(&root));
+                    importers::relink_from_index(imported, &files);
                     for (was_missing, track) in missing.into_iter().zip(imported.all_tracks()) {
                         if was_missing
                             && !track.missing
@@ -6575,66 +6638,177 @@ impl State {
                             fingerprints.insert(track.path.clone(), fp);
                         }
                     }
-                    relinked.push((crate_id, imported));
                 }
-                let _ = sender.send(Ok(RelinkResult {
-                    crates: relinked,
+                let _ = sender.send(RelinkResult {
+                    crates,
                     fingerprints,
-                }));
+                    local,
+                });
             });
-        if spawned.is_err() {
-            self.relink_job = None;
-            self.status = "Could not start the relink worker.".into();
+        match spawned {
+            Ok(_) => self.relink_job = Some(RelinkJob::Searching(receiver)),
+            Err(_) => self.status = "Could not start the search for missing tracks.".into(),
         }
     }
 
     fn poll_relink(&mut self) -> bool {
-        let event = self
-            .relink_job
-            .as_ref()
-            .and_then(|job| match job.receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("relink worker stopped unexpectedly".to_owned()))
-                }
-            });
-        let Some(result) = event else {
+        let Some(RelinkJob::Searching(receiver)) = &self.relink_job else {
             return false;
         };
-        let job = self.relink_job.take().expect("relink job exists");
-        let deck = job.deck.min(1);
-        match result {
-            Ok(relinked) => {
-                let resolved = self
-                    .crate_for_mut(deck)
-                    .apply_relinked_virtual_crates(relinked.crates);
-                let still_missing = self.crate_for(deck).missing_virtual_track_count();
-                let mut queued = 0;
-                for path in &resolved {
-                    if let Some(&fingerprint) = relinked.fingerprints.get(path)
-                        && self.queue_analysis(path.clone(), fingerprint, None)
-                    {
-                        queued += 1;
-                    }
-                    self.republish_analysis_for_path(path);
-                }
-                if !resolved.is_empty() {
-                    self.save_crate();
-                }
-                let mut status = format!(
-                    "Relinked {} track(s); {} still missing.",
-                    resolved.len(),
-                    still_missing
-                );
-                if queued > 0 {
-                    status.push_str(&format!(" Queued {queued} for analysis."));
-                }
-                self.status = status;
+        // A reload brings its own copy of the library. Relink that one.
+        if self.ipc_reload_in_flight() {
+            return false;
+        }
+        let found = match receiver.try_recv() {
+            Ok(found) => found,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.relink_job = None;
+                self.status = "The search for missing tracks stopped. Nothing changed.".into();
+                return true;
             }
-            Err(error) => self.status = format!("Relink failed: {error}"),
+        };
+        self.relink_job = None;
+        let mut report = RelinkReport {
+            not_found: found.local.not_found,
+            ambiguous: found.local.ambiguous,
+            incomplete: found.local.incomplete,
+            ..RelinkReport::default()
+        };
+        for (deck, crates) in found.crates.into_iter().enumerate() {
+            let resolved = self
+                .crate_for_mut(deck)
+                .apply_relinked_virtual_crates(crates);
+            report.relinked += resolved.len();
+            report.not_found += self.crate_for(deck).missing_virtual_track_count();
+            for path in &resolved {
+                if let Some(&fingerprint) = found.fingerprints.get(path) {
+                    self.queue_analysis(path.clone(), fingerprint, None);
+                }
+                self.republish_analysis_for_path(path);
+            }
+        }
+        if report.relinked > 0 {
+            self.save_crate();
+        }
+        let mut moves = found.local.moves;
+        let all = moves.len();
+        let with_work = self.tracks_with_user_work();
+        moves.retain(|found| !with_work.contains(&path_cache_key(&found.new)));
+        report.occupied = all - moves.len();
+        if moves.is_empty() {
+            self.status = report.text();
+            return true;
+        }
+        match self.persistence.send(LibraryJob::MoveTracks(moves)) {
+            Ok(()) => {
+                self.status = "Saving the relinked tracks…".into();
+                self.relink_job = Some(RelinkJob::Saving(report));
+            }
+            Err(error) => self.status = format!("Could not relink: {error}"),
         }
         true
+    }
+
+    /// Keys of tracks that cannot be replaced without losing something the DJ made.
+    fn tracks_with_user_work(&self) -> std::collections::HashSet<String> {
+        let edited = self.analysis_cache.entries().filter(|entry| {
+            let analysis = &entry.analysis;
+            !analysis.hot_cues.is_empty()
+                || !analysis.tags.is_empty()
+                || analysis.riddim.is_some()
+                || analysis.bpm_multiplier != BpmMultiplier::Normal
+        });
+        let crates = self.library.custom_crates.iter();
+        edited
+            .map(|entry| &entry.path)
+            .chain(crates.flat_map(|custom| &custom.tracks))
+            .chain(&self.library.prepare)
+            .chain(self.deck_track_paths.iter().flatten())
+            .map(|path| path_cache_key(path))
+            .collect()
+    }
+
+    /// The database has the new paths, or refused them all.
+    pub(crate) fn finish_relink(&mut self, saved: Result<Vec<importers::TrackMove>, String>) {
+        if !self.relink_saving() {
+            return;
+        }
+        let Some(RelinkJob::Saving(mut report)) = self.relink_job.take() else {
+            return;
+        };
+        let moves = match saved {
+            Ok(moves) => moves,
+            Err(error) => {
+                self.status = format!("Could not relink, nothing changed: {error}");
+                return;
+            }
+        };
+        self.library.move_tracks(&moves);
+        self.crate_a.move_tracks(&moves);
+        self.crate_b.move_tracks(&moves);
+        self.analysis_cache.move_tracks(&moves);
+        for moved in &moves {
+            let old = path_cache_key(&moved.old);
+            for path in self
+                .deck_track_paths
+                .iter_mut()
+                .chain(&mut self.played_on_deck)
+                .flatten()
+            {
+                if path_cache_key(path) == old {
+                    path.clone_from(&moved.new);
+                }
+            }
+            if self.library_selected_paths.remove(&moved.old) {
+                self.library_selected_paths.insert(moved.new.clone());
+            }
+            self.republish_analysis_for_path(&moved.new);
+        }
+        self.save_crate();
+        report.relinked += moves.len();
+        self.status = report.text();
+    }
+
+    /// Looks for library files that are gone. A slow or unplugged drive only delays the answer.
+    pub(crate) fn start_file_check(&mut self) {
+        // Pictures are staged with tracks that never existed.
+        if rune::is_headless() && !cfg!(test) {
+            return;
+        }
+        if self.file_check.is_some() {
+            self.file_check_again = true;
+            return;
+        }
+        let paths: Vec<_> = self
+            .library
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            self.file_check = library_io::check_files(paths).ok();
+        }
+    }
+
+    fn poll_file_check(&mut self) -> bool {
+        let Some(receiver) = &self.file_check else {
+            return false;
+        };
+        let missing = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            result => result.ok(),
+        };
+        self.file_check = None;
+        if std::mem::take(&mut self.file_check_again) {
+            self.start_file_check();
+            return false;
+        }
+        let changed = missing.is_some_and(|paths| self.library.set_missing_files(&paths));
+        if changed {
+            self.rebuild_library_cache();
+        }
+        changed
     }
 
     fn cancel_bulk_analysis(&mut self) {
@@ -7106,7 +7280,8 @@ impl State {
                 if self
                     .analysis_cache
                     .fingerprint(&path)
-                    .is_some_and(|stored| !stored.is_empty() && Some(stored) != fingerprint)
+                    .zip(fingerprint)
+                    .is_some_and(|(stored, now)| !stored.is_empty() && stored != now)
                 {
                     self.analysis_cache.invalidate(&path);
                     self.manual_analysis_edits.remove(&path_cache_key(&path));
@@ -7145,6 +7320,10 @@ impl State {
                     self.schedule_analysis_save();
                 }
                 changed
+            }
+            LibraryResult::Moved(result) => {
+                self.finish_relink(result);
+                true
             }
             LibraryResult::Saved(version, result) => {
                 self.library_save_finished(version, result.as_ref().copied().map_err(|e| &**e))
@@ -7904,7 +8083,7 @@ impl State {
         {
             self.cancel_bulk_analysis();
         }
-        if self.relink_job.as_ref().is_some_and(|job| job.deck == deck) {
+        if !self.relink_saving() {
             self.relink_job = None;
         }
         self.crate_for_mut(deck).clear();
@@ -8146,6 +8325,8 @@ impl State {
                 let message = format!("Could not load that file on {}: {error}", deck_label(deck));
                 self.status = message.clone();
                 self.deck_last_load_error[deck] = Some(error);
+                // The file may be gone. The check runs on its own thread.
+                self.start_file_check();
                 self.ipc_deck_load_failed(deck, request, &message);
                 changed = true;
             }
@@ -8360,6 +8541,7 @@ impl State {
             self.rebuild_library_cache();
         }
         changed |= self.poll_relink();
+        changed |= self.poll_file_check();
         changed |= !self.ipc_reload_in_flight() && self.poll_art();
 
         for deck in 0..2 {
@@ -8403,6 +8585,7 @@ impl State {
                             });
                             let added = self.crate_for_mut(deck).add_scan(scan);
                             self.save_crate();
+                            self.start_file_check();
                             let mut status = if had_tracks {
                                 format!("Crate {crate_name} scan complete: {added} new track(s).")
                             } else {

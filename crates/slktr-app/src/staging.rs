@@ -309,6 +309,12 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
         let played_path = played_entry.path.clone();
         state.library.mark_played(&played_path);
     }
+    // `SLKTR_STAGE_MISSING=1`: two folder tracks whose files are gone.
+    if std::env::var_os("SLKTR_STAGE_MISSING").is_some() {
+        let gone = state.library.entries.iter().skip(5).take(2);
+        let gone: Vec<_> = gone.map(|entry| entry.path.clone()).collect();
+        state.library.set_missing_files(&gone);
+    }
     state.rebuild_library_cache();
 
     if stage == "analysis" {

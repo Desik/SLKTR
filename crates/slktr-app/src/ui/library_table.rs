@@ -373,11 +373,8 @@ fn row_action_button(
 fn relink_button(p: &Palette, index: usize, width: f32) -> El {
     el().key(format!("library-row-{index}-relink"))
         .role("button")
-        .label("Relink missing track")
-        .dynamic_tooltip(
-            "Relink missing track",
-            Some("Point to where the file is now.".to_owned()),
-        )
+        .label("Relink missing tracks")
+        .tooltip(TooltipId::LibraryRelink)
         .focusable(true)
         .w(width)
         .min_w(width)

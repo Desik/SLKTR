@@ -1,6 +1,6 @@
 //! Library saving: the save states, a crashed worker, and the final save.
 
-use super::library_io::{LibraryWorker, SaveState};
+use super::library_io::{LibraryWorker, SaveState, check_files};
 use super::*;
 use crate::deck_load_tests::TempDir;
 use std::sync::Mutex;
@@ -203,15 +203,77 @@ fn validation_finishes_before_shutdown_barrier() {
         .jobs
         .send(LibraryJob::Validate(vec![
             (path, expected),
-            (missing.clone(), expected),
+            (missing, expected),
         ]))
         .unwrap();
     worker.jobs.send(LibraryJob::Barrier).unwrap();
     let LibraryResult::Invalid(invalid) = worker.results.recv().unwrap() else {
         panic!()
     };
-    assert_eq!(invalid, vec![(missing, expected)]);
+    assert!(invalid.is_empty());
     assert!(matches!(worker.results.recv(), Ok(LibraryResult::Barrier)));
     drop(worker.jobs);
     worker.handle.join().unwrap();
+}
+
+#[test]
+fn validation_ignores_missing_files_and_keeps_their_analysis() {
+    let dir = TempDir::new("library-validate");
+    let gone = dir.0.join("gone.flac");
+    let changed = dir.0.join("changed.flac");
+    std::fs::write(&changed, b"old").unwrap();
+    let changed_fingerprint = FileFingerprint::from_path(&changed).unwrap();
+    std::fs::write(&changed, b"newer bytes").unwrap();
+    let gone_fingerprint = FileFingerprint {
+        size: 1234,
+        modified_unix_ms: Some(55),
+    };
+    let mut analysis = TrackAnalysisCache::new();
+    let mut track = TrackAnalysis::new(gone_fingerprint);
+    track.hot_cues.push(HotCue {
+        index: 0,
+        position_seconds: 1.5,
+        label: Some("Drop".into()),
+        color: None,
+    });
+    analysis.insert(gone.clone(), gone_fingerprint, track);
+
+    let worker = LibraryWorker::start(None).unwrap();
+    worker
+        .jobs
+        .send(LibraryJob::Validate(vec![
+            (gone.clone(), gone_fingerprint),
+            (changed.clone(), changed_fingerprint),
+        ]))
+        .unwrap();
+    let LibraryResult::Invalid(invalid) = worker.results.recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(invalid, vec![(changed, changed_fingerprint)]);
+    // The app invalidates only what Validate reports; a missing file is not reported.
+    for (path, expected) in invalid {
+        if analysis.is_current(&path, expected) {
+            analysis.invalidate(&path);
+        }
+    }
+    let kept = analysis
+        .get(&gone)
+        .expect("missing file keeps its analysis");
+    assert_eq!(kept.hot_cues.len(), 1);
+    assert_eq!(kept.hot_cues[0].label.as_deref(), Some("Drop"));
+    drop(worker.jobs);
+    worker.handle.join().unwrap();
+}
+
+#[test]
+fn check_files_reports_only_missing_paths() {
+    let dir = TempDir::new("library-check-files");
+    let present = dir.0.join("present.wav");
+    let gone = dir.0.join("gone.wav");
+    std::fs::write(&present, b"data").unwrap();
+    let missing = check_files(vec![present.clone(), gone.clone()])
+        .unwrap()
+        .recv()
+        .unwrap();
+    assert_eq!(missing, vec![gone]);
 }

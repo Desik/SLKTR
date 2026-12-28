@@ -2020,8 +2020,10 @@ impl State {
             return;
         }
         self.ipc.waiting.retain(Caller::waiting);
-        // Never queue a second large snapshot behind one that is being written.
-        if self.ipc.waiting.is_empty() || self.persistence.save.is_saving() {
+        // Never queue a second large snapshot behind one that is being written, or write old paths
+        // back while RELINK saves.
+        if self.ipc.waiting.is_empty() || self.persistence.save.is_saving() || self.relink_saving()
+        {
             return;
         }
         let token = self.ipc.next_token;
@@ -2111,6 +2113,7 @@ impl State {
             analysis,
         } = snapshot;
         library.played_tracks = std::mem::take(&mut self.library.played_tracks);
+        library.missing_files = std::mem::take(&mut self.library.missing_files);
         library.expanded_nodes = std::mem::take(&mut self.library.expanded_nodes);
         carry_runtime(&mut self.crate_a, &mut crate_a);
         carry_runtime(&mut self.crate_b, &mut crate_b);
@@ -2156,6 +2159,7 @@ impl State {
             }
         }
         self.rebuild_library_cache();
+        self.start_file_check();
         // Follow the track, never the row number: Enter would load whatever moved into its place.
         self.library_selected_row = selected_row_path.and_then(|path| {
             (0..self.library_view_cache.rows.len())

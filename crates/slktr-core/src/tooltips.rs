@@ -90,7 +90,7 @@ tooltip_ids! {
     MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
     MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
-    LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryEnterTarget,
+    LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryEnterTarget, LibraryRelink,
     LibraryBpmMultiplier, LibraryQueueToggle, LibraryNewCrate, LibraryNewSmartCrate,
     LibraryCrateItem, LibraryAnalyze, LibrarySortColumn, QueueAutoDjNext, QueueClear,
     QueueClearPlayed, QueueRemoveItem, SamplerPad, SamplerPadClear, SamplerGain, SamplerBank,
@@ -462,6 +462,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Enter target",
             "Choose which deck loads the selected track when you press Enter. Click to switch decks.",
             "Enter",
+        ),
+        Id::LibraryRelink => tip(
+            "Relink missing tracks",
+            "Choose the folder where your music is now. SLKTR looks for every missing track by its file name.",
         ),
         Id::LibraryBpmMultiplier => tip(
             "BPM half or double",
