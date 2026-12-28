@@ -330,7 +330,10 @@ impl DropdownId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundPresetChoice {
     Factory(usize),
+    /// The one preset SAVE keeps.
     User,
+    /// A preset file from NEW, IMPORT or EXPORT. It never replaces the saved one.
+    File,
 }
 
 /// One row in the PHONES OUT menu. Device indices address `State::phones_output_devices`.
@@ -870,6 +873,8 @@ pub enum PendingModal {
     Stop,
     DeckDrop(PendingDeckDrop),
     SourceSwitch(PendingSourceSwitch),
+    /// SAVE would replace the User sound preset.
+    ReplaceUserPreset,
 }
 
 /// The header's settings popovers.
@@ -894,6 +899,8 @@ pub struct State {
     pub settings: AppSettings,
     pub dropdowns: DropdownState,
     pub user_preset_name: Option<String>,
+    /// Name of the preset file last created, imported or exported.
+    pub preset_file_name: Option<String>,
     pub sound_preset_active: Option<SoundPresetChoice>,
     pub deck_playing: [bool; 2],
     // Pointer step repeats are timed by the existing UI poll, never the audio callback.
@@ -1605,6 +1612,7 @@ impl State {
             settings,
             dropdowns: DropdownState::default(),
             user_preset_name,
+            preset_file_name: None,
             played_on_deck: [None, None],
             sound_preset_active: None,
             deck_playing,
@@ -4588,6 +4596,7 @@ impl State {
                 .user_preset_name
                 .clone()
                 .unwrap_or_else(|| "USER".to_owned()),
+            Some(SoundPresetChoice::File) => self.preset_file_name.clone().unwrap_or_default(),
             None => "PRESET".to_owned(),
         }
     }
@@ -4651,7 +4660,7 @@ impl State {
             }
             DropdownAction::Preset(command) => match command {
                 PresetCommand::New => ui::actions::new_preset(tx),
-                PresetCommand::Save => self.save_preset_to_config(),
+                PresetCommand::Save => self.request_preset_save(),
                 PresetCommand::Load => self.load_preset_from_config(),
                 PresetCommand::Import => ui::actions::import_preset(tx),
                 PresetCommand::Export => ui::actions::save_preset_as(self, tx),
@@ -4660,6 +4669,7 @@ impl State {
             DropdownAction::SelectSoundPreset(choice) => match choice {
                 SoundPresetChoice::Factory(index) => self.apply_factory_preset(index),
                 SoundPresetChoice::User => self.load_preset_from_config(),
+                SoundPresetChoice::File => {}
             },
             DropdownAction::SelectModulePreset { module, index } => {
                 self.apply_module_preset(module, index);
@@ -5700,7 +5710,23 @@ impl State {
         }
     }
 
-    pub fn save_preset_to_config(&mut self) {
+    /// SAVE in the preset menu. Asks before it replaces a preset saved earlier.
+    pub fn request_preset_save(&mut self) {
+        if preset::preset_path().exists() {
+            self.ask(PendingModal::ReplaceUserPreset);
+        } else {
+            self.save_preset_to_config();
+        }
+    }
+
+    pub fn resolve_preset_save(&mut self, replace: bool) {
+        let asked = self.take_confirmation(|ask| *ask == PendingModal::ReplaceUserPreset);
+        if asked.is_some() && replace {
+            self.save_preset_to_config();
+        }
+    }
+
+    fn save_preset_to_config(&mut self) {
         let preset = SoundPreset::from_store(&self.params, "User");
         match preset::save_default_preset(&preset) {
             Ok(()) => {
@@ -5728,6 +5754,9 @@ impl State {
         let base = match self.sound_preset_active {
             Some(SoundPresetChoice::User) => {
                 self.user_preset_name.as_deref().unwrap_or("slktr-preset")
+            }
+            Some(SoundPresetChoice::File) => {
+                self.preset_file_name.as_deref().unwrap_or("slktr-preset")
             }
             Some(SoundPresetChoice::Factory(index)) => SOUND_PRESET_LABELS
                 .get(index)
@@ -5769,9 +5798,8 @@ impl State {
         let preset = SoundPreset::from_store(&self.params, &name);
         match preset::export_preset(path, &preset) {
             Ok(()) => {
-                let _ = preset::save_default_preset(&preset);
-                self.user_preset_name = Some(name.clone());
-                self.sound_preset_active = Some(SoundPresetChoice::User);
+                self.preset_file_name = Some(name.clone());
+                self.sound_preset_active = Some(SoundPresetChoice::File);
                 self.status = format!("Created new preset \"{name}\" at {}", path.display());
             }
             Err(error) => self.status = format!("Could not create preset: {error}"),
@@ -5794,9 +5822,8 @@ impl State {
         let preset = SoundPreset::from_store(&self.params, &name);
         match preset::export_preset(path, &preset) {
             Ok(()) => {
-                let _ = preset::save_default_preset(&preset);
-                self.user_preset_name = Some(name.clone());
-                self.sound_preset_active = Some(SoundPresetChoice::User);
+                self.preset_file_name = Some(name.clone());
+                self.sound_preset_active = Some(SoundPresetChoice::File);
                 self.status = format!("Preset \"{name}\" saved to {}", path.display());
             }
             Err(error) => self.status = format!("Could not save preset: {error}"),
@@ -5815,9 +5842,9 @@ impl State {
                 {
                     preset.name = stem.to_owned();
                 }
-                self.user_preset_name = Some(preset.name.clone());
+                self.preset_file_name = Some(preset.name.clone());
                 self.apply_preset(&preset);
-                self.sound_preset_active = Some(SoundPresetChoice::User);
+                self.sound_preset_active = Some(SoundPresetChoice::File);
             }
             Err(error) => self.status = format!("Could not load preset: {error}"),
         }
@@ -9869,6 +9896,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                     PendingModal::Stop => state.resolve_stop(false),
                     PendingModal::DeckDrop(_) => state.cancel_pending_deck_drop(),
                     PendingModal::SourceSwitch(_) => state.cancel_pending_source_switch(),
+                    PendingModal::ReplaceUserPreset => state.resolve_preset_save(false),
                 }
                 return true;
             }
@@ -12380,6 +12408,42 @@ mod tests {
         );
     }
 
+    /// Gap 25: one careless SAVE used to replace the User preset, and so did NEW and EXPORT.
+    #[test]
+    fn the_saved_user_preset_is_only_replaced_after_a_yes() {
+        if run_isolated_test("the_saved_user_preset_is_only_replaced_after_a_yes") {
+            return;
+        }
+        let dir = TempDir::new("user-preset");
+        let saved = || {
+            let preset = preset::load_default_preset().unwrap().expect("saved");
+            preset.parameters["echo_feedback"]
+        };
+        let mut state = State::new();
+        let feedback = |state: &State, value| state.params.set(ParamId::ECHO_FEEDBACK, value);
+        feedback(&state, 0.25);
+        state.request_preset_save();
+        assert!(state.confirmation().is_none(), "nothing to replace yet");
+        assert_eq!(saved(), 0.25);
+
+        feedback(&state, 0.5);
+        state.request_preset_save();
+        assert_eq!(state.confirmation(), Some(&PendingModal::ReplaceUserPreset));
+        state.resolve_preset_save(false);
+        assert_eq!(saved(), 0.25, "CANCEL keeps it");
+
+        state.export_preset_to(&dir.0.join("exported.json"));
+        state.create_new_preset_at(&dir.0.join("new.json"));
+        assert_eq!(saved(), 0.25, "other files leave it alone");
+        assert_eq!(state.sound_preset_label(), "new");
+
+        feedback(&state, 0.75);
+        state.request_preset_save();
+        state.resolve_preset_save(true);
+        assert_eq!(saved(), 0.75);
+        assert!(state.confirmation().is_none());
+    }
+
     #[test]
     fn open_modals_keep_every_key_from_the_decks_and_pads_behind_them() {
         let mut state = State::new();
@@ -12387,6 +12451,7 @@ mod tests {
         let modals = [
             PendingModal::Exit,
             PendingModal::Stop,
+            PendingModal::ReplaceUserPreset,
             PendingModal::DeckDrop(PendingDeckDrop {
                 deck: 0,
                 path: PathBuf::from("replacement.wav"),

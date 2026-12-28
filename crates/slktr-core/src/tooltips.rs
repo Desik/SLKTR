@@ -111,7 +111,7 @@ tooltip_ids! {
     DvsScopeClose, MidiLearnPresetPicker,
     MidiLearnPickupToggle, MidiLearnLedToggle, MidiLearnClearBinding, MidiLearnExit,
     SmartCrateAddRule, SmartCrateRemoveRule, SmartCrateSave, SmartCrateCancel, ExitModalCancel,
-    ExitModalConfirm,
+    ExitModalConfirm, PresetReplace,
 }
 
 /// Localized tooltip entry without English fallback, when a translation exists for `locale`.
@@ -688,6 +688,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Esc",
         ),
         Id::ExitModalConfirm => tip("Confirm exit", "Close SLKTR and stop all audio."),
+        Id::PresetReplace => tip(
+            "Replace user preset",
+            "Saving replaces the sound preset you saved before. Cancel keeps it.",
+        ),
         Id::WaveformMode => tip(
             "Waveform color mode",
             "Switch between single-color mono waveforms and 3-band low/mid/high color.",

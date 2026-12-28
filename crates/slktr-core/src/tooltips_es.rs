@@ -692,6 +692,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Confirmar salida",
             "Cierra SLKTR y detiene todo el audio.",
         )),
+        Id::PresetReplace => Some(tip(
+            "Reemplazar preajuste de usuario",
+            "Al guardar se reemplaza el preajuste de sonido que guardaste antes. Cancelar lo conserva.",
+        )),
         Id::LanguageSelector => Some(tip(
             "Idioma de las ayudas emergentes",
             "Elige si las ayudas emergentes aparecen en inglés o en español.",

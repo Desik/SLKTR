@@ -1,17 +1,35 @@
-//! Shared Stop and Exit confirmation dialog: dimmed full-window backdrop with a centered dark
-//! flat hardware card matching SLKTR's panel, border and typography language.
+//! Shared Stop, Exit and preset-replace confirmation dialog: dimmed full-window backdrop with a
+//! centered dark flat hardware card matching SLKTR's panel, border and typography language.
 
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label, palette,
 };
 use super::tooltip::TooltipExt;
-use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, State};
+use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
 use slktr_core::tooltips::TooltipId;
 
 const EXIT_MODAL_WIDTH: f32 = 430.0;
 const EXIT_BUTTON_W: f32 = 96.0;
 const EXIT_BUTTON_H: f32 = 30.0;
+
+#[derive(Clone, Copy)]
+enum ConfirmKind {
+    Stop,
+    Exit,
+    ReplacePreset,
+}
+
+impl ConfirmKind {
+    fn from_state(state: &State) -> Option<Self> {
+        match state.confirmation()? {
+            PendingModal::Stop => Some(Self::Stop),
+            PendingModal::Exit => Some(Self::Exit),
+            PendingModal::ReplaceUserPreset => Some(Self::ReplacePreset),
+            _ => None,
+        }
+    }
+}
 
 fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: bool) -> El {
     el().key(key)
@@ -43,22 +61,38 @@ fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: b
 }
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
-    let stop = !state.show_exit_confirm();
-    if stop && !state.stop_pending() {
-        return None;
-    }
+    let kind = ConfirmKind::from_state(state)?;
     let p = palette(state.settings.theme);
-    let title = if stop {
-        "STOP ALL AUDIO?"
-    } else {
-        EXIT_CONFIRM_TITLE
-    };
-    let reasons = if stop {
-        // Global Stop leaves the recorder and unsaved takes intact.
-        let (playing, live, loops, _) = state.close_activity_snapshot();
-        crate::close_activity_reasons_for(playing, live, loops, crate::CloseRecordingState::Idle)
-    } else {
-        state.exit_confirm_reasons()
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let (title, detail) = match kind {
+        ConfirmKind::Stop => {
+            // Global Stop leaves the recorder and unsaved takes intact.
+            let (playing, live, loops, _) = state.close_activity_snapshot();
+            reasons = crate::close_activity_reasons_for(
+                playing,
+                live,
+                loops,
+                crate::CloseRecordingState::Idle,
+            );
+            (
+                "STOP ALL AUDIO?",
+                "Pause both decks, stop samples, mute live inputs and clear FX tails.".to_owned(),
+            )
+        }
+        ConfirmKind::Exit => {
+            reasons = state.exit_confirm_reasons();
+            let detail = if reasons.is_empty() {
+                crate::exit_confirm_detail(&reasons)
+            } else {
+                EXIT_CONFIRM_ACTIVE.to_owned()
+            };
+            (EXIT_CONFIRM_TITLE, detail)
+        }
+        ConfirmKind::ReplacePreset => (
+            "REPLACE USER PRESET?",
+            "The sound you saved before will be lost. To keep both, cancel and use Export."
+                .to_owned(),
+        ),
     };
     let warning = !reasons.is_empty();
 
@@ -85,17 +119,10 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         );
     }
 
-    let detail = if stop {
-        "Pause both decks, stop samples, mute live inputs and clear FX tails."
-    } else if warning {
-        EXIT_CONFIRM_ACTIVE
-    } else {
-        &crate::exit_confirm_detail(&reasons)
-    };
     let mut body = col()
         .w_full()
         .gap(7.0)
-        .child(label(detail, TYPE_BUTTON, 600.0, p.muted).wrap().w_full());
+        .child(label(&detail, TYPE_BUTTON, 600.0, p.muted).wrap().w_full());
     for reason in &reasons {
         body = body.child(
             row()
@@ -112,32 +139,43 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         );
     }
 
-    let cancel_action = move |state: &mut State| {
-        if stop {
-            state.resolve_stop(false);
-        } else {
-            state.cancel_exit_confirmation();
-        }
+    let cancel_action: fn(&mut State) = match kind {
+        ConfirmKind::Stop => |state| state.resolve_stop(false),
+        ConfirmKind::Exit => State::cancel_exit_confirmation,
+        ConfirmKind::ReplacePreset => |state| state.resolve_preset_save(false),
     };
-    let (cancel, confirm) = if stop {
-        (
+    let (cancel, confirm) = match kind {
+        ConfirmKind::Stop => (
             modal_button(p, "stop-cancel", "CANCEL", false).tooltip(TooltipId::ExitModalCancel),
             modal_button(p, "stop-confirm", "STOP", true)
                 .tooltip(TooltipId::FooterStopAll)
                 .on_press(|state: &mut State| state.resolve_stop(true)),
-        )
-    } else {
-        let cancel = modal_button(p, "exit-confirm-cancel", "CANCEL", false)
-            .label("Cancel closing SLKTR (Esc)")
-            .tooltip(TooltipId::ExitModalCancel);
-        let exit = modal_button(p, "exit-confirm-exit", "EXIT", true)
-            .label("Exit SLKTR")
-            .tooltip(TooltipId::ExitModalConfirm)
-            .on_press(|state: &mut State, tx: &mut rune::Tx| {
-                state.confirm_exit_confirmation();
-                tx.close_window();
-            });
-        (cancel, exit)
+        ),
+        ConfirmKind::Exit => {
+            let cancel = modal_button(p, "exit-confirm-cancel", "CANCEL", false)
+                .label("Cancel closing SLKTR (Esc)")
+                .tooltip(TooltipId::ExitModalCancel);
+            let exit = modal_button(p, "exit-confirm-exit", "EXIT", true)
+                .label("Exit SLKTR")
+                .tooltip(TooltipId::ExitModalConfirm)
+                .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                    state.confirm_exit_confirmation();
+                    tx.close_window();
+                });
+            (cancel, exit)
+        }
+        ConfirmKind::ReplacePreset => (
+            modal_button(p, "preset-replace-cancel", "CANCEL", false)
+                .label("Cancel replacing the user preset")
+                .tooltip_with_note(
+                    TooltipId::PresetReplace,
+                    "Keeps the preset you saved before.",
+                ),
+            modal_button(p, "preset-replace-confirm", "REPLACE", true)
+                .label("Replace the user preset")
+                .tooltip(TooltipId::PresetReplace)
+                .on_press(|state: &mut State| state.resolve_preset_save(true)),
+        ),
     };
     let actions = row()
         .w_full()
@@ -147,12 +185,13 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         .child(cancel.autofocus().on_press(cancel_action))
         .child(confirm);
 
+    let (card_key, overlay_key) = match kind {
+        ConfirmKind::Stop => ("stop-dialog", "stop-overlay"),
+        ConfirmKind::Exit => ("exit-confirm-card", "exit-confirm-overlay"),
+        ConfirmKind::ReplacePreset => ("preset-replace-dialog", "preset-replace-overlay"),
+    };
     let card = col()
-        .key(if stop {
-            "stop-dialog"
-        } else {
-            "exit-confirm-card"
-        })
+        .key(card_key)
         .role("dialog")
         .label(title)
         .w(EXIT_MODAL_WIDTH)
@@ -172,19 +211,15 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         .child(actions);
 
     Some(
-        el().key(if stop {
-            "stop-overlay"
-        } else {
-            "exit-confirm-overlay"
-        })
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .w_full()
-        .h_full()
-        .center()
-        .px(24.0)
-        .py(24.0)
-        .fill(Color::BLACK.alpha(0.72))
-        .on_background_press(|_: &mut State| {})
-        .child(card),
+        el().key(overlay_key)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .center()
+            .px(24.0)
+            .py(24.0)
+            .fill(Color::BLACK.alpha(0.72))
+            .on_background_press(|_: &mut State| {})
+            .child(card),
     )
 }

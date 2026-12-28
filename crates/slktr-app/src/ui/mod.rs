@@ -29,7 +29,7 @@ pub(crate) mod tooltip;
 mod update_badge;
 
 use crate::preset::LayoutMode;
-use crate::{DropdownId, MIN_WINDOW_SIZE, State};
+use crate::{DropdownId, MIN_WINDOW_SIZE, PendingModal, State};
 use rune::{Color, Cx, El, col, el, row};
 
 fn dropdown_position(
@@ -486,8 +486,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         root = root.child(modal);
     }
-    if (state.show_exit_confirm() || state.stop_pending())
-        && let Some(modal) = exit_modal::exit_confirm_modal(state)
+    if matches!(
+        state.confirmation(),
+        Some(PendingModal::Exit | PendingModal::Stop | PendingModal::ReplaceUserPreset)
+    ) && let Some(modal) = exit_modal::exit_confirm_modal(state)
     {
         root = root.child(modal);
     }
