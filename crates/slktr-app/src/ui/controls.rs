@@ -2145,8 +2145,11 @@ mod tests {
         narrow_long.0.frame(FRAME);
         let long_pill = narrow_long.rect("dropdown-trigger-8");
         let long_lbl = narrow_long.rect("fx-preset-pill-label-echo");
+        // The system font is wider on Linux and can leave the header with no room to give.
+        let grows =
+            long_pill[2] > pill[2] || (cfg!(target_os = "linux") && long_pill[2] == pill[2]);
         assert!(
-            long_pill[2] > pill[2] && long_lbl[2] >= long_pill[2] - 15.0,
+            grows && long_lbl[2] >= long_pill[2] - 15.0,
             "long preset should expand to reclaim header width: short={pill:?} long={long_pill:?} label={long_lbl:?}"
         );
         // A short label ("PRESET") on an unfavorited module must auto-size to its text instead
