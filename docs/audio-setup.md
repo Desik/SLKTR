@@ -75,6 +75,20 @@ The buffer is a small store of sound. A smaller one reacts faster. A larger one 
 
 Sizes your device cannot use are dimmed. Your interface and its driver add a little more delay.
 
+## Use an ASIO driver (Windows)
+
+ASIO is a type of audio driver that can give a shorter delay than normal Windows audio. SLKTR uses normal Windows audio (**WASAPI**) until you choose otherwise.
+
+1. Install your interface's own ASIO driver. If it has none, you can use **FlexASIO** or **ASIO4ALL**. SLKTR does not install drivers.
+2. Open the audio window. Next to **OUTPUT**, click **ASIO**.
+3. Open the **OUTPUT** menu and choose your driver. SLKTR loads only the one you choose, and checks that it works.
+4. Press **APPLY**.
+
+- **MASTER** can use ASIO. **CUE** and **BOOTH** can use other channel pairs of the same driver with **Same as Master**, or a normal Windows device.
+- Deck and microphone inputs use normal Windows audio. They cannot use ASIO yet.
+- If a driver you just installed is missing, press **RESCAN ASIO**, then **RESCAN DEVICES**.
+- If a driver does not work, choose another one or click **WASAPI**.
+
 ## Connect a turntable or a player
 
 1. Connect it to an input on your interface.
@@ -118,9 +132,9 @@ If a device does not come back, open the audio window and press **APPLY**.
 
 ## Technical details
 
-- **Audio system:** WASAPI on Windows, CoreAudio on macOS and ALSA on Linux. On PipeWire, SLKTR uses the ALSA and PulseAudio layers.
+- **Audio system:** WASAPI on Windows, with ASIO as an option, CoreAudio on macOS and ALSA on Linux. On PipeWire, SLKTR uses the ALSA and PulseAudio layers.
 - **Sample rate:** SLKTR always works at 48 kHz. The main output must support it. Inputs and separate headphone or booth devices can use another rate, and SLKTR converts them.
-- **ASIO** is not in the Windows download. To use it, build SLKTR yourself with the Steinberg ASIO SDK:
+- **ASIO** support is new and experimental. If a driver does not work with it, you can build SLKTR with the older **ASIO SDK** option too. This needs LLVM and the Steinberg ASIO SDK:
 
   ```powershell
   cargo build -p slktr --release --locked --features asio
