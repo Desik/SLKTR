@@ -33,6 +33,13 @@
 - **Two controls for one setting** no longer make it jump with **PICKUP** on.
 - **Newly assigned band knobs** are 0 dB in the middle (CC value 64). The **8-Fader Console** preset keeps its fader positions, and its CC 2 now moves **B VOL**.
 
+### Test your equipment
+
+- **Guided equipment test.** Type `slktr-cli test` while SLKTR is open. It checks your interface, headphones, controller and turntables, one step at a time. SLKTR measures what it can and asks you about the rest. It puts back every setting it changes. You can stop and continue later. The report stays on your computer. See **Test Your Equipment** in the manual.
+- **See what a controller sends.** `slktr-cli midi monitor` shows each control you move, the setting it changes and whether **PICKUP** holds it back.
+- **More in the status.** `slktr-cli deck status` now shows **GAIN**, volume, sound bands, headphone cue and the `LIVE` settings.
+- **For AI assistants.** `slktr-mcp` has seven new tools for the same tests and the MIDI messages.
+
 ### Fixed
 
 - **No pause on PREV and NEXT.** With the library sorted by **TIME**, loading a track with a new length no longer stops the screen for a moment.

@@ -31,7 +31,7 @@ All `slktr-cli` commands accept these global options:
 
 ## `slktr-cli` command overview
 
-There are 14 top-level commands:
+There are 15 top-level commands:
 
 | Command | Needs SLKTR open? | What it does |
 | --- | --- | --- |
@@ -45,7 +45,8 @@ There are 14 top-level commands:
 | `fx` | Yes | Read or change Sound System FX Rack settings. |
 | `audio` | Yes | List audio devices and read or change routing. |
 | `dvs` | Yes | Read or change timecode vinyl settings, calibrate and read telemetry. |
-| `midi` | Yes | Read or change MIDI ports and settings, learn controls and manage presets. |
+| `midi` | Yes | Read or change MIDI ports and settings, show incoming messages, learn controls and manage presets. |
+| `test` | Yes | Check SLKTR with your own equipment, one step at a time. See [Test Your Equipment](equipment-tests.md). |
 | `library` | Either way | Scan, analyze, search and tag the library. |
 | `crates` | Without the app | List static crates and their tracks. |
 | `smart-crates` | Without the app | List Smart Crates and the tracks they match. |
@@ -74,6 +75,8 @@ slktr-cli deck double a                   # copies Deck A onto Deck B (or pass t
 ```
 
 `deck load` waits for decoding to finish and returns an error if decoding fails, leaving the previous track intact. SLKTR refuses to load onto a playing deck or a **LIVE** deck.
+
+`deck status` also shows the deck's mixer channel: **GAIN**, volume (`-60 dB` is silent), sound bands, headphone cue and, on **LIVE**, the **RIAA**, **HPF**, **WIDTH** and **BUFFER** settings. If the isolator mode or **KILL** lowers a band, the stored value is shown too. `status` also shows recording, AutoDJ, the **ENTER** deck and headphone **SPLIT**. These are read-only here.
 
 #### App settings
 
@@ -225,12 +228,17 @@ slktr-cli midi learn cancel
 slktr-cli midi learn bind param:deck_a_pitch --cc 0 --channel 1 --14bit
 slktr-cli midi learn bind action:dvs_mode:a:rel --note 6 --channel 1
 
+slktr-cli midi monitor                    # show each message and what it moves; Ctrl+C stops it
+slktr-cli midi monitor --seconds 30
+
 slktr-cli midi preset list
 slktr-cli midi preset load "Reloop RP-8000 MK2"
 slktr-cli midi preset save "My Club Setup" --overwrite
 ```
 
 `midi set` needs at least one of `--input <PORT>`, `--output <PORT>`, `--feedback <on|off>` and `--soft-takeover <on|off>`. Use `auto` to let SLKTR choose a port.
+
+`midi monitor` shows each control you move, the setting it is mapped to, the old and new value, and `waiting` while **PICKUP** holds the control back. It changes nothing. With `--json`, it prints one JSON document per line.
 
 `midi learn start` returns at once. Move the control, then check `midi learn status`. `--timeout` is `1` to `600000` ms; without it, SLKTR waits until you cancel.
 
@@ -249,6 +257,28 @@ A target is `param:<key>` or `action:<name>[:deck[:slot]]`. Hot cue slots and pa
 - **Library:** `crate_prev`, `crate_next`, `crate_load_selected`, `crate_toggle`
 - **Other:** `toggle_record`, `tap_tempo`, `trigger_pad:<1-16>`, `cycle_filter_mode`, `mic_ptt`, `global_stop`
 
+### Equipment tests (requires SLKTR open)
+
+```powershell
+slktr-cli test                            # guided: shows your equipment and a menu
+slktr-cli test run V2                     # one test, a group (audio, midi, vinyl, library) or all
+slktr-cli test run --failed               # or --untested
+slktr-cli test list                       # every test and its last result; works with SLKTR closed
+slktr-cli test report                     # the report of the latest results; works with SLKTR closed
+slktr-cli test restore                    # put back changes from a test that did not finish
+```
+
+See [Test Your Equipment](equipment-tests.md) for the guided test and the list of tests. In a script, use one call per step. Each call prints the current step:
+
+```powershell
+slktr-cli --json test start A3
+slktr-cli --json test view
+slktr-cli --json test wait --seconds 20   # until a measurement is done, or the time is up
+slktr-cli --json test answer yes --from person
+```
+
+`test answer` accepts `next`, `yes`, `no`, `not-sure`, `again`, `back`, `skip`, `stop-waiting` and `note --text "..."`. `--from` is `assistant` unless you set it. A question about what someone hears or sees counts only with `--from person`. Use that only when a person really answered: SLKTR cannot check it.
+
 ### Library, crates, and Smart Crates (works with SLKTR closed)
 
 ```powershell
@@ -264,19 +294,19 @@ slktr-cli smart-crates list
 slktr-cli smart-crates eval "140 Steppers" --limit 50
 ```
 
-## JSON-RPC IPC methods (36)
+## JSON-RPC IPC methods (38)
 
-`slktr-cli` and `slktr-mcp` talk to the running app with JSON-RPC 2.0. The app handles **36** command methods. `auth.hello` is a separate handshake for a TCP connection and is not counted among the 36. Parameters reject unknown fields (`-32602`). App errors use `-32000` (refused by the current state), `-32001` (timed out), `-32002` (server busy), `-32003` (bad token) and `-32004` (app closing).
+`slktr-cli` and `slktr-mcp` talk to the running app with JSON-RPC 2.0. The app handles **38** command methods. `auth.hello` is a separate handshake for a TCP connection and is not counted among the 38. Parameters reject unknown fields (`-32602`). App errors use `-32000` (refused by the current state), `-32001` (timed out), `-32002` (server busy), `-32003` (bad token) and `-32004` (app closing).
 
 | Area | Method | Params | Result and notes |
 | --- | --- | --- | --- |
 | App | `app.ping` | `{}` | `{ version, pid }`; answered without the UI thread. |
-| App | `app.status` | `{}` | App mode, `tooltip_mode`, `locale`, `audio_running`, `master_deck`, `crossfader`, both decks, and `mic`, `fx`, `audio` and cached `update` summaries. |
+| App | `app.status` | `{}` | App mode, `tooltip_mode`, `locale`, `audio_running`, `master_deck`, `crossfader`, both decks, `built`, `recording`, `auto_dj`, `enter_deck`, `cue_split`, and `mic`, `fx`, `audio` and cached `update` summaries. |
 | App settings | `app.settings` | `{}` | `{ tooltip_mode, locale, isolator_mode }` (`tooltip_mode`: `detailed`, `simple`, `off`; `locale`: `en`, `es`; `isolator_mode`: `sound_system`, `club`, `standard`). |
 | App settings | `app.set` | `{ tooltip_mode?, locale?, isolator_mode? }` | At least one field. Applies and saves at once, then returns the resulting settings. |
 | Updates | `update.status` | `{}` | `current_version`, `latest_version`, `release_url`, `update_available`, `checking`, `last_checked_unix`, `check_for_updates`. |
 | Updates | `update.check` | `{}` | Starts a background check and returns at once with `checking: true`. Follow it with `update.status`. |
-| Decks | `deck.status` | `{ deck: "a" \| "b" }` | Deck state, `load_error` after a failed load, and a `dvs` summary (chosen and effective mode, lock, RIAA) when reported. |
+| Decks | `deck.status` | `{ deck: "a" \| "b" }` | Deck state, `load_error` after a failed load, a `dvs` summary (chosen and effective mode, lock, RIAA) and a `mixer` summary (`gain_db`, `volume_db`, `bands`, `headphone_cue`, `live`) when reported. |
 | Decks | `deck.load` | `{ deck, path_key_or_path }` | 30 s timeout. Loads paused, waits for decode, returns `{}` or a decode error. Refuses playing or LIVE decks. |
 | Decks | `deck.play`, `deck.pause`, `deck.toggle_play`, `deck.cue` | `{ deck }` | `{}` when accepted. Refused for play, pause and toggle outside `int`; cue also refused in `thru`. |
 | Decks | `deck.beat_jump` | `{ deck, beats }` | `beats` must not be 0; negative jumps back. `{}` when accepted. |
@@ -287,7 +317,7 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | FX | `fx.status` | `{}` | Tape Echo, Reverb, master return and per-source sends. |
 | FX | `fx.set` | Partial `FxSetParams` | At least one field; validates ranges and returns the resulting FX status. |
 | Audio | `audio.devices` | `{ refresh?: bool }` | 10 s timeout. `refresh` starts a background scan and returns at once with `generation` and the cached `devices`. Call again for the finished list. |
-| Audio | `audio.status` | `{}` | Streams, routing, hot-plug state, `xruns`, `device_generation` and optional `last_error`. `xruns` counts output dropouts since SLKTR started. On Windows with System Default it is a minimum. |
+| Audio | `audio.status` | `{}` | Streams, routing, `system_default`, hot-plug state, `xruns`, `device_generation` and optional `last_error`. `xruns` counts output dropouts since SLKTR started. On Windows with System Default it is a minimum. |
 | Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. `sample_rate` accepts `44100` or `48000`, and a rate change is refused while a recording is running. |
 | DVS | `dvs.status` | `{}` | `{ dvs_enabled, deck_a, deck_b }`. Each deck includes mode, effective mode, format, RIAA, gain, threshold, `lead_in_seconds`, `lead_in_offset_secs`, channel swap, signal-loss policy, hold time, auto-relock, lock state, signal quality and calibration state. |
 | DVS | `dvs.set` | `{ deck, ... }` | At least one setting besides `deck`. `dvs_enabled` applies to the whole app; `false` returns both decks to `int`. A mode other than `int` is rejected while DVS is off unless the same call sets `dvs_enabled: true`. `lead_in_offset_secs` is `0` to `3600` (values outside the range are limited to the nearest end) and affects ABS only. Returns the deck's status. |
@@ -296,6 +326,8 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | MIDI | `midi.ports` | `{ refresh?: bool }` | Input and output port names. |
 | MIDI | `midi.status` | `{}` | Connected and wanted ports, feedback, soft takeover, active preset, binding and LED rule counts, dropped messages and learn state. |
 | MIDI | `midi.set` | Partial `MidiSetParams` | At least one of `input_port`, `output_port`, `feedback_enabled`, `soft_takeover`. |
+| MIDI | `midi.monitor` | `{ after?: number }` | `{ latest, missed, events }`. Leave out `after` to start, then pass `latest` each time. Keeps the last 256 messages, and records only for 10 seconds after each call. |
+| MIDI | `midi.targets` | `{}` | What the active mapping can move: `source`, `target` and `relative` for each control. |
 | MIDI | `midi.learn_start` | `{ target, timeout_ms? }` | Returns at once; follow with `midi.learn_status`. |
 | MIDI | `midi.learn_cancel` | `{}` | Stops waiting for a control. |
 | MIDI | `midi.learn_bind` | `{ target, cc \| note \| pitch_bend, ... }` | Exactly one source, plus optional `channel`, `fourteen_bit`, `relative`, `sensitivity` and `invert`. |
@@ -334,7 +366,7 @@ By default, SLKTR uses a local per-user pipe/socket with no open network port. T
 | `slktr://crates` | Static crates and their track counts. |
 | `slktr://smart-crates` | Smart Crates, their rules, and live matching track counts. |
 
-### MCP tools (40 total)
+### MCP tools (47 total)
 
 Every tool validates arguments strictly (unknown keys are refused) and declares read/change/overwrite annotations.
 
@@ -347,9 +379,10 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 | **Sound System FX Rack** | `slktr_fx_status`, `slktr_fx_set` |
 | **Audio devices & routing** | `slktr_audio_devices`, `slktr_audio_status`, `slktr_audio_set` |
 | **DVS timecode** | `slktr_dvs_status`, `slktr_dvs_set`, `slktr_dvs_calibrate`, `slktr_dvs_telemetry` |
-| **MIDI ports & settings** | `slktr_midi_ports`, `slktr_midi_status`, `slktr_midi_set` |
+| **MIDI ports & settings** | `slktr_midi_ports`, `slktr_midi_status`, `slktr_midi_set`, `slktr_midi_monitor` |
 | **MIDI Learn** | `slktr_midi_learn_start`, `slktr_midi_learn_cancel`, `slktr_midi_learn_bind`, `slktr_midi_learn_status` |
 | **MIDI presets** | `slktr_midi_preset_list`, `slktr_midi_preset_load`, `slktr_midi_preset_save` |
+| **Equipment tests** | `slktr_test_list`, `slktr_test_start`, `slktr_test_view`, `slktr_test_answer`, `slktr_test_wait`, `slktr_test_finish` |
 | **Library** | `slktr_library_search`, `slktr_library_tag`, `slktr_library_scan`, `slktr_library_analyze` |
 | **Crates & Smart Crates** | `slktr_crates_list`, `slktr_crates_show`, `slktr_smart_crates_list`, `slktr_smart_crates_eval`, `slktr_smart_crates_save` |
 
@@ -365,3 +398,5 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_dvs_set` requires at least one setting besides `deck`. DVS is off by default; a mode other than `int` is rejected unless `dvs_enabled` is true (send `dvs_enabled: true` in the same call to turn it on and choose a mode together). `lead_in_offset_secs` sets the Sticker Lock zero point (`0` to `3600`; values outside the range are limited to the nearest end) for ABS only.
 - `slktr_dvs_calibrate` and `slktr_midi_learn_start` return at once. Follow them with `slktr_dvs_status` and `slktr_midi_learn_status`.
 - `slktr_midi_preset_load` replaces the current mapping. Save it first with `slktr_midi_preset_save`, which refuses to replace a saved preset unless `overwrite` is `true`.
+- The `slktr_test_*` tools guide a person through the [equipment tests](equipment-tests.md), one step per call. Every change needs the person's agreement, and every question about what they hear or see needs their answer. If the assistant answers by itself, the test can end as "not sure" at most. SLKTR cannot prove who answered, so this depends on the assistant to be honest. `slktr_test_finish` puts back what the test changed and returns the report.
+- `slktr_midi_monitor` only reads. It returns the messages that arrived since the last call.

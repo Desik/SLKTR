@@ -200,6 +200,8 @@ Your system needs:
 .\slktr-cli dvs calibrate a
 .\slktr-cli midi preset list
 .\slktr-cli midi learn start param:deck_a_pitch
+
+.\slktr-cli test                      # guided check of your own equipment
 ```
 
 `deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, settings, updates, crates and Smart Crates.
