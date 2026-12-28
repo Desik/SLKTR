@@ -185,6 +185,7 @@ fn every_crate_root_forbids_unsafe_code() {
     for root in [
         "slktr-core/src/lib.rs",
         "slktr-ipc/src/lib.rs",
+        "slktr-hwtest/src/lib.rs",
         "slktr-cli/src/main.rs",
         "slktr-mcp/src/main.rs",
         "slktr-ui/src/lib.rs",

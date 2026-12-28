@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-cli/src/main.rs \
+          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-hwtest/src/lib.rs crates/slktr-cli/src/main.rs \
                       crates/slktr-mcp/src/main.rs crates/slktr-ui/src/lib.rs crates/slktr-ui/examples/gallery.rs \
                       crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "arm64"
-          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-cli/src/main.rs \
+          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-hwtest/src/lib.rs crates/slktr-cli/src/main.rs \
                       crates/slktr-mcp/src/main.rs crates/slktr-ui/src/lib.rs crates/slktr-ui/examples/gallery.rs \
                       crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
@@ -141,7 +141,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-cli/src/main.rs \
+          for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-hwtest/src/lib.rs crates/slktr-cli/src/main.rs \
                       crates/slktr-mcp/src/main.rs crates/slktr-ui/src/lib.rs crates/slktr-ui/examples/gallery.rs \
                       crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }

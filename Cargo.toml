@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/slktr-core",
     "crates/slktr-ipc",
+    "crates/slktr-hwtest",
     "crates/slktr-cli",
     "crates/slktr-mcp",
     "crates/slktr-ui",
@@ -11,6 +12,7 @@ members = [
 default-members = [
     "crates/slktr-core",
     "crates/slktr-ipc",
+    "crates/slktr-hwtest",
     "crates/slktr-cli",
     "crates/slktr-mcp",
     "crates/slktr-ui",
@@ -31,6 +33,7 @@ categories = ["multimedia::audio"]
 slktr-core = { path = "crates/slktr-core" }
 slktr-ipc = { path = "crates/slktr-ipc" }
 slktr-ui = { path = "crates/slktr-ui" }
+slktr-hwtest = { path = "crates/slktr-hwtest" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a532d671b5c98f9c8cb3", features = ["native-file-dialog", "tooling"] }
 arc-swap = "1.7"
 clap = { version = "4.6", features = ["derive", "env"] }

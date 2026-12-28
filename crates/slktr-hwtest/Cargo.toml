@@ -1,0 +1,17 @@
+[package]
+name = "slktr-hwtest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Guided tests of SLKTR with real equipment, shared by slktr-cli and slktr-mcp"
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+slktr-core.workspace = true
+slktr-ipc.workspace = true
+rusqlite.workspace = true
+hound.workspace = true

@@ -4433,6 +4433,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "slktr-hwtest"
+version = "0.2.1"
+dependencies = [
+ "hound",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "slktr-core",
+ "slktr-ipc",
+]
+
+[[package]]
 name = "slktr-ipc"
 version = "0.2.1"
 dependencies = [
