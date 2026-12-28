@@ -1137,6 +1137,11 @@ impl FeedState {
 
 /// How long a running stream may take to hand back a slot's ring before it counts as stalled.
 const DETACH_TIMEOUT: Duration = Duration::from_secs(1);
+/// First wait before a lost turntable stream is opened again; doubles up to `INPUT_RETRY_MAX`.
+const INPUT_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const INPUT_RETRY_MAX: Duration = Duration::from_secs(30);
+/// A stream that runs this long resets its retry delay to `INPUT_RETRY_INITIAL`.
+const INPUT_STABLE_RUN: Duration = Duration::from_secs(10);
 
 /// The device, channels and purpose a capture slot is connected to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1149,12 +1154,27 @@ struct CaptureRoute {
 }
 
 /// The route a capture slot's settings resolve to right now.
+#[derive(Clone)]
 struct ResolvedRoute {
     route: CaptureRoute,
     name: String,
     /// Channels the device advertises.
     channels: u16,
     fallback: bool,
+}
+
+/// What a turntable slot remembers while it has no stream, so it can come back on its own.
+struct Waiting {
+    /// Device ID of the route that was lost, or `None` when nothing connected yet.
+    lost_id: Option<String>,
+    /// Device IDs that were in the list when the stream was lost.
+    ids_at_loss: Vec<String>,
+    /// Earliest time the next open may be tried.
+    next_open: Instant,
+    /// Whether the awaited device was present in the list at the last check.
+    was_present: bool,
+    /// When this wait began, so the engine can slow scans after half a minute.
+    since: Instant,
 }
 
 struct CaptureStream {
@@ -1197,6 +1217,16 @@ pub struct LiveInputController {
     /// The route each slot was last connected to. Kept when that failed, so a broken device
     /// is not retried on every poll.
     connected: [Option<CaptureRoute>; CAPTURE_SLOTS],
+    /// The resolved route each healthy slot is using, kept across list and engine rate changes.
+    targets: [Option<ResolvedRoute>; CAPTURE_SLOTS],
+    /// Turntable slots waiting for their device or a retry.
+    waiting: [Option<Waiting>; CAPTURE_SLOTS],
+    /// Current retry delay per slot, doubling after each failure.
+    retry_delay: [Duration; CAPTURE_SLOTS],
+    /// When a healthy stream last started, for the steady-run delay reset.
+    running_since: [Option<Instant>; CAPTURE_SLOTS],
+    /// Set by a user change (device, pair, mode or LIVE switch), cleared by `sync`.
+    dirty: [bool; CAPTURE_SLOTS],
     state: [CaptureState; CAPTURE_SLOTS],
     detach_timeout: Duration,
     /// Engine rate the capture feeds resample to. Defaults to the 48 kHz engine rate.
@@ -1226,6 +1256,11 @@ impl LiveInputController {
             streams: Vec::new(),
             closing: Vec::new(),
             connected: std::array::from_fn(|_| None),
+            targets: std::array::from_fn(|_| None),
+            waiting: std::array::from_fn(|_| None),
+            retry_delay: [INPUT_RETRY_INITIAL; CAPTURE_SLOTS],
+            running_since: [None; CAPTURE_SLOTS],
+            dirty: [true; CAPTURE_SLOTS],
             state: Default::default(),
             detach_timeout: DETACH_TIMEOUT,
             engine_rate: ENGINE_RATE,
@@ -1246,7 +1281,10 @@ impl LiveInputController {
         for slot in 0..CAPTURE_SLOTS {
             let heard = self.streams.iter().any(|stream| stream.heard[slot]);
             if self.connected[slot].is_some() || heard {
+                // Reopen the same device, even if the system default has changed since.
+                let target = self.targets[slot].take();
                 self.disconnect(slot);
+                self.targets[slot] = target;
             }
         }
         self.sync();
@@ -1270,6 +1308,10 @@ impl LiveInputController {
         if let Some(desired) = self.desired.get_mut(deck) {
             desired.device = name.map(DeviceRef::from_name);
         }
+        if deck < CAPTURE_SLOTS {
+            self.clear_waiting(deck);
+            self.dirty[deck] = true;
+        }
     }
 
     pub fn device(&self, deck: usize) -> Option<&str> {
@@ -1283,22 +1325,309 @@ impl LiveInputController {
     /// Chooses a slot's device, channels and mode. Takes effect on the next [`Self::sync`].
     #[allow(dead_code)]
     pub fn set_assignment(&mut self, slot: usize, assignment: InputAssignment) {
-        if let Some(desired) = self.desired.get_mut(slot) {
-            *desired = assignment;
+        if slot >= CAPTURE_SLOTS {
+            return;
         }
+        if self.desired[slot] == assignment
+            && let Some(waiting) = &mut self.waiting[slot]
+        {
+            // APPLY with the same choice means "try now". Forgetting what was lost could let
+            // another device stand in for the turntable.
+            waiting.next_open = Instant::now();
+            self.retry_delay[slot] = INPUT_RETRY_INITIAL;
+            return;
+        }
+        self.desired[slot] = assignment;
+        self.clear_waiting(slot);
+        self.dirty[slot] = true;
     }
 
     /// Changes only what a slot's input is for. Takes effect on the next [`Self::sync`].
     pub fn set_mode(&mut self, slot: usize, mode: InputMode) {
         if let Some(desired) = self.desired.get_mut(slot) {
+            if desired.mode == mode {
+                return;
+            }
             desired.mode = mode;
+        } else {
+            return;
         }
+        self.clear_waiting(slot);
+        self.dirty[slot] = true;
     }
 
     /// Whether a slot needs an open stream: in LIVE, or on a deck that reads a turntable. A FILE
     /// deck in a DVS mode captures without being LIVE.
     fn wants_stream(&self, slot: usize) -> bool {
         self.live[slot] || (slot != CAPTURE_MIC && self.desired[slot].mode != InputMode::Live)
+    }
+
+    /// Only a deck waiting for a turntable is brought back on its own. LIVE decks and the Mic
+    /// keep today's behaviour and stay off after a loss.
+    fn can_await_return(&self, slot: usize) -> bool {
+        (slot == CAPTURE_DECK_A || slot == CAPTURE_DECK_B)
+            && self.wants_stream(slot)
+            && self.desired[slot].mode != InputMode::Live
+    }
+
+    fn clear_waiting(&mut self, slot: usize) {
+        if slot < CAPTURE_SLOTS {
+            self.waiting[slot] = None;
+            self.retry_delay[slot] = INPUT_RETRY_INITIAL;
+        }
+    }
+
+    /// A turntable slot with no stream that is waiting for its device to come back.
+    pub fn waiting_for_turntable(&self, slot: usize) -> bool {
+        slot < CAPTURE_SLOTS && self.waiting[slot].is_some() && self.can_await_return(slot)
+    }
+
+    /// True while at least one turntable input is missing and a scan could find it.
+    pub fn needs_device_scan(&self) -> bool {
+        (0..CAPTURE_SLOTS).any(|slot| self.waiting_for_turntable(slot))
+    }
+
+    /// How long the oldest waiting slot has been without its device.
+    pub(crate) fn longest_wait(&self, now: Instant) -> Option<Duration> {
+        (0..CAPTURE_SLOTS)
+            .filter(|&slot| self.waiting_for_turntable(slot))
+            .filter_map(|slot| self.waiting[slot].as_ref())
+            .map(|waiting| now.saturating_duration_since(waiting.since))
+            .max()
+    }
+
+    fn resolved_for(
+        &self,
+        slot: usize,
+        found: &InputDeviceInfo,
+        pair: ChannelPair,
+        fallback: bool,
+    ) -> ResolvedRoute {
+        let mode = self.desired[slot].mode;
+        ResolvedRoute {
+            route: CaptureRoute {
+                id: route_id(found),
+                pair,
+                raw: mode != InputMode::Live,
+            },
+            name: found.name.clone(),
+            channels: found.channels,
+            fallback,
+        }
+    }
+
+    /// Picks the device for a waiting turntable slot. The lost ID comes first; a different ID
+    /// counts only if it was not in the list at the loss and matches the user's choice. Nothing
+    /// ever connected yet uses the normal resolve rules.
+    fn waiting_choice(&self, slot: usize, waiting: &Waiting) -> Option<ResolvedRoute> {
+        let InputAssignment { device, pair, mode } = &self.desired[slot];
+        let Some(lost) = waiting.lost_id.as_deref() else {
+            return self.resolve(slot);
+        };
+        if let Some(found) = self.devices.iter().find(|found| route_id(found) == lost) {
+            return Some(self.resolved_for(slot, found, *pair, false));
+        }
+        if *mode == InputMode::Live {
+            return None;
+        }
+        let is_new =
+            |found: &InputDeviceInfo| !waiting.ids_at_loss.iter().any(|id| id == &route_id(found));
+        if let Some(wanted) = device {
+            return self
+                .devices
+                .iter()
+                .find(|found| {
+                    is_new(found)
+                        && (wanted.matches(found.id.as_deref(), &found.name)
+                            || (wanted.id.is_none() && found.id.as_deref() == Some(&*wanted.name)))
+                })
+                .map(|found| self.resolved_for(slot, found, *pair, false));
+        }
+        // A system default without a chosen device only returns on its lost ID or as a new
+        // default that was not there before, never on a built-in mic or twin already present.
+        self.devices
+            .iter()
+            .find(|found| found.is_default() && is_new(found))
+            .map(|found| self.resolved_for(slot, found, *pair, false))
+    }
+
+    fn start_waiting(&mut self, slot: usize, lost_id: Option<String>, now: Instant) {
+        let ids_at_loss = self.devices.iter().map(route_id).collect();
+        let was_present = match &lost_id {
+            Some(id) => self.devices.iter().any(|found| route_id(found) == *id),
+            None => self.resolve(slot).is_some(),
+        };
+        let delay = self.retry_delay[slot];
+        self.retry_delay[slot] = grow_retry_delay(delay);
+        self.waiting[slot] = Some(Waiting {
+            lost_id,
+            ids_at_loss,
+            next_open: now + delay,
+            was_present,
+            since: now,
+        });
+    }
+
+    fn schedule_retry(&mut self, slot: usize, now: Instant) {
+        let delay = self.retry_delay[slot];
+        self.retry_delay[slot] = grow_retry_delay(delay);
+        if let Some(waiting) = self.waiting[slot].as_mut() {
+            waiting.next_open = now + delay;
+        }
+    }
+
+    /// Brings the streams in line with each slot's LIVE switch, mode and assignment. Only slots whose
+    /// route changed are touched; every other slot's stream and session carry on.
+    pub fn sync(&mut self) {
+        self.sync_at(Instant::now());
+    }
+
+    pub(crate) fn sync_at(&mut self, now: Instant) {
+        self.collect_retired();
+
+        // A stream that has run steadily has earned a fresh retry delay for a later loss.
+        for slot in 0..CAPTURE_SLOTS {
+            if self.stream_heard_by(slot).is_some()
+                && self.running_since[slot]
+                    .is_some_and(|since| now.saturating_duration_since(since) >= INPUT_STABLE_RUN)
+            {
+                self.retry_delay[slot] = INPUT_RETRY_INITIAL;
+            }
+        }
+
+        let mut wanted: [Option<ResolvedRoute>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
+        let mut fresh_wait: [bool; CAPTURE_SLOTS] = [false; CAPTURE_SLOTS];
+        let mut preserve_state: [bool; CAPTURE_SLOTS] = [false; CAPTURE_SLOTS];
+
+        for slot in 0..CAPTURE_SLOTS {
+            let dirty = std::mem::replace(&mut self.dirty[slot], false);
+            if dirty {
+                self.waiting[slot] = None;
+                self.retry_delay[slot] = INPUT_RETRY_INITIAL;
+            }
+            if !self.wants_stream(slot) {
+                self.waiting[slot] = None;
+                continue;
+            }
+            if !dirty && self.waiting[slot].is_none() {
+                // A healthy stream stays put whatever a background scan reports.
+                if let Some(target) = self.targets[slot].clone() {
+                    wanted[slot] = Some(target);
+                    continue;
+                }
+            }
+            if let Some(mut waiting) = self.waiting[slot].take() {
+                if !self.can_await_return(slot) {
+                    self.waiting[slot] = None;
+                    continue;
+                }
+                let candidate = self.waiting_choice(slot, &waiting);
+                let present = candidate.is_some();
+                if present && !waiting.was_present {
+                    // The device left the list and came back: try at once with a fresh delay.
+                    waiting.next_open = now;
+                    self.retry_delay[slot] = INPUT_RETRY_INITIAL;
+                }
+                waiting.was_present = present;
+                if present && now >= waiting.next_open {
+                    wanted[slot] = candidate;
+                } else {
+                    preserve_state[slot] = true;
+                }
+                self.waiting[slot] = Some(waiting);
+                continue;
+            }
+            wanted[slot] = self.resolve(slot);
+            if wanted[slot].is_none() && self.can_await_return(slot) {
+                // Waiting for a device that has never connected.
+                self.start_waiting(slot, None, now);
+                fresh_wait[slot] = true;
+            }
+        }
+
+        self.release_stalled_or_narrow_streams(&wanted);
+
+        // Leave and close first: a device may allow only one capture at a time.
+        for (slot, wanted) in wanted.iter().enumerate() {
+            if self.connected[slot].as_ref() != wanted.as_ref().map(|wanted| &wanted.route) {
+                self.disconnect(slot);
+            }
+        }
+        self.close_unheard_streams();
+
+        let mut failed: [Option<String>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
+        for slot in 0..CAPTURE_SLOTS {
+            if self.connected[slot].is_none()
+                && let Some(target) = wanted[slot].clone()
+            {
+                // Every slot on this device shares one stream, so open it wide enough for all.
+                let channels = wanted
+                    .iter()
+                    .flatten()
+                    .filter(|other| other.route.id == target.route.id)
+                    .filter(|other| pair_available(other.route.pair, other.channels))
+                    .map(|other| other.route.pair.required_channels().min(other.channels))
+                    .max()
+                    .unwrap_or(1);
+                match self.connect(slot, &target, channels) {
+                    Ok(Connection::Open) => {
+                        self.connected[slot] = Some(target.route.clone());
+                        self.targets[slot] = Some(target);
+                        self.running_since[slot] = Some(now);
+                        self.waiting[slot] = None;
+                    }
+                    Ok(Connection::Waiting) => {}
+                    Err(error) => {
+                        failed[slot] = Some(error);
+                        if self.can_await_return(slot) {
+                            if self.waiting[slot].is_some() {
+                                self.schedule_retry(slot, now);
+                            } else {
+                                self.start_waiting(slot, Some(target.route.id), now);
+                            }
+                        } else {
+                            self.connected[slot] = Some(target.route);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (slot, target) in wanted.into_iter().enumerate() {
+            let next = match (target, self.stream_heard_by(slot)) {
+                (Some(_), Some(stream)) => {
+                    let Some(target) = self.targets[slot].clone().or_else(|| self.resolve(slot))
+                    else {
+                        continue;
+                    };
+                    CaptureState::Open {
+                        device: target.name,
+                        device_id: Some(target.route.id),
+                        pair: target.route.pair,
+                        sample_rate: stream.open.control.format.sample_rate,
+                        shared: stream.heard.iter().filter(|heard| **heard).count() > 1,
+                        fallback: target.fallback,
+                    }
+                }
+                (Some(_), None) => match failed[slot].take() {
+                    Some(error) => CaptureState::Failed(error),
+                    None => continue,
+                },
+                (None, _) if self.wants_stream(slot) => {
+                    if let Some(error) = failed[slot].take() {
+                        CaptureState::Failed(error)
+                    } else if fresh_wait[slot] {
+                        CaptureState::NoDevice
+                    } else if preserve_state[slot] || self.waiting[slot].is_some() {
+                        continue;
+                    } else {
+                        CaptureState::NoDevice
+                    }
+                }
+                (None, _) => CaptureState::Off,
+            };
+            self.state[slot] = next;
+        }
     }
 
     #[allow(dead_code)]
@@ -1321,8 +1650,15 @@ impl LiveInputController {
 
     pub fn set_live(&mut self, deck: usize, live: bool) {
         if let Some(current) = self.live.get_mut(deck) {
+            if *current == live {
+                return;
+            }
             *current = live;
+        } else {
+            return;
         }
+        self.clear_waiting(deck);
+        self.dirty[deck] = true;
     }
 
     pub fn is_live(&self, deck: usize) -> bool {
@@ -1347,73 +1683,6 @@ impl LiveInputController {
         self.streams
             .iter()
             .find(|stream| stream.heard.get(slot) == Some(&true))
-    }
-
-    /// Brings the streams in line with each slot's LIVE switch, mode and assignment. Only slots whose
-    /// route changed are touched; every other slot's stream and session carry on.
-    pub fn sync(&mut self) {
-        self.collect_retired();
-        let wanted: [Option<ResolvedRoute>; CAPTURE_SLOTS] = std::array::from_fn(|slot| {
-            self.wants_stream(slot)
-                .then(|| self.resolve(slot))
-                .flatten()
-        });
-        self.release_stalled_or_narrow_streams(&wanted);
-
-        // Leave and close first: a device may allow only one capture at a time.
-        for (slot, wanted) in wanted.iter().enumerate() {
-            if self.connected[slot].as_ref() != wanted.as_ref().map(|wanted| &wanted.route) {
-                self.disconnect(slot);
-            }
-        }
-        self.close_unheard_streams();
-
-        let mut failed: [Option<String>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
-        for slot in 0..CAPTURE_SLOTS {
-            if self.connected[slot].is_none()
-                && let Some(target) = &wanted[slot]
-            {
-                // Every slot on this device shares one stream, so open it wide enough for all.
-                let channels = wanted
-                    .iter()
-                    .flatten()
-                    .filter(|other| other.route.id == target.route.id)
-                    .filter(|other| pair_available(other.route.pair, other.channels))
-                    .map(|other| other.route.pair.required_channels().min(other.channels))
-                    .max()
-                    .unwrap_or(1);
-                match self.connect(slot, target, channels) {
-                    Ok(Connection::Open) => self.connected[slot] = Some(target.route.clone()),
-                    Ok(Connection::Waiting) => {}
-                    Err(error) => {
-                        self.connected[slot] = Some(target.route.clone());
-                        failed[slot] = Some(error);
-                    }
-                }
-            }
-        }
-
-        for (slot, target) in wanted.into_iter().enumerate() {
-            let next = match (target, self.stream_heard_by(slot)) {
-                (None, _) if self.wants_stream(slot) => CaptureState::NoDevice,
-                (None, _) => CaptureState::Off,
-                (Some(target), Some(stream)) => CaptureState::Open {
-                    device: target.name,
-                    device_id: Some(target.route.id),
-                    pair: target.route.pair,
-                    sample_rate: stream.open.control.format.sample_rate,
-                    shared: stream.heard.iter().filter(|heard| **heard).count() > 1,
-                    fallback: target.fallback,
-                },
-                // Not listening: this attempt failed, an earlier one did and stands, or the slot
-                // is still changing streams.
-                (Some(_), None) => match failed[slot].take() {
-                    Some(error) => CaptureState::Failed(error),
-                    None => continue,
-                },
-            };
-            self.state[slot] = next;
-        }
     }
 
     /// Takes every slot off a stream that stopped answering, or that has too few channels for a
@@ -1464,6 +1733,8 @@ impl LiveInputController {
         if self.connected[slot].take().is_some() {
             self.stats[slot].begin_session();
         }
+        self.targets[slot] = None;
+        self.running_since[slot] = None;
         self.dvs[slot] = None;
     }
 
@@ -1612,23 +1883,13 @@ impl LiveInputController {
 
     fn resolve(&self, slot: usize) -> Option<ResolvedRoute> {
         let InputAssignment { device, pair, mode } = &self.desired[slot];
-        let resolved = |found: &InputDeviceInfo, pair, fallback| ResolvedRoute {
-            route: CaptureRoute {
-                id: found.id.clone().unwrap_or_else(|| found.name.clone()),
-                pair,
-                raw: *mode != InputMode::Live,
-            },
-            name: found.name.clone(),
-            channels: found.channels,
-            fallback,
-        };
         if let Some(wanted) = device {
             let found = self.devices.iter().find(|found| {
                 wanted.matches(found.id.as_deref(), &found.name)
                     || (wanted.id.is_none() && found.id.as_deref() == Some(&*wanted.name))
             });
             if let Some(found) = found {
-                return Some(resolved(found, *pair, false));
+                return Some(self.resolved_for(slot, found, *pair, false));
             }
             // Another device cannot stand in for a turntable.
             if *mode != InputMode::Live {
@@ -1648,20 +1909,33 @@ impl LiveInputController {
         } else {
             *pair
         };
-        Some(resolved(default, pair, fallback))
+        Some(self.resolved_for(slot, default, pair, fallback))
     }
 
-    /// Reports streams that ended by themselves. Their slots leave LIVE, and a deck in a DVS mode
-    /// stays disconnected until its mode or device changes. Separate streams for other slots are
-    /// untouched.
+    /// Reports streams that ended by themselves. LIVE slots leave LIVE, a lost microphone stays
+    /// off, and a deck reading a turntable starts waiting for its device. Separate streams for
+    /// other slots are untouched.
     pub fn poll(&mut self) -> [Option<CaptureState>; CAPTURE_SLOTS] {
-        self.poll_with(|_, _, _| {})
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> [Option<CaptureState>; CAPTURE_SLOTS] {
+        self.poll_with_at(now, |_, _, _| {})
     }
 
     /// Like [`Self::poll`], and passes every stream error on as `(slot, kind, count)`. A fatal
     /// error is reported for each slot on the stream, any other once per stream.
+    #[allow(dead_code)]
     pub fn poll_with(
         &mut self,
+        report: impl FnMut(usize, StreamErrorKind, u64),
+    ) -> [Option<CaptureState>; CAPTURE_SLOTS] {
+        self.poll_with_at(Instant::now(), report)
+    }
+
+    fn poll_with_at(
+        &mut self,
+        now: Instant,
         mut report: impl FnMut(usize, StreamErrorKind, u64),
     ) -> [Option<CaptureState>; CAPTURE_SLOTS] {
         self.collect_retired();
@@ -1694,8 +1968,13 @@ impl LiveInputController {
                 let route = self.connected[slot].clone();
                 self.disconnect(slot);
                 if self.wants_stream(slot) {
-                    // Counts as a failed attempt, so a broken device is not reopened every poll.
-                    self.connected[slot] = route;
+                    if self.can_await_return(slot) {
+                        // A turntable waits for its device instead of staying dead.
+                        self.start_waiting(slot, route.map(|route| route.id), now);
+                    } else {
+                        // Counts as a failed attempt, so a broken device is not reopened every poll.
+                        self.connected[slot] = route;
+                    }
                 }
                 self.state[slot] = CaptureState::Lost(lost_reason(kind).into());
                 ended[slot] = Some(self.state[slot].clone());
@@ -1713,19 +1992,27 @@ impl LiveInputController {
     /// Disables only the two deck LIVE slots (0 and 1), leaving the Mic slot untouched.
     #[allow(dead_code)]
     pub fn disable_decks(&mut self) {
-        self.live[CAPTURE_DECK_A] = false;
-        self.live[CAPTURE_DECK_B] = false;
+        self.set_live(CAPTURE_DECK_A, false);
+        self.set_live(CAPTURE_DECK_B, false);
         self.sync();
     }
 
     /// Closes every stream, also those of decks in a DVS mode.
     pub fn disable_all(&mut self) {
-        self.live = [false; CAPTURE_SLOTS];
-        for desired in &mut self.desired {
-            desired.mode = InputMode::Live;
+        for slot in 0..CAPTURE_SLOTS {
+            self.set_live(slot, false);
+            self.set_mode(slot, InputMode::Live);
         }
         self.sync();
     }
+}
+
+fn route_id(device: &InputDeviceInfo) -> String {
+    device.id.clone().unwrap_or_else(|| device.name.clone())
+}
+
+fn grow_retry_delay(delay: Duration) -> Duration {
+    (delay * 2).min(INPUT_RETRY_MAX)
 }
 
 fn lost_reason(kind: StreamErrorKind) -> &'static str {
@@ -1803,6 +2090,68 @@ mod tests {
                     return Err("access denied".into());
                 }
                 let (processor, control) = CaptureProcessor::new(fake_format(&request.device_id));
+                let mut opened = log.lock().unwrap();
+                opened.push((request.clone(), Some(processor)));
+                Ok(OpenCapture {
+                    stream: Box::new(FakeStream(log.clone(), opened.len() - 1)),
+                    control,
+                })
+            }),
+        };
+        let (producer_a, consumer_a) = input_ring();
+        let (producer_b, consumer_b) = input_ring();
+        let (producer_mic, consumer_mic) = input_ring();
+        let controller = LiveInputController::new(
+            [producer_a, producer_b, producer_mic],
+            Default::default(),
+            host,
+        );
+        (controller, [consumer_a, consumer_b, consumer_mic], opened)
+    }
+
+    fn test_device(
+        name: &str,
+        id: &str,
+        is_default: bool,
+        channels: u16,
+        sample_rate: u32,
+    ) -> InputDeviceInfo {
+        InputDeviceInfo {
+            name: name.into(),
+            is_default,
+            id: Some(id.into()),
+            channels,
+            sample_rate,
+        }
+    }
+
+    /// A controller whose device list can change and whose opens use the current device format.
+    fn test_controller_with_devices(
+        devices: Arc<Mutex<Vec<InputDeviceInfo>>>,
+    ) -> (LiveInputController, [Consumer<f32>; CAPTURE_SLOTS], Opened) {
+        let opened = Opened::default();
+        let log = opened.clone();
+        let list_devices = devices.clone();
+        let host = CaptureHost {
+            list: Box::new(move || list_devices.lock().unwrap().clone()),
+            open: Box::new(move |request| {
+                if request.device_id == "broken" {
+                    return Err("access denied".into());
+                }
+                let format = devices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|device| {
+                        device.id.as_deref() == Some(request.device_id.as_str())
+                            || device.name == request.device_id
+                    })
+                    .map(|device| CaptureFormat {
+                        sample_rate: device.sample_rate,
+                        channels: device.channels,
+                    })
+                    .unwrap_or_else(|| fake_format(&request.device_id));
+                let (processor, control) = CaptureProcessor::new(format);
                 let mut opened = log.lock().unwrap();
                 opened.push((request.clone(), Some(processor)));
                 Ok(OpenCapture {
@@ -1936,7 +2285,12 @@ mod tests {
         input.sync();
         assert_eq!(input.state(0), &open_state("two", false, false));
 
+        // A scan that misses a healthy stream's device does not close it; a user change still
+        // resolves against the new list.
         input.devices.clear();
+        input.sync();
+        assert_eq!(input.state(1), &open_state("one", false, false));
+        input.set_device(1, Some("one".into()));
         input.sync();
         assert_eq!(input.state(1), &CaptureState::NoDevice);
         assert!(input.state(1).is_failure());
@@ -2079,21 +2433,28 @@ mod tests {
     }
 
     #[test]
-    fn a_dvs_deck_captures_without_live_and_does_not_reopen_a_dead_stream() {
+    fn a_dvs_deck_captures_without_live_and_reopens_after_the_retry_delay() {
         let (mut input, _rings, opened) = test_controller();
+        let now = Instant::now();
         input.set_mode(0, InputMode::Dvs);
-        input.sync();
+        input.sync_at(now);
         assert!(!input.is_live(0) && input.state(0).device().is_some());
 
         let health = input.streams[0].open.control.health.clone();
         health.record(StreamErrorKind::DeviceNotAvailable);
-        assert!(input.poll()[0].is_some());
+        assert!(input.poll_at(now)[0].is_some());
         for _ in 0..3 {
-            input.sync();
-            assert!(input.poll()[0].is_none());
+            input.sync_at(now);
+            assert!(input.poll_at(now)[0].is_none());
         }
+        // A dead turntable stream is not opened on every poll, but comes back after its wait.
         assert!(matches!(input.state(0), CaptureState::Lost(_)));
         assert_eq!(opened.lock().unwrap().len(), 1);
+        assert!(input.waiting_for_turntable(0) && input.needs_device_scan());
+        input.sync_at(now + Duration::from_secs(2));
+        assert!(input.state(0).device().is_some());
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
 
         // LIVE finds channels on a stereo default input; a turntable stays where it was put.
         let on_3_4 = |mode| InputAssignment {
@@ -2107,7 +2468,7 @@ mod tests {
         input.set_assignment(1, on_3_4(InputMode::Live));
         input.set_live(1, true);
         input.sync();
-        assert_eq!(input.state(1), &open_state("one", false, false));
+        assert_eq!(input.state(1), &open_state("one", true, false));
         input.set_live(1, false);
 
         // Leaving the mode and coming back tries again; closing down stops it for good.
@@ -2144,6 +2505,499 @@ mod tests {
         run_callback(&opened, 1);
         run_callback(&opened, 2);
         assert!(rings[0].slots() > before[0] && rings[1].slots() > before[1]);
+    }
+
+    #[test]
+    fn a_waiting_turntable_backs_off_and_resets_on_a_steady_run_or_mode_change() {
+        let (mut input, _rings, opened) = test_controller();
+        let t0 = Instant::now();
+        input.set_mode(0, InputMode::Dvs);
+        input.sync_at(t0);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // First loss: retry after 2 s, then the delay doubles to 4 s.
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0);
+        input.sync_at(t0 + Duration::from_millis(1_999));
+        assert_eq!(opened.lock().unwrap().len(), 1, "reopened before 2 s");
+        input.sync_at(t0 + Duration::from_secs(2));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert_eq!(input.state(0).device(), Some("one"));
+
+        // Second loss right away waits 4 s, not 2 s.
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0 + Duration::from_secs(2));
+        input.sync_at(t0 + Duration::from_secs(5));
+        assert_eq!(opened.lock().unwrap().len(), 2, "reopened before 4 s");
+        input.sync_at(t0 + Duration::from_secs(6));
+        assert_eq!(opened.lock().unwrap().len(), 3);
+
+        // A steady run of 10 s resets the delay to 2 s.
+        input.sync_at(t0 + Duration::from_secs(16));
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0 + Duration::from_secs(16));
+        input.sync_at(t0 + Duration::from_secs(17));
+        assert_eq!(opened.lock().unwrap().len(), 3);
+        input.sync_at(t0 + Duration::from_secs(18));
+        assert_eq!(opened.lock().unwrap().len(), 4);
+
+        // Leaving the mode and returning clears the wait and acts at once.
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0 + Duration::from_secs(18));
+        input.sync_at(t0 + Duration::from_secs(19));
+        assert_eq!(opened.lock().unwrap().len(), 4, "second backoff");
+        input.set_mode(0, InputMode::Live);
+        input.sync_at(t0 + Duration::from_secs(19));
+        assert_eq!(input.state(0), &CaptureState::Off);
+        input.set_mode(0, InputMode::Thru);
+        input.sync_at(t0 + Duration::from_secs(19));
+        assert_eq!(input.state(0).device(), Some("one"));
+        assert_eq!(
+            opened.lock().unwrap().len(),
+            5,
+            "leave-and-return opened at once"
+        );
+    }
+
+    #[test]
+    fn a_waiting_turntable_skips_a_twin_and_takes_a_new_id_with_the_same_name() {
+        let devices = Arc::new(Mutex::new(vec![
+            test_device("Built-in Mic", "builtin", true, 2, ENGINE_RATE),
+            test_device("Turntable", "tt-1", false, 2, ENGINE_RATE),
+            test_device("Turntable", "tt-twin", false, 2, ENGINE_RATE),
+        ]));
+        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_assignment(
+            0,
+            InputAssignment {
+                device: Some(DeviceRef::from_name("Turntable")),
+                pair: ChannelPair::CH_1_2,
+                mode: InputMode::Dvs,
+            },
+        );
+        input.sync_at(t0);
+        assert!(matches!(
+            input.state(0),
+            CaptureState::Open {
+                device_id: Some(id),
+                ..
+            } if id == "tt-1"
+        ));
+
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0);
+        // The lost interface is gone. The twin and the default built-in mic were already in the
+        // list at the loss, so neither can stand in for it.
+        devices
+            .lock()
+            .unwrap()
+            .retain(|device| device.id.as_deref() != Some("tt-1"));
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(3));
+        assert_eq!(opened.lock().unwrap().len(), 1, "used a twin or the mic");
+        assert!(matches!(input.state(0), CaptureState::Lost(_)));
+        assert!(input.waiting_for_turntable(0));
+
+        // A new ID with the same name, not in the list at the loss, is accepted.
+        devices
+            .lock()
+            .unwrap()
+            .push(test_device("Turntable", "tt-new", false, 2, ENGINE_RATE));
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(3));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert!(matches!(
+            input.state(0),
+            CaptureState::Open {
+                device_id: Some(id),
+                ..
+            } if id == "tt-new"
+        ));
+    }
+
+    #[test]
+    fn a_default_turntable_wait_never_uses_the_default_mic() {
+        let devices = Arc::new(Mutex::new(vec![
+            test_device("Turntable", "tt", true, 2, ENGINE_RATE),
+            test_device("Built-in Mic", "mic", false, 2, ENGINE_RATE),
+        ]));
+        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_assignment(
+            0,
+            InputAssignment {
+                device: None,
+                pair: ChannelPair::CH_1_2,
+                mode: InputMode::Dvs,
+            },
+        );
+        input.sync_at(t0);
+        assert!(matches!(
+            input.state(0),
+            CaptureState::Open {
+                device_id: Some(id),
+                ..
+            } if id == "tt"
+        ));
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0);
+        // The interface is gone and the built-in mic is now the system default. It was in the
+        // list at the loss, so it is not opened for a turntable.
+        {
+            let mut devices = devices.lock().unwrap();
+            devices.retain(|device| device.id.as_deref() != Some("tt"));
+            devices[0].is_default = true;
+        }
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(3));
+        assert_eq!(opened.lock().unwrap().len(), 1, "used the default mic");
+        // Pressing APPLY with the same choice must not let it in either.
+        input.set_assignment(0, input.desired[0].clone());
+        input.sync_at(t0 + Duration::from_secs(3));
+        assert_eq!(
+            opened.lock().unwrap().len(),
+            1,
+            "APPLY used the default mic"
+        );
+        assert!(input.waiting_for_turntable(0));
+
+        // A new default device that was not in the list at the loss is accepted.
+        {
+            let mut devices = devices.lock().unwrap();
+            devices[0].is_default = false;
+            devices.push(test_device(
+                "USB Interface",
+                "usb-new",
+                true,
+                2,
+                ENGINE_RATE,
+            ));
+        }
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(3));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert!(matches!(
+            input.state(0),
+            CaptureState::Open {
+                device_id: Some(id),
+                ..
+            } if id == "usb-new"
+        ));
+    }
+
+    #[test]
+    fn picking_another_device_while_waiting_does_not_reopen_the_old_one() {
+        let (mut input, _rings, opened) = test_controller();
+        let t0 = Instant::now();
+        input.set_assignment(0, assignment("two", 0, InputMode::Dvs));
+        input.sync_at(t0);
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0);
+        input.set_device(0, Some("one".into()));
+        input.sync_at(t0);
+        assert!(matches!(
+            input.state(0),
+            CaptureState::Open {
+                device_id: Some(id),
+                ..
+            } if id == "one"
+        ));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        input.sync_at(t0 + Duration::from_secs(30));
+        let opened = opened.lock().unwrap();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[1].0.device_id, "one");
+    }
+
+    #[test]
+    fn going_to_int_while_waiting_stops_the_recovery() {
+        let (mut input, _rings, opened) = test_controller();
+        let t0 = Instant::now();
+        input.set_assignment(0, assignment("two", 0, InputMode::Dvs));
+        input.sync_at(t0);
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0);
+        input.set_mode(0, InputMode::Live);
+        input.sync_at(t0);
+        assert_eq!(input.state(0), &CaptureState::Off);
+        assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
+        input.sync_at(t0 + Duration::from_secs(30));
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        assert_eq!(input.state(0), &CaptureState::Off);
+    }
+
+    #[test]
+    fn both_decks_return_on_one_stream_at_the_new_rate_and_channels() {
+        let devices = Arc::new(Mutex::new(vec![test_device(
+            "Hub",
+            "hub",
+            true,
+            6,
+            ENGINE_RATE,
+        )]));
+        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_assignment(0, assignment("hub", 0, InputMode::Dvs));
+        input.set_assignment(1, assignment("hub", 2, InputMode::Dvs));
+        input.sync_at(t0);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        assert_eq!(opened.lock().unwrap()[0].0.min_channels, 4);
+        assert_eq!(input.stream_format(0), Some((ENGINE_RATE, 6)));
+        assert_eq!(input.stream_format(1), Some((ENGINE_RATE, 6)));
+        let old_a = input.take_dvs_capture(0).unwrap();
+        let old_b = input.take_dvs_capture(1).unwrap();
+
+        let health = input.streams[0].open.control.health.clone();
+        health.record(StreamErrorKind::DeviceNotAvailable);
+        let ended = input.poll_at(t0);
+        assert!(ended[0].is_some() && ended[1].is_some());
+        assert!(old_a.is_abandoned() && old_b.is_abandoned());
+
+        // The same interface returns with 44.1 kHz and four input channels.
+        {
+            let mut devices = devices.lock().unwrap();
+            devices[0].sample_rate = 44_100;
+            devices[0].channels = 4;
+        }
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(2));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert_eq!(opened.lock().unwrap()[1].0.min_channels, 4);
+        assert_eq!(input.stream_format(0), Some((44_100, 4)));
+        assert_eq!(input.stream_format(1), Some((44_100, 4)));
+        assert_eq!(input.streams.len(), 1);
+        for slot in 0..2 {
+            assert!(matches!(
+                input.state(slot),
+                CaptureState::Open {
+                    sample_rate: 44_100,
+                    shared: true,
+                    ..
+                }
+            ));
+            let capture = input.take_dvs_capture(slot);
+            assert_eq!(
+                capture.as_ref().map(|capture| capture.sample_rate()),
+                Some(44_100)
+            );
+        }
+    }
+
+    #[test]
+    fn a_returning_interface_without_the_wanted_pair_reports_failure_and_keeps_waiting() {
+        let devices = Arc::new(Mutex::new(vec![test_device(
+            "Hub",
+            "hub",
+            true,
+            6,
+            ENGINE_RATE,
+        )]));
+        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_assignment(0, assignment("hub", 0, InputMode::Dvs));
+        input.set_assignment(1, assignment("hub", 2, InputMode::Dvs));
+        input.sync_at(t0);
+        input.streams[0]
+            .open
+            .control
+            .health
+            .record(StreamErrorKind::DeviceNotAvailable);
+        input.poll_at(t0);
+
+        devices.lock().unwrap()[0].channels = 2;
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(2));
+        assert!(matches!(
+            input.state(0),
+            CaptureState::Open { shared: false, .. }
+        ));
+        assert_eq!(
+            input.state(1),
+            &CaptureState::Failed(
+                "channels 3/4 are not available on Hub (2 input channels)".into()
+            )
+        );
+        assert!(input.waiting_for_turntable(1));
+        assert!(!input.waiting_for_turntable(0));
+        assert!(input.needs_device_scan());
+
+        // The pair comes back: the slot still waiting joins once its retry is due.
+        devices.lock().unwrap()[0].channels = 4;
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(6));
+        assert!(matches!(
+            input.state(1),
+            CaptureState::Open { shared: true, .. }
+        ));
+        assert!(!input.waiting_for_turntable(1) && !input.needs_device_scan());
+        assert_eq!(opened.lock().unwrap().last().unwrap().0.min_channels, 4);
+    }
+
+    #[test]
+    fn healthy_streams_stay_open_when_the_device_list_or_default_changes() {
+        let devices = Arc::new(Mutex::new(vec![
+            test_device("one", "one", true, 2, ENGINE_RATE),
+            test_device("two", "two", false, 2, ENGINE_RATE),
+        ]));
+        let (mut input, rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_live(0, true);
+        input.sync_at(t0);
+        let session = input.stats[0].session_generation();
+        assert_eq!(input.state(0), &open_state("one", false, false));
+
+        // The default changes and the order flips in an automatic scan.
+        {
+            let mut devices = devices.lock().unwrap();
+            devices[0].is_default = false;
+            devices[1].is_default = true;
+            devices.swap(0, 1);
+        }
+        input.refresh_devices();
+        input.sync_at(t0);
+        assert_eq!(input.state(0), &open_state("one", false, false));
+        assert_eq!(input.stats[0].session_generation(), session);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // A scan that misses the device for a moment leaves the stream alone.
+        devices
+            .lock()
+            .unwrap()
+            .retain(|device| device.id.as_deref() != Some("one"));
+        input.refresh_devices();
+        input.sync_at(t0);
+        assert_eq!(input.state(0), &open_state("one", false, false));
+        assert_eq!(input.stats[0].session_generation(), session);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        run_callback(&opened, 0);
+        assert!(rings[0].slots() > 0);
+
+        // A user change still moves the stream.
+        devices
+            .lock()
+            .unwrap()
+            .push(test_device("one", "one", false, 2, ENGINE_RATE));
+        input.refresh_devices();
+        input.set_device(0, Some("two".into()));
+        input.sync_at(t0);
+        assert_eq!(input.state(0), &open_state("two", false, false));
+        assert_ne!(input.stats[0].session_generation(), session);
+        assert_eq!(opened.lock().unwrap().len(), 2);
+    }
+
+    /// A restored output can change the engine rate by itself. That must not move an input.
+    #[test]
+    fn an_engine_rate_change_reopens_the_same_device() {
+        let devices = Arc::new(Mutex::new(vec![
+            test_device("one", "one", true, 2, ENGINE_RATE),
+            test_device("two", "two", false, 2, ENGINE_RATE),
+        ]));
+        let (mut input, _rings, _opened) = test_controller_with_devices(devices.clone());
+        input.set_mode(0, InputMode::Dvs);
+        input.sync();
+        assert_eq!(input.state(0).device(), Some("one"));
+        for (index, device) in devices.lock().unwrap().iter_mut().enumerate() {
+            device.is_default = index == 1;
+        }
+        input.refresh_devices();
+        input.set_engine_rate(44_100);
+        input.sync();
+        assert_eq!(input.state(0).device(), Some("one"));
+    }
+
+    #[test]
+    fn a_live_deck_on_a_stand_in_moves_to_its_device_only_when_the_user_acts() {
+        let devices = Arc::new(Mutex::new(vec![test_device(
+            "one",
+            "one",
+            true,
+            2,
+            ENGINE_RATE,
+        )]));
+        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_device(0, Some("chosen".into()));
+        input.set_live(0, true);
+        input.sync_at(t0);
+        assert_eq!(input.state(0), &open_state("one", false, true));
+
+        // The chosen device arrives on its own; the stand-in stream stays open.
+        devices
+            .lock()
+            .unwrap()
+            .push(test_device("chosen", "chosen", false, 2, ENGINE_RATE));
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(5));
+        assert_eq!(input.state(0), &open_state("one", false, true));
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // The user acts: it resolves again and moves to the chosen device.
+        input.set_device(0, Some("chosen".into()));
+        input.sync_at(t0 + Duration::from_secs(5));
+        assert_eq!(input.state(0), &open_state("chosen", false, false));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_turntable_saved_without_its_interface_waits_and_opens_when_it_is_plugged_in() {
+        let devices = Arc::new(Mutex::new(vec![test_device(
+            "mic",
+            "mic",
+            true,
+            2,
+            ENGINE_RATE,
+        )]));
+        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+        let t0 = Instant::now();
+        input.set_assignment(0, assignment("turntable", 0, InputMode::Dvs));
+        input.sync_at(t0);
+        assert_eq!(input.state(0), &CaptureState::NoDevice);
+        assert!(input.waiting_for_turntable(0) && input.needs_device_scan());
+        assert!(opened.lock().unwrap().is_empty());
+
+        // Plugged in before the retry delay has passed: it opens at once.
+        devices
+            .lock()
+            .unwrap()
+            .push(test_device("turntable", "turntable", false, 2, ENGINE_RATE));
+        input.refresh_devices();
+        input.sync_at(t0 + Duration::from_secs(1));
+        assert_eq!(input.state(0), &open_state("turntable", false, false));
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
     }
 
     const RATE: f32 = ENGINE_RATE as f32;

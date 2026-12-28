@@ -165,3 +165,93 @@ impl CaptureHost {
         }
     }
 }
+
+/// A controllable simulated capture device for engine hot-plug tests: the device list and the
+/// format each open gets can change between calls, and the current stream can be ended on demand.
+#[cfg(test)]
+pub(crate) struct TestCaptureDevices {
+    devices: std::sync::Arc<std::sync::Mutex<Vec<InputDeviceInfo>>>,
+    callback: TestCallback,
+    health:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<super::cpal_input::StreamHealth>>>>,
+    opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl TestCaptureDevices {
+    pub(crate) fn new(devices: Vec<InputDeviceInfo>) -> Self {
+        Self {
+            devices: std::sync::Arc::new(std::sync::Mutex::new(devices)),
+            callback: TestCallback::default(),
+            health: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            opens: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn set_devices(&self, devices: Vec<InputDeviceInfo>) {
+        *self.devices.lock().unwrap() = devices;
+    }
+
+    pub(crate) fn callback(&self) -> TestCallback {
+        self.callback.clone()
+    }
+
+    pub(crate) fn opens(&self) -> usize {
+        self.opens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends the current stream as a disconnected device would.
+    pub(crate) fn lose_stream(&self) {
+        if let Some(health) = self.health.lock().unwrap().as_ref() {
+            health.record(slktr_core::audio::routing::StreamErrorKind::DeviceNotAvailable);
+        }
+    }
+
+    pub(crate) fn host(&self) -> CaptureHost {
+        use super::cpal_input::{CaptureFormat, CaptureProcessor};
+        let devices = self.devices.clone();
+        let callback = self.callback.clone();
+        let health = self.health.clone();
+        let opens = self.opens.clone();
+        CaptureHost {
+            list: Box::new({
+                let devices = devices.clone();
+                move || devices.lock().unwrap().clone()
+            }),
+            open: Box::new(move |request| {
+                let (sample_rate, channels) = {
+                    let devices = devices.lock().unwrap();
+                    devices
+                        .iter()
+                        .find(|device| {
+                            device.id.as_deref() == Some(request.device_id.as_str())
+                                || device.name == request.device_id
+                        })
+                        .map(|device| (device.sample_rate, device.channels))
+                        .unwrap_or((request.engine_rate.max(1), 2))
+                };
+                let (processor, control) = CaptureProcessor::new(CaptureFormat {
+                    sample_rate: sample_rate.max(1),
+                    channels: channels.max(2),
+                });
+                *callback.lock().unwrap() = Some(processor);
+                *health.lock().unwrap() = Some(control.health.clone());
+                opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(OpenCapture {
+                    stream: Box::new(TestCaptureStream(callback.clone())),
+                    control,
+                })
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+struct TestCaptureStream(TestCallback);
+
+#[cfg(test)]
+impl Drop for TestCaptureStream {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}

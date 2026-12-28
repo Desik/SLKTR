@@ -8766,14 +8766,21 @@ impl State {
                     self.status = if self.settings.dvs[deck].mode == DvsMode::Int {
                         format!("{deck_name} {failure}; switched to FILE.")
                     } else {
-                        format!("{deck_name} {failure}. Set DVS to INT and back to retry.")
+                        format!("{deck_name} {failure}. It comes back when you plug it in.")
                     };
                     self.deck_input_status[deck] = failure;
                     changed = true;
                 } else {
+                    let was_down = self.deck_input_status[deck].is_failure();
                     changed |= self
                         .engine
                         .refresh_input_state(deck, &mut self.deck_input_status[deck]);
+                    if was_down
+                        && self.settings.dvs[deck].mode != DvsMode::Int
+                        && let Some(device) = self.deck_input_status[deck].device()
+                    {
+                        self.status = format!("{} input is back: {device}.", deck_label(deck));
+                    }
                 }
                 changed |= self.follow_deck_source(deck);
                 let live = self.deck_source_live(deck);

@@ -59,6 +59,10 @@ pub(crate) const CUE_PROTECT_CEILING: f32 = 0.944;
 const ORDER: Ordering = Ordering::Relaxed;
 /// How often to look for a missing output device.
 const OUTPUT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a waiting turntable input asks for a device scan, and after half a minute.
+const INPUT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const INPUT_SCAN_SLOW_AFTER: Duration = Duration::from_secs(30);
+const INPUT_SCAN_SLOW_INTERVAL: Duration = Duration::from_secs(5);
 
 // Transfer a retirement reference *before* publication, while the producer is
 // still a loader/control thread. Even a last voice released mid-block can then
@@ -1067,6 +1071,8 @@ pub struct Engine {
     dvs_handles: DvsReadHandles,
     /// Background enumeration shared by every UI list, modal and IPC snapshot.
     device_scan: Mutex<DeviceScan>,
+    /// When the capture controller last asked for a background scan while an input waits.
+    input_scan_at: Mutex<Option<Instant>>,
     /// Input list handed to the capture controller without touching `cpal` on the UI thread.
     input_device_cache: Arc<Mutex<Vec<InputDeviceInfo>>>,
     /// Set while a finished cache is being delivered to the audio modal, so that refresh does
@@ -1364,6 +1370,7 @@ impl Engine {
             dvs: Mutex::new(dvs_control),
             dvs_handles,
             device_scan: Mutex::new(device_scan),
+            input_scan_at: Mutex::new(None),
             input_device_cache,
             defer_next_device_refresh: AtomicBool::new(false),
             output_scan: Mutex::new(OutputScan::new(
@@ -2643,21 +2650,59 @@ impl Engine {
     /// Polls stream health. A lost deck is returned to FILE without touching the other deck or
     /// the Mic; a lost Mic stream disables `MIC_ENABLED` without touching either deck.
     pub fn poll_live_inputs(&self) -> [Option<CaptureState>; 2] {
-        let mut input = self.lock_input();
-        let mut ended = self.follow_sources(&mut input);
-        let _ = self.follow_mic_source(&mut input);
-        let [lost_a, lost_b, lost_mic] = input.poll();
-        for (deck, lost) in [lost_a, lost_b].into_iter().enumerate() {
-            if lost.is_some() {
-                self.return_to_file(&mut input, deck);
-                ended[deck] = lost;
+        let (ended, needs_scan, waited) = {
+            let mut input = self.lock_input();
+            let mut ended = self.follow_sources(&mut input);
+            let _ = self.follow_mic_source(&mut input);
+            let [lost_a, lost_b, lost_mic] = input.poll();
+            for (deck, lost) in [lost_a, lost_b].into_iter().enumerate() {
+                if lost.is_some() {
+                    self.return_to_file(&mut input, deck);
+                    ended[deck] = lost;
+                }
             }
-        }
-        if lost_mic.is_some() {
-            self.shared.params.set_bool(ParamId::MIC_ENABLED, false);
-            input.set_live(CAPTURE_MIC, false);
+            if lost_mic.is_some() {
+                self.shared.params.set_bool(ParamId::MIC_ENABLED, false);
+                input.set_live(CAPTURE_MIC, false);
+            }
+            let waited = input.longest_wait(Instant::now());
+            (ended, input.needs_device_scan(), waited)
+        };
+        // Release the input lock before touching the device scan lock.
+        if needs_scan {
+            let interval = if waited.is_some_and(|wait| wait > INPUT_SCAN_SLOW_AFTER) {
+                INPUT_SCAN_SLOW_INTERVAL
+            } else {
+                INPUT_SCAN_INTERVAL
+            };
+            self.request_input_scan(interval);
+        } else {
+            *self
+                .input_scan_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         ended
+    }
+
+    fn request_input_scan(&self, interval: Duration) {
+        let now = Instant::now();
+        {
+            let mut last = self
+                .input_scan_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.is_some_and(|at| now.saturating_duration_since(at) < interval) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.request_device_scan();
+    }
+
+    /// True while a turntable deck is waiting for its input device to come back.
+    pub fn deck_input_waiting(&self, deck: usize) -> bool {
+        self.lock_input().waiting_for_turntable(deck)
     }
 
     pub fn deck_input_state(&self, deck: usize) -> CaptureState {
