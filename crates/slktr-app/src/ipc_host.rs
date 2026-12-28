@@ -1043,7 +1043,7 @@ impl State {
         }
         *changed = true;
         let before = self.engine.unsettled_deck_load(deck);
-        self.load_track_with_policy(deck, path, false, false);
+        self.load_track_remote(deck, path);
         let after = self.engine.unsettled_deck_load(deck);
         if after != before
             && let Some(request) = after

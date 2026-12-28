@@ -487,7 +487,7 @@ fn render_row(state: &State, index: usize) -> El {
                         } else {
                             0
                         };
-                        state.load_library_path(target, load_a_path.clone());
+                        state.load_track(target, load_a_path.clone());
                     },
                 )
                 .w(load_a_w)
@@ -502,7 +502,7 @@ fn render_row(state: &State, index: usize) -> El {
                     "Load track to Deck B",
                     p.deck_b,
                     false,
-                    move |state| state.load_library_path(1, load_b_path.clone()),
+                    move |state| state.load_track(1, load_b_path.clone()),
                 )
                 .w(24.0)
                 .min_w(24.0)
@@ -745,7 +745,7 @@ fn track_menu(
                 caption,
                 false,
                 move |state, _| {
-                    state.load_library_path(target, load.clone());
+                    state.load_track(target, load.clone());
                 },
             ));
         }
@@ -756,7 +756,7 @@ fn track_menu(
                 "library-menu-load-deck-a".to_owned(),
                 "Load to Deck A",
                 false,
-                move |state, _| state.load_library_path(0, load_a.clone()),
+                move |state, _| state.load_track(0, load_a.clone()),
             ));
             let load_b = path.to_path_buf();
             rows.push(menu_item(
@@ -764,7 +764,7 @@ fn track_menu(
                 "library-menu-load-deck-b".to_owned(),
                 "Load to Deck B",
                 false,
-                move |state, _| state.load_library_path(1, load_b.clone()),
+                move |state, _| state.load_track(1, load_b.clone()),
             ));
         }
     }

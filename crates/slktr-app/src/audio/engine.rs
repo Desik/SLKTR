@@ -1539,7 +1539,7 @@ impl Engine {
     }
 
     /// Decodes a file on a worker thread and lands it on the deck. Returns the request id. A
-    /// paused load is refused while another is in progress; a refusal changes nothing.
+    /// background load is refused while another is in progress; a refusal changes nothing.
     pub(crate) fn request_deck_load(&self, deck: usize, load: DeckLoad) -> Result<u64, String> {
         Self::request_deck_load_shared(&self.shared, deck, load)
     }
@@ -5058,12 +5058,12 @@ mod tests {
     #[test]
     fn superseded_preload_cannot_replace_a_newer_track_or_start_playback() {
         let shared = test_shared();
-        let begin = |name: &str, autoplay| {
-            let load = DeckLoad::new(name.into(), autoplay);
+        let begin = |name: &str| {
+            let load = DeckLoad::skip(name.into());
             shared.decks[1].load_slot().begin(load).unwrap().0
         };
-        let stale = begin("stale.wav", true);
-        let newest = begin("newest.wav", true);
+        let stale = begin("stale.wav");
+        let newest = begin("newest.wav");
         shared.decks[1].load_slot().cancel_autoplay();
         Engine::land_requested_track(&shared, 1, test_sine_track(1), false, newest).unwrap();
         let landed = shared.decks[1].load_slot().take_landed().unwrap();
@@ -6193,8 +6193,7 @@ mod tests {
         std::fs::write(&bad, b"not an audio file").unwrap();
 
         for deck in 0..DECK_COUNT {
-            Engine::request_deck_load_shared(&shared, deck, DeckLoad::new(bad.clone(), true))
-                .unwrap();
+            Engine::request_deck_load_shared(&shared, deck, DeckLoad::skip(bad.clone())).unwrap();
             wait_deck_decode_idle(&shared, deck);
             assert!(
                 shared.decks[deck].load_slot().take_error().is_some(),
@@ -6202,8 +6201,7 @@ mod tests {
             );
             assert!(shared.decks[deck].track.load().is_none());
 
-            Engine::request_deck_load_shared(&shared, deck, DeckLoad::new(good.clone(), true))
-                .unwrap();
+            Engine::request_deck_load_shared(&shared, deck, DeckLoad::skip(good.clone())).unwrap();
             wait_deck_decode_idle(&shared, deck);
             assert!(
                 shared.decks[deck].load_slot().take_error().is_none(),

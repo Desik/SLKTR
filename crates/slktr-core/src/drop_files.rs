@@ -55,7 +55,6 @@ pub struct PendingDeckDrop {
     pub deck: usize,
     pub path: PathBuf,
     pub title: String,
-    pub autoplay: bool,
     pub was_live: bool,
 }
 

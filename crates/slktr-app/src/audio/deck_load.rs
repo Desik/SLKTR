@@ -28,17 +28,35 @@ pub(crate) struct DeckLoad {
     pub source: DeckLoadSource,
     /// Whether the deck starts once the track lands. Cancellable until then.
     pub autoplay: bool,
+    /// Whether it takes the place of a load in progress. Otherwise it is refused.
+    pub replaces: bool,
 }
 
 impl DeckLoad {
-    pub fn new(path: PathBuf, autoplay: bool) -> Self {
+    fn new(path: PathBuf, autoplay: bool, replaces: bool) -> Self {
         Self {
             request: 0,
             path,
             artist: String::new(),
             source: DeckLoadSource::File,
             autoplay,
+            replaces,
         }
+    }
+
+    /// The DJ picked a track. It waits for PLAY, and the newest pick wins.
+    pub fn picked(path: PathBuf) -> Self {
+        Self::new(path, false, true)
+    }
+
+    /// PREV, NEXT and auto-next: the only loads that start the deck.
+    pub fn skip(path: PathBuf) -> Self {
+        Self::new(path, true, true)
+    }
+
+    /// AutoDJ preloads and remote commands: paused, and never in the way of another load.
+    pub fn background(path: PathBuf) -> Self {
+        Self::new(path, false, false)
     }
 }
 
@@ -82,10 +100,10 @@ impl DeckLoadSlot {
         self.last_request
     }
 
-    /// Accepts a load and returns its id plus whether a decode thread must be started. A paused
-    /// load never replaces one in progress; a refusal changes nothing.
+    /// Accepts a load and returns its id plus whether a decode thread must be started. A
+    /// background load never replaces one in progress; a refusal changes nothing.
     pub fn begin(&mut self, mut load: DeckLoad) -> Result<(u64, bool), String> {
-        if !load.autoplay && self.loading().is_some() {
+        if !load.replaces && self.loading().is_some() {
             return Err("this deck is already loading".into());
         }
         let request = self.next_request();

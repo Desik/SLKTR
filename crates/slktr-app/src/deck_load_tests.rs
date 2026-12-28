@@ -99,28 +99,38 @@ fn settle(state: &mut State) {
     }
 }
 
-/// p02, p04: a second load, Global Stop and PAUSE while a long track is still loading.
+/// p02, p04: a second pick, a remote load, Global Stop and PAUSE while a long track is still
+/// loading.
 #[test]
-fn a_slow_load_survives_a_second_load_and_global_stop_and_pause_cancel_its_autoplay() {
+fn a_slow_load_yields_to_a_newer_pick_and_stop_or_pause_cancels_a_skip() {
     let dir = TempDir::new("slow");
     // Short still has to outlast the checks on a slow machine.
     let (long, short) = (dir.wav("long.wav", 60), dir.wav("short.wav", 30));
     let mut state = dual_deck_state();
-    state.load_track_with_policy(0, long.clone(), false, true);
-    state.load_track_with_policy(0, short.clone(), false, true);
+    state.load_track(0, short.clone());
+    state.load_track(0, long.clone());
+    // A remote load never takes the place of the DJ's pick.
+    state.load_track_remote(0, short.clone());
     assert!(state.status.contains("already loading"), "{}", state.status);
     settle(&mut state);
     assert_eq!(state.deck_track_paths[0].as_ref(), Some(&long));
     assert_eq!(state.deck_names[0], "long");
     assert!((state.deck_durations[0] - 60.0).abs() < 0.1);
+    assert!(!state.engine.is_playing_deck(0));
 
+    state.add_crate_files_for(0, vec![short.clone(), long.clone()]);
+    let index = |state: &State, path: &PathBuf| {
+        let entries = &state.crate_a.entries;
+        entries.iter().position(|e| &e.path == path).unwrap()
+    };
+    let (short_at, long_at) = (index(&state, &short), index(&state, &long));
     let interrupts: [fn(&mut State); 2] = [State::global_stop, |state| state.toggle_play(0)];
     for interrupt in interrupts {
-        state.load_track_with_policy(0, short.clone(), true, false);
+        state.load_crate_index_for(0, short_at);
         settle(&mut state);
         assert_eq!(state.deck_track_paths[0].as_ref(), Some(&short));
         assert!(state.engine.is_playing_deck(0));
-        state.load_track_with_policy(0, long.clone(), true, false);
+        state.load_crate_index_for(0, long_at);
         assert!(state.engine.deck_loading(0));
         interrupt(&mut state);
         settle(&mut state);
@@ -134,7 +144,7 @@ fn p03_failed_load_over_a_loaded_deck() {
     let dir = TempDir::new("p03");
     let (good, bad) = (dir.wav("good.wav", 2), dir.broken("bad.wav"));
     let mut state = dual_deck_state();
-    state.load_track_with_policy(0, good.clone(), false, true);
+    state.load_track(0, good.clone());
     settle(&mut state);
     let mut analysis = TrackAnalysis::new(FileFingerprint::from_path(&good).unwrap());
     analysis.set_bpm(140.0, 1.0);
@@ -142,7 +152,7 @@ fn p03_failed_load_over_a_loaded_deck() {
         .analysis_cache
         .insert(good.clone(), analysis.fingerprint, analysis);
 
-    state.load_track_with_policy(0, bad, false, true);
+    state.load_track(0, bad);
     assert_eq!(state.deck_track_paths[0].as_ref(), Some(&good));
     settle(&mut state);
     assert!(state.status.contains("Could not load"), "{}", state.status);
@@ -160,10 +170,10 @@ fn p11_next_while_target_deck_is_loading() {
     let users = dir.wav("users.wav", 60);
     let queued = dir.wav("queued.wav", 1);
     let mut state = dual_deck_state();
-    state.load_track_with_policy(0, source, false, true);
+    state.load_track(0, source);
     settle(&mut state);
     state.library.prepare = vec![queued];
-    state.load_track_with_policy(1, users.clone(), false, true);
+    state.load_track(1, users.clone());
     state.trigger_autodj_next();
     assert!(state.status.contains("already loading"), "{}", state.status);
     settle(&mut state);
@@ -201,7 +211,7 @@ fn a_new_track_length_moves_one_row_instead_of_sorting_the_library_again() {
     state.library_sort_direction = SortDirection::Asc;
     state.rebuild_library_cache();
     for path in &paths {
-        state.load_track_with_policy(0, path.clone(), false, true);
+        state.load_track(0, path.clone());
         state.wait_for_deck_loads();
         assert_eq!(state.deck_track_paths[0].as_ref(), Some(path));
         assert!(!state.library_search_pending, "a full rebuild was queued");
@@ -335,7 +345,7 @@ fn rapid_next_prev_skips_stay_within_ui_frame_budget() {
 }
 
 #[test]
-fn skip_then_cycle_bpm_multiplier_targets_newly_selected_track_in_tree_and_query_modes() {
+fn a_skip_selects_the_new_track_in_tree_and_query_modes() {
     let dir = TempDir::new("skip-bpm-target");
     let sub = dir.0.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
@@ -356,7 +366,7 @@ fn skip_then_cycle_bpm_multiplier_targets_newly_selected_track_in_tree_and_query
     settle(&mut state);
     assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t0));
 
-    // Tree mode: skip from t0 -> t1 (inside collapsed `sub`), then cycle BPM multiplier.
+    // Tree mode: skip from t0 -> t1, inside collapsed `sub`.
     let _ = state.request_next_track(0).expect("next in tree mode");
     settle(&mut state);
     assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t1));
@@ -364,29 +374,15 @@ fn skip_then_cycle_bpm_multiplier_targets_newly_selected_track_in_tree_and_query
         state.crate_a.expanded.contains(&sub),
         "ancestor folder `sub` must expand when skipping into it"
     );
-    state.cycle_selected_bpm_multiplier(0);
-    assert_eq!(
-        state.analysis_cache.get(&t1).map(|a| a.bpm_multiplier),
-        Some(BpmMultiplier::Double),
-        "tree mode: newly skipped track t1 must receive the BPM multiplier change"
-    );
-    assert_ne!(
-        state.analysis_cache.get(&t0).map(|a| a.bpm_multiplier),
-        Some(BpmMultiplier::Double),
-        "tree mode: previous track t0 must not be modified"
-    );
+    let selected = |state: &State| state.crate_a.entries[state.crate_a.selected].path.clone();
+    assert_eq!(selected(&state), t1);
 
-    // Active query mode: filter to `c_third`, skip onto t2, then cycle BPM multiplier.
+    // Active query mode: filter to `c_third`, skip onto t2.
     state.crate_a.query.text = "c_third".to_owned();
     let _ = state.request_next_track(0).expect("next in query mode");
     settle(&mut state);
     assert_eq!(state.deck_track_paths[0].as_ref(), Some(&t2));
-    state.cycle_selected_bpm_multiplier(0);
-    assert_eq!(
-        state.analysis_cache.get(&t2).map(|a| a.bpm_multiplier),
-        Some(BpmMultiplier::Double),
-        "query mode: newly skipped track t2 must receive the BPM multiplier change"
-    );
+    assert_eq!(selected(&state), t2);
 }
 
 #[test]

@@ -24,6 +24,8 @@ mod held_tests;
 mod ipc_host;
 #[cfg(test)]
 mod ipc_tests;
+#[cfg(test)]
+mod library_controls_tests;
 mod library_io;
 #[cfg(test)]
 mod library_io_tests;
@@ -43,7 +45,7 @@ use crate::art_cache::ArtCache;
 #[cfg(test)]
 use crate::crate_list::CrateEntry;
 use crate::crate_list::{
-    CrateActivation, CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
+    CrateList, CrateReference, CrateRow, CrateRowKind, CrateScanResult, CrateSort,
     DEFAULT_BPM_WINDOW_PCT, VirtualTrackId, scan_folder,
 };
 use crate::db::{LibraryDb, LibrarySnapshot};
@@ -904,6 +906,8 @@ pub struct State {
     pub master_side_mode: [MasterSideMode; 2],
     sampler_drawer: bool,
     /// Destination for library keyboard and MIDI loads.
+    /// The track last marked PLAYED on each deck, so a playing deck is marked once.
+    played_on_deck: [Option<PathBuf>; 2],
     pub crate_deck: usize,
     pub crate_scanning: [bool; 2],
     scanning_root: [Option<FolderScan>; 2],
@@ -1558,6 +1562,7 @@ impl State {
             settings,
             dropdowns: DropdownState::default(),
             user_preset_name,
+            played_on_deck: [None, None],
             sound_preset_active: None,
             deck_playing,
             pitch_repeat: [None; 2],
@@ -3110,39 +3115,43 @@ impl State {
             self.status = format!("Track missing on disk: {}", row.title);
             return;
         }
-        self.load_library_path(deck, row.path);
+        self.load_track(deck, row.path);
     }
 
-    /// Unified user-initiated deck load entry point. Guards both playing decks and active
-    /// `LIVE` decks consistently across library clicks, queue loads, context menus, file dialogs,
-    /// in-app drag-and-drop, and OS file drops.
-    pub fn load_track_with_policy(
-        &mut self,
-        deck: usize,
-        path: PathBuf,
-        autoplay: bool,
-        confirm_if_playing: bool,
-    ) {
+    /// Every track the DJ picks reaches a deck through here: library clicks and drags, `Enter`,
+    /// MIDI, the queue, menus and files from the desktop. The track always waits for PLAY. A
+    /// playing deck, or a LIVE one that is on, asks first.
+    pub fn load_track(&mut self, deck: usize, path: PathBuf) {
         let deck = deck.min(1);
         self.close_library_menu();
         let was_live = self.deck_source_live(deck);
         let live_on = self.deck_live_is_on(deck);
         let playing = !was_live && (self.engine.is_playing_deck(deck) || self.deck_playing[deck]);
-        if confirm_if_playing && (playing || live_on) {
+        if playing || live_on {
             let title = self.library.title_for_path(&path);
             self.ask(PendingModal::DeckDrop(PendingDeckDrop {
                 deck,
                 path,
                 title,
-                autoplay,
                 was_live,
             }));
             return;
         }
-        self.execute_track_load(deck, path, autoplay, was_live);
+        self.execute_track_load(deck, DeckLoad::picked(path), was_live);
     }
 
-    /// Smart double-click load from the library table: loads paused (`autoplay = false`).
+    /// `deck.load` from the command line or an assistant. It never replaces a load in progress.
+    pub(crate) fn load_track_remote(&mut self, deck: usize, path: PathBuf) {
+        let was_live = self.deck_source_live(deck);
+        // Refuse before touching anything: the load in progress and its AutoDJ preload go on.
+        if self.engine.deck_loading(deck) {
+            self.status = "Could not load that file: this deck is already loading".into();
+            return;
+        }
+        self.execute_track_load(deck, DeckLoad::background(path), was_live);
+    }
+
+    /// Smart double-click load from the library table: loads paused.
     /// In 2-Deck mode, targets an empty non-LIVE deck first, then a paused non-LIVE deck;
     /// falls back to Deck A (opening the confirmation modal) only when both decks are playing/LIVE.
     /// In 1-Deck mode, targets `visible_single_deck`.
@@ -3172,17 +3181,11 @@ impl State {
                 0
             }
         };
-        self.load_track_with_policy(target, path, false, true);
+        self.load_track(target, path);
     }
 
-    fn execute_track_load(&mut self, deck: usize, path: PathBuf, autoplay: bool, was_live: bool) {
-        let deck = deck.min(1);
+    fn execute_track_load(&mut self, deck: usize, load: DeckLoad, was_live: bool) {
         self.close_library_menu();
-        // Refuse before touching anything: the load in progress and its AutoDJ preload go on.
-        if !autoplay && self.engine.deck_loading(deck) {
-            self.status = "Could not load that file: this deck is already loading".into();
-            return;
-        }
         if was_live {
             self.set_deck_source(deck, false);
         }
@@ -3192,19 +3195,11 @@ impl State {
             self.auto_crossfade.cancel();
             self.autodj.clear_preload_for_deck(deck);
         }
-        if self
-            .request_external_track(deck, path.clone(), autoplay)
-            .is_none()
-        {
+        if self.request_external_track(deck, load).is_none() {
             return;
         }
-        self.library.mark_played(&path);
         self.schedule_library_save();
         self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
-    }
-
-    fn load_library_path(&mut self, deck: usize, path: PathBuf) {
-        self.load_track_with_policy(deck, path, true, true);
     }
 
     pub fn library_toggle_row_prepare(&mut self, index: usize) {
@@ -3261,7 +3256,7 @@ impl State {
         let Some(path) = self.library.prepare.get(index).cloned() else {
             return;
         };
-        self.load_library_path(deck, path);
+        self.load_track(deck, path);
     }
 
     pub fn set_track_drag_hover(&mut self, target: Option<TrackDropTarget>) {
@@ -3308,7 +3303,7 @@ impl State {
             TrackDropTarget::DeckA | TrackDropTarget::DeckB => {
                 let deck = usize::from(target == TrackDropTarget::DeckB);
                 let path = payload.path().to_path_buf();
-                self.load_track_with_policy(deck, path, false, true);
+                self.load_track(deck, path);
             }
             TrackDropTarget::UserCrate(name) => {
                 let path = payload.path().to_path_buf();
@@ -3341,12 +3336,8 @@ impl State {
     pub fn confirm_pending_deck_drop(&mut self) {
         let asked = self.take_confirmation(|ask| matches!(ask, PendingModal::DeckDrop(_)));
         if let Some(PendingModal::DeckDrop(pending)) = asked {
-            self.execute_track_load(
-                pending.deck,
-                pending.path,
-                pending.autoplay,
-                pending.was_live,
-            );
+            let load = DeckLoad::picked(pending.path);
+            self.execute_track_load(pending.deck, load, pending.was_live);
         }
     }
 
@@ -6499,6 +6490,40 @@ impl State {
         };
     }
 
+    pub fn played_count(&self) -> usize {
+        self.library.played_tracks.len()
+    }
+
+    /// Lets AutoDJ pick every track again. A track that is playing now stays marked.
+    pub fn clear_played(&mut self) {
+        self.library.clear_played();
+        self.played_on_deck = [None, None];
+        self.mark_playing_tracks();
+        self.rebuild_library_cache();
+        self.status = "PLAYED cleared. AutoDJ can pick those tracks again.".into();
+    }
+
+    /// Marks a file as PLAYED once its deck plays it. Loading alone does not count.
+    fn mark_playing_tracks(&mut self) -> bool {
+        let mut changed = false;
+        for deck in 0..2 {
+            if self.deck_source_live(deck)
+                || !self.engine.is_playing_deck(deck)
+                || self.engine.deck_load_landed(deck)
+                || self.played_on_deck[deck] == self.deck_track_paths[deck]
+            {
+                continue;
+            }
+            self.played_on_deck[deck] = self.deck_track_paths[deck].clone();
+            if let Some(path) = &self.played_on_deck[deck] {
+                self.library.mark_played(path);
+                self.library_view_cache.version = self.library_view_cache.version.wrapping_add(1);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Drawer status line: import first, then bulk-analysis progress and queue/worker state.
     pub fn analysis_status_text(&self) -> String {
         format_analysis_status(
@@ -7195,7 +7220,7 @@ impl State {
         let load = DeckLoad {
             artist,
             source: DeckLoadSource::Imported(id),
-            ..DeckLoad::new(path, true)
+            ..DeckLoad::skip(path)
         };
         self.status = match self.request_deck_load(deck, load) {
             Ok(_) => format!("Loading imported track on {}: {title}", deck_label(deck)),
@@ -7315,85 +7340,6 @@ impl State {
         }
     }
 
-    /// Returns true when the row produced an action (folder toggle or track load).
-    pub fn activate_crate_row(&mut self, deck: usize, row: usize) -> bool {
-        let deck = deck.min(1);
-        let reference = self.crate_reference_for(deck);
-        let activation = {
-            let Self {
-                crate_a,
-                crate_b,
-                analysis_cache,
-                ..
-            } = self;
-            let list = if deck == 0 { crate_a } else { crate_b };
-            list.activate_visible_with(row, analysis_cache, reference)
-        };
-        match activation {
-            Some(CrateActivation::Folder { path, expanded }) => {
-                self.library_visible = true;
-                self.crate_deck = deck;
-                let state = if expanded { "expanded" } else { "collapsed" };
-                self.status = format!(
-                    "Crate {} folder {state}: {}",
-                    if deck == 0 { "A" } else { "B" },
-                    path.display()
-                );
-                true
-            }
-            Some(CrateActivation::Track { index, .. }) => {
-                self.load_crate_index_for(deck, index);
-                true
-            }
-            Some(CrateActivation::VirtualFolder {
-                crate_id,
-                playlist,
-                expanded,
-            }) => {
-                self.library_visible = true;
-                self.crate_deck = deck;
-                let name = self.crate_for(deck).virtual_crate(&crate_id).map_or_else(
-                    || crate_id.clone(),
-                    |virtual_crate| virtual_crate.name.clone(),
-                );
-                let state = if expanded { "expanded" } else { "collapsed" };
-                self.status = format!(
-                    "Imported crate {name} {state} (playlist {}).",
-                    if playlist.is_empty() {
-                        "root".to_owned()
-                    } else {
-                        playlist
-                            .iter()
-                            .map(usize::to_string)
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    }
-                );
-                true
-            }
-            Some(CrateActivation::VirtualTrack {
-                id,
-                path,
-                title,
-                missing,
-            }) => {
-                self.library_visible = true;
-                self.crate_deck = deck;
-                if missing {
-                    self.status = format!(
-                        "Missing imported file: {} (use RELINK in the library to restore it).",
-                        path.display()
-                    );
-                    true
-                } else {
-                    self.load_virtual_track_for(deck, id, path, title);
-                    true
-                }
-            }
-            None => false,
-        }
-    }
-
     /// Non-blocking Next Track request for `deck`. Supersedes any in-flight load via the
     /// monotonic per-deck `load_gen` request id and returns that id when accepted.
     pub fn request_next_track(&mut self, deck: usize) -> Option<u64> {
@@ -7483,13 +7429,6 @@ impl State {
         request
     }
 
-    /// Loads a flat entry index. Kept for direct entry loads (auto-next, tests and the
-    /// external API); tree rows go through [`Self::activate_crate_row`].
-    pub fn load_crate_index(&mut self, index: usize) {
-        let deck = self.active_crate_deck();
-        self.load_crate_index_for(deck, index);
-    }
-
     pub fn load_crate_index_for(&mut self, deck: usize, index: usize) {
         let _ = self.load_crate_index_for_request(deck, index);
     }
@@ -7514,7 +7453,7 @@ impl State {
         let load = DeckLoad {
             artist,
             source: DeckLoadSource::CrateEntry(index),
-            ..DeckLoad::new(entry.path, true)
+            ..DeckLoad::skip(entry.path)
         };
         match self.request_deck_load(deck, load) {
             Ok(request) => {
@@ -7770,7 +7709,7 @@ impl State {
         // Last, because scan messages must not replace the load's own status.
         self.status.clear();
         if let Some((first, extra)) = files.split_first() {
-            self.load_track_with_policy(deck, first.clone(), true, true);
+            self.load_track(deck, first.clone());
             let waiting = self
                 .pending_deck_drop()
                 .is_some_and(|pending| pending.deck == deck && &pending.path == first);
@@ -8039,28 +7978,16 @@ impl State {
         self.schedule_library_save();
     }
 
-    pub fn load_external_track_to(&mut self, deck: usize, path: std::path::PathBuf) {
-        self.load_track_with_policy(deck, path, true, true);
-    }
-
     // Preloads must publish paused, even if the UI is delayed by a slow frame.
     fn load_track_internal(&mut self, deck: usize, path: PathBuf) -> Option<u64> {
-        self.request_external_track(deck, path, false)
+        self.request_external_track(deck, DeckLoad::background(path))
     }
 
     /// Returns the accepted load's id, or `None` with the reason in the status line.
-    fn request_external_track(
-        &mut self,
-        deck: usize,
-        path: PathBuf,
-        autoplay: bool,
-    ) -> Option<u64> {
+    fn request_external_track(&mut self, deck: usize, mut load: DeckLoad) -> Option<u64> {
         let deck = deck.min(1);
-        let label = path.display().to_string();
-        let load = DeckLoad {
-            artist: self.resolve_artist_for_path(deck, &path),
-            ..DeckLoad::new(path, autoplay)
-        };
+        let label = load.path.display().to_string();
+        load.artist = self.resolve_artist_for_path(deck, &load.path);
         match self.request_deck_load(deck, load) {
             Ok(request) => {
                 self.status = format!("Loading {label} on {}…", deck_label(deck));
@@ -8611,6 +8538,7 @@ impl State {
         }
 
         changed |= self.adopt_deck_loads();
+        changed |= self.mark_playing_tracks();
         changed |= self.poll_deck_waveform_caches();
         changed |= self.poll_asio_probe();
         changed |= self.poll_asio_checks();
@@ -11278,7 +11206,7 @@ mod tests {
         state.rebuild_library_cache();
 
         // Load track A (playing) and track B (paused) so opposite deck is occupied but paused.
-        state.load_library_path(0, track_a.clone());
+        state.load_track(0, track_a.clone());
         state.load_track_internal(1, track_b_paused.clone());
         state.wait_for_deck_loads();
         state.engine.play_deck(0);
@@ -11511,7 +11439,7 @@ mod tests {
         state.rebuild_library_cache();
 
         // Load Deck A (playing) and Deck B (paused with track_b).
-        state.load_library_path(0, track_a.clone());
+        state.load_track(0, track_a.clone());
         state.load_track_internal(1, track_b.clone());
         state.wait_for_deck_loads();
         state.engine.play_deck(0);
@@ -11672,7 +11600,7 @@ mod tests {
         ];
         state.rebuild_library_cache();
 
-        state.load_library_path(0, track_a.clone());
+        state.load_track(0, track_a.clone());
         state.load_track_internal(1, track_b.clone());
         state.wait_for_deck_loads();
         state.engine.play_deck(0);
@@ -11794,7 +11722,7 @@ mod tests {
         state.rebuild_library_cache();
 
         // Playing Deck A refuses an immediate drop and asks for confirmation.
-        state.load_library_path(0, track_a.clone());
+        state.load_track(0, track_a.clone());
         state.wait_for_deck_loads();
         state.engine.play_deck(0);
         state.deck_playing = [true, false];
@@ -11828,7 +11756,7 @@ mod tests {
         );
         assert!(
             !state.engine.is_playing_deck(0),
-            "confirmed drop must load paused (autoplay = false)"
+            "a confirmed drop waits for PLAY"
         );
 
         // Library and file-dialog loads go through the same playing/LIVE guard as drag-and-drop.
@@ -11836,13 +11764,12 @@ mod tests {
         state.deck_playing[0] = true;
         let generation_0 = state.engine.deck_load_generation(0);
 
-        state.load_library_path(0, library_track.clone());
+        state.load_track(0, library_track.clone());
         let pending = state
             .pending_deck_drop()
             .expect("library load onto a playing deck must wait for confirmation");
         assert_eq!(pending.deck, 0);
         assert_eq!(pending.path, library_track);
-        assert!(pending.autoplay);
         assert!(!pending.was_live);
         assert_eq!(
             state.deck_track_paths[0].as_deref(),
@@ -11857,13 +11784,13 @@ mod tests {
             Some(dropped.as_path())
         );
 
-        state.load_external_track_to(0, library_track.clone());
+        state.load_track(0, library_track.clone());
         let pending = state
             .pending_deck_drop()
             .expect("external load onto a playing deck must wait for confirmation");
         assert_eq!(pending.deck, 0);
         assert_eq!(pending.path, library_track);
-        assert!(pending.autoplay && !pending.was_live);
+        assert!(!pending.was_live);
         state.confirm_pending_deck_drop();
         assert!(state.pending_deck_drop().is_none());
         state.wait_for_deck_loads();
@@ -11873,8 +11800,8 @@ mod tests {
             Some(library_track.as_path())
         );
         assert!(
-            state.engine.is_playing_deck(0),
-            "confirmed library/file load autoplays"
+            !state.engine.is_playing_deck(0),
+            "a confirmed library load waits for PLAY"
         );
 
         // An active LIVE deck is guarded even when its transport is not playing, and confirming
@@ -11884,13 +11811,12 @@ mod tests {
         assert!(state.deck_source_live(1));
         let generation_1 = state.engine.deck_load_generation(1);
 
-        state.load_external_track_to(1, live_track.clone());
+        state.load_track(1, live_track.clone());
         let pending = state
             .pending_deck_drop()
             .expect("external load onto a LIVE deck must wait for confirmation");
         assert_eq!(pending.deck, 1);
         assert_eq!(pending.path, live_track);
-        assert!(pending.autoplay);
         assert!(pending.was_live);
         assert!(state.deck_source_live(1));
         assert_eq!(state.engine.deck_load_generation(1), generation_1);
@@ -11898,13 +11824,12 @@ mod tests {
         assert!(state.pending_deck_drop().is_none());
         assert!(state.deck_source_live(1));
 
-        state.load_library_path(1, library_track.clone());
+        state.load_track(1, library_track.clone());
         let pending = state
             .pending_deck_drop()
             .expect("library load onto a LIVE deck must wait for confirmation");
         assert_eq!(pending.deck, 1);
         assert_eq!(pending.path, library_track);
-        assert!(pending.autoplay);
         assert!(pending.was_live);
         state.confirm_pending_deck_drop();
         assert!(state.pending_deck_drop().is_none());
@@ -11976,7 +11901,7 @@ mod tests {
             state.library.toggle_prepare(&track_b);
             state.rebuild_library_cache();
 
-            state.load_library_path(0, track_a.clone());
+            state.load_track(0, track_a.clone());
             state.wait_for_deck_loads();
             state.engine.play_deck(0);
             state.engine.pause_deck(1);
@@ -12125,7 +12050,7 @@ mod tests {
         state.rebuild_library_cache();
 
         // 2 DECK: Deck A plays while left-click ↻ swaps the paused standby on Deck B.
-        state.load_library_path(0, track_a.clone());
+        state.load_track(0, track_a.clone());
         state.load_track_internal(1, track_b.clone());
         state.wait_for_deck_loads();
         state.engine.play_deck(0);
@@ -12251,7 +12176,7 @@ mod tests {
         state.sync_single_deck_audio();
         state.library.prepare = vec![track_c.clone()];
         // 1) Library double-click while Deck A is playing loads paused onto inactive Deck B.
-        state.load_track_with_policy(0, track_a.clone(), true, false);
+        state.load_track(0, track_a.clone());
         state.wait_for_deck_loads();
         state.engine.play_deck(0);
         state.deck_playing = [true, false];
@@ -12272,7 +12197,7 @@ mod tests {
         assert!(state.engine.is_playing_deck(0));
         assert!(
             !state.engine.is_playing_deck(1) && !state.deck_playing[1],
-            "double-click must load paused (autoplay = false) onto Deck B"
+            "a double-click load waits for PLAY on Deck B"
         );
 
         // When both decks are playing, double-click opens the confirmation modal instead of clobbering.
@@ -12283,7 +12208,6 @@ mod tests {
             .pending_deck_drop()
             .expect("double-click with both decks playing must open confirmation modal");
         assert_eq!(pending.deck, 0);
-        assert!(!pending.autoplay);
         state.cancel_pending_deck_drop();
 
         // 2) Enabling AUTO while both decks are playing picks up immediately via crossfader tie-break.
@@ -12310,7 +12234,6 @@ mod tests {
                 deck: 0,
                 path: PathBuf::from("replacement.wav"),
                 title: "Replacement".into(),
-                autoplay: true,
                 was_live: false,
             }),
             PendingModal::SourceSwitch(PendingSourceSwitch {
