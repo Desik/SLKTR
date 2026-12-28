@@ -108,6 +108,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+/// Quiet time after the last finished analysis before smart-crate counts are recounted.
+const SMART_CRATE_RECOUNT_SETTLE: Duration = Duration::from_millis(300);
+/// Longest a long analysis run may leave smart-crate counts stale between recounts.
+const SMART_CRATE_RECOUNT_MAX_DELAY: Duration = Duration::from_secs(2);
+
 struct TapTempo {
     last: Option<Instant>,
     intervals: [f32; 4],
@@ -950,6 +955,12 @@ pub struct State {
     library_anchor: Option<PathBuf>,
     library_selected_paths: HashSet<PathBuf>,
     smart_crate_counts: HashMap<String, usize>,
+    /// True when background analysis changed tracks since the counts were last refreshed.
+    smart_crate_counts_stale: bool,
+    smart_crate_batch_started: Option<Instant>,
+    smart_crate_recount_at: Option<Instant>,
+    #[cfg(test)]
+    smart_crate_recounts: u32,
     library_renaming: Option<String>,
     library_new_tracks: Vec<PathBuf>,
     pub library_selected_row: Option<usize>,
@@ -1656,6 +1667,11 @@ impl State {
             library_anchor: None,
             library_selected_paths: HashSet::new(),
             smart_crate_counts: HashMap::new(),
+            smart_crate_counts_stale: false,
+            smart_crate_batch_started: None,
+            smart_crate_recount_at: None,
+            #[cfg(test)]
+            smart_crate_recounts: 0,
             library_renaming: None,
             library_new_tracks: Vec::new(),
             library_selected_row: None,
@@ -2547,9 +2563,15 @@ impl State {
     }
 
     pub fn rebuild_library_cache(&mut self) {
+        self.refresh_smart_crate_counts();
+        self.rebuild_library_view_cache();
+    }
+
+    /// Rebuilds the row view without forcing a smart-crate recount. Background analysis marks
+    /// counts stale and recounts them once the batch settles.
+    fn rebuild_library_view_cache(&mut self) {
         self.library_search_pending = false;
         self.library_view_revision = self.library_view_revision.wrapping_add(1);
-        self.refresh_smart_crate_counts();
         self.library.selection = self.library_selection.clone();
         self.library.sort_column = self.library_sort_column;
         self.library.sort_direction = self.library_sort_direction;
@@ -2732,6 +2754,8 @@ impl State {
         self.library.sidebar_folder_items()
     }
 
+    /// Count for the sidebar only. It can be up to two seconds behind while analysis runs; an open
+    /// smart crate and the remote commands work out their own tracks.
     pub fn smart_crate_count(&self, id: &str) -> usize {
         self.smart_crate_counts.get(id).copied().unwrap_or(0)
     }
@@ -2741,6 +2765,40 @@ impl State {
             smart_crate::evaluate_smart_crate_counts(&self.library, &self.analysis_cache)
                 .into_iter()
                 .collect();
+        self.smart_crate_counts_stale = false;
+        self.smart_crate_batch_started = None;
+        self.smart_crate_recount_at = None;
+        #[cfg(test)]
+        {
+            self.smart_crate_recounts = self.smart_crate_recounts.wrapping_add(1);
+        }
+    }
+
+    /// Marks smart-crate counts stale after background analysis. They are recounted once results
+    /// have been quiet for [`SMART_CRATE_RECOUNT_SETTLE`], and at least every
+    /// [`SMART_CRATE_RECOUNT_MAX_DELAY`] while a long scan keeps finishing tracks.
+    fn mark_smart_crate_counts_stale(&mut self, now: Instant) {
+        if !self.smart_crate_counts_stale {
+            self.smart_crate_counts_stale = true;
+            self.smart_crate_batch_started = Some(now);
+        }
+        let started = self.smart_crate_batch_started.unwrap_or(now);
+        let quiet_due = now + SMART_CRATE_RECOUNT_SETTLE;
+        let cap_due = started + SMART_CRATE_RECOUNT_MAX_DELAY;
+        self.smart_crate_recount_at = Some(quiet_due.min(cap_due));
+    }
+
+    /// Runs a pending smart-crate recount when its settle or cap deadline has arrived.
+    fn poll_smart_crate_counts(&mut self, now: Instant) -> bool {
+        if !self.smart_crate_counts_stale {
+            return false;
+        }
+        if self.smart_crate_recount_at.is_some_and(|due| now >= due) {
+            self.refresh_smart_crate_counts();
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn open_smart_crate_modal_create(&mut self) {
@@ -6951,7 +7009,7 @@ impl State {
             } else {
                 format!("Library analysis finished for {} tracks.", job.completed)
             };
-            self.rebuild_library_cache();
+            self.rebuild_library_view_cache();
             return true;
         }
         self.bulk_analysis = Some(job);
@@ -7095,7 +7153,7 @@ impl State {
         }
     }
 
-    fn poll_analysis(&mut self) -> bool {
+    fn poll_analysis(&mut self, now: Instant) -> bool {
         let mut changed = false;
         let mut unsaved = false;
         for _ in 0..AnalysisWorker::queue_capacity() {
@@ -7140,6 +7198,7 @@ impl State {
                     );
                     self.republish_analysis_for_path(&path);
                     self.library.invalidate_analysis();
+                    self.mark_smart_crate_counts_stale(now);
                     unsaved = true;
                     changed = true;
                 }
@@ -8583,7 +8642,8 @@ impl State {
 
         changed |= self.poll_import();
         changed |= self.poll_update_checker();
-        let analysis_changed = !self.ipc_reload_in_flight() && self.poll_analysis();
+        let analysis_now = Instant::now();
+        let analysis_changed = !self.ipc_reload_in_flight() && self.poll_analysis(analysis_now);
         changed |= analysis_changed;
         if analysis_changed {
             for deck in 0..2 {
@@ -8591,8 +8651,10 @@ impl State {
                     self.sync_crate_query_selection(deck);
                 }
             }
-            self.rebuild_library_cache();
+            self.rebuild_library_view_cache();
         }
+        // poll() re-arms its 33 ms wake each time, so a pending recount runs once due.
+        changed |= self.poll_smart_crate_counts(analysis_now);
         changed |= self.poll_relink();
         changed |= self.poll_file_check();
         changed |= !self.ipc_reload_in_flight() && self.poll_art();
@@ -10552,7 +10614,7 @@ mod tests {
             && state.analysis_progress().done == 0
         {
             assert!(std::time::Instant::now() < deadline);
-            analysis_progressed |= state.poll_analysis();
+            analysis_progressed |= state.poll_analysis(Instant::now());
             std::thread::yield_now();
         }
         for round in 0..2 {
@@ -10573,7 +10635,7 @@ mod tests {
             }
             while state.engine.deck_loading(0) || state.engine.deck_loading(1) {
                 assert!(std::time::Instant::now() < deadline);
-                analysis_progressed |= state.poll_analysis();
+                analysis_progressed |= state.poll_analysis(Instant::now());
                 std::thread::sleep(Duration::from_millis(2));
             }
             state.adopt_successful_loads();
@@ -10584,7 +10646,7 @@ mod tests {
         assert!(state.library_visible && state.library_menu().is_none());
         while state.analysis_progress().active && state.analysis_progress().done == 0 {
             assert!(Instant::now() < deadline);
-            analysis_progressed |= state.poll_analysis();
+            analysis_progressed |= state.poll_analysis(Instant::now());
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
@@ -12902,6 +12964,109 @@ mod tests {
         state.library_toggle_bpm_window();
         assert!(state.library_bpm_window_active);
         assert_eq!(titles(&state), ["Track D"]);
+    }
+
+    fn smart_crate_batch_fixture(tracks: usize) -> (State, String) {
+        let mut state = State::new();
+        state.library = library::LibraryState::new();
+        state.analysis_cache = TrackAnalysisCache::new();
+        for index in 0..tracks {
+            state.library.entries.push(CrateEntry {
+                path: PathBuf::from(format!("batch://track-{index:03}.wav")),
+                title: format!("Track {index}"),
+                artist: Some("Artist".to_owned()),
+                format: "WAV".to_owned(),
+                duration: Some(180.0),
+                media_kind: crate::crate_list::MediaKind::Audio,
+                thumb_hash: None,
+            });
+        }
+        let id = state
+            .library
+            .add_smart_crate(SmartCrate {
+                id: String::new(),
+                name: "Fast".into(),
+                match_mode: MatchMode::All,
+                rules: vec![SmartCrateRule::Bpm {
+                    min: Some(120.0),
+                    max: Some(150.0),
+                    half_double: false,
+                }],
+            })
+            .unwrap();
+        state.library.invalidate_indexes();
+        state.rebuild_library_cache();
+        (state, id)
+    }
+
+    #[test]
+    fn background_analysis_recounts_smart_crates_in_batches() {
+        let (mut state, id) = smart_crate_batch_fixture(200);
+        assert_eq!(state.smart_crate_count(&id), 0);
+        let base = state.smart_crate_recounts;
+        let t0 = Instant::now();
+        for index in 0..200 {
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(140.0, 0.9);
+            state.analysis_cache.insert_analysis(
+                PathBuf::from(format!("batch://track-{index:03}.wav")),
+                analysis,
+            );
+            state.mark_smart_crate_counts_stale(t0);
+            // `poll` redraws the rows for every finished track.
+            state.rebuild_library_view_cache();
+        }
+        // The sidebar may show the old number while the batch waits.
+        assert_eq!(state.smart_crate_count(&id), 0);
+        assert!(!state.poll_smart_crate_counts(t0 + Duration::from_millis(299)));
+        assert_eq!(state.smart_crate_recounts, base);
+        assert!(state.poll_smart_crate_counts(t0 + Duration::from_millis(300)));
+        assert_eq!(state.smart_crate_recounts, base + 1);
+        assert_eq!(state.smart_crate_count(&id), 200);
+        let expected =
+            crate::smart_crate::evaluate_smart_crate_counts(&state.library, &state.analysis_cache);
+        assert_eq!(state.smart_crate_count(&id), expected[0].1);
+
+        // A long scan still recounts at least every 2 seconds.
+        let start = t0 + Duration::from_secs(10);
+        let base = state.smart_crate_recounts;
+        for step in 0..8 {
+            state.mark_smart_crate_counts_stale(start + Duration::from_millis(step * 250));
+        }
+        assert!(!state.poll_smart_crate_counts(start + Duration::from_millis(1_999)));
+        assert!(state.poll_smart_crate_counts(start + Duration::from_millis(2_000)));
+        assert_eq!(state.smart_crate_recounts, base + 1);
+    }
+
+    #[test]
+    fn editing_a_smart_crate_recounts_at_once_during_a_batch() {
+        let (mut state, id) = smart_crate_batch_fixture(2);
+        for index in 0..2 {
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(140.0, 0.9);
+            state.analysis_cache.insert_analysis(
+                PathBuf::from(format!("batch://track-{index:03}.wav")),
+                analysis,
+            );
+        }
+        state.mark_smart_crate_counts_stale(Instant::now());
+        state.open_smart_crate_modal_edit(&id);
+        {
+            let modal = state.smart_crate_editor_mut().expect("smart crate editor");
+            modal.rules[0].bpm_min = TextEdit::new("50");
+            modal.rules[0].bpm_max = TextEdit::new("100");
+        }
+        let base = state.smart_crate_recounts;
+        state.save_smart_crate_modal();
+        assert_eq!(state.smart_crate_recounts, base + 1);
+        assert_eq!(state.smart_crate_count(&id), 0);
+        assert!(!state.smart_crate_counts_stale);
+        // Back to a range that matches: the new analysis counts at once too.
+        state.open_smart_crate_modal_edit(&id);
+        let modal = state.smart_crate_editor_mut().expect("smart crate editor");
+        modal.rules[0].bpm_max = TextEdit::new("150");
+        state.save_smart_crate_modal();
+        assert_eq!(state.smart_crate_count(&id), 2);
     }
 
     #[test]
