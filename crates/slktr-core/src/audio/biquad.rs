@@ -292,6 +292,15 @@ impl OnePole {
     }
 }
 
+/// Converts a per-sample one-pole coefficient tuned at 48 kHz to `sample_rate`, keeping its time
+/// constant. Returns `coeff_48k` unchanged at 48 kHz.
+pub fn coeff_at_rate(coeff_48k: f32, sample_rate: f32) -> f32 {
+    if sample_rate == 48_000.0 {
+        return coeff_48k;
+    }
+    1.0 - (1.0 - coeff_48k).powf(48_000.0 / sample_rate.max(1.0))
+}
+
 /// A one-pole smoother with a fixed per-sample coefficient.
 #[derive(Clone, Copy, Debug)]
 pub struct Smoothed {
@@ -315,6 +324,12 @@ impl Smoothed {
             target: value,
             coeff,
         }
+    }
+
+    /// A smoother that takes the same time at every engine rate. `coeff_48k` is its per-sample
+    /// coefficient at 48 kHz, where the result is exactly [`Self::with_coeff`].
+    pub fn at_rate(value: f32, coeff_48k: f32, sample_rate: f32) -> Self {
+        Self::with_coeff(value, coeff_at_rate(coeff_48k, sample_rate))
     }
 
     pub fn set(&mut self, value: f32) {
@@ -405,6 +420,31 @@ mod tests {
             up.next();
         }
         assert_eq!(up.current(), 1.0, "unity must be exact");
+    }
+
+    #[test]
+    fn smoothed_at_rate_is_exact_at_48k_and_keeps_its_time_at_44k() {
+        let exact = Smoothed::at_rate(0.0, 0.004, 48_000.0);
+        assert_eq!(exact.coeff.to_bits(), 0.004f32.to_bits());
+
+        let mut times = [0.0f64; 2];
+        for (slot, rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
+            let mut smoother = Smoothed::at_rate(0.0, 0.002, rate);
+            smoother.set(1.0);
+            let mut frames = 0usize;
+            while smoother.next() < 0.9 {
+                frames += 1;
+                assert!(frames < 100_000, "smoother never reached 90% at {rate}");
+            }
+            times[slot] = frames as f64 / f64::from(rate);
+        }
+        let difference = (times[1] - times[0]).abs() / times[1];
+        assert!(
+            difference < 0.01,
+            "90% time differed by {:.2}%: {:?}",
+            difference * 100.0,
+            times
+        );
     }
 
     #[test]

@@ -247,4 +247,62 @@ mod tests {
         filter.set(1_000.0, 1.0);
         assert!(filter.process([0.5, 0.5])[0].is_finite());
     }
+
+    fn dub_lowpass_gain(sample_rate: f32, freq: f32) -> f32 {
+        let mut filter = DubFilter::new(sample_rate);
+        filter.set_targets(
+            1_000.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            FilterMode::Low,
+            true,
+        );
+        let settle = (sample_rate * 0.1) as usize;
+        for _ in 0..settle {
+            let _ = filter.process([0.0, 0.0]);
+        }
+        let frames = (sample_rate * 0.1) as usize;
+        let amp = 0.5f32;
+        let mut energy = 0.0f32;
+        for index in 0..frames {
+            let x = (TAU * freq * index as f32 / sample_rate).sin() * amp;
+            let y = filter.process([x, x])[0];
+            if index >= frames / 2 {
+                energy += y * y;
+            }
+        }
+        let rms = (energy / (frames / 2) as f32).sqrt();
+        rms / (amp / std::f32::consts::SQRT_2)
+    }
+
+    #[test]
+    fn dub_filter_cutoff_and_stability_match_across_rates() {
+        let gain_44 = dub_lowpass_gain(44_100.0, 1_000.0);
+        let gain_48 = dub_lowpass_gain(48_000.0, 1_000.0);
+        let target = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (gain_44 - target).abs() < 0.03 && (gain_48 - target).abs() < 0.03,
+            "cutoff gain should be -3 dB: 44.1k={gain_44}, 48k={gain_48}"
+        );
+        let relative = (gain_44 - gain_48).abs() / gain_48;
+        assert!(
+            relative < 0.02,
+            "-3 dB point differed by {:.2}% between rates: 44.1k={gain_44}, 48k={gain_48}",
+            relative * 100.0
+        );
+
+        let mut filter = DubFilter::new(44_100.0);
+        filter.set_targets(20_000.0, 8.0, FilterMode::Low, true);
+        for index in 0..4_410 {
+            let x = (TAU * 1_000.0 * index as f32 / 44_100.0).sin() * 0.8;
+            let output = filter.process([x, x]);
+            assert!(
+                output[0].is_finite() && output[1].is_finite(),
+                "20 kHz cutoff at 44.1 kHz must stay finite"
+            );
+            assert!(
+                output[0].abs() < 20.0 && output[1].abs() < 20.0,
+                "20 kHz cutoff at 44.1 kHz ran away: {output:?}"
+            );
+        }
+    }
 }

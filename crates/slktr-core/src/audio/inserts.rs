@@ -26,6 +26,7 @@ const GLUE_ATTACK_SECONDS: f32 = 0.012;
 const GLUE_RELEASE_SECONDS: f32 = 0.16;
 
 pub struct Inserts {
+    sample_rate: f32,
     color_amount: Smoothed,
     color_sweep: Smoothed,
     color_wet: Smoothed,
@@ -43,20 +44,26 @@ pub struct Inserts {
 
 impl Inserts {
     pub fn new() -> Self {
+        Self::with_sample_rate(ENGINE_RATE)
+    }
+
+    pub fn with_sample_rate(rate: u32) -> Self {
+        let sample_rate = rate as f32;
         let sweep = ParamId::COLOR_FILTER_SWEEP.spec().default;
         let q = ParamId::COLOR_FILTER_RESONANCE.spec().default;
         let threshold_db = ParamId::BUS_GLUE_THRESHOLD_DB.spec().default;
-        let (attack, release) = ballistics(ENGINE_RATE);
+        let (attack, release) = ballistics(rate);
         Self {
-            color_amount: Smoothed::with_coeff(0.0, 0.002),
-            color_sweep: Smoothed::with_coeff(sweep, 0.002),
-            color_wet: Smoothed::with_coeff(0.0, 0.01),
+            sample_rate,
+            color_amount: Smoothed::at_rate(0.0, 0.002, sample_rate),
+            color_sweep: Smoothed::at_rate(sweep, 0.002, sample_rate),
+            color_wet: Smoothed::at_rate(0.0, 0.01, sample_rate),
             color_active: false,
             color_low: [StateVariableFilter::default(); 2],
             color_high: [StateVariableFilter::default(); 2],
-            color_k: Smoothed::with_coeff(1.0 / q.max(0.2), 0.002),
-            glue_mix: Smoothed::with_coeff(0.0, 0.002),
-            glue_threshold: Smoothed::with_coeff(db_to_gain(threshold_db), 0.002),
+            color_k: Smoothed::at_rate(1.0 / q.max(0.2), 0.002, sample_rate),
+            glue_mix: Smoothed::at_rate(0.0, 0.002, sample_rate),
+            glue_threshold: Smoothed::at_rate(db_to_gain(threshold_db), 0.002, sample_rate),
             glue_env: 0.0,
             glue_gain: 1.0,
             glue_attack: attack,
@@ -114,8 +121,8 @@ impl Inserts {
         self.color_active = true;
         let color_k = self.color_k.next();
         let (low_hz, high_hz) = color_cutoffs(sweep);
-        let low_g = svf_g(ENGINE_RATE as f32, low_hz);
-        let high_g = svf_g(ENGINE_RATE as f32, high_hz);
+        let low_g = svf_g(self.sample_rate, low_hz);
+        let high_g = svf_g(self.sample_rate, high_hz);
         let (low_left, _, _) = self.color_low[0].process(frame[0], low_g, color_k);
         let (_, high_left, _) = self.color_high[0].process(frame[0], high_g, color_k);
         let (low_right, _, _) = self.color_low[1].process(frame[1], low_g, color_k);
@@ -316,6 +323,89 @@ mod tests {
         assert!(
             reduction > 1.0,
             "glue should report real gain reduction, got {reduction} dB"
+        );
+    }
+
+    #[test]
+    fn compressor_times_and_colour_filter_match_across_rates() {
+        let mut attack_ms = [0.0f64; 2];
+        let mut release_ms = [0.0f64; 2];
+        let mut filter_gain = [0.0f32; 2];
+        for (slot, rate) in [44_100u32, 48_000].into_iter().enumerate() {
+            let params = ParamStore::new();
+            params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+            params.set(ParamId::BUS_GLUE_MIX, 1.0);
+            params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -30.0);
+            let mut inserts = Inserts::with_sample_rate(rate);
+            inserts.set_targets(&params);
+            for _ in 0..((rate as f32 * 0.5) as usize) {
+                let _ = inserts.process_glue([0.0, 0.0]);
+            }
+            let mut attack_frames = None;
+            for frame in 0..(rate as usize) {
+                let (_, gr) = inserts.process_glue([0.7, 0.7]);
+                if gr >= 3.0 {
+                    attack_frames = Some(frame + 1);
+                    break;
+                }
+            }
+            attack_ms[slot] =
+                attack_frames.expect("glue never compressed") as f64 * 1_000.0 / f64::from(rate);
+            let mut release_frames = None;
+            for frame in 0..(rate * 2) {
+                let (_, gr) = inserts.process_glue([0.0, 0.0]);
+                if gr <= 1.0 {
+                    release_frames = Some(frame + 1);
+                    break;
+                }
+            }
+            release_ms[slot] =
+                release_frames.expect("glue never released") as f64 * 1_000.0 / f64::from(rate);
+
+            let color = ParamStore::new();
+            color.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+            color.set(
+                ParamId::COLOR_FILTER_RESONANCE,
+                std::f32::consts::FRAC_1_SQRT_2,
+            );
+            color.set(ParamId::COLOR_FILTER_SWEEP, -0.5425);
+            let mut filter = Inserts::with_sample_rate(rate);
+            filter.set_targets(&color);
+            let frames = (rate as f32 * 0.5) as usize;
+            let mut energy = 0.0f64;
+            let rate_f = rate as f32;
+            for index in 0..frames {
+                let x = (std::f32::consts::TAU * 1_000.0 * index as f32 / rate_f).sin() * 0.5;
+                let out = filter.process_color([x, x]);
+                if index >= frames / 2 {
+                    energy += f64::from(out[0]) * f64::from(out[0]);
+                }
+            }
+            let rms = (energy / (frames / 2) as f64).sqrt();
+            filter_gain[slot] = (rms / f64::from(0.5 / std::f32::consts::SQRT_2)) as f32;
+        }
+        let attack_diff = (attack_ms[0] - attack_ms[1]).abs() / attack_ms[1];
+        assert!(
+            attack_diff < 0.03,
+            "glue attack differed by {:.2}%: {attack_ms:?} ms",
+            attack_diff * 100.0
+        );
+        let release_diff = (release_ms[0] - release_ms[1]).abs() / release_ms[1];
+        assert!(
+            release_diff < 0.03,
+            "glue release differed by {:.2}%: {release_ms:?} ms",
+            release_diff * 100.0
+        );
+        let target = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (filter_gain[0] - target).abs() < 0.03 && (filter_gain[1] - target).abs() < 0.03,
+            "colour low-pass should be -3 dB at its cutoff: {filter_gain:?}"
+        );
+        let filter_diff = (filter_gain[0] - filter_gain[1]).abs() / filter_gain[1];
+        assert!(
+            filter_diff < 0.02,
+            "colour filter -3 dB point differed by {:.2}%: {filter_gain:?}",
+            filter_diff * 100.0
         );
     }
 

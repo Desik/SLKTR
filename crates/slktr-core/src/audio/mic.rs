@@ -87,7 +87,7 @@ impl MicChannel {
         let threshold_default = db_to_gain(ParamId::MIC_TALKOVER_THRESHOLD_DB.spec().default);
         Self {
             sample_rate,
-            gain: Smoothed::with_coeff(1.0, 0.002),
+            gain: Smoothed::at_rate(1.0, 0.002, sample_rate),
             hpf,
             hpf_hz: hpf_default,
             hpf_active,
@@ -100,10 +100,10 @@ impl MicChannel {
             gate_target: 0.0,
             gate_gain: 0.0,
             gate_step: 1.0 / (MIC_GATE_RAMP_SECONDS * sample_rate).max(1.0),
-            echo_send: Smoothed::with_coeff(0.0, 0.002),
-            reverb_send: Smoothed::with_coeff(0.0, 0.002),
+            echo_send: Smoothed::at_rate(0.0, 0.002, sample_rate),
+            reverb_send: Smoothed::at_rate(0.0, 0.002, sample_rate),
             talkover_enabled: false,
-            talkover_depth_gain: Smoothed::with_coeff(depth_default, 0.002),
+            talkover_depth_gain: Smoothed::at_rate(depth_default, 0.002, sample_rate),
             talkover_threshold: threshold_default,
             talkover_env: 0.0,
             talkover_hold_frames: (TALKOVER_HOLD_SECONDS * sample_rate).round().max(1.0) as usize,
@@ -605,6 +605,98 @@ mod tests {
                 "rate={rate}: unexpected peak {max_peak}"
             );
         }
+    }
+
+    #[test]
+    fn gate_ducker_and_channel_filter_times_match_across_rates() {
+        let mut gate_ms = [0.0f64; 2];
+        let mut release_ms = [0.0f64; 2];
+        let mut filter_gain = [0.0f32; 2];
+        for (slot, rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
+            let params = ParamStore::new();
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            params.set_bool(ParamId::MIC_MUTE, true);
+            params.set(ParamId::MIC_HPF_HZ, 0.0);
+            params.set(ParamId::MIC_GAIN_DB, 0.0);
+            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+            params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -12.0);
+            params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
+            let mut mic = MicChannel::new(rate);
+            mic.set_targets(&params, false);
+            for _ in 0..((rate * 0.02) as usize) {
+                let _ = mic.process([0.0, 0.0]);
+            }
+            params.set_bool(ParamId::MIC_MUTE, false);
+            mic.set_targets(&params, false);
+            let mut gate_frames = None;
+            for frame in 0..(rate as usize) {
+                let out = mic.process([0.4, 0.4]);
+                if out.dry[0] >= 0.3999 {
+                    gate_frames = Some(frame + 1);
+                    break;
+                }
+            }
+            gate_ms[slot] =
+                gate_frames.expect("mic gate never opened") as f64 * 1_000.0 / f64::from(rate);
+
+            for _ in 0..((rate * 0.5) as usize) {
+                let _ = mic.process([0.4, 0.4]);
+            }
+            let mut released = None;
+            for frame in 0..((rate * 3.0) as usize) {
+                let out = mic.process([0.0, 0.0]);
+                if out.talkover_gain >= 0.5 {
+                    released = Some(frame + 1);
+                    break;
+                }
+            }
+            release_ms[slot] =
+                released.expect("talkover never recovered") as f64 * 1_000.0 / f64::from(rate);
+
+            let hp = ParamStore::new();
+            hp.set_bool(ParamId::MIC_ENABLED, true);
+            hp.set_bool(ParamId::MIC_MUTE, false);
+            hp.set(ParamId::MIC_HPF_HZ, 250.0);
+            hp.set(ParamId::MIC_GAIN_DB, 0.0);
+            hp.set(ParamId::MIC_EQ_LOW_DB, 0.0);
+            hp.set(ParamId::MIC_EQ_HIGH_DB, 0.0);
+            let mut channel = MicChannel::new(rate);
+            channel.set_targets(&hp, false);
+            let frames = (rate * 0.5) as usize;
+            let mut energy = 0.0f64;
+            for index in 0..frames {
+                let x = (TAU * 250.0 * index as f32 / rate).sin() * 0.5;
+                let out = channel.process([x, x]);
+                if index >= frames / 2 {
+                    energy += f64::from(out.dry[0]) * f64::from(out.dry[0]);
+                }
+            }
+            let rms = (energy / (frames / 2) as f64).sqrt();
+            filter_gain[slot] = (rms / f64::from(0.5 / std::f32::consts::SQRT_2)) as f32;
+        }
+        let gate_diff = (gate_ms[0] - gate_ms[1]).abs() / gate_ms[1];
+        assert!(
+            gate_diff < 0.03,
+            "gate ramp differed by {:.2}%: {gate_ms:?} ms",
+            gate_diff * 100.0
+        );
+        let release_diff = (release_ms[0] - release_ms[1]).abs() / release_ms[1];
+        assert!(
+            release_diff < 0.03,
+            "ducker release differed by {:.2}%: {release_ms:?} ms",
+            release_diff * 100.0
+        );
+        let target = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (filter_gain[0] - target).abs() < 0.03 && (filter_gain[1] - target).abs() < 0.03,
+            "250 Hz channel HPF should be -3 dB at cutoff: {filter_gain:?}"
+        );
+        let filter_diff = (filter_gain[0] - filter_gain[1]).abs() / filter_gain[1];
+        assert!(
+            filter_diff < 0.02,
+            "channel filter -3 dB point differed by {:.2}%: {filter_gain:?}",
+            filter_diff * 100.0
+        );
     }
 
     #[test]
