@@ -8,10 +8,15 @@ order: 11
 
 ## Change how it looks
 
-- **Skins:** click the colored squares in the top bar and choose **MATTE**, **RASTA**, **PREAMP** or **ROOTS**. Press `/` for the next one.
+- **Skins:** click the colored squares in the top bar and choose **MATTE**, **REGGAE**, **PREAMP** or **ROOTS**. Press `/` for the next one. SLKTR remembers your skin.
+- **Waveforms:** open the menu (`☰`) and look in the **GENERAL** section. The **WAVEFORM** row switches between **MONO** (one color) and **3-BAND** (low, mid and high colors), and between **CONT** (a smooth outline) and **BARS**. The **WAVE COLORS** row chooses the colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
 - **Full screen:** press `F11`.
 - **Panels:** click **LIBRARY**, **CONSOLE**, **MIC** and **SAMPLER** to show or hide them.
 - **Width:** drag the edge of the crate list or the queue. Double-click the edge to reset it.
+
+Your skin and your waveform choices are saved in `settings.json`.
+
+Version 0.2.1 renamed the **RASTA** skin to **REGGAE**. If you used it, SLKTR keeps it after the update.
 
 ## Tooltips and language
 
@@ -37,6 +42,20 @@ SLKTR has five: **Default**, **Heavy Dub**, **Siren / FX Ready**, **Sound System
 A preset changes the echo, reverb, filters, siren, glue, and the effect amounts for decks and pads. It also changes the microphone's sound, but never turns the microphone on.
 
 It does not touch your tracks, cues, loops, pitch, sound bands, crossfader, master volume or headphones.
+
+## Favorite effect presets
+
+**TAPE ECHO**, **REVERB**, **DUB FILTER** and **DUB SIREN** each have their own presets. To keep one, open the effect's preset list and click the star beside it. The preset gets a number, and a numbered button appears beside the effect's name. Click a numbered button to recall that preset at any time.
+
+- **TAPE ECHO:** up to 3 favorite buttons.
+- **REVERB**, **DUB FILTER** and **DUB SIREN:** up to 4 favorite buttons each.
+- With no favorites, there are no numbered buttons.
+
+Click the number beside a preset in the list to remove it from your favorites. Favorites are saved in `settings.json` and stay when you restart SLKTR. For more about effect presets, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md).
+
+## The manual
+
+Open the menu (`☰`) and choose **HELP / MANUAL** in the **GENERAL** section. It opens `Manual.html` in your browser, so the manual works without the internet. If the file is missing, it opens the online manual at [slktr.app/docs](https://slktr.app/docs/).
 
 ## Updates
 
@@ -70,10 +89,14 @@ On Windows, paste the folder name into the address bar of File Explorer.
 | File | What it holds |
 | --- | --- |
 | `library.db` | Your crates, tags, cues, beat grids and analysis |
-| `settings.json` | Your settings and sound devices |
+| `settings.json` | Your settings, sound devices, skin, waveform choices and favorite effect presets |
 | `preset.json` | Your saved sound preset |
 | `mapping.json` and `midi` | Your controller setups |
 | `update_check.json` | The result of the last update check |
+| `asio_starting.lock` | Present while SLKTR starts your saved ASIO driver (Windows) |
+| `asio_skipped.lock` | Present while SLKTR skips a saved ASIO driver (Windows) |
+
+On Windows, you may also see the two ASIO lock files. If SLKTR closes while a saved ASIO driver starts, it skips that driver at each launch and uses **System Default**. A message tells you why. To try the driver again, open **AUDIO I/O & CHANNEL MATRIX** and click **APPLY**, or choose an output in the menu. See [Audio Setup](audio-setup.md#if-a-driver-closes-slktr).
 
 ## Back up your settings and library
 
@@ -93,6 +116,6 @@ Delete the SLKTR folder or `SLKTR.app`. To remove your library and settings too,
 
 ## Use SLKTR without the internet
 
-SLKTR plays, mixes and records without a connection. It only goes online to look for a new version, and that request contains nothing about your music.
+SLKTR plays, mixes and records without a connection. It only goes online to look for a new version and, if `Manual.html` is missing, to open the online manual. These requests contain nothing about your music.
 
-From version 0.2.1, the manual works without the internet too. Open `Manual.html` in the folder you downloaded.
+The manual works without the internet too: **HELP / MANUAL** in the menu opens `Manual.html` from the folder you downloaded.

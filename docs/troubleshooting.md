@@ -19,13 +19,39 @@ Check these in order:
 5. **Is the level meter moving?** If it is, SLKTR works. Check your interface, amplifier and speakers.
 6. **Still nothing?** Open **AUDIO I/O & CHANNEL MATRIX**, press **RESCAN DEVICES**, choose your device and press **APPLY**.
 
-If SLKTR says your device does not support 44.1 or 48 kHz, set the device to 44100 Hz or 48000 Hz in your computer's sound settings, then press **RESCAN DEVICES** in the audio window. If SLKTR runs at the other rate, the sound still works and your choice is kept.
+If SLKTR says your device does not support 44.1 or 48 kHz, set the device to 44100 Hz or 48000 Hz in your computer's sound settings, then press **RESCAN DEVICES** in the audio window. If that does not help, choose another output device.
+
+## SLKTR uses the other sample rate
+
+If your device refuses the rate you chose, SLKTR runs at the other rate: 44.1 kHz or 48 kHz. It keeps your choice and shows a note in the audio window. The sound still works.
+
+To use your chosen rate, set the device to that rate in its own settings, such as in Voicemeeter. Then change **RATE** in the audio window, or restart SLKTR. A rate button that your device does not support is dimmed. **88.2 kHz** and **96 kHz** cannot be chosen.
 
 ## SLKTR closes when it starts an ASIO driver
 
-Open SLKTR again. It skips the driver and uses your computer's default output. It keeps doing this every time you open it, until you press **APPLY** in the audio window.
+Open SLKTR again. It skips that driver, uses **System Default** and says why. It keeps skipping the driver every time you open SLKTR, until you apply an output. To try the driver again, press **APPLY** in the audio window, also when you change nothing. Choosing an output in the main menu, or changing an audio setting from the command line (anything except the booth level alone), also tries it again.
 
-To stop using the driver, click **WASAPI** or choose another driver, then press **APPLY**. To try the same driver again, just press **APPLY**. See [If a driver closes SLKTR](audio-setup.md#if-a-driver-closes-slktr).
+To stop using the driver, click **WASAPI** or choose another driver, then press **APPLY**. If SLKTR closes again while it starts the driver, the driver stays skipped. See [If a driver closes SLKTR](audio-setup.md#if-a-driver-closes-slktr).
+
+## An ASIO driver does not start
+
+When you choose an ASIO driver, SLKTR checks it before **APPLY** becomes available. If the driver cannot be used, the window tells you why and asks you to choose another driver or switch back to **WASAPI**.
+
+- If the window says the driver has no outputs or its hardware is not connected, connect the interface and turn it on. Then choose the driver again.
+- If the driver does not start, make sure the interface is on and its own ASIO driver is installed. Close other programs that use the interface, then choose the driver again in the **OUTPUT** list. Press **RESCAN ASIO** if you just installed the driver. SLKTR does not install drivers.
+- If it still does not work, choose another ASIO driver, or click **WASAPI** and press **APPLY**.
+
+See [Use an ASIO driver](audio-setup.md#use-an-asio-driver-windows).
+
+## The window looks different after the update
+
+Some effects and colors look different after the update:
+
+- **Effect panels.** Tape Echo now has a block of four buttons for **SYNC**, the beat, **TAP** and **PP**, with **CLK** in its header. Dub Siren has **FIRE** with **LATCH** below it, and its wave buttons are labeled **OSC** and **LFO**. Each effect now has one preset button in place of the arrows. An effect that is off is dimmed.
+- **DUB FILTER** now starts on, but it is neutral: **CUT** is at `20 kHz`, so it does not change the sound until you turn **CUT**.
+- **Colors.** Every knob shows its level with a colored ring, and waveforms look smoother. To change the waveforms, see [Change the waveform view](decks-and-mixing.md#change-the-waveform-view).
+- **Skin name.** The **RASTA** skin is now called **REGGAE**. SLKTR keeps the skin you chose.
+- **Names.** **PREPARE** is now **QUEUE**, and **STOP ALL** is now **STOP PADS**.
 
 ## No sound in the headphones
 
@@ -108,6 +134,10 @@ Press **FX KILL**, or turn down **FB** in **TAPE ECHO**. **STOP AUDIO** clears e
 - [MIDI controllers](midi-controllers.md#if-something-does-not-work)
 - [Timecode calibration](timecode-vinyl.md#if-calibration-does-not-work)
 - [Unplugged devices](audio-setup.md#if-a-device-is-unplugged)
+
+## Open the manual
+
+Open the menu (`☰`) and choose **HELP / MANUAL** in the **GENERAL** section. SLKTR opens `Manual.html` from its folder in your browser. If `Manual.html` is missing, it opens the online manual at slktr.app/docs.
 
 ## Ask for help
 
