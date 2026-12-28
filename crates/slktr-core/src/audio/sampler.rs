@@ -92,12 +92,12 @@ pub struct SampleOutput {
 struct Pending {
     sample: Arc<Track>,
     pad: usize,
-    position: u64,
+    position: f64,
 }
 
 struct Voice {
     sample: Arc<Track>,
-    position: u64,
+    position: f64,
     pad: usize,
     env: f32,
     releasing: bool,
@@ -121,8 +121,12 @@ pub struct Sampler {
     gains: [Smoothed; PAD_COUNT],
     echo_sends: [Smoothed; PAD_COUNT],
     reverb_sends: [Smoothed; PAD_COUNT],
+    gain_targets: [f32; PAD_COUNT],
+    echo_targets: [f32; PAD_COUNT],
+    reverb_targets: [f32; PAD_COUNT],
     peaks: [f32; PAD_COUNT],
     sample_rate: f32,
+    engine_rate: u32,
     env_coeff: f32,
     loop_release_coeff: f32,
     release_frames: u64,
@@ -146,16 +150,47 @@ impl Sampler {
             last_cue_cmd: 0,
             start_ratios: [0.0; PAD_COUNT],
             play_modes: [PadPlayMode::OneShot; PAD_COUNT],
-            gains: std::array::from_fn(|_| Smoothed::with_coeff(0.75, 0.002)),
-            echo_sends: std::array::from_fn(|_| Smoothed::with_coeff(0.25, 0.002)),
-            reverb_sends: std::array::from_fn(|_| Smoothed::with_coeff(0.0, 0.002)),
+            gains: std::array::from_fn(|_| Smoothed::at_rate(0.75, 0.002, sample_rate)),
+            echo_sends: std::array::from_fn(|_| Smoothed::at_rate(0.25, 0.002, sample_rate)),
+            reverb_sends: std::array::from_fn(|_| Smoothed::at_rate(0.0, 0.002, sample_rate)),
+            gain_targets: [0.75; PAD_COUNT],
+            echo_targets: [0.25; PAD_COUNT],
+            reverb_targets: [0.0; PAD_COUNT],
             peaks: [0.0; PAD_COUNT],
             sample_rate,
+            engine_rate: sample_rate.round().max(1.0) as u32,
             env_coeff,
             loop_release_coeff,
             release_frames: (RELEASE_SECONDS * sample_rate).round() as u64,
             loop_end_frames: (LOOP_END_FADE_SECONDS * sample_rate).round() as u64,
         }
+    }
+
+    /// Replaces the engine rate while no audio stream is rendering. Stops sounding voices and
+    /// pending triggers, but keeps the seen trigger, stop and cue counters so old commands do
+    /// not fire again.
+    pub fn set_sample_rate(&mut self, rate: f32) {
+        self.sample_rate = rate;
+        self.engine_rate = rate.round().max(1.0) as u32;
+        self.env_coeff = 1.0 - (-1.0 / (ENV_SECONDS * rate)).exp();
+        self.loop_release_coeff = 1.0 - (DECLICK_FLOOR.ln() / (LOOP_DECLICK_SECONDS * rate)).exp();
+        self.release_frames = (RELEASE_SECONDS * rate).round() as u64;
+        self.loop_end_frames = (LOOP_END_FADE_SECONDS * rate).round() as u64;
+        for pad in 0..PAD_COUNT {
+            let gain = self.gains[pad].current();
+            self.gains[pad] = Smoothed::at_rate(gain, 0.002, rate);
+            self.gains[pad].set(self.gain_targets[pad]);
+            let echo = self.echo_sends[pad].current();
+            self.echo_sends[pad] = Smoothed::at_rate(echo, 0.002, rate);
+            self.echo_sends[pad].set(self.echo_targets[pad]);
+            let reverb = self.reverb_sends[pad].current();
+            self.reverb_sends[pad] = Smoothed::at_rate(reverb, 0.002, rate);
+            self.reverb_sends[pad].set(self.reverb_targets[pad]);
+        }
+        self.voices = std::array::from_fn(|_| None);
+        self.loop_voices = std::array::from_fn(|_| None);
+        self.cue_voice = None;
+        self.pending = std::array::from_fn(|_| None);
     }
 
     pub fn set_pad_targets(
@@ -165,9 +200,15 @@ impl Sampler {
         reverb_sends: [f32; PAD_COUNT],
     ) {
         for pad in 0..PAD_COUNT {
-            self.gains[pad].set(gains[pad].clamp(0.0, 1.5));
-            self.echo_sends[pad].set(echo_sends[pad].clamp(0.0, 1.0));
-            self.reverb_sends[pad].set(reverb_sends[pad].clamp(0.0, 1.0));
+            let gain = gains[pad].clamp(0.0, 1.5);
+            let echo = echo_sends[pad].clamp(0.0, 1.0);
+            let reverb = reverb_sends[pad].clamp(0.0, 1.0);
+            self.gain_targets[pad] = gain;
+            self.echo_targets[pad] = echo;
+            self.reverb_targets[pad] = reverb;
+            self.gains[pad].set(gain);
+            self.echo_sends[pad].set(echo);
+            self.reverb_sends[pad].set(reverb);
         }
     }
 
@@ -239,7 +280,7 @@ impl Sampler {
             self.stop_cue();
             return;
         }
-        let position = start_frame_for(frames, self.start_ratios[pad]);
+        let position = start_frame_for(frames, self.start_ratios[pad]) as f64;
         self.cue_voice = Some(Voice {
             sample: sample.clone(),
             position,
@@ -345,21 +386,29 @@ impl Sampler {
     ) {
         let env_coeff = self.env_coeff;
         let release_frames = self.release_frames;
+        let engine_rate = self.engine_rate;
         let Some(voice) = &mut self.voices[index] else {
             return;
         };
         let frames = voice.sample.frames();
-        if voice.position >= frames
+        let frames_f = frames as f64;
+        let step = voice.sample.step_at(engine_rate);
+        let release_window = release_frames as f64 * step;
+        if voice.position >= frames_f
             || (!voice.releasing
-                && frames > release_frames
-                && voice.position + release_frames >= frames)
+                && frames_f > release_window
+                && voice.position + release_window >= frames_f)
         {
             voice.releasing = true;
         }
 
-        let sample = if voice.position < frames {
-            let sample = voice.sample.frame(voice.position);
-            voice.position += 1;
+        let sample = if voice.position < frames_f {
+            let sample = if step == 1.0 {
+                voice.sample.frame(voice.position as u64)
+            } else {
+                voice.sample.interpolated_frame(voice.position)
+            };
+            voice.position += step;
             sample
         } else {
             [0.0, 0.0]
@@ -400,17 +449,29 @@ impl Sampler {
         let env_coeff = self.env_coeff;
         let release_coeff = self.loop_release_coeff;
         let end_frames = self.loop_end_frames;
+        let engine_rate = self.engine_rate;
         let Some(voice) = &mut self.loop_voices[pad] else {
             return;
         };
         let frames = voice.sample.frames();
+        let frames_f = frames as f64;
+        let step = voice.sample.step_at(engine_rate);
+        let end_window = end_frames as f64 * step;
         if !voice.declicking {
             let looping = self.play_modes[pad] == PadPlayMode::Loop;
-            if voice.position >= frames {
+            if voice.position >= frames_f {
                 // The only point where the live START and PLAY MODE values are consulted: a
                 // write never moves a voice inside its current pass, only shapes the next wrap.
                 if looping {
-                    voice.position = start_frame_for(frames, self.start_ratios[pad]);
+                    let start = start_frame_for(frames, self.start_ratios[pad]) as f64;
+                    let overflow = voice.position - frames_f;
+                    let loop_len = frames_f - start;
+                    let overflow = if loop_len > 0.0 {
+                        overflow.rem_euclid(loop_len)
+                    } else {
+                        0.0
+                    };
+                    voice.position = start + overflow;
                     voice.releasing = false;
                 } else if !voice.releasing {
                     voice.releasing = true;
@@ -418,7 +479,7 @@ impl Sampler {
             } else if !looping {
                 // Flipped to OneShot before the end: fade the tail early enough that the final
                 // frame is effectively silent instead of cutting at the loop boundary.
-                if frames > end_frames && voice.position + end_frames >= frames {
+                if frames_f > end_window && voice.position + end_window >= frames_f {
                     voice.releasing = true;
                 }
             } else if voice.releasing {
@@ -427,9 +488,13 @@ impl Sampler {
             }
         }
 
-        let sample = if voice.position < frames {
-            let sample = voice.sample.frame(voice.position);
-            voice.position += 1;
+        let sample = if voice.position < frames_f {
+            let sample = if step == 1.0 {
+                voice.sample.frame(voice.position as u64)
+            } else {
+                voice.sample.interpolated_frame(voice.position)
+            };
+            voice.position += step;
             sample
         } else {
             [0.0, 0.0]
@@ -462,32 +527,48 @@ impl Sampler {
         let env_coeff = self.env_coeff;
         let release_coeff = self.loop_release_coeff;
         let release_frames = self.release_frames;
+        let engine_rate = self.engine_rate;
         let Some(voice) = &mut self.cue_voice else {
             return;
         };
         let pad = voice.pad;
         let frames = voice.sample.frames();
+        let frames_f = frames as f64;
+        let step = voice.sample.step_at(engine_rate);
+        let release_window = release_frames as f64 * step;
         if !voice.declicking {
             let looping = self.play_modes[pad] == PadPlayMode::Loop;
-            if voice.position >= frames {
+            if voice.position >= frames_f {
                 if looping {
-                    voice.position = start_frame_for(frames, self.start_ratios[pad]);
+                    let start = start_frame_for(frames, self.start_ratios[pad]) as f64;
+                    let overflow = voice.position - frames_f;
+                    let loop_len = frames_f - start;
+                    let overflow = if loop_len > 0.0 {
+                        overflow.rem_euclid(loop_len)
+                    } else {
+                        0.0
+                    };
+                    voice.position = start + overflow;
                     voice.releasing = false;
                 } else {
                     voice.releasing = true;
                 }
             } else if !looping
                 && !voice.releasing
-                && frames > release_frames
-                && voice.position + release_frames >= frames
+                && frames_f > release_window
+                && voice.position + release_window >= frames_f
             {
                 voice.releasing = true;
             }
         }
 
-        let sample = if voice.position < frames {
-            let sample = voice.sample.frame(voice.position);
-            voice.position += 1;
+        let sample = if voice.position < frames_f {
+            let sample = if step == 1.0 {
+                voice.sample.frame(voice.position as u64)
+            } else {
+                voice.sample.interpolated_frame(voice.position)
+            };
+            voice.position += step;
             sample
         } else {
             [0.0, 0.0]
@@ -537,7 +618,7 @@ impl Sampler {
         };
         // A loop already running on this pad fades under the one-shot instead of stacking.
         self.stop_loop(pad);
-        let position = start_frame_for(sample.frames(), self.start_ratios[pad]);
+        let position = start_frame_for(sample.frames(), self.start_ratios[pad]) as f64;
         if let Some(index) = self.free_voice() {
             self.spawn(index, sample, pad, position);
         } else {
@@ -565,7 +646,7 @@ impl Sampler {
         let Some(sample) = bank.slots[pad].as_ref().cloned() else {
             return;
         };
-        let position = start_frame_for(sample.frames(), self.start_ratios[pad]);
+        let position = start_frame_for(sample.frames(), self.start_ratios[pad]) as f64;
         self.loop_voices[pad] = Some(Voice {
             sample,
             position,
@@ -598,7 +679,7 @@ impl Sampler {
         self.voices.iter().position(Option::is_none)
     }
 
-    fn spawn(&mut self, index: usize, sample: Arc<Track>, pad: usize, position: u64) {
+    fn spawn(&mut self, index: usize, sample: Arc<Track>, pad: usize, position: f64) {
         self.voices[index] = Some(Voice {
             sample,
             position,
@@ -614,6 +695,7 @@ impl Sampler {
 mod tests {
     use super::*;
     use crate::audio::track::ENGINE_RATE;
+    use std::f32::consts::TAU;
 
     const ONESHOT: [PadPlayMode; PAD_COUNT] = [PadPlayMode::OneShot; PAD_COUNT];
     const NO_STARTS: [f32; PAD_COUNT] = [0.0; PAD_COUNT];
@@ -1052,6 +1134,211 @@ mod tests {
             tail = tail.max(sampler.next_frame().dry[0].abs());
         }
         assert!(tail < 1.0e-3, "the one-shot did not stop: {tail}");
+    }
+
+    fn sequence_track(rate: u32, frames: usize) -> Arc<Track> {
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let left = ((frame * 37) % 101) as f32 / 101.0 - 0.5;
+            samples.push(left);
+            samples.push(-left);
+        }
+        Arc::new(Track::from_pcm_at("sequence", rate, rate, 2, &samples).unwrap())
+    }
+
+    fn tone_track(rate: u32, seconds: f32, hz: f32) -> Arc<Track> {
+        let frames = (rate as f32 * seconds) as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = (TAU * hz * frame as f32 / rate as f32).sin() * 0.8;
+            samples.push(sample);
+            samples.push(sample);
+        }
+        Arc::new(Track::from_pcm_at("tone", rate, rate, 2, &samples).unwrap())
+    }
+
+    fn frequency_from_crossings(samples: &[f32], rate: f32) -> f64 {
+        let mut crossings = Vec::new();
+        for (offset, pair) in samples.windows(2).enumerate() {
+            let previous = pair[0];
+            let current = pair[1];
+            if previous <= 0.0 && current > 0.0 {
+                let frac = -f64::from(previous) / (f64::from(current) - f64::from(previous));
+                crossings.push(offset as f64 + frac);
+            }
+        }
+        assert!(crossings.len() > 2, "not enough zero crossings");
+        let cycles = (crossings.len() - 1) as f64;
+        let period = (crossings[crossings.len() - 1] - crossings[0]) / cycles;
+        f64::from(rate) / period
+    }
+
+    #[test]
+    fn set_sample_rate_stops_voices_and_keeps_seen_counters() {
+        let mut sampler = Sampler::new(48_000.0);
+        let bank = bank_with(0, dc_sample_frames(0.5, 4_800));
+        let mut triggers = [0; PAD_COUNT];
+        triggers[0] = 1;
+        sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
+        for _ in 0..200 {
+            let _ = sampler.next_frame();
+        }
+        assert_eq!(sampler.voices.iter().flatten().count(), 1);
+
+        sampler.set_sample_rate(44_100.0);
+        assert_eq!(
+            sampler.voices.iter().flatten().count(),
+            0,
+            "rate change must stop one-shot voices"
+        );
+        assert_eq!(sampler.loop_voices.iter().flatten().count(), 0);
+        assert!(sampler.cue_voice.is_none());
+
+        // The old trigger count was already seen, so it must not fire again.
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
+        for _ in 0..200 {
+            assert_eq!(sampler.next_frame().dry, [0.0, 0.0]);
+        }
+        assert_eq!(sampler.voices.iter().flatten().count(), 0);
+
+        triggers[0] = 2;
+        sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
+        let mut peak = 0.0f32;
+        for _ in 0..480 {
+            peak = peak.max(sampler.next_frame().dry[0].abs());
+        }
+        assert!(peak > 0.1, "a new trigger after the rate change must play");
+    }
+
+    #[test]
+    fn pads_play_at_the_right_speed_and_tone_at_every_rate_pair() {
+        let tracks = [
+            tone_track(44_100, 0.5, 1_000.0),
+            tone_track(48_000, 0.5, 1_000.0),
+        ];
+        let mut durations = [[0.0f64; 2]; 2];
+        let mut frequencies = [[0.0f64; 2]; 2];
+        for (track_index, track) in tracks.iter().enumerate() {
+            for (engine_index, engine_rate) in [44_100u32, 48_000].into_iter().enumerate() {
+                let mut sampler = Sampler::new(engine_rate as f32);
+                let bank = bank_with(0, Arc::clone(track));
+                let mut triggers = [0; PAD_COUNT];
+                triggers[0] = 1;
+                sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+                sampler.begin_block(&bank, &triggers, &NO_STARTS, &ONESHOT);
+                let tone_start = (engine_rate as f32 * 0.05) as usize;
+                let tone_end = (engine_rate as f32 * 0.35) as usize;
+                let mut frames = 0usize;
+                let mut tone = Vec::new();
+                for _ in 0..((engine_rate as f32 * 1.5) as usize) {
+                    if sampler.voices.iter().all(Option::is_none) {
+                        break;
+                    }
+                    let out = sampler.next_frame();
+                    if frames >= tone_start && frames < tone_end {
+                        tone.push(out.dry[0]);
+                    }
+                    frames += 1;
+                }
+                durations[track_index][engine_index] = frames as f64 / f64::from(engine_rate);
+                frequencies[track_index][engine_index] =
+                    frequency_from_crossings(&tone, engine_rate as f32);
+            }
+        }
+        let reference = durations[1][1];
+        for group in &durations {
+            for &duration in group {
+                assert!(
+                    (duration - reference).abs() < 0.001,
+                    "durations differed: {durations:?}"
+                );
+            }
+        }
+        let reference_hz = frequencies[1][1];
+        assert!(
+            (reference_hz - 1_000.0).abs() / 1_000.0 < 0.001,
+            "reference tone was {reference_hz} Hz"
+        );
+        for group in &frequencies {
+            for &hz in group {
+                assert!(
+                    (hz - reference_hz).abs() / reference_hz < 0.001,
+                    "tone frequency differed: {frequencies:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loops_do_not_drift_over_twenty_passes_and_match_pad_rate() {
+        let tracks = [
+            (44_100u32, sequence_track(44_100, 1_000)),
+            (48_000u32, sequence_track(48_000, 1_088)),
+        ];
+        for (track_rate, track) in &tracks {
+            for engine_rate in [44_100u32, 48_000] {
+                let mut sampler = Sampler::new(engine_rate as f32);
+                let bank = bank_with(0, Arc::clone(track));
+                let mut triggers = [0; PAD_COUNT];
+                triggers[0] = 1;
+                sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+                sampler.begin_block(
+                    &bank,
+                    &triggers,
+                    &NO_STARTS,
+                    &modes_with(0, PadPlayMode::Loop),
+                );
+                let frames = (20.0 * track.duration() * f64::from(engine_rate)).round() as usize;
+                for _ in 0..frames {
+                    let _ = sampler.next_frame();
+                }
+                let voice = sampler.loop_voices[0].as_ref().expect("loop voice");
+                let length = voice.sample.frames() as f64;
+                let remainder = voice.position.rem_euclid(length);
+                let distance = remainder.min(length - remainder);
+                assert!(
+                    distance < 2.0,
+                    "track {track_rate} on engine {engine_rate}: drifted {distance} frames after 20 loops"
+                );
+                assert!(
+                    voice.position.is_finite(),
+                    "track {track_rate} on engine {engine_rate}: invalid loop position"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_rates_keep_the_exact_integer_sample_path() {
+        for rate in [44_100u32, 48_000] {
+            let frames = 1_000usize;
+            let track = sequence_track(rate, frames);
+            let mut sampler = Sampler::new(rate as f32);
+            let bank = bank_with(0, Arc::clone(&track));
+            let mut triggers = [0; PAD_COUNT];
+            triggers[0] = 1;
+            sampler.set_pad_targets(solo_pad_gains(&[0]), [0.0; PAD_COUNT], [0.0; PAD_COUNT]);
+            sampler.gains[0].snap(1.0);
+            sampler.begin_block(
+                &bank,
+                &triggers,
+                &NO_STARTS,
+                &modes_with(0, PadPlayMode::Loop),
+            );
+            if let Some(voice) = sampler.loop_voices[0].as_mut() {
+                voice.env = 1.0;
+            }
+            for index in 0..frames * 2 + 17 {
+                let out = sampler.next_frame();
+                let expected = track.frame((index % frames) as u64)[0];
+                assert_eq!(
+                    out.dry[0].to_bits(),
+                    expected.to_bits(),
+                    "rate {rate}: frame {index} was not the exact source sample"
+                );
+            }
+        }
     }
 
     #[test]
