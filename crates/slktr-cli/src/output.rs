@@ -13,8 +13,8 @@ use slktr_ipc::protocol::{
     AppSettingsResult, AppStatusResult, AudioDevicesResult, AudioStatusResult, ConsoleKind, DeckId,
     DeckSource, DeckStatusResult, DvsCalibrateResult, DvsCalibrationState, DvsDeckStatus,
     DvsLockState, DvsMode, DvsSignalLossPolicy, DvsStatusResult, DvsTelemetryResult,
-    DvsTimecodeFormat, EchoDivision, FxStatusResult, HotplugState, LayoutKind, Locale,
-    MicCaptureKind, MicStatusResult, PingResult, ReloadResult, ReverbKind, TooltipMode,
+    DvsTimecodeFormat, EchoDivision, FxStatusResult, HotplugState, IsolatorMode, LayoutKind,
+    Locale, MicCaptureKind, MicStatusResult, PingResult, ReloadResult, ReverbKind, TooltipMode,
     UpdateStatusResult,
 };
 use std::fmt::Write as _;
@@ -788,6 +788,14 @@ fn tooltip_mode_label(mode: TooltipMode) -> &'static str {
     }
 }
 
+fn isolator_mode_label(mode: IsolatorMode) -> &'static str {
+    match mode {
+        IsolatorMode::SoundSystem => "sound_system",
+        IsolatorMode::Club => "club",
+        IsolatorMode::Standard => "standard",
+    }
+}
+
 fn locale_label(locale: Locale) -> &'static str {
     match locale {
         Locale::En => "en",
@@ -803,6 +811,7 @@ impl Render for AppSettingsResult {
             &[
                 ("tooltip mode", tooltip_mode_label(self.tooltip_mode).into()),
                 ("language", locale_label(self.locale).into()),
+                ("isolator", isolator_mode_label(self.isolator_mode).into()),
             ],
         )
     }

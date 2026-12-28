@@ -4,7 +4,7 @@ use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use slktr_ipc::protocol::{
     DeckId, DvsCalibrateAction, DvsMode, DvsSignalLossPolicy, DvsTimecodeFormat, EchoDivision,
-    Locale, MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind, TooltipMode,
+    IsolatorMode, Locale, MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind, TooltipMode,
 };
 use std::path::PathBuf;
 
@@ -150,11 +150,32 @@ impl From<LocaleArg> for Locale {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum IsolatorModeArg {
+    /// Four bands, up to +12 dB
+    SoundSystem,
+    /// Four bands, up to +6 dB
+    Club,
+    /// Three bands, up to +6 dB
+    Standard,
+}
+
+impl From<IsolatorModeArg> for IsolatorMode {
+    fn from(value: IsolatorModeArg) -> Self {
+        match value {
+            IsolatorModeArg::SoundSystem => Self::SoundSystem,
+            IsolatorModeArg::Club => Self::Club,
+            IsolatorModeArg::Standard => Self::Standard,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SettingsCommand {
-    /// Show the tooltip mode and language
+    /// Show the tooltip mode, language and isolator mode
     Status,
-    /// Update the tooltip mode and/or language
+    /// Update the tooltip mode, language or isolator mode
     Set(SettingsSetArgs),
 }
 
@@ -162,6 +183,7 @@ pub enum SettingsCommand {
 #[command(group = clap::ArgGroup::new("settings_edit").required(true).multiple(true).args([
     "tooltip_mode",
     "locale",
+    "isolator_mode",
 ]))]
 pub struct SettingsSetArgs {
     /// How much tooltip text the app shows
@@ -170,6 +192,9 @@ pub struct SettingsSetArgs {
     /// Language of tooltip text
     #[arg(long, ignore_case = true)]
     pub locale: Option<LocaleArg>,
+    /// Isolator bands of both decks
+    #[arg(long = "isolator-mode", ignore_case = true)]
+    pub isolator_mode: Option<IsolatorModeArg>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -971,6 +996,7 @@ mod tests {
         same::<DvsCalibrateArg, DvsCalibrateAction>();
         same::<MidiRelativeArg, MidiRelativeEncoding>();
         same::<TooltipModeArg, TooltipMode>();
+        same::<IsolatorModeArg, IsolatorMode>();
         same::<LocaleArg, Locale>();
     }
 }

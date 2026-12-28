@@ -27,6 +27,7 @@ use slktr_core::audio::routing::{
     ChannelPair, DeviceRef, HotplugState as CoreHotplugState, InputMode, OutputAssignment,
 };
 use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
+use slktr_core::params::IsolatorMode as CoreIsolatorMode;
 use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode};
 use slktr_ipc::protocol::{
     APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
@@ -34,9 +35,9 @@ use slktr_ipc::protocol::{
     Command, ConsoleKind, DeckId, DeckSource, DeckStatusResult, DvsCalibrateAction, DvsMode,
     DvsSetParams, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams,
     FxStatusResult, FxSummary, HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute,
-    LayoutKind, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams, MicStatusResult,
-    MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
-    TooltipMode, UpdateStatusResult,
+    IsolatorMode, LayoutKind, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams,
+    MicStatusResult, MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind,
+    ReverbStatus, RpcError, TooltipMode, UpdateStatusResult,
 };
 use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
 use std::net::SocketAddr;
@@ -357,6 +358,22 @@ fn finite(value: f64) -> f64 {
 
 fn finite_f32(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+fn ipc_isolator_mode(mode: CoreIsolatorMode) -> IsolatorMode {
+    match mode {
+        CoreIsolatorMode::SoundSystem => IsolatorMode::SoundSystem,
+        CoreIsolatorMode::Club => IsolatorMode::Club,
+        CoreIsolatorMode::Standard => IsolatorMode::Standard,
+    }
+}
+
+fn core_isolator_mode(mode: IsolatorMode) -> CoreIsolatorMode {
+    match mode {
+        IsolatorMode::SoundSystem => CoreIsolatorMode::SoundSystem,
+        IsolatorMode::Club => CoreIsolatorMode::Club,
+        IsolatorMode::Standard => CoreIsolatorMode::Standard,
+    }
 }
 
 fn ipc_tooltip_mode(mode: CoreTooltipMode) -> TooltipMode {
@@ -1120,10 +1137,11 @@ impl State {
         AppSettingsResult {
             tooltip_mode: ipc_tooltip_mode(self.settings.tooltip_mode),
             locale: ipc_locale(self.settings.locale),
+            isolator_mode: ipc_isolator_mode(self.settings.isolator_mode),
         }
     }
 
-    /// Applies every given setting before saving, and returns the resulting tooltip settings.
+    /// Applies every given setting before saving, and returns the resulting settings.
     fn ipc_app_set(
         &mut self,
         params: AppSetParams,
@@ -1147,6 +1165,9 @@ impl State {
                     self.status = format!("Could not save settings: {error}");
                 }
             }
+        }
+        if let Some(mode) = params.isolator_mode {
+            self.set_isolator_mode(core_isolator_mode(mode));
         }
         *changed = true;
         Ok(self.ipc_app_settings())

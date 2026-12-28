@@ -213,7 +213,8 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
             let params: AppSetParams = args::decode(arguments)?;
             if params.is_empty() {
                 return Err(ToolError::InvalidParams(
-                    "at least one of `tooltip_mode` and `locale` must be provided".into(),
+                    "at least one of `tooltip_mode`, `locale` and `isolator_mode` must be provided"
+                        .into(),
                 ));
             }
             to_value(&request::<AppSet>(ctx, &params)?)
@@ -453,22 +454,23 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             "App tooltip settings",
             Effect::Read,
             true,
-            "Reads the running app's tooltip mode and language: how much tooltip text the app \
-             shows (detailed, simple or off) and the language of the tooltip text (en or es).",
+            "Reads the running app's tooltip mode (detailed, simple or off), tooltip language \
+             (en or es) and isolator mode (sound_system, club or standard).",
             object(json!({}), &[]),
         ),
         tool(
             "slktr_app_set",
-            "Update tooltip settings",
+            "Update app settings",
             Effect::Change,
             true,
-            "Updates the running app's tooltip mode and/or language and returns the resulting \
-             settings. Give `tooltip_mode`, `locale`, or both; the change is saved and takes \
-             effect at once.",
+            "Updates the running app's tooltip mode, language or isolator mode and returns the \
+             resulting settings. Give at least one field; the change is saved and takes \
+             effect at once. Changing the isolator mode changes the sound of both decks.",
             object(
                 json!({
                     "tooltip_mode": {"type": "string", "enum": ["detailed", "simple", "off"], "description": "How much tooltip text the app shows: detailed (title, text and shortcut), simple (title and shortcut only), or off."},
                     "locale": {"type": "string", "enum": ["en", "es"], "description": "Language of tooltip text: English or Spanish."},
+                    "isolator_mode": {"type": "string", "enum": ["sound_system", "club", "standard"], "description": "Isolator of both decks: sound_system (4 bands, up to +12 dB), club (4 bands, up to +6 dB) or standard (3 bands, up to +6 dB)."},
                 }),
                 &[],
             ),

@@ -386,6 +386,7 @@ fn app_settings() -> AppSettingsResult {
     AppSettingsResult {
         tooltip_mode: TooltipMode::Simple,
         locale: Locale::Es,
+        isolator_mode: IsolatorMode::Club,
     }
 }
 
@@ -495,6 +496,7 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             .call::<AppSet>(&AppSetParams {
                 tooltip_mode: Some(TooltipMode::Simple),
                 locale: Some(Locale::Es),
+                isolator_mode: Some(IsolatorMode::Club),
             })
             .unwrap(),
         app_settings()
@@ -659,10 +661,11 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         ),
         (
             "app.set",
-            json!({"tooltip_mode": "simple", "locale": "es"}),
+            json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"}),
             Command::AppSet(AppSetParams {
                 tooltip_mode: Some(TooltipMode::Simple),
                 locale: Some(Locale::Es),
+                isolator_mode: Some(IsolatorMode::Club),
             }),
         ),
         (
@@ -951,7 +954,7 @@ fn partial_updates_carry_each_setting_alone() {
     check(
         AppSetParams::is_empty,
         json!({}),
-        json!({"tooltip_mode": "simple", "locale": "es"}),
+        json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"}),
     );
 }
 
@@ -1011,6 +1014,10 @@ fn app_status_from_an_older_app_defaults_tooltip_mode_and_locale() {
     let parsed: AppStatusResult = serde_json::from_value(old).unwrap();
     assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
     assert_eq!(parsed.locale, Locale::En);
+
+    let old = json!({"tooltip_mode": "simple", "locale": "es"});
+    let parsed: AppSettingsResult = serde_json::from_value(old).unwrap();
+    assert_eq!(parsed.isolator_mode, IsolatorMode::SoundSystem);
 }
 
 #[test]

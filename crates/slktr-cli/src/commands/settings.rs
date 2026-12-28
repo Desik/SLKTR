@@ -1,4 +1,4 @@
-//! `settings`: the running app's tooltip mode and locale.
+//! `settings`: the running app's tooltip mode, locale and isolator mode.
 
 use super::Context;
 use crate::cli::{SettingsCommand, SettingsSetArgs};
@@ -16,6 +16,7 @@ fn set_params(args: &SettingsSetArgs) -> AppSetParams {
     AppSetParams {
         tooltip_mode: args.tooltip_mode.map(Into::into),
         locale: args.locale.map(Into::into),
+        isolator_mode: args.isolator_mode.map(Into::into),
     }
 }
 
@@ -36,19 +37,21 @@ mod tests {
 
     #[test]
     fn every_set_option_reaches_its_own_field() {
-        let SettingsCommand::Set(args) = parse("set --tooltip-mode simple --locale es").unwrap()
+        let SettingsCommand::Set(args) =
+            parse("set --tooltip-mode simple --locale es --isolator-mode sound_system").unwrap()
         else {
             panic!("not set");
         };
         assert_eq!(
             serde_json::to_value(set_params(&args)).unwrap(),
-            json!({"tooltip_mode": "simple", "locale": "es"})
+            json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "sound_system"})
         );
         assert!(matches!(parse("status").unwrap(), SettingsCommand::Status));
         for bad in [
             "set",
             "set --tooltip-mode loud",
             "set --locale fr",
+            "set --isolator-mode loud",
             "status --locale es",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

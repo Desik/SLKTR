@@ -14,7 +14,7 @@ use slktr_ipc::protocol::{
     DeckLoadParams, DeckParams, DeckStatusResult, DvsCalibrateAction, DvsCalibrateParams,
     DvsDeckStatus, DvsMode, DvsSetParams, DvsStatusResult, DvsTelemetryParams, EchoDivision,
     EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult,
-    InstantDoubleParams, Locale, MicCaptureKind, MicSetParams, MicStatusResult,
+    InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind, MicSetParams, MicStatusResult,
     MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult, MidiPortsParams,
     MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams,
     MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams, MidiStatusResult, NoParams,
@@ -473,10 +473,12 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
         AppCommand::AppSettings(_) => Reply::AppSettings(AppSettingsResult {
             tooltip_mode: TooltipMode::Detailed,
             locale: Locale::En,
+            isolator_mode: IsolatorMode::SoundSystem,
         }),
         AppCommand::AppSet(params) => Reply::AppSettings(AppSettingsResult {
             tooltip_mode: params.tooltip_mode.unwrap_or(TooltipMode::Detailed),
             locale: params.locale.unwrap_or(Locale::En),
+            isolator_mode: params.isolator_mode.unwrap_or_default(),
         }),
         AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
         AppCommand::MicStatus(_) | AppCommand::MicSet(_) => {
@@ -1044,21 +1046,22 @@ fn live_tools_reach_the_app() {
     assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
     assert_eq!(
         mcp.ok("slktr_app_settings", json!({})),
-        json!({"tooltip_mode": "detailed", "locale": "en"})
+        json!({"tooltip_mode": "detailed", "locale": "en", "isolator_mode": "sound_system"})
     );
     assert_eq!(take(&seen), [AppCommand::AppSettings(NoParams {})]);
     assert_eq!(
         mcp.ok(
             "slktr_app_set",
-            json!({"tooltip_mode": "simple", "locale": "es"})
+            json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
         ),
-        json!({"tooltip_mode": "simple", "locale": "es"})
+        json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
     );
     assert_eq!(
         take(&seen),
         [AppCommand::AppSet(slktr_ipc::protocol::AppSetParams {
             tooltip_mode: Some(TooltipMode::Simple),
             locale: Some(Locale::Es),
+            isolator_mode: Some(IsolatorMode::Club),
         })]
     );
     assert_eq!(

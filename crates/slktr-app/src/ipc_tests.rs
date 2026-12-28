@@ -683,6 +683,30 @@ fn corrupt_deck_load_surfaces_decode_failure_and_keeps_previous_track() {
 }
 
 #[test]
+fn isolator_mode_over_ipc_limits_bands_and_keeps_their_stored_values() {
+    use slktr_ipc::protocol::{AppSet, AppSetParams, AppSettings, IsolatorMode};
+    let (mut state, mut client, _) = serve(None);
+    let band = ParamId::BAND_GAINS[0][1];
+    state.params.set(band, 10.0);
+    for (mode, plays) in [
+        (IsolatorMode::Club, 6.0),
+        (IsolatorMode::Standard, 6.0),
+        (IsolatorMode::SoundSystem, 10.0),
+    ] {
+        let params = AppSetParams {
+            isolator_mode: Some(mode),
+            ..Default::default()
+        };
+        let set = drive(&mut state, || client.call::<AppSet>(&params)).unwrap();
+        assert_eq!(set.isolator_mode, mode);
+        let read = drive(&mut state, || client.call::<AppSettings>(&NoParams {})).unwrap();
+        assert_eq!(read, set);
+        assert_eq!(state.params.effective_band_db(0, 1), plays, "{mode:?}");
+        assert_eq!(state.params.get(band), 10.0, "{mode:?}");
+    }
+}
+
+#[test]
 fn mic_and_fx_ipc_commands_drive_real_state_and_status() {
     let (mut state, mut client, _) = serve(None);
 

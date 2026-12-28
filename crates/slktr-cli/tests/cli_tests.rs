@@ -14,12 +14,12 @@ use slktr_core::track_meta::{
 use slktr_ipc::protocol::{
     APP_TIMEOUT, AppSettingsResult, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams,
     DeckParams, DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair,
-    FxSendsStatus, FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, Locale,
-    MicCaptureKind, MicSetParams, MicStatusResult, MidiLearnBindParams, MidiLearnStartParams,
-    MidiLearnStatusResult, MidiPortsParams, MidiPortsResult, MidiPresetListResult,
-    MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult, MidiSetParams,
-    MidiStatusResult, NoParams, PingResult, REJECTED, ReloadResult, Reply, ReverbKind,
-    ReverbStatus, RpcError, TooltipMode,
+    FxSendsStatus, FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, IsolatorMode,
+    Locale, MicCaptureKind, MicSetParams, MicStatusResult, MidiLearnBindParams,
+    MidiLearnStartParams, MidiLearnStatusResult, MidiPortsParams, MidiPortsResult,
+    MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult,
+    MidiSetParams, MidiStatusResult, NoParams, PingResult, REJECTED, ReloadResult, Reply,
+    ReverbKind, ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::Read;
@@ -358,10 +358,12 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
         AppCommand::AppSettings(_) => Reply::AppSettings(AppSettingsResult {
             tooltip_mode: TooltipMode::Detailed,
             locale: Locale::En,
+            isolator_mode: IsolatorMode::SoundSystem,
         }),
         AppCommand::AppSet(params) => Reply::AppSettings(AppSettingsResult {
             tooltip_mode: params.tooltip_mode.unwrap_or(TooltipMode::Detailed),
             locale: params.locale.unwrap_or(Locale::En),
+            isolator_mode: params.isolator_mode.unwrap_or_default(),
         }),
         AppCommand::DeckStatus(params) => Reply::DeckStatus(Box::new(deck_status(params.deck))),
         AppCommand::MicStatus(_) | AppCommand::MicSet(_) => {
@@ -856,7 +858,7 @@ fn live_commands_reach_the_app() {
     let (settings, command) = sent(&["settings", "status"]);
     assert_eq!(
         settings,
-        json!({"tooltip_mode": "detailed", "locale": "en"})
+        json!({"tooltip_mode": "detailed", "locale": "en", "isolator_mode": "sound_system"})
     );
     assert_eq!(command, AppCommand::AppSettings(NoParams {}));
     let (changed, command) = sent(&[
@@ -866,13 +868,19 @@ fn live_commands_reach_the_app() {
         "simple",
         "--locale",
         "es",
+        "--isolator-mode",
+        "club",
     ]);
-    assert_eq!(changed, json!({"tooltip_mode": "simple", "locale": "es"}));
+    assert_eq!(
+        changed,
+        json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
+    );
     assert_eq!(
         command,
         AppCommand::AppSet(slktr_ipc::protocol::AppSetParams {
             tooltip_mode: Some(TooltipMode::Simple),
             locale: Some(Locale::Es),
+            isolator_mode: Some(IsolatorMode::Club),
         })
     );
     let (deck, command) = sent(&["deck", "status", "a"]);

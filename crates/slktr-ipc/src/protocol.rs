@@ -149,9 +149,9 @@ methods! {
     /// Answered without involving the UI thread, so it works while the app is busy.
     AppPing = "app.ping" (NoParams) -> PingResult;
     AppStatus = "app.status" (NoParams) -> AppStatusResult;
-    /// Reads the app's tooltip mode and locale.
+    /// Reads the app's tooltip mode, locale and isolator mode.
     AppSettings = "app.settings" (NoParams) -> AppSettingsResult;
-    /// Updates the tooltip mode and/or locale and returns the resulting settings.
+    /// Updates the tooltip mode, locale or isolator mode and returns the resulting settings.
     AppSet = "app.set" (AppSetParams) -> AppSettingsResult;
     /// Reads the last known result of the update check.
     UpdateStatus = "update.status" (NoParams) -> UpdateStatusResult;
@@ -256,7 +256,7 @@ impl DeckId {
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
-/// Partial update of the app's tooltip mode and locale. Give at least one field.
+/// Partial update of the app's tooltip mode, locale and isolator mode. Give at least one field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSetParams {
@@ -264,11 +264,13 @@ pub struct AppSetParams {
     pub tooltip_mode: Option<TooltipMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<Locale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolator_mode: Option<IsolatorMode>,
 }
 
 impl AppSetParams {
     pub fn is_empty(&self) -> bool {
-        self.tooltip_mode.is_none() && self.locale.is_none()
+        self.tooltip_mode.is_none() && self.locale.is_none() && self.isolator_mode.is_none()
     }
 }
 
@@ -895,11 +897,24 @@ pub enum Locale {
     Es,
 }
 
-/// The app's tooltip mode and locale.
+/// Isolator of both decks: four bands up to +12 dB, four bands up to +6 dB, or three bands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolatorMode {
+    #[default]
+    SoundSystem,
+    Club,
+    Standard,
+}
+
+/// The app's tooltip mode, locale and isolator mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettingsResult {
     pub tooltip_mode: TooltipMode,
     pub locale: Locale,
+    /// Apps before 0.2.2 do not send it. They only have the Sound System isolator.
+    #[serde(default)]
+    pub isolator_mode: IsolatorMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
