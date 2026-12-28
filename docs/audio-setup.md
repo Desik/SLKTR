@@ -33,21 +33,22 @@ Then see [Listen ahead in your headphones](decks-and-mixing.md#listen-ahead-in-y
 
 For more outputs and inputs, open the menu and choose **AUDIO I/O & CHANNEL MATRIX**.
 
-![The audio window with eight numbered controls](images/audio-matrix.webp)
+![The audio window with ten numbered controls](images/audio-matrix.webp)
 
-1. **OUTPUT.** Your main device.
-2. **BUFFER.** The balance between delay and crackles. See [Buffer size](#buffer-size).
-3. **MASTER.** The pair of sockets for your main speakers.
-4. **CUE.** Your headphones.
-5. **BOOTH.** A second pair of speakers for you, with the main mix.
-6. **DECK A, DECK B and MIC.** The device and pair of sockets for each input.
-7. **RESCAN DEVICES.** Look again after you plug something in.
-8. **APPLY.** Nothing changes until you press this.
+1. **OUTPUT.** Your main output device.
+2. **WASAPI and ASIO.** How the main output runs. See [Use an ASIO driver (Windows)](#use-an-asio-driver-windows).
+3. **RATE.** The sample rate. See [Sample rate](#sample-rate).
+4. **BUFFER.** The balance between delay and crackles. See [Buffer size](#buffer-size).
+5. **MASTER.** The pair of sockets for your main speakers.
+6. **CUE.** Your headphones.
+7. **BOOTH.** A second pair of speakers for you, with the main mix.
+8. **DECK A, DECK B and MIC.** The device and pair of sockets for each input.
+9. **RESCAN DEVICES.** Look again after you plug something in.
+10. **APPLY.** Nothing changes until you press this.
 
 Your own device names will be different.
 
-- **RATE** sets the sample rate. See [Sample rate](#sample-rate).
-- **CUE** and **BOOTH** can use the main device or another one.
+- **CUE** and **BOOTH** can use the main device or another Windows audio device.
 - Outputs on the same device need different pairs, such as `1/2` and `3/4`.
 - All inputs can share one interface.
 - If a setting cannot work, **APPLY** is dimmed and a message tells you why.
@@ -71,10 +72,10 @@ The buffer is a small store of sound. A smaller one reacts faster. A larger one 
 | Size | Delay | Use it when |
 | --- | --- | --- |
 | `64` or `128` | 1 to 3 ms | You play with timecode vinyl or a live input, on a fast computer. |
-| `256` | 5 ms | A good place to start. |
-| `512` or `1024` | 11 to 21 ms | You hear crackles. |
+| `256` | About 5 ms | A good place to start. |
+| `512` or `1024` | 11 to 23 ms | You hear crackles. |
 
-Sizes your device cannot use are dimmed. Your interface and its driver add a little more delay.
+Sizes your device cannot use are dimmed. If none of the sizes is selected, the device chooses the buffer. Your interface and its driver add a little more delay.
 
 ## Sample rate
 
@@ -84,36 +85,38 @@ Choose **44.1 kHz** if your audio interface is set to 44.1 kHz, or if your other
 
 **88.2 kHz** and **96 kHz** are shown but dimmed. SLKTR does not run at these rates.
 
-If your chosen **OUTPUT** device does not support the rate you choose, SLKTR runs at the other rate and keeps your choice. A note in the window tells you this before you press **APPLY**. If the device supports neither 44.1 nor 48 kHz, **APPLY** is dimmed and a message tells you why.
+A rate button that your device does not support is dimmed. If the rate you chose is not one your **OUTPUT** device supports, SLKTR runs at the other rate and keeps your choice. A note in the window tells you this before you press **APPLY**. If the device supports neither 44.1 nor 48 kHz, **APPLY** is dimmed and a message tells you why.
 
-Some devices list a rate but refuse it. Voicemeeter, for example, keeps the rate set in Voicemeeter itself. SLKTR then runs at the other rate, and a note in the window tells you. To use your choice, change the rate in the device's own settings, then change **RATE** in SLKTR or restart it.
+Some devices list a rate but refuse it. Voicemeeter, for example, keeps the rate set in Voicemeeter itself. SLKTR then runs at the other rate, and a note in the window tells you. To use your choice, change the rate in the device's own settings, then change **RATE** in SLKTR or restart SLKTR.
 
-Changing the rate restarts the audio, so the sound stops for a moment. Do not change it during a set. Stop a recording first: SLKTR does not change the rate while a recording is running.
+Changing the rate restarts the audio, so the sound stops for a moment. The tracks keep their place, speed, loops and sync. Echo tails and playing pads stop. Do not change it during a set. SLKTR does not change the rate while a recording is running.
 
-Tracks already loaded on a deck keep playing at the right speed after the change.
+Tracks already loaded keep playing correctly after the change. Load them again for the best quality.
 
 ## Use an ASIO driver (Windows)
 
-ASIO is a type of audio driver that can give a shorter delay than normal Windows audio. SLKTR uses normal Windows audio (**WASAPI**) until you choose otherwise.
+ASIO is a type of audio driver that can give a shorter delay than normal Windows audio. ASIO support is built in, new and experimental. SLKTR uses normal Windows audio (**WASAPI**) until you choose otherwise.
 
-1. Install your interface's own ASIO driver. If it has none, you can use **FlexASIO** or **ASIO4ALL**. SLKTR does not install drivers.
+1. Install your interface's own ASIO driver. If it has none, you can install **FlexASIO** or **ASIO4ALL** yourself. SLKTR does not install drivers.
 2. Open the audio window. Next to **OUTPUT**, click **ASIO**.
-3. Open the **OUTPUT** menu and choose your driver. SLKTR loads only the one you choose, and checks that it works.
+3. Open the **OUTPUT** menu and choose your driver. SLKTR lists installed drivers without loading them, loads only the one you choose and checks it before **APPLY** becomes available.
 4. Press **APPLY**.
 
 - **MASTER** can use ASIO. **CUE** and **BOOTH** can use other channel pairs of the same driver with **Same as Master**, or a normal Windows device.
-- Deck and microphone inputs use normal Windows audio. They cannot use ASIO yet.
+- Deck, microphone and timecode inputs use normal Windows audio. They cannot use ASIO yet.
 - If a driver you just installed is missing, press **RESCAN ASIO**, then **RESCAN DEVICES**.
-- If a driver does not work, choose another one or click **WASAPI**.
+- If a driver does not work, choose another one or click **WASAPI**. Then press **APPLY**.
 
 ### If a driver closes SLKTR
 
-A faulty ASIO driver can close SLKTR while it starts. The next time you open SLKTR, it skips that driver, uses your computer's default output and tells you so. Your ASIO choice is kept.
+A faulty ASIO driver can close SLKTR while it starts. The next time you open SLKTR, it skips that driver, uses **System Default** and says why. Your ASIO choice is kept.
 
 SLKTR keeps skipping the driver every time you open it, until you choose what to do:
 
-- **Try the driver again.** Update it first if you can. Then open the audio window and press **APPLY**. If SLKTR closes again, the driver stays skipped.
+- **Try the driver again.** Update it first if you can. Then open the audio window and press **APPLY** (also when you change nothing). If SLKTR closes again, the driver stays skipped.
 - **Use something else.** Choose another driver, or click **WASAPI**. Then press **APPLY**.
+
+Choosing an output in the main menu, or changing an audio setting with the command line (anything except the booth level alone), also tries the skipped driver again.
 
 ## Connect a turntable or a player
 
@@ -160,7 +163,7 @@ If a device does not come back, open the audio window and press **APPLY**.
 
 - **Audio system:** WASAPI on Windows, with ASIO as an option, CoreAudio on macOS and ALSA on Linux. On PipeWire, SLKTR uses the ALSA and PulseAudio layers.
 - **Sample rate:** SLKTR runs at 44.1 or 48 kHz. The default is 48 kHz. If the main output device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice. Inputs and separate headphone or booth devices can use another rate, and SLKTR converts them.
-- **ASIO** support is new and experimental. If a driver does not work with it, you can build SLKTR with the older **ASIO SDK** option too. This needs LLVM and the Steinberg ASIO SDK:
+- **ASIO:** If a driver does not work with the built-in ASIO support, you can build SLKTR with the older **ASIO SDK** option too. This needs LLVM and the Steinberg ASIO SDK:
 
   ```powershell
   cargo build -p slktr --release --locked --features asio
