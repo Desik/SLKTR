@@ -3,8 +3,8 @@
 use crate::audio::dvs::DvsMode;
 use crate::midi::feedback::{LedFxKind, LedRule, LedStateSource};
 use crate::midi::mapping::{
-    BindingKind, BindingMode, BindingResolution, BindingSpec, MappingProfile, MidiAction,
-    RelativeEncoding, action_spec, akai_profile, note_led, param_spec,
+    BindingKind, BindingMode, BindingResolution, BindingSpec, BindingUnity, MappingProfile,
+    MidiAction, RelativeEncoding, action_spec, akai_profile, note_led, param_spec,
 };
 use crate::params::ParamId;
 
@@ -68,6 +68,14 @@ impl Section<'_> {
 
     fn fader(&mut self, cc: u8, id: ParamId) {
         self.bind(param_spec(BindingKind::Cc, cc, BindingMode::Absolute, id));
+    }
+
+    /// A rotary band control on the 12 o'clock knob curve: 0.5 travel is 0 dB.
+    fn band_knob(&mut self, cc: u8, id: ParamId) {
+        self.bind(BindingSpec {
+            unity: Some(BindingUnity::Centre),
+            ..param_spec(BindingKind::Cc, cc, BindingMode::Absolute, id)
+        });
     }
 
     /// A fader on CC `msb_cc` and `msb_cc + 32`.
@@ -165,9 +173,9 @@ fn generic_profile() -> MappingProfile {
         section.fader_14bit(0, ParamId::DECK_PITCHES[deck]);
         // Knobs from top to bottom: tops, mids, bass, sub.
         for (cc, band) in [(7, 3), (11, 2), (15, 1), (23, 0)] {
-            section.fader(cc, ParamId::BAND_GAINS[deck][band]);
+            section.band_knob(cc, ParamId::BAND_GAINS[deck][band]);
         }
-        section.fader(19, ParamId::DECK_GAINS[deck]);
+        section.fader(19, ParamId::DECK_FADERS[deck]);
         section.fader(24, ParamId::DECK_ECHO_SENDS[deck]);
         section.fader(25, ParamId::DECK_REVERB_SENDS[deck]);
 
@@ -234,7 +242,9 @@ fn generic_profile() -> MappingProfile {
 mod tests {
     use super::*;
     use crate::midi::MidiEvent;
-    use crate::midi::mapping::{Dispatch, MAPPING_SCHEMA_VERSION, MappingTable};
+    use crate::midi::mapping::{
+        DeckGainRole, Dispatch, LearnTarget, MAPPING_SCHEMA_VERSION, MappingTable, ParamLaw,
+    };
     use crate::params::ParamStore;
 
     #[test]
@@ -302,6 +312,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn generic_preset_uses_channel_faders_knob_bands_and_no_trim() {
+        let profile = find_builtin_preset("Generic 2-Deck Controller").unwrap();
+        assert_eq!(profile.deck_gain_role, Some(DeckGainRole::Trim));
+        let table = MappingTable::from_profile(&profile).unwrap();
+        let params = ParamStore::new();
+        for deck in 0..2 {
+            let channel = deck as u8 + 1;
+            let control = |controller, value| MidiEvent::Control {
+                channel,
+                controller,
+                value,
+            };
+            assert_eq!(
+                table.mapped_param(control(19, 64)),
+                Some(ParamId::DECK_FADERS[deck])
+            );
+            table.dispatch(control(19, 127), &params);
+            assert_eq!(params.get(ParamId::DECK_FADERS[deck]), 0.0);
+            table.dispatch(control(19, 0), &params);
+            assert_eq!(params.get(ParamId::DECK_FADERS[deck]), -60.0);
+
+            for (cc, band) in [(7, 3), (11, 2), (15, 1), (23, 0)] {
+                let id = ParamId::BAND_GAINS[deck][band];
+                assert_eq!(table.mapped_param(control(cc, 64)), Some(id));
+                let spec = profile
+                    .bindings
+                    .iter()
+                    .find(|spec| {
+                        spec.channel == Some(channel)
+                            && spec.kind == BindingKind::Cc
+                            && spec.number == cc
+                    })
+                    .unwrap();
+                assert_eq!(spec.unity, Some(BindingUnity::Centre));
+                assert_eq!(spec.law, Some(ParamLaw::Fader));
+                table.dispatch(control(cc, 64), &params);
+                assert_eq!(params.get(id), 0.0, "deck {deck} CC {cc} centre");
+                table.dispatch(control(cc, 127), &params);
+                assert_eq!(params.get(id), 12.0);
+                table.dispatch(control(cc, 0), &params);
+                assert_eq!(params.get(id), -60.0);
+            }
+        }
+        // No trim control was added to the starter preset.
+        assert!(table.bindings().iter().all(|binding| {
+            !matches!(binding.target(), LearnTarget::Param(id) if ParamId::DECK_GAINS.contains(&id))
+        }));
+
+        // A copy saved by 0.2.1 still migrates to the same mapping.
+        let mut old = profile.clone();
+        old.deck_gain_role = None;
+        for binding in &mut old.bindings {
+            binding.unity = None;
+        }
+        for deck in 0..2 {
+            let fader_key = ParamId::DECK_FADERS[deck].key();
+            let gain_key = ParamId::DECK_GAINS[deck].key();
+            for binding in &mut old.bindings {
+                if binding.param.as_deref() == Some(fader_key.as_str()) {
+                    binding.param = Some(gain_key.clone());
+                    binding.law = Some(ParamLaw::Fader);
+                }
+            }
+        }
+        let old_json = serde_json::to_string(&old).unwrap();
+        assert!(!old_json.contains("deck_gain_role"));
+        assert!(!old_json.contains("\"unity\""));
+        let old_profile: MappingProfile = serde_json::from_str(&old_json).unwrap();
+        assert!(old_profile.deck_gain_role.is_none());
+        let migrated = MappingTable::from_profile(&old_profile).unwrap();
+        let expected = MappingTable::from_profile(&profile).unwrap();
+        assert_eq!(
+            serde_json::to_value(migrated.to_profile("checked")).unwrap(),
+            serde_json::to_value(expected.to_profile("checked")).unwrap()
+        );
     }
 
     #[test]

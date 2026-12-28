@@ -3,7 +3,11 @@
 use crate::audio::dvs::DvsMode;
 use crate::midi::MidiEvent;
 use crate::midi::feedback::{LedMessageKind, LedRule, LedStateSource};
-use crate::params::{ParamId, ParamKind, ParamStore, gain_db_from_fader, gain_db_to_fader};
+use crate::params::{
+    IsolatorMode, ParamId, ParamKind, ParamStore, band_fader_from_db, band_fader_to_db,
+    band_knob_from_db, band_knob_to_db, channel_fader_from_db, channel_fader_to_db,
+    gain_db_from_fader, gain_db_to_fader,
+};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -42,6 +46,43 @@ pub enum ParamLaw {
     #[default]
     Curve,
     Fader,
+}
+
+/// What `DECK_GAINS` bindings mean. Saved profiles carry `"trim"`; a missing field marks a
+/// pre-0.2.2 profile whose absolute deck-gain bindings still move to `DECK_FADERS` on load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckGainRole {
+    #[default]
+    Trim,
+}
+
+/// The unity curve of a band gain. `centre` is the 12 o'clock knob curve, where 0.5 travel is
+/// 0 dB; a missing value keeps the classic fader curve (0 dB at 0.72).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingUnity {
+    Centre,
+}
+
+/// Any saved role counts as already migrated, so a value from a newer build cannot make the
+/// old-file rule run again. Only a missing field returns `None`.
+fn saved_deck_gain_role<'de, D>(deserializer: D) -> Result<Option<DeckGainRole>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(saved.map(|_| DeckGainRole::Trim))
+}
+
+/// Reads `unity`. An unknown curve falls back to `None` (the fader curve) instead of refusing
+/// the whole mapping file.
+fn saved_unity<'de, D>(deserializer: D) -> Result<Option<BindingUnity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(saved.and_then(|value| (value.as_str() == Some("centre")).then_some(BindingUnity::Centre)))
 }
 
 /// How many bits the control sends. A 14-bit CC binding is stored under its MSB controller.
@@ -190,6 +231,8 @@ pub struct Binding {
     pub invert: bool,
     /// `None` follows the global soft-takeover setting.
     pub soft_takeover: Option<bool>,
+    /// Whether a band gain uses the 12 o'clock knob curve.
+    pub unity: Option<BindingUnity>,
     target: Target,
 }
 
@@ -239,6 +282,13 @@ pub struct BindingSpec {
     /// `None` follows the global soft-takeover setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft_takeover: Option<bool>,
+    /// `centre` selects the 12 o'clock knob curve for a band gain.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "saved_unity"
+    )]
+    pub unity: Option<BindingUnity>,
 }
 
 impl BindingSpec {
@@ -259,6 +309,7 @@ impl BindingSpec {
             deadzone: 0.0,
             invert: false,
             soft_takeover: None,
+            unity: None,
         }
     }
 }
@@ -273,6 +324,13 @@ pub struct MappingProfile {
     pub bindings: Vec<BindingSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leds: Vec<LedRule>,
+    /// Always written as `Some(Trim)`. `None` is a pre-0.2.2 file that still needs migration.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "saved_deck_gain_role"
+    )]
+    pub deck_gain_role: Option<DeckGainRole>,
 }
 
 impl Default for MappingProfile {
@@ -283,6 +341,7 @@ impl Default for MappingProfile {
             description: None,
             bindings: Vec::new(),
             leds: Vec::new(),
+            deck_gain_role: Some(DeckGainRole::Trim),
         }
     }
 }
@@ -797,6 +856,7 @@ impl MappingTable {
             ));
         }
 
+        let migrate = profile.deck_gain_role.is_none();
         let mut bindings = Vec::new();
         for spec in &profile.bindings {
             validate_channel(spec.channel)?;
@@ -805,14 +865,26 @@ impl MappingTable {
             }
             let resolution =
                 validate_resolution(spec.kind, spec.number, spec.mode, spec.resolution)?;
+            let mut unity = spec.unity;
             let target = if let Some(key) = &spec.param {
-                let Some(id) = param_from_key(key) else {
+                let Some(mut id) = param_from_key(key) else {
                     continue;
                 };
-                Target::Param {
-                    id,
-                    law: spec.law.unwrap_or_default(),
+                let mut law = spec.law.unwrap_or_default();
+                if migrate {
+                    if let Some(deck) = ParamId::DECK_GAINS.iter().position(|&gain| gain == id) {
+                        // An endless encoder is trim, not a channel fader.
+                        if spec.mode != BindingMode::Relative {
+                            id = ParamId::DECK_FADERS[deck];
+                            law = ParamLaw::Fader;
+                        }
+                    } else if let Some((deck, band)) = id.band_gain_slot()
+                        && is_old_generic_eq(spec, deck, band)
+                    {
+                        unity = Some(BindingUnity::Centre);
+                    }
                 }
+                Target::Param { id, law }
             } else if let Some(action) = spec.action {
                 Target::Action(action)
             } else {
@@ -848,6 +920,7 @@ impl MappingTable {
                 },
                 invert: spec.invert,
                 soft_takeover: spec.soft_takeover,
+                unity,
                 target,
             });
         }
@@ -891,10 +964,12 @@ impl MappingTable {
                         deadzone: binding.deadzone,
                         invert: binding.invert,
                         soft_takeover: binding.soft_takeover,
+                        unity: binding.unity,
                     }
                 })
                 .collect(),
             leds: self.leds.clone(),
+            deck_gain_role: Some(DeckGainRole::Trim),
         }
     }
 
@@ -979,7 +1054,7 @@ impl MappingTable {
     }
 
     fn install(&mut self, target: LearnTarget, source: BindingSource) {
-        let (target, momentary) = match target {
+        let (target, momentary, unity) = match target {
             LearnTarget::Param(id) => {
                 self.clear_param(id);
                 let law = if source.kind == BindingKind::Note {
@@ -987,11 +1062,12 @@ impl MappingTable {
                 } else {
                     default_law(id)
                 };
-                (Target::Param { id, law }, momentary_param(id))
+                let unity = id.band_gain_slot().map(|_| BindingUnity::Centre);
+                (Target::Param { id, law }, momentary_param(id), unity)
             }
             LearnTarget::Action(action) => {
                 self.clear_action(action);
-                (Target::Action(action), action.is_momentary())
+                (Target::Action(action), action.is_momentary(), None)
             }
         };
         let mode = match source.kind {
@@ -1041,6 +1117,7 @@ impl MappingTable {
             deadzone: 0.0,
             invert: false,
             soft_takeover: None,
+            unity,
             target,
         });
     }
@@ -1175,7 +1252,7 @@ impl Binding {
         let on = input.is_on() != self.invert;
         match self.target {
             Target::Param { id, law } => {
-                self.apply_param(id, law, input, params, tracker);
+                self.apply_param(id, law, self.unity, input, params, tracker);
                 Dispatch::Handled
             }
             Target::Action(action) if action.is_momentary() => Dispatch::ActionHold(action, on),
@@ -1201,10 +1278,18 @@ impl Binding {
         &self,
         id: ParamId,
         law: ParamLaw,
+        unity: Option<BindingUnity>,
         input: Input,
         params: &ParamStore,
         tracker: Option<&mut SoftTakeoverTracker>,
     ) {
+        // In Standard mode band 0 is hidden behind shared LOW (band 1). Its stored value stays
+        // for Sound System, so a bound SUB gain control must not touch anything here.
+        if let Some((_, 0)) = id.band_gain_slot()
+            && params.isolator_mode() == IsolatorMode::Standard
+        {
+            return;
+        }
         let spec = id.spec();
         let on = input.is_on() != self.invert;
         match (input, self.mode) {
@@ -1219,24 +1304,29 @@ impl Binding {
                 let step = self.relative_step(value);
                 if spec.kind == ParamKind::Boolean {
                     if step != 0 {
-                        params.set_bool(id, step > 0);
+                        set_boolean(id, step > 0, params);
                     }
                 } else {
                     let delta = f32::from(step) * self.sensitivity.unwrap_or(1.0) / 64.0;
-                    let next = (get_normalized(id, law, params) + delta).clamp(0.0, 1.0);
-                    set_normalized(id, law, next, params);
+                    let current = get_normalized(id, law, unity, params);
+                    let mut next = (current + delta).clamp(0.0, 1.0);
+                    // A step that would jump across 0 dB on a centred gain stops at 0.5.
+                    if is_centred_gain(id, unity) && (current - 0.5) * (next - 0.5) < 0.0 {
+                        next = 0.5;
+                    }
+                    set_normalized(id, law, unity, next, params);
                 }
             }
             (Input::Value { value, centre, max }, BindingMode::Absolute) => {
                 if spec.kind == ParamKind::Boolean {
-                    params.set_bool(id, on);
+                    set_boolean(id, on, params);
                     return;
                 }
-                // Bipolar controls (crossfader, pitch, colour sweep) use CC 64, or 8192 at 14
-                // bits, as physical centre detent: each half of the travel maps to half of the
-                // range, so the detent lands on exact 0.0 while both ends still reach exact
-                // min/max.
-                let amount = if law == ParamLaw::Curve && spec.min < 0.0 && spec.max > 0.0 {
+                // Bipolar controls (crossfader, pitch, colour sweep, trim and knob-curve bands)
+                // use CC 64, or 8192 at 14 bits, as physical centre detent: each half of the
+                // travel maps to half of the range, so the detent lands on exact 0.0 while both
+                // ends still reach exact min/max.
+                let amount = if uses_centre_split(id, law, unity) {
                     if value <= centre {
                         f32::from(value) / (2.0 * f32::from(centre))
                     } else {
@@ -1245,18 +1335,18 @@ impl Binding {
                 } else {
                     f32::from(value) / f32::from(max)
                 };
-                let centred = law == ParamLaw::Curve && spec.min < 0.0 && spec.min == -spec.max;
+                let centred = shapes_around_centre(id, law, unity);
                 let mut amount = self.shape(amount, centred);
                 if spec.kind == ParamKind::Continuous
                     && let Some(tracker) = tracker
                 {
-                    let current = get_normalized(id, law, params);
+                    let current = get_normalized(id, law, unity, params);
                     let Some(accepted) = tracker.filter(id, amount, current) else {
                         return;
                     };
                     amount = accepted;
                 }
-                set_normalized(id, law, amount, params);
+                set_normalized(id, law, unity, amount, params);
             }
             _ => {}
         }
@@ -1326,13 +1416,52 @@ fn mode_is_valid(kind: BindingKind, mode: BindingMode) -> bool {
 fn default_law(id: ParamId) -> ParamLaw {
     if ParamId::BAND_GAIN.contains(&id)
         || ParamId::BAND_GAIN_B.contains(&id)
-        || ParamId::DECK_GAINS.contains(&id)
+        || ParamId::DECK_FADERS.contains(&id)
         || id == ParamId::MASTER_GAIN
     {
         ParamLaw::Fader
     } else {
         ParamLaw::Curve
     }
+}
+
+/// The four EQ knobs of the old Generic 2-Deck Controller: CC 7, 11, 15 and 23 on channel 1
+/// or 2 are bands 3, 2, 1 and 0 of deck A or B.
+fn is_old_generic_eq(spec: &BindingSpec, deck: usize, band: usize) -> bool {
+    const GENERIC_EQ_CC: [u8; 4] = [23, 15, 11, 7];
+    spec.kind == BindingKind::Cc
+        && spec.channel == Some(deck as u8 + 1)
+        && spec.number == GENERIC_EQ_CC[band]
+}
+
+/// Trim (`DECK_GAINS`) and knob-curve band gains are centred at 0.5 travel = 0 dB.
+fn is_centred_gain(id: ParamId, unity: Option<BindingUnity>) -> bool {
+    ParamId::DECK_GAINS.contains(&id)
+        || (id.band_gain_slot().is_some() && unity == Some(BindingUnity::Centre))
+}
+
+fn uses_centre_split(id: ParamId, law: ParamLaw, unity: Option<BindingUnity>) -> bool {
+    let spec = id.spec();
+    is_centred_gain(id, unity) || (law == ParamLaw::Curve && spec.min < 0.0 && spec.max > 0.0)
+}
+
+fn shapes_around_centre(id: ParamId, law: ParamLaw, unity: Option<BindingUnity>) -> bool {
+    let spec = id.spec();
+    is_centred_gain(id, unity)
+        || (law == ParamLaw::Curve && spec.min < 0.0 && spec.min == -spec.max)
+}
+
+/// `(deck, band)` when `id` is a latched band kill.
+fn band_kill_slot(id: ParamId) -> Option<(usize, usize)> {
+    ParamId::BAND_KILLS
+        .iter()
+        .enumerate()
+        .find_map(|(deck, kills)| {
+            kills
+                .iter()
+                .position(|&kill| kill == id)
+                .map(|band| (deck, band))
+        })
 }
 
 fn momentary_param(id: ParamId) -> bool {
@@ -1344,25 +1473,88 @@ fn momentary_param(id: ParamId) -> bool {
         || id == ParamId::REVERB_PUNCH
 }
 
-fn get_normalized(id: ParamId, law: ParamLaw, params: &ParamStore) -> f32 {
+fn get_normalized(
+    id: ParamId,
+    law: ParamLaw,
+    unity: Option<BindingUnity>,
+    params: &ParamStore,
+) -> f32 {
+    if ParamId::DECK_GAINS.contains(&id) {
+        return id.spec().normalize(params.get(id));
+    }
+    if ParamId::DECK_FADERS.contains(&id) {
+        return channel_fader_from_db(params.get(id));
+    }
+    if let Some((deck, band)) = id.band_gain_slot() {
+        // Pickup and relative steps compare what plays, not a stored boost above the cap or a
+        // hidden SUB value in Standard mode.
+        let db = params.effective_band_db(deck, band);
+        let cap = params.isolator_mode().cap_db();
+        if unity == Some(BindingUnity::Centre) {
+            return band_knob_from_db(db, cap);
+        }
+        return match law {
+            ParamLaw::Fader => band_fader_from_db(db, cap),
+            ParamLaw::Curve => id.spec().normalize(db),
+        };
+    }
     match law {
         ParamLaw::Fader => gain_db_to_fader(params.get(id)),
         ParamLaw::Curve => id.spec().normalize(params.get(id)),
     }
 }
 
-fn set_normalized(id: ParamId, law: ParamLaw, amount: f32, params: &ParamStore) {
-    let value = match law {
-        ParamLaw::Fader => gain_db_from_fader(amount),
-        ParamLaw::Curve => id.spec().denormalize(amount),
+fn set_normalized(
+    id: ParamId,
+    law: ParamLaw,
+    unity: Option<BindingUnity>,
+    amount: f32,
+    params: &ParamStore,
+) {
+    let amount = amount.clamp(0.0, 1.0);
+    let value = if ParamId::DECK_GAINS.contains(&id) {
+        id.spec().denormalize(amount)
+    } else if ParamId::DECK_FADERS.contains(&id) {
+        channel_fader_to_db(amount)
+    } else if id.band_gain_slot().is_some() {
+        let cap = params.isolator_mode().cap_db();
+        if unity == Some(BindingUnity::Centre) {
+            band_knob_to_db(amount, cap)
+        } else {
+            match law {
+                ParamLaw::Fader => band_fader_to_db(amount, cap),
+                ParamLaw::Curve => id.spec().denormalize(amount),
+            }
+        }
+    } else {
+        match law {
+            ParamLaw::Fader => gain_db_from_fader(amount),
+            ParamLaw::Curve => id.spec().denormalize(amount),
+        }
     };
     params.set(id, value);
+}
+
+/// Sets a boolean. Turning a latched band kill off clears every latch linked to it in the
+/// current mode, so a hidden latch in Standard cannot keep LOW silent.
+fn set_boolean(id: ParamId, on: bool, params: &ParamStore) {
+    if let Some((deck, band)) = band_kill_slot(id)
+        && !on
+    {
+        params.set_bool(id, false);
+        let ids = ParamId::BAND_KILLS[deck];
+        for &linked in params.isolator_mode().linked_bands(band) {
+            params.set_bool(ids[linked], false);
+        }
+        return;
+    }
+    params.set_bool(id, on);
 }
 
 fn set_switch(id: ParamId, on: bool, params: &ParamStore) {
     let spec = id.spec();
     match spec.kind {
-        ParamKind::Boolean => params.set_bool(id, on),
+        ParamKind::Boolean => set_boolean(id, on, params),
         ParamKind::Choice => params.set(id, if on { 1.0 } else { 0.0 }),
         ParamKind::Continuous => params.set(id, if on { spec.max } else { spec.min }),
     }
@@ -1384,7 +1576,13 @@ fn set_momentary(id: ParamId, on: bool, params: &ParamStore) {
 
 fn toggle_param(id: ParamId, kind: ParamKind, variants: usize, params: &ParamStore) {
     match kind {
-        ParamKind::Boolean => params.set_bool(id, !params.get_bool(id)),
+        ParamKind::Boolean => {
+            if let Some((deck, band)) = band_kill_slot(id) {
+                params.toggle_band_kill(deck, band);
+            } else {
+                params.set_bool(id, !params.get_bool(id));
+            }
+        }
         ParamKind::Choice if variants > 0 => {
             params.set(id, ((params.get_choice(id) + 1) % variants) as f32);
         }
@@ -1467,7 +1665,7 @@ pub(crate) fn akai_profile() -> MappingProfile {
 
     let mut bindings = vec![
         cc_spec(1, Absolute, ParamId::CROSSFADER, Curve),
-        cc_spec(2, Absolute, ParamId::DECK_B_GAIN, Fader),
+        cc_spec(2, Absolute, ParamId::DECK_B_FADER, Fader),
         cc_spec(3, Absolute, ParamId::DECK_B_PITCH, Curve),
         // 8-fader layout: 1-4 Deck A bands, 5-8 Deck B bands, 9 Master.
         cc_spec(19, Absolute, ParamId::BAND_GAIN[0], Fader),
@@ -1571,6 +1769,7 @@ pub(crate) fn akai_profile() -> MappingProfile {
             note_led(1, 38, LedStateSource::DeckHeadphoneCue(1)),
             note_led(1, 39, LedStateSource::DeckPlay(1)),
         ],
+        deck_gain_role: Some(DeckGainRole::Trim),
     }
 }
 
@@ -1661,7 +1860,7 @@ mod tests {
             (43, ParamId::BAND_GAIN_B[2], -60.0, 12.0),
             (47, ParamId::BAND_GAIN_B[3], -60.0, 12.0),
             (51, ParamId::MASTER_GAIN, -60.0, 12.0),
-            (2, ParamId::DECK_B_GAIN, -60.0, 12.0),
+            (2, ParamId::DECK_B_FADER, -60.0, 0.0),
             (1, ParamId::CROSSFADER, -1.0, 1.0),
         ] {
             let params = ParamStore::new();
@@ -2475,5 +2674,671 @@ mod tests {
         let mut bad = saved;
         bad.leds[0].channel = 17;
         assert!(MappingTable::from_profile(&bad).is_err());
+    }
+
+    fn cc_on(channel: u8, controller: u8, value: u8) -> MidiEvent {
+        MidiEvent::Control {
+            channel,
+            controller,
+            value,
+        }
+    }
+
+    fn binding_at_event(table: &MappingTable, channel: Option<u8>, number: u8) -> &Binding {
+        table
+            .bindings()
+            .iter()
+            .find(|binding| {
+                binding.channel == channel
+                    && binding.number == number
+                    && binding.kind == BindingKind::Cc
+            })
+            .unwrap()
+    }
+
+    fn param_target(binding: &Binding) -> (ParamId, ParamLaw) {
+        match &binding.target {
+            Target::Param { id, law } => (*id, *law),
+            Target::Action(_) => panic!("expected a parameter target"),
+        }
+    }
+
+    fn old_profile() -> MappingProfile {
+        let binding = |number, channel, mode| BindingSpec {
+            channel: Some(channel),
+            ..BindingSpec::new(BindingKind::Cc, number, mode)
+        };
+        let mut relative = binding(50, 3, BindingMode::Relative);
+        relative.param = Some("deck_gain".into());
+        relative.law = Some(ParamLaw::Fader);
+        relative.encoding = Some(RelativeEncoding::TwosComplement);
+        relative.sensitivity = Some(2.0);
+        MappingProfile {
+            schema_version: MAPPING_SCHEMA_VERSION,
+            name: "old".to_owned(),
+            description: None,
+            bindings: vec![
+                BindingSpec {
+                    param: Some("deck_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    curve: BindingCurve::Exponential,
+                    deadzone: 0.03,
+                    invert: true,
+                    soft_takeover: Some(true),
+                    ..binding(19, 1, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("deck_b_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    resolution: BindingResolution::FourteenBit,
+                    soft_takeover: Some(false),
+                    ..binding(20, 2, BindingMode::Absolute)
+                },
+                relative,
+                BindingSpec {
+                    param: Some("sub_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    ..binding(23, 1, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("bass_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    ..binding(15, 1, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("deck_b_tops_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    ..binding(7, 2, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("sub_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    ..binding(23, 3, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("bass_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    ..binding(24, 1, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("sub_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    ..binding(23, 2, BindingMode::Absolute)
+                },
+                BindingSpec {
+                    param: Some("master_gain".into()),
+                    law: Some(ParamLaw::Fader),
+                    curve: BindingCurve::Logarithmic,
+                    deadzone: 0.07,
+                    invert: true,
+                    soft_takeover: Some(true),
+                    ..binding(8, 1, BindingMode::Absolute)
+                },
+            ],
+            leds: vec![
+                note_led(1, 7, LedStateSource::DeckPlay(0)),
+                note_led(2, 14, LedStateSource::DeckSync(1)),
+            ],
+            deck_gain_role: None,
+        }
+    }
+
+    #[test]
+    fn old_profiles_migrate_deck_gains_and_generic_eq_once() {
+        assert_eq!(
+            serde_json::to_value(MappingProfile::default()).unwrap()["deck_gain_role"],
+            serde_json::json!("trim")
+        );
+        let old = old_profile();
+        let old_json = serde_json::to_string(&old).unwrap();
+        assert!(!old_json.contains("deck_gain_role"));
+        let loaded: MappingProfile = serde_json::from_str(&old_json).unwrap();
+        assert!(loaded.deck_gain_role.is_none());
+
+        let first = MappingTable::from_profile(&loaded).unwrap();
+        let second = MappingTable::from_profile(&loaded).unwrap();
+        // Loading leaves the source profile alone and is repeatable.
+        assert!(loaded.deck_gain_role.is_none());
+        assert_eq!(
+            serde_json::to_string(&first.to_profile(&old.name)).unwrap(),
+            serde_json::to_string(&second.to_profile(&old.name)).unwrap()
+        );
+
+        // Absolute deck gains become channel faders with every other option kept.
+        let migrated = binding_at_event(&first, Some(1), 19);
+        assert_eq!(
+            param_target(migrated),
+            (ParamId::DECK_FADERS[0], ParamLaw::Fader)
+        );
+        assert_eq!(migrated.curve, BindingCurve::Exponential);
+        assert_eq!(migrated.deadzone, 0.03);
+        assert!(migrated.invert);
+        assert_eq!(migrated.soft_takeover, Some(true));
+
+        let migrated = binding_at_event(&first, Some(2), 20);
+        assert_eq!(
+            param_target(migrated),
+            (ParamId::DECK_FADERS[1], ParamLaw::Fader)
+        );
+        assert_eq!(migrated.resolution, BindingResolution::FourteenBit);
+        assert_eq!(migrated.soft_takeover, Some(false));
+
+        // An endless encoder stays trim on DECK_GAINS.
+        let relative = binding_at_event(&first, Some(3), 50);
+        assert_eq!(
+            param_target(relative),
+            (ParamId::DECK_GAINS[0], ParamLaw::Fader)
+        );
+        assert_eq!(relative.mode, BindingMode::Relative);
+        assert_eq!(relative.encoding, Some(RelativeEncoding::TwosComplement));
+        assert_eq!(relative.sensitivity, Some(2.0));
+
+        // The exact old Generic EQ bindings get the knob curve; other band bindings do not.
+        for (channel, number, band) in [(1, 23, 0), (1, 15, 1), (2, 7, 3)] {
+            let binding = binding_at_event(&first, Some(channel), number);
+            assert_eq!(
+                param_target(binding),
+                (
+                    ParamId::BAND_GAINS[channel as usize - 1][band],
+                    ParamLaw::Fader
+                )
+            );
+            assert_eq!(binding.unity, Some(BindingUnity::Centre));
+        }
+        for (channel, number, id) in [
+            (3, 23, ParamId::BAND_GAIN[0]),
+            (1, 24, ParamId::BAND_GAIN[1]),
+            (2, 23, ParamId::BAND_GAIN[0]),
+        ] {
+            let binding = binding_at_event(&first, Some(channel), number);
+            assert_eq!(param_target(binding).0, id);
+            assert_eq!(binding.unity, None);
+        }
+
+        // Unrelated bindings and LEDs save byte-for-byte as before, and the role is now written.
+        let saved_json = serde_json::to_string(&first.to_profile(&old.name)).unwrap();
+        assert!(saved_json.contains("\"deck_gain_role\":\"trim\""));
+        let old_value: serde_json::Value = serde_json::from_str(&old_json).unwrap();
+        let saved_value: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!(saved_value["leds"], old_value["leds"]);
+        let old_unrelated = old_value["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|binding| binding["number"] == 8)
+            .unwrap();
+        let saved_unrelated = saved_value["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|binding| binding["number"] == 8)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(old_unrelated).unwrap(),
+            serde_json::to_string(saved_unrelated).unwrap()
+        );
+    }
+
+    #[test]
+    fn saved_profiles_do_not_migrate_again_and_keep_new_trim_bindings() {
+        let old = old_profile();
+        let migrated = MappingTable::from_profile(&old).unwrap();
+        let saved_json = serde_json::to_string(&migrated.to_profile(&old.name)).unwrap();
+        let saved: MappingProfile = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!(saved.deck_gain_role, Some(DeckGainRole::Trim));
+        let restored = MappingTable::from_profile(&saved).unwrap();
+        assert_eq!(
+            serde_json::to_string(&restored.to_profile(&old.name)).unwrap(),
+            saved_json
+        );
+
+        // A trim learned in 0.2.2 stays on DECK_GAINS across a save and reload.
+        let mut table = restored;
+        table
+            .bind_explicit(
+                ParamId::DECK_GAINS[0].into(),
+                BindingSource {
+                    channel: Some(4),
+                    kind: BindingKind::Cc,
+                    number: 40,
+                    resolution: BindingResolution::SevenBit,
+                    encoding: None,
+                },
+            )
+            .unwrap();
+        let saved_json = serde_json::to_string(&table.to_profile("trim")).unwrap();
+        let reloaded =
+            MappingTable::from_profile(&serde_json::from_str(&saved_json).unwrap()).unwrap();
+        let trim = binding_at_event(&reloaded, Some(4), 40);
+        assert_eq!(
+            param_target(trim),
+            (ParamId::DECK_GAINS[0], ParamLaw::Curve)
+        );
+        assert_eq!(trim.unity, None);
+        let params = ParamStore::new();
+        reloaded.dispatch(cc_on(4, 40, 64), &params);
+        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
+        reloaded.dispatch(cc_on(4, 40, 127), &params);
+        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 12.0);
+    }
+
+    #[test]
+    fn old_profiles_with_missing_law_and_unknown_unity_or_role_load() {
+        let missing_law: MappingProfile = serde_json::from_str(
+            r#"{"schema_version":3,"name":"old","bindings":[
+                {"channel":1,"kind":"cc","number":19,"mode":"absolute","param":"deck_gain"},
+                {"channel":2,"kind":"cc","number":19,"mode":"absolute","param":"deck_b_gain"},
+                {"channel":1,"kind":"cc","number":23,"mode":"absolute","param":"sub_gain"}]}"#,
+        )
+        .unwrap();
+        assert!(missing_law.deck_gain_role.is_none());
+        let table = MappingTable::from_profile(&missing_law).unwrap();
+        for (channel, deck) in [(1, 0), (2, 1)] {
+            assert_eq!(
+                param_target(binding_at_event(&table, Some(channel), 19)),
+                (ParamId::DECK_FADERS[deck], ParamLaw::Fader)
+            );
+        }
+        let sub = binding_at_event(&table, Some(1), 23);
+        assert_eq!(param_target(sub), (ParamId::BAND_GAIN[0], ParamLaw::Curve));
+        assert_eq!(sub.unity, Some(BindingUnity::Centre));
+
+        // Values from a newer build must not refuse the file or trigger the migration again.
+        let future: MappingProfile = serde_json::from_str(
+            r#"{"schema_version":3,"name":"future","deck_gain_role":"volume","bindings":[
+                {"channel":1,"kind":"cc","number":19,"mode":"absolute","param":"deck_gain","law":"fader"},
+                {"channel":1,"kind":"cc","number":23,"mode":"absolute","param":"sub_gain",
+                 "law":"fader","unity":"top"}]}"#,
+        )
+        .unwrap();
+        assert!(future.deck_gain_role.is_some());
+        assert!(future.bindings[1].unity.is_none());
+        let table = MappingTable::from_profile(&future).unwrap();
+        assert_eq!(
+            param_target(binding_at_event(&table, Some(1), 19)),
+            (ParamId::DECK_GAINS[0], ParamLaw::Fader)
+        );
+        let sub = binding_at_event(&table, Some(1), 23);
+        assert_eq!(sub.unity, None);
+        let params = ParamStore::new();
+        table.dispatch(cc(23, 127), &params);
+        assert_eq!(params.get(ParamId::BAND_GAIN[0]), 12.0);
+        assert!(
+            (get_normalized(ParamId::BAND_GAIN[0], ParamLaw::Fader, None, &params) - 1.0).abs()
+                < 1.0e-6
+        );
+    }
+
+    #[test]
+    fn trim_and_knob_bands_hit_exact_unity_and_cap_in_every_mode() {
+        for mode in IsolatorMode::ALL {
+            let params = ParamStore::new();
+            params.apply_isolator_mode(mode);
+            let cap = mode.cap_db();
+            let trim = table_of(BindingSpec {
+                curve: BindingCurve::Exponential,
+                deadzone: 0.02,
+                ..cc_spec(
+                    10,
+                    BindingMode::Absolute,
+                    ParamId::DECK_GAINS[0],
+                    ParamLaw::Fader,
+                )
+            });
+            trim.dispatch(cc(10, 64), &params);
+            assert_eq!(
+                params.get(ParamId::DECK_GAINS[0]),
+                0.0,
+                "{mode:?} trim centre"
+            );
+            trim.dispatch(cc(10, 0), &params);
+            assert_eq!(
+                params.get(ParamId::DECK_GAINS[0]),
+                -12.0,
+                "{mode:?} trim min"
+            );
+            trim.dispatch(cc(10, 127), &params);
+            assert_eq!(
+                params.get(ParamId::DECK_GAINS[0]),
+                12.0,
+                "{mode:?} trim max"
+            );
+            trim.dispatch(cc(10, 48), &params);
+            assert!(params.get(ParamId::DECK_GAINS[0]) < 0.0);
+            trim.dispatch(cc(10, 96), &params);
+            assert!(params.get(ParamId::DECK_GAINS[0]) > 0.0);
+
+            let trim14 = table_of(BindingSpec {
+                resolution: BindingResolution::FourteenBit,
+                ..cc_spec(
+                    11,
+                    BindingMode::Absolute,
+                    ParamId::DECK_GAINS[1],
+                    ParamLaw::Curve,
+                )
+            });
+            trim14.dispatch_14bit(1, 11, 8_192, &params, None, false);
+            assert_eq!(
+                params.get(ParamId::DECK_GAINS[1]),
+                0.0,
+                "{mode:?} 14-bit trim"
+            );
+            trim14.dispatch_14bit(1, 11, 16_383, &params, None, false);
+            assert_eq!(params.get(ParamId::DECK_GAINS[1]), 12.0);
+            trim14.dispatch_14bit(1, 11, 0, &params, None, false);
+            assert_eq!(params.get(ParamId::DECK_GAINS[1]), -12.0);
+
+            // Band 1 is a real control in every mode; band 0 is ignored in Standard.
+            let band = ParamId::BAND_GAINS[0][1];
+            let knob = table_of(BindingSpec {
+                unity: Some(BindingUnity::Centre),
+                curve: BindingCurve::Logarithmic,
+                deadzone: 0.02,
+                ..cc_spec(20, BindingMode::Absolute, band, ParamLaw::Fader)
+            });
+            knob.dispatch(cc(20, 64), &params);
+            assert_eq!(params.get(band), 0.0, "{mode:?} knob centre");
+            knob.dispatch(cc(20, 0), &params);
+            assert_eq!(params.get(band), -60.0, "{mode:?} knob kill");
+            knob.dispatch(cc(20, 127), &params);
+            assert_eq!(params.get(band), cap, "{mode:?} knob cap");
+            knob.dispatch(cc(20, 48), &params);
+            assert!(params.get(band) < 0.0);
+            knob.dispatch(cc(20, 96), &params);
+            assert!(params.get(band) > 0.0);
+
+            let band14 = ParamId::BAND_GAINS[1][2];
+            let knob14 = table_of(BindingSpec {
+                unity: Some(BindingUnity::Centre),
+                resolution: BindingResolution::FourteenBit,
+                ..cc_spec(21, BindingMode::Absolute, band14, ParamLaw::Fader)
+            });
+            knob14.dispatch_14bit(1, 21, 8_192, &params, None, false);
+            assert_eq!(params.get(band14), 0.0, "{mode:?} 14-bit knob");
+            knob14.dispatch_14bit(1, 21, 16_383, &params, None, false);
+            assert_eq!(params.get(band14), cap);
+            knob14.dispatch_14bit(1, 21, 0, &params, None, false);
+            assert_eq!(params.get(band14), -60.0);
+        }
+    }
+
+    #[test]
+    fn fader_law_bands_keep_zero_at_0_72_and_builtin_uses_no_unity() {
+        let params = ParamStore::new();
+        let id = ParamId::BAND_GAINS[0][0];
+        params.set(id, 0.0);
+        assert!((get_normalized(id, ParamLaw::Fader, None, &params) - 0.72).abs() < 1.0e-6);
+        set_normalized(id, ParamLaw::Fader, None, 0.72, &params);
+        assert!(params.get(id).abs() < 1.0e-6);
+
+        let table = table_of(BindingSpec {
+            law: Some(ParamLaw::Fader),
+            ..param_spec(BindingKind::Cc, 19, BindingMode::Absolute, id)
+        });
+        assert_eq!(table.bindings()[0].unity, None);
+        table.dispatch(cc(19, 64), &params);
+        let db = params.get(id);
+        assert!(
+            (-20.0..-15.0).contains(&db),
+            "fader CC 64 should be about -18 dB, got {db}"
+        );
+        params.apply_isolator_mode(IsolatorMode::Club);
+        table.dispatch(cc(19, 127), &params);
+        assert_eq!(params.get(id), 6.0);
+        table.dispatch(cc(19, 0), &params);
+        assert_eq!(params.get(id), -60.0);
+
+        let builtin = MappingTable::builtin();
+        for binding in builtin.bindings() {
+            if matches!(&binding.target, Target::Param { id, .. } if id.band_gain_slot().is_some())
+            {
+                assert_eq!(binding.unity, None);
+            }
+        }
+        let params = ParamStore::new();
+        builtin.dispatch(cc(19, 127), &params);
+        assert_eq!(params.get(ParamId::BAND_GAIN[0]), 12.0);
+        builtin.dispatch(cc(19, 64), &params);
+        let db = params.get(ParamId::BAND_GAIN[0]);
+        assert!(
+            (-20.0..-15.0).contains(&db),
+            "built-in fader band should stay at 0.72, got {db} dB"
+        );
+    }
+
+    #[test]
+    fn relative_encoders_stop_at_unity_on_trim_and_knob_bands() {
+        let trim = table_of(cc_spec(
+            9,
+            BindingMode::Relative,
+            ParamId::DECK_GAINS[0],
+            ParamLaw::Fader,
+        ));
+        let params = ParamStore::new();
+        params.set(ParamId::DECK_GAINS[0], -2.0);
+        trim.dispatch(cc(9, 8), &params);
+        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
+        trim.dispatch(cc(9, 8), &params);
+        let boost = params.get(ParamId::DECK_GAINS[0]);
+        assert!(boost > 0.0);
+        trim.dispatch(cc(9, 113), &params);
+        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
+
+        let band_id = ParamId::BAND_GAINS[0][1];
+        let band = table_of(BindingSpec {
+            unity: Some(BindingUnity::Centre),
+            ..cc_spec(10, BindingMode::Relative, band_id, ParamLaw::Fader)
+        });
+        let params = ParamStore::new();
+        params.apply_isolator_mode(IsolatorMode::Club);
+        params.set(band_id, band_knob_to_db(0.45, 6.0));
+        band.dispatch(cc(10, 4), &params);
+        assert_eq!(params.get(band_id), 0.0);
+        band.dispatch(cc(10, 4), &params);
+        assert!(params.get(band_id) > 0.0);
+        band.dispatch(cc(10, 121), &params);
+        assert_eq!(params.get(band_id), 0.0);
+    }
+
+    #[test]
+    fn soft_takeover_reads_effective_band_gain_above_the_mode_cap() {
+        let id = ParamId::BAND_GAINS[0][1];
+        let table = table_of(BindingSpec {
+            unity: Some(BindingUnity::Centre),
+            ..cc_spec(5, BindingMode::Absolute, id, ParamLaw::Fader)
+        });
+        let params = ParamStore::new();
+        params.apply_isolator_mode(IsolatorMode::Club);
+        params.set(id, 10.0);
+        let mut tracker = SoftTakeoverTracker::new();
+        assert_eq!(params.effective_band_db(0, 1), 6.0);
+        assert_eq!(
+            get_normalized(id, ParamLaw::Fader, Some(BindingUnity::Centre), &params),
+            band_knob_from_db(6.0, 6.0)
+        );
+        table.dispatch_with_takeover(cc(5, 120), &params, Some(&mut tracker), true);
+        assert_eq!(params.get(id), 10.0);
+        table.dispatch_with_takeover(cc(5, 127), &params, Some(&mut tracker), true);
+        assert_eq!(params.get(id), 6.0);
+
+        // A curve-law band also reads the capped value, not the stored +10 dB.
+        let curve_band = ParamId::BAND_GAINS[0][2];
+        let table = table_of(cc_spec(
+            6,
+            BindingMode::Absolute,
+            curve_band,
+            ParamLaw::Curve,
+        ));
+        let params = ParamStore::new();
+        params.apply_isolator_mode(IsolatorMode::Club);
+        params.set(curve_band, 10.0);
+        assert_eq!(
+            get_normalized(curve_band, ParamLaw::Curve, None, &params),
+            curve_band.spec().normalize(6.0)
+        );
+        let mut tracker = SoftTakeoverTracker::new();
+        table.dispatch_with_takeover(cc(6, 10), &params, Some(&mut tracker), true);
+        assert_eq!(params.get(curve_band), 10.0);
+    }
+
+    #[test]
+    fn standard_mode_ignores_sub_gain_and_sub_kill_cuts_low() {
+        let table = MappingTable::from_profile(&MappingProfile {
+            bindings: vec![
+                BindingSpec {
+                    unity: Some(BindingUnity::Centre),
+                    ..cc_spec(
+                        10,
+                        BindingMode::Absolute,
+                        ParamId::BAND_GAINS[0][0],
+                        ParamLaw::Fader,
+                    )
+                },
+                BindingSpec {
+                    unity: Some(BindingUnity::Centre),
+                    ..cc_spec(
+                        11,
+                        BindingMode::Relative,
+                        ParamId::BAND_GAINS[0][0],
+                        ParamLaw::Fader,
+                    )
+                },
+                cc_spec(
+                    12,
+                    BindingMode::Absolute,
+                    ParamId::BAND_GAINS[0][1],
+                    ParamLaw::Fader,
+                ),
+                param_spec(
+                    BindingKind::Note,
+                    1,
+                    BindingMode::Toggle,
+                    ParamId::BAND_KILLS[0][0],
+                ),
+                param_spec(
+                    BindingKind::Cc,
+                    20,
+                    BindingMode::Switch,
+                    ParamId::BAND_KILLS[0][0],
+                ),
+            ],
+            ..MappingProfile::default()
+        })
+        .unwrap();
+        let params = ParamStore::new();
+        params.apply_isolator_mode(IsolatorMode::Standard);
+        params.set(ParamId::BAND_GAINS[0][0], -6.0);
+        params.set(ParamId::BAND_GAINS[0][1], -2.0);
+        let before = params.snapshot();
+        table.dispatch(cc(10, 127), &params);
+        table.dispatch(cc(11, 20), &params);
+        for (id, value) in before {
+            assert_eq!(
+                params.get(id),
+                value,
+                "Standard mode SUB binding changed {}",
+                id.name()
+            );
+        }
+
+        // A note toggle uses toggle_band_kill: clearing one LOW latch clears both.
+        params.set_bool(ParamId::BAND_KILLS[0][1], true);
+        assert!(params.effective_band_killed(0, 1));
+        table.dispatch(note(1, 127), &params);
+        assert!(!params.get_bool(ParamId::BAND_KILLS[0][0]));
+        assert!(!params.get_bool(ParamId::BAND_KILLS[0][1]));
+        assert!(!params.effective_band_killed(0, 1));
+        table.dispatch(note(1, 127), &params);
+        assert!(params.get_bool(ParamId::BAND_KILLS[0][0]));
+        assert!(params.effective_band_killed(0, 1));
+
+        // A CC switch that sets a kill off also clears a linked latch.
+        params.set_bool(ParamId::BAND_KILLS[0][0], false);
+        params.set_bool(ParamId::BAND_KILLS[0][1], true);
+        assert!(params.effective_band_killed(0, 1));
+        table.dispatch(cc(20, 0), &params);
+        assert!(!params.get_bool(ParamId::BAND_KILLS[0][0]));
+        assert!(!params.get_bool(ParamId::BAND_KILLS[0][1]));
+        assert!(!params.effective_band_killed(0, 1));
+        table.dispatch(cc(20, 127), &params);
+        assert!(params.effective_band_killed(0, 1));
+
+        // The stored SUB value stays for when Sound System returns.
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -6.0);
+        params.apply_isolator_mode(IsolatorMode::SoundSystem);
+        assert_eq!(params.effective_band_db(0, 0), -6.0);
+        table.dispatch(cc(10, 127), &params);
+        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), 12.0);
+    }
+
+    #[test]
+    fn learned_band_gains_use_knob_curve_and_survive_upgrade_and_save() {
+        let mut table = MappingTable::builtin();
+        let id = ParamId::BAND_GAINS[0][1];
+        let mut learn = LearnSession::new();
+        learn.toggle();
+        assert!(learn.arm(id));
+        table.learn_binding(id, cc(7, 64));
+        learn.confirm(cc(7, 64), true);
+        let binding = table
+            .bindings()
+            .iter()
+            .find(|binding| binding.target() == id.into())
+            .unwrap();
+        assert_eq!(binding.unity, Some(BindingUnity::Centre));
+        assert_eq!(param_target(binding), (id, ParamLaw::Fader));
+
+        let at = learn.pending_msb().unwrap().at;
+        assert!(learn.try_upgrade_14bit_at(cc(39, 1), &mut table, at));
+        let binding = table
+            .bindings()
+            .iter()
+            .find(|binding| binding.target() == id.into())
+            .unwrap();
+        assert_eq!(binding.resolution, BindingResolution::FourteenBit);
+        assert_eq!(binding.unity, Some(BindingUnity::Centre));
+
+        let saved_json = serde_json::to_string(&table.to_profile("learned")).unwrap();
+        assert!(saved_json.contains("\"unity\":\"centre\""));
+        let reloaded =
+            MappingTable::from_profile(&serde_json::from_str(&saved_json).unwrap()).unwrap();
+        let binding = reloaded
+            .bindings()
+            .iter()
+            .find(|binding| binding.target() == id.into())
+            .unwrap();
+        assert_eq!(binding.unity, Some(BindingUnity::Centre));
+        assert_eq!(binding.resolution, BindingResolution::FourteenBit);
+        let params = ParamStore::new();
+        reloaded.dispatch_14bit(1, 7, 8_192, &params, None, false);
+        assert_eq!(params.get(id), 0.0);
+        reloaded.dispatch_14bit(1, 7, 16_383, &params, None, false);
+        assert_eq!(params.get(id), 12.0);
+        reloaded.dispatch_14bit(1, 7, 0, &params, None, false);
+        assert_eq!(params.get(id), -60.0);
+
+        // bind_explicit learns the same knob curve.
+        let mut table = MappingTable::builtin();
+        table
+            .bind_explicit(
+                id.into(),
+                BindingSource {
+                    channel: Some(4),
+                    kind: BindingKind::Cc,
+                    number: 5,
+                    resolution: BindingResolution::SevenBit,
+                    encoding: None,
+                },
+            )
+            .unwrap();
+        let binding = table
+            .bindings()
+            .iter()
+            .find(|binding| binding.target() == id.into())
+            .unwrap();
+        assert_eq!(binding.unity, Some(BindingUnity::Centre));
+        let params = ParamStore::new();
+        table.dispatch(cc_on(4, 5, 64), &params);
+        assert_eq!(params.get(id), 0.0);
     }
 }
