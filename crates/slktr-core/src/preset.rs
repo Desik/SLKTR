@@ -273,6 +273,18 @@ impl WaveformColorPresetId {
     }
 }
 
+/// Reads a saved skin. The two names 0.2.0 used load as the same skin under its new name, and saving
+/// always writes the new one. Any other unknown skin becomes the default: refusing it would refuse
+/// the whole settings file, and the user would lose every other setting with it.
+fn saved_theme<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Theme, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(match saved.as_str() {
+        Some("rasta") => Theme::Reggae,
+        Some("vintage_rasta") => Theme::Roots,
+        _ => serde_json::from_value(saved).unwrap_or_default(),
+    })
+}
+
 fn default_waveform_ghost_opacity_pct() -> u8 {
     25
 }
@@ -468,6 +480,7 @@ impl Default for MidiSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub schema_version: u32,
+    #[serde(default, deserialize_with = "saved_theme")]
     pub theme: Theme,
     pub layout: LayoutMode,
     /// Console presentation mode. Older settings without this field load as Selector.
@@ -2943,6 +2956,32 @@ mod tests {
         next.sync_legacy_routing_fields();
         assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Refusing a skin name used to reset every setting.
+    #[test]
+    fn old_and_unknown_skins_load_and_keep_every_other_setting() {
+        let mut saved = serde_json::to_value(AppSettings {
+            layout: LayoutMode::SingleDeck,
+            dvs_enabled: true,
+            locale: Locale::Es,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        for (theme, expected, written) in [
+            (json!("rasta"), Theme::Reggae, "reggae"),
+            (json!("vintage_rasta"), Theme::Roots, "roots"),
+            (json!("neon"), Theme::Matte, "matte"),
+            (json!(7), Theme::Matte, "matte"),
+        ] {
+            saved["theme"] = theme;
+            let loaded: AppSettings = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(loaded.theme, expected);
+            assert_eq!(loaded.layout, LayoutMode::SingleDeck);
+            assert!(loaded.dvs_enabled);
+            assert_eq!(loaded.locale, Locale::Es);
+            assert_eq!(serde_json::to_value(&loaded).unwrap()["theme"], written);
+        }
     }
 
     #[test]
