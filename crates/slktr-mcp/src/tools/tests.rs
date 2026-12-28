@@ -32,7 +32,10 @@ fn samples(name: &str, schema: &Value) -> Vec<Value> {
             json!(1.0_f64.clamp(min, max))
         }
         (_, Some("boolean")) => json!(true),
-        (_, Some("array")) => json!(["x"]),
+        (_, Some("array")) => match schema["items"]["enum"].as_array().and_then(|m| m.first()) {
+            Some(first) => json!([first.clone()]),
+            None => json!(["x"]),
+        },
         _ => json!("x"),
     }]
 }
@@ -91,6 +94,7 @@ fn schemas_and_handlers_agree() {
                     }
                     ("slktr_library_search", "harmonic") => args.insert("key".into(), json!("8A")),
                     ("slktr_library_analyze", "redo") => args.insert("tracks".into(), json!(["x"])),
+                    ("slktr_test_answer", "text") => args.insert("answer".into(), json!("note")),
                     _ => None,
                 };
                 let result = call(&ctx, tool.name, Value::Object(args));
@@ -139,6 +143,28 @@ fn bad_arguments_are_refused_before_anything_happens() {
         bind(json!({"cc": 1, "note": 1})),
         bind(json!({"note": 1, "fourteen_bit": true})),
         ("slktr_midi_preset_load", json!({"name": ""})),
+        (
+            "slktr_test_start",
+            json!({"tests": [], "person_agreed": true}),
+        ),
+        ("slktr_test_start", json!({"tests": ["A1"]})),
+        (
+            "slktr_test_start",
+            json!({"tests": [1], "person_agreed": true}),
+        ),
+        (
+            "slktr_test_start",
+            json!({"tests": ["A1"], "person_agreed": "yes"}),
+        ),
+        ("slktr_test_wait", json!({"seconds": 0})),
+        ("slktr_test_wait", json!({"seconds": 21})),
+        ("slktr_test_wait", json!({"seconds": "5"})),
+        ("slktr_test_answer", json!({"answer": "maybe"})),
+        ("slktr_test_answer", json!({"answer": "next", "text": "x"})),
+        ("slktr_test_answer", json!({"answer": "note", "text": 3})),
+        ("slktr_test_list", json!({"has": ["turnable"]})),
+        ("slktr_test_list", json!({"has": "turntable"})),
+        ("slktr_test_finish", json!({"overwrite": "yes"})),
         ("slktr_library_search", json!({"limit": "5"})),
         ("slktr_library_search", json!({"harmonic": true})),
         ("slktr_library_scan", json!({"paths": ["music"]})),

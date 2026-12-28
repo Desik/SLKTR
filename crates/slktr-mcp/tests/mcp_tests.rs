@@ -15,10 +15,11 @@ use slktr_ipc::protocol::{
     DvsDeckStatus, DvsMode, DvsSetParams, DvsStatusResult, DvsTelemetryParams, EchoDivision,
     EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult,
     InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind, MicSetParams, MicStatusResult,
-    MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult, MidiPortsParams,
-    MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams,
-    MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams, MidiStatusResult, NoParams,
-    REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, TooltipMode,
+    MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult, MidiMonitorParams,
+    MidiPortsParams, MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams,
+    MidiPresetSaveParams, MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams,
+    MidiStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
+    TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -509,6 +510,25 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
         | AppCommand::MidiLearnBind(_)
         | AppCommand::MidiLearnStatus(_) => Reply::MidiLearnStatus(Box::new(midi_learn())),
         AppCommand::MidiPresetList(_) => Reply::MidiPresetList(midi_presets()),
+        AppCommand::MidiMonitor(params) => Reply::MidiMonitor(
+            serde_json::from_value(json!({
+                "latest": 1,
+                "missed": 0,
+                "events": if params.after.is_some() {
+                    json!([])
+                } else {
+                    json!([{
+                        "number": 1, "source": "ch1:cc19", "value": 64,
+                        "target": "param:deck_a_fader", "before": -60.0, "after": -12.0,
+                        "waiting": true
+                    }])
+                }
+            }))
+            .unwrap(),
+        ),
+        AppCommand::MidiTargets(_) => {
+            Reply::MidiTargets(slktr_ipc::protocol::MidiTargetsResult { targets: vec![] })
+        }
         AppCommand::MidiPresetSave(params) => Reply::MidiPresetSave(MidiPresetSaveResult {
             name: params.name.clone(),
             binding_count: 40,
@@ -673,6 +693,7 @@ fn handshake_and_catalog() {
             "slktr_midi_learn_cancel",
             "slktr_midi_learn_start",
             "slktr_midi_learn_status",
+            "slktr_midi_monitor",
             "slktr_midi_ports",
             "slktr_midi_preset_list",
             "slktr_midi_preset_load",
@@ -683,6 +704,12 @@ fn handshake_and_catalog() {
             "slktr_smart_crates_list",
             "slktr_smart_crates_save",
             "slktr_status",
+            "slktr_test_answer",
+            "slktr_test_finish",
+            "slktr_test_list",
+            "slktr_test_start",
+            "slktr_test_view",
+            "slktr_test_wait",
             "slktr_update_check",
             "slktr_update_status",
         ]
@@ -1247,6 +1274,11 @@ fn live_tools_reach_the_app() {
     assert_eq!(ports["inputs"], json!(["Mixer"]));
     let midi = mcp.ok("slktr_midi_status", json!({}));
     assert_eq!(midi["wanted_output_port"], "Lights");
+    let monitor = mcp.ok("slktr_midi_monitor", json!({}));
+    assert_eq!(monitor["latest"], 1);
+    assert_eq!(monitor["events"][0]["waiting"], true);
+    let newer = mcp.ok("slktr_midi_monitor", json!({"after": 1}));
+    assert_eq!(newer["events"], json!([]));
     mcp.ok(
         "slktr_midi_set",
         json!({"input_port": "auto", "output_port": "Lights", "feedback_enabled": true, "soft_takeover": false}),
@@ -1276,6 +1308,8 @@ fn live_tools_reach_the_app() {
         [
             AppCommand::MidiPorts(MidiPortsParams { refresh: true }),
             AppCommand::MidiStatus(NoParams {}),
+            AppCommand::MidiMonitor(MidiMonitorParams { after: None }),
+            AppCommand::MidiMonitor(MidiMonitorParams { after: Some(1) }),
             AppCommand::MidiSet(MidiSetParams {
                 input_port: Some("auto".into()),
                 output_port: Some("Lights".into()),
@@ -1528,4 +1562,46 @@ fn a_broken_tcp_variable_only_disables_live_tools() {
     }
     let (_, stderr) = mcp.finish();
     assert!(stderr.contains("SLKTR_IPC_TCP"), "{stderr}");
+}
+
+#[test]
+fn equipment_tools_use_the_sandbox_settings_folder() {
+    let sandbox = Sandbox::new();
+    let (_server, name, _seen) = serve(answer);
+    let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &name)], &[]);
+
+    let list = mcp.ok("slktr_test_list", json!({}));
+    let tests = list["tests"].as_array().unwrap();
+    assert!(!tests.is_empty(), "{list}");
+    assert_eq!(list["pending_changes"], json!([]), "{list}");
+    assert_eq!(list["unfinished_session"], Value::Null, "{list}");
+
+    // The test app reports both decks playing, so an ordinary start is refused.
+    let first = "A3";
+    let refused = mcp.fail(
+        "slktr_test_start",
+        json!({"tests": [first], "person_agreed": true}),
+    );
+    assert_eq!(refused["kind"], "busy", "{refused}");
+    assert_eq!(
+        mcp.ok("slktr_test_view", json!({})),
+        json!({"active": false})
+    );
+
+    let started = mcp.ok(
+        "slktr_test_start",
+        json!({"tests": [first], "person_agreed": true, "during_playback_agreed": true}),
+    );
+    assert_eq!(started["active"], true, "{started}");
+    // A second call can open the folder again: the first call released it.
+    let view = mcp.ok("slktr_test_view", json!({}));
+    assert_eq!(view["active"], true, "{view}");
+    let folder = sandbox.path("SLKTR").join("equipment-tests");
+    assert!(
+        folder.is_dir(),
+        "the session must live under the temporary APPDATA folder"
+    );
+    let finished = mcp.ok("slktr_test_finish", json!({}));
+    assert!(finished["report"]["text"].is_string(), "{finished}");
+    mcp.finish();
 }

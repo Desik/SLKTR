@@ -14,9 +14,9 @@ use slktr_ipc::protocol::{
     DvsSetParams, DvsStatus, DvsTelemetry, DvsTelemetryParams, FxSet, FxSetParams, FxStatus,
     InstantDoubleParams, LibraryReload, MAX_DVS_SCOPE_POINTS, Method, MicSet, MicSetParams,
     MicStatus, MidiLearnBind, MidiLearnBindParams, MidiLearnCancel, MidiLearnStart,
-    MidiLearnStartParams, MidiLearnStatus, MidiPorts, MidiPortsParams, MidiPresetList,
-    MidiPresetLoad, MidiPresetLoadParams, MidiPresetSave, MidiPresetSaveParams, MidiSet,
-    MidiSetParams, MidiStatus, NoParams, UpdateCheck, UpdateStatus,
+    MidiLearnStartParams, MidiLearnStatus, MidiMonitor, MidiMonitorParams, MidiPorts,
+    MidiPortsParams, MidiPresetList, MidiPresetLoad, MidiPresetLoadParams, MidiPresetSave,
+    MidiPresetSaveParams, MidiSet, MidiSetParams, MidiStatus, NoParams, UpdateCheck, UpdateStatus,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -363,6 +363,10 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
             args::decode::<NoArgs>(arguments)?;
             to_value(&request::<MidiStatus>(ctx, &NoParams {})?)
         }
+        "slktr_midi_monitor" => {
+            let params: MidiMonitorParams = args::decode(arguments)?;
+            to_value(&request::<MidiMonitor>(ctx, &params)?)
+        }
         "slktr_midi_set" => {
             let params: MidiSetParams = args::decode(arguments)?;
             if params.is_empty() {
@@ -441,12 +445,14 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             "SLKTR status",
             Effect::Read,
             true,
-            "State of the running SLKTR DJ app: version, pid (process ID), mode, tooltip mode \
-             (detailed, simple or off), language (en or es), whether audio is running, master \
-             deck, crossfader (-1 is Deck A, 1 is Deck B), both decks, and Mic Channel and Sound \
-             System FX Rack summaries. Fails with kind not_running when SLKTR is closed or still \
-             starting (right after launch, retry for a few seconds); the library tools still work \
-             then.",
+            "State of the running SLKTR DJ app: version and build time, pid (process ID), mode, \
+             tooltip mode (detailed, simple or off), language (en or es), whether audio is \
+             running, master deck, crossfader (-1 is Deck A, 1 is Deck B), AutoDJ, whether a take \
+             is recording, the ENTER deck, headphone SPLIT, both decks with their mixer channel \
+             (GAIN, volume, bands, kills, headphone cue, LIVE settings including RIAA) and DVS \
+             summary, and audio, Mic Channel, Sound System FX Rack and update summaries. Fails \
+             with kind not_running when SLKTR is closed or still starting (right after launch, \
+             retry for a few seconds); the library tools still work then.",
             object(json!({}), &[]),
         ),
         tool(
@@ -481,8 +487,10 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             Effect::Read,
             true,
             "One deck of the running app: loaded track, loading and playing flags, position, \
-             duration, playback rate, BPM, key, loop, sync and quantize. A built-in track such as the \
-             demo has a title but no path_key.",
+             duration, playback rate, BPM, key, loop, sync, quantize, load_error, DVS summary, \
+             and the mixer channel (GAIN, volume, band gains stored and playing, band kills, \
+             headphone cue, LIVE settings including RIAA). A built-in track such as the demo has \
+             a title but no path_key.",
             object(json!({ "deck": which() }), &["deck"]),
         ),
         tool(
@@ -784,6 +792,22 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
              automatic), connection status, LED feedback, soft takeover, active mapping preset, \
              number of bindings and LED rules, dropped messages, and whether MIDI learn is waiting.",
             object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_midi_monitor",
+            "MIDI monitor",
+            Effect::Read,
+            true,
+            "Reads recent MIDI messages: each control, its value, the target it moves, the setting \
+             before and after, and whether soft takeover still holds it back. Omit `after` to \
+             start recording and return the newest message number; pass that number as `after` to \
+             get only newer messages. The app records only for 10 seconds after each call.",
+            object(
+                json!({
+                    "after": {"type": "integer", "minimum": 0, "description": "Newest message number from the previous call; omit to start recording."},
+                }),
+                &[],
+            ),
         ),
         tool(
             "slktr_midi_set",

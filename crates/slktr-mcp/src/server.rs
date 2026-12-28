@@ -23,7 +23,11 @@ Library tools work without the app running; deck and status tools need it. \
 Right after launching the app they may fail with not_running for a few seconds; retry then. \
 Analysis runs in small batches: repeat the call while tracks remain. \
 BPM values include the user's half/double correction. Keys use standard notation such as Am, \
-with the Camelot code (such as 8A) alongside.";
+with the Camelot code (such as 8A) alongside. \
+Guided equipment tests: give the person one step at a time in their language, say when a step \
+waits for them, and never answer an eye or ear question for them. Ask before anything that \
+makes sound, start only when the person agrees with the speakers low, and read the report to \
+them before they share it.";
 
 /// Serves until end of input. Returns an error only when input or output breaks; a closed output
 /// counts as the client having left.

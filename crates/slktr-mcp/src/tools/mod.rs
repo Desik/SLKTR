@@ -1,6 +1,7 @@
 //! The tool catalog.
 
 mod args;
+mod equipment;
 pub mod library;
 pub mod live;
 mod rules;
@@ -85,6 +86,7 @@ impl From<IpcError> for ToolError {
 pub fn definitions() -> Vec<ToolDefinition> {
     let mut tools = live::definitions();
     tools.extend(library::definitions());
+    tools.extend(equipment::definitions());
     tools
 }
 
@@ -96,7 +98,9 @@ pub fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, ToolEr
         .find(|tool| tool.name == name)
         .ok_or(ToolError::UnknownTool)?;
     let arguments = args::check(&tool.input_schema, arguments)?;
-    if name.starts_with("slktr_deck_")
+    if name.starts_with("slktr_test_") {
+        equipment::call(ctx, name, arguments)
+    } else if name.starts_with("slktr_deck_")
         || name.starts_with("slktr_app_")
         || name.starts_with("slktr_mic_")
         || name.starts_with("slktr_fx_")
