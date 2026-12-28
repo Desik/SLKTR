@@ -266,13 +266,39 @@ fn table_header(state: &State, p: &Palette) -> El {
             LibrarySortColumn::Time,
         ));
     }
-    header.child(
-        fixed_cell(cols.load_w)
-            .justify_center()
-            .h(22.0)
-            .min_h(22.0)
-            .child(label("LOAD", TYPE_META, 750.0, p.dim)),
-    )
+    let load_cell = fixed_cell(cols.load_w).justify_center().h(22.0).min_h(22.0);
+    let load_cell = if cols.single {
+        load_cell.child(label("LOAD", TYPE_META, 750.0, p.dim))
+    } else {
+        let deck = state.active_crate_deck();
+        let (letter, color, accessible) = if deck == 0 {
+            ("A", p.deck_a, "Enter loads on Deck A")
+        } else {
+            ("B", p.deck_b, "Enter loads on Deck B")
+        };
+        let caption = format!("ENTER {letter}");
+        load_cell.child(
+            el().key("library-enter-target")
+                .role("button")
+                .label(accessible)
+                .tooltip(TooltipId::LibraryEnterTarget)
+                .focusable(true)
+                .h(22.0)
+                .min_h(22.0)
+                .px(4.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(HARDWARE_RADIUS)
+                .fill(p.well)
+                .border(1.0, color.alpha(0.65))
+                .hover_fill(color.alpha(0.16))
+                .hover_border(color)
+                .cursor(Cursor::Pointer)
+                .on_press(move |state: &mut State| state.select_crate_deck(1 - deck))
+                .child(label(&caption, TYPE_META, 750.0, color).nowrap()),
+        )
+    };
+    header.child(load_cell)
 }
 
 fn status_badge(p: &Palette, status: LibraryTrackStatus) -> El {
@@ -409,8 +435,8 @@ fn render_row(state: &State, index: usize) -> El {
 
     let cols = TableColumns::for_state(state);
     let single = cols.single;
-    let single_target = state.visible_single_deck.min(1);
-    let single_b = single && single_target == 1;
+    let enter_deck = state.active_crate_deck();
+    let single_b = single && enter_deck == 1;
     let status_cell = fixed_cell(cols.status_w).child(status_badge(p, view.status));
     let title = label(&title_text, TYPE_BUTTON_SMALL, 600.0, p.ink)
         .truncate()
@@ -470,6 +496,8 @@ fn render_row(state: &State, index: usize) -> El {
         } else {
             24.0
         };
+        let load_a_deck = if single_b { 1 } else { 0 };
+        let load_a_active = primary && enter_deck == load_a_deck;
         fixed_cell(cols.load_w)
             .justify_center()
             .gap(3.0)
@@ -480,7 +508,7 @@ fn render_row(state: &State, index: usize) -> El {
                     load_a_caption,
                     load_a_label,
                     load_a_accent,
-                    false,
+                    load_a_active,
                     move |state| {
                         let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
                             state.visible_single_deck.min(1)
@@ -501,7 +529,7 @@ fn render_row(state: &State, index: usize) -> El {
                     "B",
                     "Load track to Deck B",
                     p.deck_b,
-                    false,
+                    primary && enter_deck == 1,
                     move |state| state.load_track(1, load_b_path.clone()),
                 )
                 .w(24.0)

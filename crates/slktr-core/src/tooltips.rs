@@ -90,9 +90,10 @@ tooltip_ids! {
     MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
     MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
-    LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryQueueToggle, LibraryNewCrate,
-    LibraryNewSmartCrate, LibraryCrateItem, LibraryAnalyze, LibrarySortColumn, QueueAutoDjNext,
-    QueueClear, QueueRemoveItem, SamplerPad, SamplerPadClear, SamplerGain, SamplerBank,
+    LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryEnterTarget,
+    LibraryQueueToggle, LibraryNewCrate, LibraryNewSmartCrate,
+    LibraryCrateItem, LibraryAnalyze, LibrarySortColumn, QueueAutoDjNext, QueueClear,
+    QueueRemoveItem, SamplerPad, SamplerPadClear, SamplerGain, SamplerBank,
     // Sound system FX rack
     FxTapeEchoToggle, FxTapeEchoTime, FxTapeEchoFeedback, FxTapeEchoMix, FxTapeEchoFilter,
     FxReverbToggle, FxReverbDecay, FxReverbDamp, FxReverbMix, FxDubFilterToggle, FxDubFilterFreq,
@@ -279,7 +280,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::DeckBeatJumpSize => tip("Jump size", "Choose how many beats each jump moves."),
         Id::DeckAutoLoop => tip(
             "Auto loop",
-            "Click to repeat the chosen number of beats until you turn it off. L (A), O (B) or Shift+Click repeat the whole track.",
+            "Click, or press N (Shift+N for Deck B), to repeat the chosen number of beats until you turn it off. L (A), O (B) or Shift+Click repeat the whole track.",
         ),
         Id::DeckLoopHalve => tip(
             "Halve loop",
@@ -456,6 +457,11 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Add music folder",
             "Choose a folder of music to add to the library.",
             "F8",
+        ),
+        Id::LibraryEnterTarget => key(
+            "Enter target",
+            "Choose which deck loads the selected track when you press Enter. Click to switch decks.",
+            "Enter",
         ),
         Id::LibraryQueueToggle => key(
             "Show queue",

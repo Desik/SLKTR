@@ -18,6 +18,19 @@ fn use_library(state: &mut State, paths: &[&PathBuf]) {
     state.add_crate_files_for(0, paths.iter().map(|path| (*path).clone()).collect());
 }
 
+fn poll_until(state: &mut State, what: &str, done: impl Fn(&State) -> bool) {
+    let started = Instant::now();
+    while !done(state) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{what}: {}",
+            state.status
+        );
+        state.poll(started.elapsed().as_secs_f64(), &mut Tx::default());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn row_of(state: &State, path: &Path) -> usize {
     (0..state.library_view_cache.rows.len())
         .find(|&row| state.library_path(row).as_deref() == Some(path))
@@ -98,4 +111,92 @@ fn every_way_to_pick_a_track_loads_it_paused() {
     state.request_next_track(0).expect("a track follows");
     state.wait_for_deck_loads();
     assert!(state.engine.is_playing_deck(0));
+}
+
+/// Gap 4. The target shown is the deck that `Enter` uses, whatever changed it.
+#[test]
+fn enter_loads_onto_the_shown_deck_after_a_load_an_import_and_a_scan() {
+    let dir = TempDir::new("enter-target");
+    let tracks = [1, 2, 3, 4].map(|n| dir.wav(&format!("{n}.wav"), 2));
+    let playlist = dir.0.join("set.m3u");
+    std::fs::write(&playlist, "1.wav\n2.wav\n").unwrap();
+    for wanted in 0..2 {
+        let mut state = state_with(&tracks.each_ref());
+        state.select_crate_deck(wanted);
+        let enter = |state: &mut State, after: &str, path: &PathBuf| {
+            let shown = state.active_crate_deck();
+            assert_eq!(shown, wanted, "after {after}");
+            let other = state.deck_track_paths[1 - shown].clone();
+            state.library_selected_row = Some(row_of(state, path));
+            press(state, Key::Enter, false);
+            state.wait_for_deck_loads();
+            assert_eq!(
+                state.deck_track_paths[shown].as_ref(),
+                Some(path),
+                "{after}"
+            );
+            assert_eq!(state.deck_track_paths[1 - shown], other, "{after}");
+        };
+        enter(&mut state, "a click on the target", &tracks[0]);
+        state.load_track(1 - wanted, tracks[1].clone());
+        state.wait_for_deck_loads();
+        enter(&mut state, "a load on the other deck", &tracks[2]);
+        state.import_crate_file(playlist.clone());
+        poll_until(&mut state, "import", |state| !state.crate_import_busy());
+        state.library_select_sidebar(track_meta::LibrarySidebarSelection::AllTracks);
+        enter(&mut state, "an import", &tracks[3]);
+        state.add_crate_folder(dir.0.clone());
+        poll_until(&mut state, "scan", |state| {
+            !state.crate_scanning.contains(&true)
+        });
+        enter(&mut state, "a scan", &tracks[0]);
+
+        // With one deck on screen, the visible one counts.
+        state.settings.layout = LayoutMode::SingleDeck;
+        state.visible_single_deck = 1 - wanted;
+        assert_eq!(state.active_crate_deck(), 1 - wanted);
+    }
+}
+
+/// Gap 3. `N` is the auto loop; it was the only letter without a job.
+#[test]
+fn n_switches_the_beat_loop_of_one_deck_and_waits_behind_a_dialog() {
+    let dir = TempDir::new("auto-loop-key");
+    let path = dir.wav("loop.wav", 8);
+    let mut state = state_with(&[&path]);
+    let mut analysis = TrackAnalysis::new(FileFingerprint::from_path(&path).unwrap());
+    analysis.set_bpm(120.0, 1.0);
+    analysis.beat_grid = BeatGrid::constant(120.0, 0.0);
+    state
+        .analysis_cache
+        .insert(path.clone(), analysis.fingerprint, analysis);
+    for deck in 0..2 {
+        state.load_track(deck, path.clone());
+    }
+    state.wait_for_deck_loads();
+    let loops = |state: &State| ParamId::DECK_LOOP_ABS.map(|id| state.params.get_bool(id));
+    let n = || Key::Text("n".into());
+
+    assert!(press(&mut state, n(), false));
+    assert_eq!(loops(&state), [true, false], "{}", state.status);
+    assert!(press(&mut state, Key::Text("N".into()), true));
+    assert_eq!(loops(&state), [true, true], "{}", state.status);
+    assert!(press(&mut state, n(), false));
+    assert_eq!(loops(&state), [false, true]);
+    // The whole-track loop has its own keys.
+    assert!(
+        !ParamId::DECK_LOOPS
+            .iter()
+            .any(|&id| state.params.get_bool(id))
+    );
+
+    state.ask(PendingModal::Stop);
+    press(&mut state, n(), false);
+    assert_eq!(loops(&state), [false, true], "a dialog owns the keyboard");
+    state.resolve_stop(false);
+
+    state.settings.layout = LayoutMode::SingleDeck;
+    state.visible_single_deck = 1;
+    press(&mut state, n(), false);
+    assert_eq!(loops(&state), [false, false], "the deck on screen");
 }

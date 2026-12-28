@@ -174,7 +174,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckAutoLoop => Some(tip(
             "Bucle automático",
-            "Haz clic para repetir la cantidad elegida de beats hasta que lo desactives. L (A), O (B) o Shift+Click repiten la pista completa.",
+            "Haz clic, o pulsa N (Shift+N para el plato B), para repetir la cantidad elegida de beats hasta que lo desactives. L (A), O (B) o Shift+Click repiten la pista completa.",
         )),
         Id::DeckLoopHalve => Some(tip(
             "Reducir bucle a la mitad",
@@ -373,6 +373,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Agregar carpeta de música",
             "Elige una carpeta de música para agregar a la biblioteca.",
             "F8",
+        )),
+        Id::LibraryEnterTarget => Some(key(
+            "Destino de ENTER",
+            "Elige qué plato carga la pista seleccionada al pulsar ENTER. Haz clic para cambiar de plato.",
+            "Enter",
         )),
         Id::LibraryQueueToggle => Some(key(
             "Mostrar cola",

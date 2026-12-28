@@ -4057,6 +4057,21 @@ impl State {
         jumped
     }
 
+    /// `N` starts or stops the beat loop on Deck A and `Shift` + `N` on Deck B. With one deck on
+    /// screen, both use that deck.
+    fn auto_loop_key(&mut self, shift: bool) {
+        let deck = if self.settings.layout == LayoutMode::SingleDeck {
+            self.visible_single_deck.min(1)
+        } else {
+            usize::from(shift)
+        };
+        if self.deck_source_live(deck) {
+            self.status = "Auto loop needs a track. This deck is LIVE.".into();
+        } else {
+            self.beat_loop(deck, 0);
+        }
+    }
+
     pub fn beat_loop(&mut self, deck: usize, resize: i8) {
         self.disengage_manual_override();
         let id = ParamId::DECK_LOOP_ABS[deck];
@@ -5836,7 +5851,8 @@ impl State {
         }
     }
 
-    /// In 1 DECK mode the only visible deck (and therefore crate) is `visible_single_deck`.
+    /// The deck that `Enter` and the MIDI load button use, and that the library shows as their
+    /// target. In 1 DECK mode it is the visible deck.
     pub fn active_crate_deck(&self) -> usize {
         if self.settings.layout == LayoutMode::SingleDeck {
             self.visible_single_deck.min(1)
@@ -7286,11 +7302,7 @@ impl State {
         self.crate_deck = self.crate_deck_target(deck);
         self.library_visible = true;
         self.sync_crate_query_selection(self.crate_deck);
-        self.status = format!(
-            "Crate {} active. Loads go to {}.",
-            if self.crate_deck == 0 { "A" } else { "B" },
-            deck_label(self.crate_deck)
-        );
+        self.status = format!("Enter loads on {}.", deck_label(self.active_crate_deck()));
     }
 
     fn crate_deck_target(&self, deck: usize) -> usize {
@@ -9981,6 +9993,13 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.toggle_loop_ab(1);
             } else {
                 state.toggle_deck_loop(1);
+            }
+            true
+        }
+        Key::Text(text) if text.eq_ignore_ascii_case("n") => {
+            // A held key repeats, which would switch the loop on and off.
+            if !tx.key_repeat() {
+                state.auto_loop_key(event.mods.shift);
             }
             true
         }
