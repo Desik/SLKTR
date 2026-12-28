@@ -153,12 +153,12 @@ slktr-cli audio set --deck-a-in-device "My Interface" --deck-a-in 1/2
 slktr-cli audio set --cue off
 ```
 
-`audio set` needs at least one setting besides `--force`. A device is an ID or a name from `audio devices`. Use the ID if two devices share a name. A pair is `1/2`, `3/4`, `5/6` and so on. The device list comes from a background scan, so `audio devices` returns without waiting for the hardware; `--refresh` asks for a new scan and you can call `audio devices` again to get the updated list. Applying a routing change fades active outputs out over 8 ms and new streams in over 8 ms to prevent clicks.
+`audio set` needs at least one setting besides `--force`. A device is an ID or a name from `audio devices`. Use the ID if two devices share a name. A pair is `1/2`, `3/4`, `5/6` and so on. The device list comes from a background scan, so `audio devices` returns without waiting for the hardware; `--refresh` asks for a new scan and you can call `audio devices` again to get the updated list. Applying a routing change fades active outputs out over 8 ms and new streams in over 8 ms to prevent clicks. Changing the sample rate restarts the audio for a moment and is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.
 
 | Flag | Values |
 | --- | --- |
 | `--output <DEV>` | Main output device, or `default` for the system default |
-| `--rate <HZ>` | Only `48000` is accepted |
+| `--rate <HZ>` | `44100` or `48000`; the default is `48000` |
 | `--buffer <FRAMES>` | Buffer size in frames |
 | `--master <PAIR>` | Output pair for the main mix |
 | `--cue <PAIR>`, `--booth <PAIR>` | Output pair, or `off` |
@@ -285,7 +285,7 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | FX | `fx.set` | Partial `FxSetParams` | At least one field; validates ranges and returns the resulting FX status. |
 | Audio | `audio.devices` | `{ refresh?: bool }` | 10 s timeout. `refresh` starts a background scan and returns at once with `generation` and the cached `devices`. Call again for the finished list. |
 | Audio | `audio.status` | `{}` | Streams, routing, hot-plug state, `xruns`, `device_generation` and optional `last_error`. |
-| Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. |
+| Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. `sample_rate` accepts `44100` or `48000` and is refused while a recording is running. |
 | DVS | `dvs.status` | `{}` | `{ dvs_enabled, deck_a, deck_b }`. Each deck includes mode, effective mode, format, RIAA, gain, threshold, `lead_in_seconds`, `lead_in_offset_secs`, channel swap, signal-loss policy, hold time, auto-relock, lock state, signal quality and calibration state. |
 | DVS | `dvs.set` | `{ deck, ... }` | At least one setting besides `deck`. `dvs_enabled` applies to the whole app; `false` returns both decks to `int`. A mode other than `int` is rejected while DVS is off unless the same call sets `dvs_enabled: true`. `lead_in_offset_secs` is `0` to `3600` (values outside the range are limited to the nearest end) and affects ABS only. Returns the deck's status. |
 | DVS | `dvs.calibrate` | `{ deck, action?: "start" \| "cancel" \| "reset" }` | Returns at once; follow progress with `dvs.status`. |

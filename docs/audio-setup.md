@@ -15,7 +15,7 @@ Most people only need the first two sections. The rest is for audio interfaces w
 3. Under **MAIN / MASTER OUT**, choose your speakers or audio interface.
 4. Play a track and turn the speakers up slowly.
 
-Your device must support 48 kHz. Almost all of them do.
+SLKTR runs at 44.1 or 48 kHz. Almost all audio devices support both.
 
 ## Set up your headphones
 
@@ -46,6 +46,7 @@ For more outputs and inputs, open the menu and choose **AUDIO I/O & CHANNEL MATR
 
 Your own device names will be different.
 
+- **RATE** sets the sample rate. See [Sample rate](#sample-rate).
 - **CUE** and **BOOTH** can use the main device or another one.
 - Outputs on the same device need different pairs, such as `1/2` and `3/4`.
 - All inputs can share one interface.
@@ -75,6 +76,22 @@ The buffer is a small store of sound. A smaller one reacts faster. A larger one 
 
 Sizes your device cannot use are dimmed. Your interface and its driver add a little more delay.
 
+## Sample rate
+
+Open the audio window and choose **44.1 kHz** or **48 kHz** in the **RATE** row. The default is **48 kHz**.
+
+Choose **44.1 kHz** if your audio interface is set to 44.1 kHz, or if your other music software uses 44.1 kHz. Most music files are 44.1 kHz. Otherwise, keep **48 kHz**.
+
+**88.2 kHz** and **96 kHz** are shown but dimmed. SLKTR does not run at these rates.
+
+If your chosen **OUTPUT** device does not support the rate you choose, SLKTR runs at the other rate and keeps your choice. A note in the window tells you this before you press **APPLY**. If the device supports neither 44.1 nor 48 kHz, **APPLY** is dimmed and a message tells you why.
+
+Some devices list a rate but refuse it. Voicemeeter, for example, keeps the rate set in Voicemeeter itself. SLKTR then runs at the other rate, and a note in the window tells you. To use your choice, change the rate in the device's own settings, then change **RATE** in SLKTR or restart it.
+
+Changing the rate restarts the audio, so the sound stops for a moment. Do not change it during a set. Stop a recording first: SLKTR does not change the rate while a recording is running.
+
+Tracks already loaded on a deck keep playing at the right speed after the change.
+
 ## Use an ASIO driver (Windows)
 
 ASIO is a type of audio driver that can give a shorter delay than normal Windows audio. SLKTR uses normal Windows audio (**WASAPI**) until you choose otherwise.
@@ -88,6 +105,12 @@ ASIO is a type of audio driver that can give a shorter delay than normal Windows
 - Deck and microphone inputs use normal Windows audio. They cannot use ASIO yet.
 - If a driver you just installed is missing, press **RESCAN ASIO**, then **RESCAN DEVICES**.
 - If a driver does not work, choose another one or click **WASAPI**.
+
+### If a driver closes SLKTR
+
+A faulty ASIO driver can close SLKTR while it starts. The next time you open SLKTR, it skips that driver, uses your computer's default output and tells you so. Your ASIO choice is kept.
+
+To try the driver again, open the audio window and press **APPLY**. If SLKTR closes again, update the driver, choose another one or click **WASAPI**.
 
 ## Connect a turntable or a player
 
@@ -133,7 +156,7 @@ If a device does not come back, open the audio window and press **APPLY**.
 ## Technical details
 
 - **Audio system:** WASAPI on Windows, with ASIO as an option, CoreAudio on macOS and ALSA on Linux. On PipeWire, SLKTR uses the ALSA and PulseAudio layers.
-- **Sample rate:** SLKTR always works at 48 kHz. The main output must support it. Inputs and separate headphone or booth devices can use another rate, and SLKTR converts them.
+- **Sample rate:** SLKTR runs at 44.1 or 48 kHz. The default is 48 kHz. If the main output device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice. Inputs and separate headphone or booth devices can use another rate, and SLKTR converts them.
 - **ASIO** support is new and experimental. If a driver does not work with it, you can build SLKTR with the older **ASIO SDK** option too. This needs LLVM and the Steinberg ASIO SDK:
 
   ```powershell

@@ -19,7 +19,11 @@ Check these in order:
 5. **Is the level meter moving?** If it is, SLKTR works. Check your interface, amplifier and speakers.
 6. **Still nothing?** Open **AUDIO I/O & CHANNEL MATRIX**, press **RESCAN DEVICES**, choose your device and press **APPLY**.
 
-If SLKTR says your device does not work at 48 kHz, change the device to 48000 Hz in your computer's sound settings.
+If SLKTR says your device does not support 44.1 or 48 kHz, set the device to 44100 Hz or 48000 Hz in your computer's sound settings, then press **RESCAN DEVICES** in the audio window. If SLKTR runs at the other rate, the sound still works and your choice is kept.
+
+## SLKTR closes when it starts an ASIO driver
+
+Open SLKTR again. It skips the driver once and uses your computer's default output. In the audio window, click **WASAPI** and press **APPLY**, or choose another driver. If you change nothing, SLKTR tries the same driver again at the next start. See [If a driver closes SLKTR](audio-setup.md#if-a-driver-closes-slktr).
 
 ## No sound in the headphones
 
