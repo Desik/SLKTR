@@ -6,6 +6,7 @@
 //! Parameters are appended in phase order. Never renumber an existing ID: presets, MIDI mappings
 //! and tests address them by number.
 
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const ORDER: Ordering = Ordering::Relaxed;
@@ -106,7 +107,8 @@ impl ParamSpec {
                 } else if self.unit == "ms" {
                     format!("{value:.0} ms")
                 } else if self.unit == "dB" {
-                    if value <= self.min + 0.05 {
+                    // Only a range that reaches the fader floor ends in silence. Trim and tone do not.
+                    if self.min <= GAIN_MIN_DB && value <= self.min + 0.05 {
                         "−∞ dB".to_owned()
                     } else {
                         format!("{value:+.1} dB")
@@ -163,6 +165,140 @@ pub fn gain_db_from_fader(position: f32) -> f32 {
         ((position - GAIN_UNITY_FADER) / (1.0 - GAIN_UNITY_FADER)) * GAIN_MAX_DB
     } else {
         GAIN_MIN_DB + (position / GAIN_UNITY_FADER) * -GAIN_MIN_DB
+    }
+}
+
+/// Position of a vertical isolator fader. As [`gain_db_to_fader`], with the top at `cap_db`.
+pub fn band_fader_from_db(db: f32, cap_db: f32) -> f32 {
+    if db > 0.0 {
+        GAIN_UNITY_FADER + (db.min(cap_db) / cap_db) * (1.0 - GAIN_UNITY_FADER)
+    } else {
+        gain_db_to_fader(db)
+    }
+}
+
+/// Inverse of [`band_fader_from_db`].
+pub fn band_fader_to_db(position: f32, cap_db: f32) -> f32 {
+    if position > GAIN_UNITY_FADER {
+        ((position.min(1.0) - GAIN_UNITY_FADER) / (1.0 - GAIN_UNITY_FADER)) * cap_db
+    } else {
+        gain_db_from_fader(position)
+    }
+}
+
+/// Slope of the isolator knob just below 12 o'clock, in dB per half turn. It matches the upper
+/// half in Sound System mode, so 0 dB sits in the middle of a gentle stretch.
+const KNOB_BLEND_DB: f32 = 12.0;
+const KNOB_DROP_DB: f32 = -GAIN_MIN_DB - KNOB_BLEND_DB;
+
+/// Position of a rotary isolator knob: 0 is a full kill, 0.5 is exactly 0 dB and 1 is `cap_db`.
+/// The lower half is the same for every cap, so a cut stays put when the mode changes.
+pub fn band_knob_from_db(db: f32, cap_db: f32) -> f32 {
+    let db = db.clamp(GAIN_MIN_DB, cap_db);
+    if db >= 0.0 {
+        0.5 + db / (2.0 * cap_db)
+    } else {
+        let cut = -db;
+        let root = (KNOB_BLEND_DB * KNOB_BLEND_DB + 4.0 * KNOB_DROP_DB * cut).sqrt();
+        (0.5 * (1.0 - 2.0 * cut / (KNOB_BLEND_DB + root))).clamp(0.0, 0.5)
+    }
+}
+
+/// Inverse of [`band_knob_from_db`].
+pub fn band_knob_to_db(position: f32, cap_db: f32) -> f32 {
+    let position = position.clamp(0.0, 1.0);
+    if position >= 0.5 {
+        cap_db * (2.0 * position - 1.0)
+    } else {
+        let turn = 1.0 - 2.0 * position;
+        -(KNOB_BLEND_DB * turn + KNOB_DROP_DB * turn * turn)
+    }
+}
+
+/// Position of a channel fader: 1 is 0 dB, 0.5 is about -12 dB and -60 dB or less is a mute at 0.
+pub fn channel_fader_from_db(db: f32) -> f32 {
+    if db <= GAIN_MIN_DB {
+        0.0
+    } else {
+        10.0_f32.powf(db.min(0.0) / 40.0)
+    }
+}
+
+/// Inverse of [`channel_fader_from_db`].
+pub fn channel_fader_to_db(position: f32) -> f32 {
+    if position <= 0.0 {
+        GAIN_MIN_DB
+    } else {
+        (40.0 * position.min(1.0).log10()).max(GAIN_MIN_DB)
+    }
+}
+
+/// How the four isolator bands are split, named and limited. One mode covers both decks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolatorMode {
+    #[default]
+    SoundSystem,
+    Club,
+    /// Three bands: LOW joins bands 0 and 1.
+    Standard,
+}
+
+impl IsolatorMode {
+    pub const ALL: [Self; 3] = [Self::SoundSystem, Self::Club, Self::Standard];
+
+    pub fn from_choice(choice: usize) -> Self {
+        Self::ALL.get(choice).copied().unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        ISOLATOR_MODES[self as usize]
+    }
+
+    /// The highest gain a band can reach.
+    pub fn cap_db(self) -> f32 {
+        match self {
+            Self::SoundSystem => 12.0,
+            Self::Club | Self::Standard => 6.0,
+        }
+    }
+
+    /// Split frequencies in Hz. Standard keeps the split inside LOW, so meters and the sampler's
+    /// THRU KILLS still see four bands.
+    pub fn crossovers_hz(self) -> [f32; 3] {
+        match self {
+            Self::SoundSystem | Self::Standard => [90.0, 300.0, 3_000.0],
+            Self::Club => [250.0, 1_000.0, 3_500.0],
+        }
+    }
+
+    /// Name of band 0 (lowest) to 3 (highest). In Standard, bands 0 and 1 are both LOW.
+    pub fn band_label(self, band: usize) -> &'static str {
+        let names = match self {
+            Self::SoundSystem => ["SUB", "BASS", "MIDS", "TOPS"],
+            Self::Club => ["LOW", "LO-MID", "HI-MID", "HIGH"],
+            Self::Standard => ["LOW", "LOW", "MID", "HIGH"],
+        };
+        names[band]
+    }
+
+    /// The bands that have a control of their own, lowest first. LOW in Standard is band 1.
+    pub fn control_bands(self) -> &'static [usize] {
+        match self {
+            Self::SoundSystem | Self::Club => &[0, 1, 2, 3],
+            Self::Standard => &[1, 2, 3],
+        }
+    }
+
+    /// The bands that act together with `band`.
+    pub fn linked_bands(self, band: usize) -> &'static [usize] {
+        match (self, band) {
+            (Self::Standard, 0 | 1) => &[0, 1],
+            (_, 0) => &[0],
+            (_, 1) => &[1],
+            (_, 2) => &[2],
+            _ => &[3],
+        }
     }
 }
 
@@ -247,6 +383,7 @@ const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut", "Linear"];
 const INPUT_ROUTINGS: &[&str] = &["Thru", "Deck A", "Deck B"];
 const DECK_SOURCES: &[&str] = &["File", "Live"];
+const ISOLATOR_MODES: &[&str] = &["Sound System", "Club", "Standard"];
 const PAD_PLAY_MODES: &[&str] = &["OneShot", "Loop"];
 
 /// The maximum momentary pitch bend in percentage points.
@@ -325,7 +462,7 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     // 55 — tempo.
     linear("Tempo", "BPM", 40.0, 240.0, 140.0),
     // 56..58 - deck/transport.
-    linear("Deck gain", "dB", -60.0, 12.0, 0.0),
+    linear("Deck gain", "dB", -12.0, 12.0, 0.0),
     linear("Deck pitch", "%", -12.0, 12.0, 0.0),
     boolean("Deck loop", false),
     // 59 - live input.
@@ -371,7 +508,7 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     linear("Siren dry level", "gain", 0.0, 1.0, 1.0),
     boolean("Siren latch", false),
     // 94..100 - SLKTR 0.1.0 Deck B. Existing DECK_* parameters remain Deck A.
-    linear("Deck B gain", "dB", -60.0, 12.0, 0.0),
+    linear("Deck B gain", "dB", -12.0, 12.0, 0.0),
     linear("Deck B pitch", "%", -12.0, 12.0, 0.0),
     boolean("Deck B loop", false),
     linear("Deck B cue point", "s", 0.0, 3_600.0, 0.0),
@@ -534,10 +671,22 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     log("FX return HPF", "Hz", 20.0, 600.0, 80.0),
     linear("FX return level", "gain", 0.0, 1.0, 1.0),
     boolean("FX return kill", false),
+    // 234..236 — v0.2.2 channel faders and isolator mode. Append-only.
+    linear("Deck A fader", "dB", -60.0, 0.0, 0.0),
+    linear("Deck B fader", "dB", -60.0, 0.0, 0.0),
+    choice("Isolator mode", ISOLATOR_MODES, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 234;
+    pub const COUNT: usize = 237;
+
+    /// Channel faders: after the isolator and the headphone cue, next to the crossfader.
+    pub const DECK_A_FADER: Self = Self(234);
+    pub const DECK_B_FADER: Self = Self(235);
+    pub const DECK_FADERS: [Self; 2] = [Self::DECK_A_FADER, Self::DECK_B_FADER];
+    /// Copied from the saved settings by [`ParamStore::apply_isolator_mode`].
+    pub const ISOLATOR_MODE: Self = Self(236);
+
     pub const DECK_FILTERS: [Self; 2] = [Self(212), Self(213)];
     pub const DECK_RESONANCES: [Self; 2] = [Self(214), Self(215)];
 
@@ -798,6 +947,7 @@ impl ParamId {
     pub const DECK_KEY_LOCKS: [Self; 2] = [Self::DECK_A_KEY_LOCK, Self::DECK_B_KEY_LOCK];
 
     /// Deck-indexed parameter groups used by the dual-deck engine and UI.
+    /// Input trims: before the isolator and the headphone cue.
     pub const DECK_GAINS: [Self; 2] = [Self::DECK_A_GAIN, Self::DECK_B_GAIN];
     pub const DECK_PITCHES: [Self; 2] = [Self::DECK_A_PITCH, Self::DECK_B_PITCH];
     pub const DECK_LOOPS: [Self; 2] = [Self::DECK_A_LOOP, Self::DECK_B_LOOP];
@@ -859,8 +1009,19 @@ impl ParamId {
     }
 
     /// Whether a parameter belongs in the active MIDI Learn surface.
+    ///
+    /// The isolator mode belongs to the settings; a MIDI change would be lost at the next launch.
     pub fn is_midi_learnable(self) -> bool {
-        !self.is_inert_legacy()
+        !self.is_inert_legacy() && self != Self::ISOLATOR_MODE
+    }
+
+    /// `(deck, band)` when this is an isolator band gain.
+    pub fn band_gain_slot(self) -> Option<(usize, usize)> {
+        Self::BAND_GAINS.iter().enumerate().find_map(|(deck, ids)| {
+            ids.iter()
+                .position(|&id| id == self)
+                .map(|band| (deck, band))
+        })
     }
 }
 
@@ -930,6 +1091,55 @@ impl ParamStore {
 
     pub fn get_choice(&self, id: ParamId) -> usize {
         self.get(id).round().max(0.0) as usize
+    }
+
+    pub fn isolator_mode(&self) -> IsolatorMode {
+        IsolatorMode::from_choice(self.get_choice(ParamId::ISOLATOR_MODE))
+    }
+
+    /// Sets the mode and its split frequencies. Stored band gains and kills stay as they are.
+    pub fn apply_isolator_mode(&self, mode: IsolatorMode) {
+        self.set(ParamId::ISOLATOR_MODE, mode as usize as f32);
+        let [sub, bass, mid] = mode.crossovers_hz();
+        self.set(ParamId::CROSSOVER_SUB_HZ, sub);
+        self.set(ParamId::CROSSOVER_BASS_HZ, bass);
+        self.set(ParamId::CROSSOVER_MID_HZ, mid);
+    }
+
+    /// The gain a band plays at in the current mode. The engine, the screen and MIDI must all use
+    /// this instead of the stored value, which may be above the mode's cap.
+    pub fn effective_band_db(&self, deck: usize, band: usize) -> f32 {
+        let mode = self.isolator_mode();
+        let source = if mode == IsolatorMode::Standard && band == 0 {
+            1
+        } else {
+            band
+        };
+        self.get(ParamId::BAND_GAINS[deck][source])
+            .min(mode.cap_db())
+    }
+
+    /// Whether a KILL or HOLD cuts this band in the current mode. In Standard, one on either low
+    /// band cuts all of LOW.
+    pub fn effective_band_killed(&self, deck: usize, band: usize) -> bool {
+        self.isolator_mode().linked_bands(band).iter().any(|&band| {
+            self.get_bool(ParamId::BAND_KILLS[deck][band])
+                || self.get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band])
+        })
+    }
+
+    /// Flips a latched KILL. In Standard, LOW joins two bands: turning it off clears both latches,
+    /// or a hidden one would keep LOW silent. Screen, keyboard and MIDI all use this.
+    pub fn toggle_band_kill(&self, deck: usize, band: usize) {
+        let linked = self.isolator_mode().linked_bands(band);
+        let ids = ParamId::BAND_KILLS[deck];
+        if linked.iter().any(|&band| self.get_bool(ids[band])) {
+            for &band in linked {
+                self.set_bool(ids[band], false);
+            }
+        } else {
+            self.set_bool(ids[band], true);
+        }
     }
 
     pub fn reset(&self) {
@@ -1116,7 +1326,13 @@ mod tests {
         assert_eq!(ParamId::FX_RETURN_HPF_HZ.key(), "fx_return_hpf");
         assert_eq!(ParamId::FX_RETURN_LEVEL.key(), "fx_return_level");
         assert_eq!(ParamId::FX_RETURN_KILL.key(), "fx_return_kill");
-        assert_eq!(ParamId::COUNT, 234);
+        assert_eq!(ParamId::DECK_A_FADER.index(), 234);
+        assert_eq!(ParamId::DECK_B_FADER.index(), 235);
+        assert_eq!(ParamId::ISOLATOR_MODE.index(), 236);
+        assert_eq!(ParamId::DECK_A_FADER.key(), "deck_a_fader");
+        assert_eq!(ParamId::DECK_B_FADER.key(), "deck_b_fader");
+        assert_eq!(ParamId::ISOLATOR_MODE.key(), "isolator_mode");
+        assert_eq!(ParamId::COUNT, 237);
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
         assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
         assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");
@@ -1261,5 +1477,84 @@ mod tests {
         }
         assert_eq!(format_gain_db(-60.0), "−∞ dB");
         assert_eq!(format_gain_db(0.0), "+0.0 dB");
+    }
+
+    #[test]
+    fn isolator_and_channel_laws_hit_their_marks_and_round_trip() {
+        for mode in IsolatorMode::ALL {
+            let cap = mode.cap_db();
+            assert_eq!(band_knob_to_db(0.5, cap), 0.0);
+            assert_eq!(band_knob_from_db(0.0, cap), 0.5);
+            assert_eq!(band_knob_to_db(0.0, cap), GAIN_MIN_DB);
+            assert_eq!(band_knob_from_db(GAIN_MIN_DB, cap), 0.0);
+            assert_eq!(band_fader_from_db(0.0, cap), GAIN_UNITY_FADER);
+            assert_eq!(band_fader_to_db(GAIN_UNITY_FADER, cap), 0.0);
+            for (to_db, from_db) in [
+                (
+                    band_knob_to_db as fn(f32, f32) -> f32,
+                    band_knob_from_db as fn(f32, f32) -> f32,
+                ),
+                (band_fader_to_db, band_fader_from_db),
+            ] {
+                assert_eq!(to_db(1.0, cap), cap);
+                // A stored boost above the cap parks the control at the top.
+                assert_eq!(from_db(12.0, cap), 1.0);
+                let mut last = f32::NEG_INFINITY;
+                for step in 0..=1_000 {
+                    let position = step as f32 / 1_000.0;
+                    let db = to_db(position, cap);
+                    assert!(db > last, "{mode:?} stops rising at {position}");
+                    assert!((from_db(db, cap) - position).abs() < 1.0e-4);
+                    last = db;
+                }
+            }
+        }
+        assert_eq!(channel_fader_to_db(1.0), 0.0);
+        assert_eq!(channel_fader_from_db(0.0), 1.0);
+        assert!((channel_fader_to_db(0.5) + 12.04).abs() < 0.01);
+        for muted in [0.0, 0.01, 0.0316] {
+            assert_eq!(channel_fader_to_db(muted), GAIN_MIN_DB);
+        }
+        assert_eq!(channel_fader_from_db(GAIN_MIN_DB), 0.0);
+        for position in [0.05, 0.25, 0.72, 0.99] {
+            let back = channel_fader_from_db(channel_fader_to_db(position));
+            assert!((back - position).abs() < 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn isolator_modes_limit_and_join_bands_without_losing_stored_values() {
+        let store = ParamStore::new();
+        store.set(ParamId::BAND_GAINS[0][0], -20.0);
+        store.set(ParamId::BAND_GAINS[0][1], 10.0);
+        store.set_bool(ParamId::BAND_KILLS[0][0], true);
+        store.apply_isolator_mode(IsolatorMode::Standard);
+        assert_eq!(store.effective_band_db(0, 0), 6.0);
+        assert_eq!(store.effective_band_db(0, 1), 6.0);
+        assert!(store.effective_band_killed(0, 1), "SUB kill cuts LOW");
+        assert!(!store.effective_band_killed(0, 2) && !store.effective_band_killed(1, 1));
+        store.toggle_band_kill(0, 1);
+        assert!(
+            !store.effective_band_killed(0, 1),
+            "a hidden latch is cleared"
+        );
+        store.toggle_band_kill(0, 0);
+        assert!(store.effective_band_killed(0, 1));
+        store.apply_isolator_mode(IsolatorMode::Club);
+        assert_eq!(store.get(ParamId::CROSSOVER_BASS_HZ), 1_000.0);
+        assert!(!store.effective_band_killed(0, 1));
+        store.apply_isolator_mode(IsolatorMode::SoundSystem);
+        assert_eq!(store.effective_band_db(0, 0), -20.0);
+        assert_eq!(store.effective_band_db(0, 1), 10.0);
+    }
+
+    #[test]
+    fn only_controls_that_reach_silence_print_minus_infinity() {
+        for id in [ParamId::DECK_A_GAIN, ParamId::MIC_EQ_LOW_DB] {
+            assert_eq!(id.spec().format(-12.0), "-12.0 dB");
+        }
+        for id in [ParamId::DECK_A_FADER, ParamId::MASTER_GAIN] {
+            assert_eq!(id.spec().format(GAIN_MIN_DB), "−∞ dB");
+        }
     }
 }

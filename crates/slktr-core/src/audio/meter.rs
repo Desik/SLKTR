@@ -12,6 +12,8 @@ const ORDER: Ordering = Ordering::Relaxed;
 pub struct MeterFrame {
     pub bands: [f32; 4],
     pub bands_b: [f32; 4],
+    /// Peak of bands 0 and 1 together, per deck: the LOW band of the Standard isolator.
+    pub low: [f32; 2],
     pub pads: [f32; super::sampler::PAD_COUNT],
     pub siren: f32,
     pub peak_l: f32,
@@ -46,6 +48,7 @@ pub struct MeterFrame {
 pub struct MeterBus {
     bands: [AtomicU32; 4],
     bands_b: [AtomicU32; 4],
+    low: [AtomicU32; 2],
     pads: [AtomicU32; super::sampler::PAD_COUNT],
     siren: AtomicU32,
     peak_l: AtomicU32,
@@ -73,6 +76,7 @@ impl MeterBus {
         Self {
             bands: std::array::from_fn(|_| AtomicU32::new(0)),
             bands_b: std::array::from_fn(|_| AtomicU32::new(0)),
+            low: std::array::from_fn(|_| AtomicU32::new(0)),
             pads: std::array::from_fn(|_| AtomicU32::new(0)),
             siren: AtomicU32::new(0),
             peak_l: AtomicU32::new(0),
@@ -101,6 +105,9 @@ impl MeterBus {
             meter.fetch_max(peak.max(0.0).to_bits(), ORDER);
         }
         for (meter, peak) in self.bands_b.iter().zip(frame.bands_b) {
+            meter.fetch_max(peak.max(0.0).to_bits(), ORDER);
+        }
+        for (meter, peak) in self.low.iter().zip(frame.low) {
             meter.fetch_max(peak.max(0.0).to_bits(), ORDER);
         }
         for (meter, peak) in self.pads.iter().zip(frame.pads) {
@@ -163,6 +170,7 @@ impl MeterBus {
             bands_b: std::array::from_fn(|index| {
                 f32::from_bits(self.bands_b[index].swap(0, ORDER))
             }),
+            low: std::array::from_fn(|index| f32::from_bits(self.low[index].swap(0, ORDER))),
             pads: std::array::from_fn(|index| f32::from_bits(self.pads[index].swap(0, ORDER))),
             siren: f32::from_bits(self.siren.swap(0, ORDER)),
             peak_l: f32::from_bits(self.peak_l.swap(0, ORDER)),

@@ -500,12 +500,14 @@ controller if an older mapping combined them.
 | 211 | `echo_clock_sync` | Tape Echo `CLK` lock to master clock (enabling it also enables tempo sync) |
 | 216–226 | `mic_*` | Mic Channel: enable, gain, HPF, low/high EQ, mute, talkover enable/depth/threshold, echo/reverb sends |
 | 227–233 | `echo_ping_pong`, `echo_saturation`, `echo_to_reverb_send`, `reverb_pre_delay`, `fx_return_*` | Sound System FX Rack controls and master wet return bus |
+| 234–235 | `deck_a_fader`, `deck_b_fader` | Channel faders, −∞ to 0 dB. `deck_gain` and `deck_b_gain` are the trims, −12 to +12 dB |
+| 236 | `isolator_mode` | Sound System, Club or Standard. Set from the settings, not a MIDI Learn target |
 
 The two **FX HOLD** paddles and **Mic Push-to-Talk (`MicPtt`)** are extra MIDI **actions**, not parameters. Deck A FX HOLD, Deck B
 FX HOLD, and Mic `PTT` bind as momentary actions from their MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
 profile. Hot-cue pads, DVS modes (`dvs_mode`) and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
-no `ParamId` entries — `ParamId::COUNT` is 234 (including the sync, master, key-lock, echo-clock,
+no `ParamId` entries — `ParamId::COUNT` is 237 (including the sync, master, key-lock, echo-clock,
 Mic channel, and Sound System FX Rack controls) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
 the second row at its defaults.

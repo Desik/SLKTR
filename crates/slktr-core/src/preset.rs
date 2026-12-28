@@ -12,7 +12,7 @@ use crate::audio::routing::{
 };
 use crate::midi::mapping::{MappingProfile, MappingTable};
 use crate::midi::presets::validate_preset_name;
-use crate::params::{ParamId, ParamStore};
+use crate::params::{IsolatorMode, ParamId, ParamStore};
 pub use crate::tooltips::{Locale, TooltipMode};
 use crate::track_meta::KeyNotation;
 use serde::de::DeserializeOwned;
@@ -504,6 +504,17 @@ impl Default for MidiSettings {
     }
 }
 
+/// What a deck's top-right knob controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckKnobMode {
+    /// The input trim.
+    #[default]
+    Gain,
+    /// The channel fader, the same control as A VOL or B VOL.
+    Vol,
+}
+
 /// Persisted UI preferences, stored beside the preset and mapping profiles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -576,6 +587,12 @@ pub struct AppSettings {
     /// Opacity percentage (`0..=60`, default `25`) for ghosted muted waveform layers.
     #[serde(default = "default_waveform_ghost_opacity_pct")]
     pub waveform_ghost_opacity_pct: u8,
+    /// Isolator mode of both decks. Older files load as Sound System.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub isolator_mode: IsolatorMode,
+    /// GAIN or VOL on the top-right knob of decks A and B.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub deck_knob_mode: [DeckKnobMode; 2],
 }
 
 impl Default for AppSettings {
@@ -607,6 +624,8 @@ impl Default for AppSettings {
             waveform_color_preset: WaveformColorPresetId::default(),
             waveform_custom_colors: BTreeMap::new(),
             waveform_ghost_opacity_pct: default_waveform_ghost_opacity_pct(),
+            isolator_mode: IsolatorMode::default(),
+            deck_knob_mode: [DeckKnobMode::default(); 2],
         }
     }
 }
@@ -2328,6 +2347,9 @@ mod tests {
             ParamId::MIC_ENABLED,
             ParamId::DECK_A_GAIN,
             ParamId::DECK_B_GAIN,
+            ParamId::DECK_A_FADER,
+            ParamId::DECK_B_FADER,
+            ParamId::ISOLATOR_MODE,
             ParamId::DECK_A_PITCH,
             ParamId::DECK_B_PITCH,
             ParamId::DECK_A_NUDGE,
@@ -2433,6 +2455,9 @@ mod tests {
             ("phones_level", 0.11),
             ("tempo", 200.0),
             ("deck_gain", 9.0),
+            ("deck_a_fader", -6.0),
+            ("deck_b_fader", -12.0),
+            ("isolator_mode", 2.0),
             ("deck_pitch", 5.0),
             ("deck_loop", 0.0),
             ("a_b_loop", 1.0),
@@ -3016,6 +3041,59 @@ mod tests {
             assert_eq!(loaded.locale, Locale::Es);
             assert_eq!(serde_json::to_value(&loaded).unwrap()["theme"], written);
         }
+    }
+
+    #[test]
+    fn old_and_unknown_isolator_and_deck_knob_modes_load_safely() {
+        // A 0.2.1 file has neither field: both load as their defaults and then round-trip.
+        let legacy = json!({
+            "schema_version": SETTINGS_SCHEMA_VERSION,
+            "theme": "reggae",
+            "layout": "single_deck",
+            "dvs_enabled": true
+        });
+        let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.isolator_mode, IsolatorMode::SoundSystem);
+        assert_eq!(parsed.deck_knob_mode, [DeckKnobMode::Gain; 2]);
+        assert_eq!(parsed.theme, Theme::Reggae);
+        assert_eq!(parsed.layout, LayoutMode::SingleDeck);
+        assert!(parsed.dvs_enabled);
+        let round_tripped: AppSettings =
+            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert_eq!(round_tripped, parsed);
+
+        // Saved choices round-trip under stable snake_case names.
+        let chosen = AppSettings {
+            isolator_mode: IsolatorMode::Club,
+            deck_knob_mode: [DeckKnobMode::Vol, DeckKnobMode::Gain],
+            ..AppSettings::default()
+        };
+        let saved = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(saved["isolator_mode"], json!("club"));
+        assert_eq!(saved["deck_knob_mode"], json!(["vol", "gain"]));
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(saved).unwrap(),
+            chosen
+        );
+
+        // Unknown values fall back to the defaults without losing the other settings.
+        let mut unknown = serde_json::to_value(AppSettings {
+            theme: Theme::Roots,
+            layout: LayoutMode::SingleDeck,
+            dvs_enabled: true,
+            locale: Locale::Es,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        unknown["isolator_mode"] = json!("surround");
+        unknown["deck_knob_mode"] = json!(["vol", "mystery"]);
+        let loaded: AppSettings = serde_json::from_value(unknown).unwrap();
+        assert_eq!(loaded.isolator_mode, IsolatorMode::SoundSystem);
+        assert_eq!(loaded.deck_knob_mode, [DeckKnobMode::Gain; 2]);
+        assert_eq!(loaded.theme, Theme::Roots);
+        assert_eq!(loaded.layout, LayoutMode::SingleDeck);
+        assert!(loaded.dvs_enabled);
+        assert_eq!(loaded.locale, Locale::Es);
     }
 
     #[test]
