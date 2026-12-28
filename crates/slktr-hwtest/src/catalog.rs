@@ -261,7 +261,7 @@ pub static TESTS: &[TestDef] = &[
                 ],
             },
             Step {
-                text: "SLKTR will change the isolator mode three times, two seconds apart. It puts your own mode back afterwards.",
+                text: "SLKTR will change the isolator mode three times, two seconds apart. Listen for a click or a gap. Your own mode comes back afterwards.",
                 expected: "The isolator switches between Club, Standard and Sound System, then returns to your mode.",
                 kind: StepKind::Change(Action::IsolatorSweep),
                 help: &[
@@ -271,7 +271,7 @@ pub static TESTS: &[TestDef] = &[
                 ],
             },
             Step {
-                text: "Listen while the isolator mode changes.",
+                text: "Think of the changes you just heard. Choose again to hear them once more.",
                 expected: "No click or gap is heard.",
                 kind: StepKind::Ask {
                     question: "Did you hear a click or a gap when it changed?",

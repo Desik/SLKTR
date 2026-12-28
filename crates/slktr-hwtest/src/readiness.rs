@@ -395,11 +395,7 @@ fn build_gear(
             None
         }
     });
-    let controller = midi
-        .input_port
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+    let controller = connected_controller(midi)
         .map(sanitize_device_name)
         .filter(|name| !name.is_empty());
     let mut told_answers = BTreeMap::new();
@@ -445,6 +441,15 @@ fn target_action(target: &str) -> Option<MidiAction> {
     }
 }
 
+/// The connected MIDI input, unless it is a loopback port. Windows has those by default, and SLKTR
+/// connects to one when nothing else is there.
+fn connected_controller(midi: &MidiStatusResult) -> Option<&str> {
+    midi.input_port
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.to_lowercase().contains("loopback"))
+}
+
 fn detect_facts(
     audio: Option<&AudioStatusResult>,
     devices: &AudioDevicesResult,
@@ -452,11 +457,7 @@ fn detect_facts(
     targets: &MidiTargetsResult,
 ) -> HashSet<Need> {
     let mut facts = HashSet::new();
-    if midi
-        .input_port
-        .as_deref()
-        .is_some_and(|port| !port.trim().is_empty())
-    {
+    if connected_controller(midi).is_some() {
         facts.insert(Need::Controller);
     }
     let volume_fader = |target: &str| {
@@ -949,6 +950,18 @@ mod tests {
             midi: midi_status(Some("RP-8000 MK2"), false),
             targets,
         }
+    }
+
+    #[test]
+    fn a_loopback_port_is_not_a_controller() {
+        let devices = AudioDevicesResult {
+            generation: 1,
+            devices: Vec::new(),
+        };
+        let targets = targets_from_preset("Generic 2-Deck Controller");
+        let midi = midi_status(Some("Default App Loopback (A)"), false);
+        let facts = detect_facts(None, &devices, &midi, &targets);
+        assert!(!facts.contains(&Need::Controller), "{facts:?}");
     }
 
     #[test]
