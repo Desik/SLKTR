@@ -36,7 +36,7 @@ The keys go from the deepest bass to the highest sounds.
 | Cut a band, or bring it back | `1` `2` `3` `4` | `5` `6` `7` `8` |
 | Cut a band while you hold the key | `Z` `X` `C` `V` | `Shift` + `Z` `X` `C` `V` |
 
-With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` control that deck.
+With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` control that deck. In **STANDARD**, `1` and `2` both cut **LOW** on Deck A, and `5` and `6` both cut **LOW** on Deck B.
 
 ## Effects and samples
 
@@ -45,7 +45,7 @@ With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` cont
 | Send to echo (hold) | `D` |
 | Send to reverb (hold) | `F` |
 | Tap the tempo | `B` |
-| Siren (hold) | `S` |
+| Siren (hold, or press to toggle with **LATCH** on) | `S` |
 | Pads 1 to 8 | `Q` `W` `E` `R` `T` `Y` `U` `I` |
 | Pads 9 to 16 | `Shift` + `Q` to `I` |
 
@@ -63,7 +63,7 @@ With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` cont
 | Open or close the queue | `F12` |
 | Mix to the next track now | `F5` |
 
-The library must be open for `Ctrl` + `F`, `Enter`, the arrows, `F8` to `F10` and `F12`.
+The library must be open for `Ctrl` + `F`, `Enter`, the arrows, `F8` to `F10` and `F12`. With two decks on screen, the heading above the load buttons shows **ENTER A** or **ENTER B**; click it to choose the deck for `Enter`. With one deck on screen, the heading says **LOAD**, and `Enter` loads on the deck you see.
 
 ## Window and session
 
@@ -75,8 +75,8 @@ The library must be open for `Ctrl` + `F`, `Enter`, the arrows, `F8` to `F10` an
 | Next skin | `/` |
 | Show or hide the effects | `F1` |
 | Show or hide the sample player | `F2` |
-| MIDI bar | `F6` |
-| Sound presets | `F7` |
+| Open or close the MIDI Learn bar | `F6` |
+| Open the sound presets | `F7` |
 | Full screen | `F11` |
 | Close a window or menu | `Esc` |
 | Close SLKTR on Windows | `Alt` + `F4` |
@@ -88,8 +88,9 @@ The library must be open for `Ctrl` + `F`, `Enter`, the arrows, `F8` to `F10` an
 | Change a knob or fader | Drag it, or turn the wheel over it |
 | Make small changes | Hold `Shift` and turn the wheel |
 | Return a knob or fader to normal | Double-click it |
+| Return a deck volume to 0 dB | Double-click **VOL** on the deck, or its **A VOL** / **B VOL** fader |
 | See what a control does | Hold the pointer over it for a moment |
-| See more actions for a track or crate | Right-click it |
+| See more actions for a track, crate or folder | Right-click it |
 
 These controls do something extra:
 
@@ -100,7 +101,7 @@ These controls do something extra:
 | **Q** | Set the first beat of the bar | |
 | **1/2** and **2x** | Set the start or end of your own loop | |
 | **+** and **−** beside the pitch fader | Nudge while you hold | |
-| Beat jump size | | Go to the previous size |
+| Beat jump size | Go to the next size (4, 8 or 16 beats) | Go to the previous size |
 | Sample pad | Select it without playing | Select it without playing |
 | **MIX** | | Next style |
 

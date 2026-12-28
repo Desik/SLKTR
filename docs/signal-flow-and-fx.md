@@ -13,10 +13,10 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
 ## Full signal path
 
 ```text
-[Deck A: FILE / LIVE] -> Deck Trim -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
-[Deck B: FILE / LIVE] -> Deck Trim -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
+[Deck A: FILE / LIVE] -> GAIN Trim -> Isolator + Kills -> Filter -> A VOL----------+
+[Deck B: FILE / LIVE] -> GAIN Trim -> Isolator + Kills -> Filter -> B VOL----------+
                                                                                    |
-  +--- Pre-Xfade Cue Tap (+ Sampler Cue) --------------------> Headphone Cue Bus   |
+  +--- Pre-Fader Cue Tap (post-isolator, + Sampler Cue) -----> Headphone Cue Bus   |
   |                                                                                v
   |  Crossfader & Deck FX ON/OFF:
   |    * FX OFF -> Clean Bypass (stays audible, no sends/punches) -----------------+---+
@@ -61,9 +61,10 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
 
 ## Decks A/B and LIVE inputs
 
-- Each deck runs either decoded file audio (**FILE**) or a dedicated live capture stream (**LIVE**) through a deck gain stage, a 4-way Linkwitz-Riley (LR4) isolator (**Sub**, **Bass**, **Mids**, **Tops**) with latching kills and momentary holds, and a per-deck filter.
+- Each deck runs either decoded file audio (**FILE**) or a dedicated live capture stream (**LIVE**) through **GAIN** (trim, `-12` to `+12 dB`, 0 dB at 12 o'clock), a 4-way Linkwitz-Riley (LR4) isolator with latching kills and momentary holds, a per-deck filter, and **A VOL** or **B VOL** (silent to `0 dB`). **GAIN** is before the isolator and your headphones. **A VOL** and **B VOL** are after the isolator and your headphones, with the crossfader. A closed volume fader also silences that deck's FX sends and punch taps.
+- The isolator follows the [isolator mode](decks-and-mixing.md#choose-the-isolator-mode). **SYSTEM** splits at 90, 300 and 3000 Hz, **CLUB** at 250, 1000 and 3500 Hz, and **STANDARD** at 300 and 3000 Hz. Band gain stops at `+12 dB` in **SYSTEM** and `+6 dB` in **CLUB** and **STANDARD**. In **STANDARD**, **LOW** joins the first two bands (the 90 Hz split stays inside it) and the fourth knob in the mixer is **FILTER**.
 - Turning **FX OFF** on a deck routes that deck straight to **Clean Bypass**: it stays audible through the crossfader and still ducks under Mic Talkover, while its echo/reverb sends, punch taps, Dub Filter, and Color Filter are bypassed.
-- **Headphone Cue** taps each deck post-isolator, before the channel fader, crossfader and FX gate, mixed with headphone-only sampler pad cue audition.
+- **Headphone Cue** taps each deck post-isolator, before the deck filter, channel fader, crossfader and FX gate, mixed with headphone-only sampler pad cue audition.
 
 ## Mic Channel
 

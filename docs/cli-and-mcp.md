@@ -1,6 +1,6 @@
 ---
 title: Command Line and AI Assistants
-description: Control SLKTR decks, Mic Channel, FX Rack, audio routing, DVS (including Sticker Lock), MIDI, tooltip settings and updates via slktr-cli, JSON-RPC IPC, and slktr-mcp.
+description: Control SLKTR decks, Mic Channel, FX Rack, audio routing, DVS (including Sticker Lock), MIDI, tooltip and isolator settings, updates and equipment tests via slktr-cli, JSON-RPC IPC, and slktr-mcp.
 order: 13
 ---
 
@@ -37,16 +37,16 @@ There are 15 top-level commands:
 | --- | --- | --- |
 | `ping` | Yes | Check that SLKTR is running and show its version and process ID. |
 | `status` | Yes | Show the app, both decks, Mic, FX, audio, tooltip settings and cached update summaries. |
-| `settings` | Yes | Read or change tooltip detail and tooltip language (`en` or `es`). |
+| `settings` | Yes | Read or change tooltip detail, tooltip language (`en` or `es`) and isolator mode. |
 | `update` | Yes | Show the cached update result, or use `--check` for a fresh check. |
 | `reload` | Yes | Make SLKTR re-read `library.db`. |
 | `deck` | Yes | Show, load, play, pause, cue, beat jump or Instant Double a deck. |
 | `mic` | Yes | Read or change Mic Channel settings. |
 | `fx` | Yes | Read or change Sound System FX Rack settings. |
-| `audio` | Yes | List audio devices and read or change routing. |
+| `audio` | Yes | List audio devices and read or change routing, sample rate, buffer and booth level. |
 | `dvs` | Yes | Read or change timecode vinyl settings, calibrate and read telemetry. |
 | `midi` | Yes | Read or change MIDI ports and settings, show incoming messages, learn controls and manage presets. |
-| `test` | Yes | Check SLKTR with your own equipment, one step at a time. See [Test Your Equipment](equipment-tests.md). |
+| `test` | Guided tests: yes. List and report: no. | Check SLKTR with your own equipment, one step at a time. See [Test Your Equipment](equipment-tests.md). |
 | `library` | Either way | Scan, analyze, search and tag the library. |
 | `crates` | Without the app | List static crates and their tracks. |
 | `smart-crates` | Without the app | List Smart Crates and the tracks they match. |
@@ -76,7 +76,7 @@ slktr-cli deck double a                   # copies Deck A onto Deck B (or pass t
 
 `deck load` waits for decoding to finish and returns an error if decoding fails, leaving the previous track intact. SLKTR refuses to load onto a playing deck or a **LIVE** deck.
 
-`deck status` also shows the deck's mixer channel: **GAIN**, volume (`-60 dB` is silent), sound bands, headphone cue and, on **LIVE**, the **RIAA**, **HPF**, **WIDTH** and **BUFFER** settings. If the isolator mode or **KILL** lowers a band, the stored value is shown too. `status` also shows recording, AutoDJ, the **ENTER** deck and headphone **SPLIT**. These are read-only here.
+`deck status` also shows the deck's mixer channel: **GAIN**, volume (silent at `-60 dB`, up to `0 dB`), sound bands, headphone cue and, on **LIVE**, the **RIAA**, **HPF**, **WIDTH** and **BUFFER** settings. If the isolator mode or **KILL** lowers a band, the stored value is shown too. `status` also shows recording, AutoDJ, the **ENTER** deck and headphone **SPLIT**. These are read-only here.
 
 #### App settings
 
@@ -238,7 +238,7 @@ slktr-cli midi preset save "My Club Setup" --overwrite
 
 `midi set` needs at least one of `--input <PORT>`, `--output <PORT>`, `--feedback <on|off>` and `--soft-takeover <on|off>`. Use `auto` to let SLKTR choose a port.
 
-`midi monitor` shows each control you move, the setting it is mapped to, the old and new value, and `waiting` while **PICKUP** holds the control back. It changes nothing. With `--json`, it prints one JSON document per line.
+`midi monitor` shows each control you move, its value, the setting it is mapped to and the new value. It prints `waiting for pickup` while **PICKUP** holds the control back. It changes nothing. With `--json`, it prints one JSON document per line; each event also has the value before the message.
 
 `midi learn start` returns at once. Move the control, then check `midi learn status`. `--timeout` is `1` to `600000` ms; without it, SLKTR waits until you cancel.
 
@@ -317,7 +317,7 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | FX | `fx.status` | `{}` | Tape Echo, Reverb, master return and per-source sends. |
 | FX | `fx.set` | Partial `FxSetParams` | At least one field; validates ranges and returns the resulting FX status. |
 | Audio | `audio.devices` | `{ refresh?: bool }` | 10 s timeout. `refresh` starts a background scan and returns at once with `generation` and the cached `devices`. Call again for the finished list. |
-| Audio | `audio.status` | `{}` | Streams, routing, `system_default`, hot-plug state, `xruns`, `device_generation` and optional `last_error`. `xruns` counts output dropouts since SLKTR started. On Windows with System Default it is a minimum. |
+| Audio | `audio.status` | `{}` | Streams, routing, `system_default`, hot-plug state, `xruns`, `device_generation` and optional `last_error`. `xruns` counts output dropouts since SLKTR started. On Windows it works with ASIO and normal devices; with System Default it is a minimum. |
 | Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. `sample_rate` accepts `44100` or `48000`, and a rate change is refused while a recording is running. |
 | DVS | `dvs.status` | `{}` | `{ dvs_enabled, deck_a, deck_b }`. Each deck includes mode, effective mode, format, RIAA, gain, threshold, `lead_in_seconds`, `lead_in_offset_secs`, channel swap, signal-loss policy, hold time, auto-relock, lock state, signal quality and calibration state. |
 | DVS | `dvs.set` | `{ deck, ... }` | At least one setting besides `deck`. `dvs_enabled` applies to the whole app; `false` returns both decks to `int`. A mode other than `int` is rejected while DVS is off unless the same call sets `dvs_enabled: true`. `lead_in_offset_secs` is `0` to `3600` (values outside the range are limited to the nearest end) and affects ABS only. Returns the deck's status. |

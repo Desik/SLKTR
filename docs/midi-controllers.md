@@ -37,14 +37,14 @@ Choosing a preset replaces your current setup. Export yours first if you want to
 3. Move the knob or fader, or press the button on your controller. The bar shows **MAPPED**.
 4. Repeat for other controls, then click **EXIT** or press `Esc`.
 
-SLKTR saves each one at once, and your controller keeps working while you assign.
+SLKTR saves each one at once, and your controller keeps working while you assign. A newly assigned sound band knob is normal (0 dB) when it points straight up (CC 64).
 
 While the **MIDI** bar is open, click the control on screen and press `Backspace` to remove its assignment.
 
 ![The MIDI bar with five numbered controls](images/midi-learn.webp)
 
 1. **Preset.** Click to open the list and choose a setup.
-2. **PICKUP.** When this is on, a knob does nothing until it reaches the value on screen. Turn it on if values jump when you change presets or decks. A knob or fader that has not reached that value does not stop AutoDJ either.
+2. **PICKUP.** When this is on, a knob does nothing until it reaches the value on screen. Turn it on if values jump when you change presets or decks. A knob or fader that has not reached that value does not stop AutoDJ either. Each control picks up on its own, so two controls on one setting do not make it jump. A mode change, a new preset, a new assignment or a reconnected controller makes the controls it affects pick up again.
 3. **LED.** Lets SLKTR switch the lights on your controller.
 4. **CLEAR.** Removes the assignment from the control you selected.
 5. **EXIT.** Closes the bar.
@@ -61,9 +61,10 @@ The buttons between **CLEAR** and **EXIT** manage your setup:
 
 In 0.2.1, **GAIN** and the deck volume were one control. SLKTR now has two, so it updates older setups when it loads them:
 
-- A fader or knob on a deck's **GAIN** now moves **A VOL** or **B VOL**. To use it for **GAIN** again, assign it again.
+- A fader or normal knob on a deck's **GAIN** now moves **A VOL** or **B VOL**. To use it for **GAIN** again, assign it again.
 - An endless knob on **GAIN** stays on **GAIN**.
 - The sound band knobs of the generic preset are now normal when they point straight up. Other setups keep their old positions.
+- The **8-Fader Console** preset keeps its faders and their positions, with 0 dB at 72% of the travel. Its CC 2 now moves **B VOL**.
 
 ## If something does not work
 
@@ -81,7 +82,7 @@ These tasks need the [command line](cli-and-mcp.md#midi-controllers-requires-slk
 
 ### Choose the device
 
-SLKTR prefers Akai and Reloop controllers, then uses the first one it finds. To choose another:
+SLKTR prefers MIDI Mix, Akai and Reloop controllers, then uses the first one it finds. To choose another:
 
 ```powershell
 slktr-cli midi ports

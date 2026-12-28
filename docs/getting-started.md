@@ -68,6 +68,8 @@ SLKTR does not move or change your files. If you use Rekordbox, Serato or playli
 
 ## Play your first mix
 
+Tracks load paused. Start them with **PLAY**, `Space` on Deck A or `K` on Deck B.
+
 1. Double-click a track. It loads on an empty deck.
 2. Double-click another one. It loads on the other deck.
 3. Click **A** beside the crossfader, then press `Space` to play Deck A.
@@ -98,5 +100,6 @@ If the echo gets out of hand, press **FX KILL**.
 - [Decks and Mixing](decks-and-mixing.md) covers cues, loops and headphones.
 - [Audio Setup](audio-setup.md) helps with interfaces and headphones.
 - [Keyboard and Mouse](keyboard-and-mouse.md) lists every shortcut.
+- [Test Your Equipment](equipment-tests.md) checks your interface, headphones, controller and turntables.
 
 For the whole manual on your computer, open the menu (`☰`) and choose **HELP / MANUAL** in the **GENERAL** section. SLKTR opens `Manual.html`. If that file is missing, it opens the online manual.

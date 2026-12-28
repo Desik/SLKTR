@@ -34,7 +34,7 @@ SLKTR has five: **Default**, **Heavy Dub**, **Siren / FX Ready**, **Sound System
 
 | Choice | What it does |
 | --- | --- |
-| **New** | Starts from the default sound and saves it as a file. |
+| **New** | Starts from the default sound and saves it as a file. Your **User** sound does not change. |
 | **Save** | Keeps the current sound as **User**. If you saved one before, SLKTR asks before replacing it. |
 | **Load** | Brings back **User**. |
 | **Export** / **Import** | Saves the sound as a file to share or keep, or opens one. Your **User** sound does not change. |
@@ -42,7 +42,7 @@ SLKTR has five: **Default**, **Heavy Dub**, **Siren / FX Ready**, **Sound System
 
 A preset changes the echo, reverb, filters, siren, glue, and the effect amounts for decks and pads. It also changes the microphone's sound, but never turns the microphone on.
 
-It does not touch your tracks, cues, loops, pitch, sound bands, crossfader, master volume or headphones.
+It does not touch your tracks, cues, loops, pitch, **GAIN**, **A VOL**, **B VOL**, sound bands, crossfader, master volume or headphones.
 
 ## Favorite effect presets
 
@@ -94,6 +94,7 @@ On Windows, paste the folder name into the address bar of File Explorer.
 | `preset.json` | Your saved sound preset |
 | `mapping.json` and `midi` | Your controller setups |
 | `update_check.json` | The result of the last update check |
+| `equipment-tests` | Test results, an unfinished test, settings to put back, and the last five safety copies |
 | `asio_starting.lock` | Present while SLKTR starts your saved ASIO driver (Windows) |
 | `asio_skipped.lock` | Present while SLKTR skips a saved ASIO driver (Windows) |
 

@@ -102,7 +102,7 @@ Choose **THRU**. The record goes through the deck's sound bands, effects and cro
 
 Remember to choose **LINE** or **RIAA** in the calibration window.
 
-You can also play normal records without **ENABLE DVS**, on a **LIVE** deck. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
+You can also play normal records without **ENABLE DVS**, on a **LIVE** deck. The **RIAA** button between **HPF** and **WIDTH** corrects the sound for a turntable on a line input. It is off each time SLKTR starts, and **RESET** turns it off. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
 
 ### Match a sticker on your record
 
@@ -141,5 +141,7 @@ The ring on the platter shows what is going on:
 
 - **Sticker Lock is not tested on a real turntable yet.** We tested it with simulated sound only.
 - **ABS does not work with Traktor MK2 records.** Use **REL**.
-- **Unplugging is not tested on a real interface yet.** We tested it with simulated devices only. If a turntable does not come back, set the deck to **INT**, then choose your mode again.
+- **Unplugging is tested with simulated devices only.** After you plug a turntable back in, SLKTR finds it within a few seconds. It waits for the same input device. If Windows gives the interface a new ID on another USB port, choose its input again in the audio window.
+- **A LIVE deck whose input is lost goes to FILE.** It stays on **FILE**. Plug the device in and click **LIVE** again.
+- **GAIN on a LIVE deck adds at most 12 dB.** **RIAA** corrects the sound but not the level, so a quiet cartridge needs gain from the interface or a phono preamp.
 - **Some settings have no button yet:** the lead-in, the hold time and automatic re-lock. Set them from the [command line](cli-and-mcp.md#dvs-timecode-requires-slktr-open).

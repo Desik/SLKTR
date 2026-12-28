@@ -142,6 +142,7 @@ See [the picture of this view](the-screen.md#isolator-view).
 | **FALLBACK** | Your chosen microphone is missing, so SLKTR uses another one. |
 | **NO DEV** | SLKTR found no microphone. |
 | **LOST** | The microphone was unplugged. |
+| **ERR** | SLKTR could not open the microphone. |
 
 ### Turn the music down while you talk
 

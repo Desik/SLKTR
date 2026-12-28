@@ -77,6 +77,8 @@ The buffer is a small store of sound. A smaller one reacts faster. A larger one 
 
 Sizes your device cannot use are dimmed. If none of the sizes is selected, the device chooses the buffer. Your interface and its driver add a little more delay.
 
+On Windows, `slktr-cli audio status` shows the dropout count for your output. It works with ASIO and with normal Windows devices. With **System Default** the count is a minimum, because SLKTR cannot see very short gaps there.
+
 ## Sample rate
 
 Open the audio window and choose **44.1 kHz** or **48 kHz** in the **RATE** row. The default is **48 kHz**.
@@ -132,9 +134,9 @@ A turntable is much quieter than other equipment, and its sound needs correcting
 | How you connect it | What to choose |
 | --- | --- |
 | Into a **PHONO** input, or through a phono preamp | Nothing more to do. |
-| Straight into a **LINE** input | Turn up the gain on your interface. Then turn on **RIAA** on the **LIVE** deck, between **HPF** and **WIDTH**. |
+| Straight into a **LINE** input | Turn up the gain on your interface. Then turn on **RIAA** on the **LIVE** deck, between **HPF** and **WIDTH**. **RIAA** is off each time SLKTR starts, and **RESET** turns it off. |
 
-**RIAA** corrects the sound but does not make it much louder, so the interface must supply the gain. If the sound stays too quiet, use a phono preamp, or play the record in **THRU**, which has more input gain. See [Timecode Vinyl](timecode-vinyl.md#play-a-normal-record).
+**RIAA** corrects the sound but does not make it much louder. **GAIN** on a **LIVE** deck adds at most 12 dB, so the interface must supply the gain. If the sound stays too quiet, use a phono preamp, or play the record in **THRU**, which has more input gain. See [Timecode Vinyl](timecode-vinyl.md#play-a-normal-record).
 
 Never use both a phono preamp and **RIAA**. The bass would be far too loud.
 
@@ -146,9 +148,11 @@ If you hear a hum, connect the turntable's ground wire.
 | --- | --- | --- |
 | Main output | Pauses the music and uses your computer's default output. | Plug it in again. SLKTR goes back to it. Then press **PLAY**. |
 | Headphones or booth | The main mix keeps playing. | Plug it in again. SLKTR goes back to it. |
-| A **LIVE** deck's input | Changes the deck to **FILE**. | Plug it in, then click **LIVE**. |
+| A **LIVE** deck's input | Changes the deck to **FILE** and keeps it there. | Plug it in, then click **LIVE**. |
 | A turntable on **ABS**, **REL** or **THRU** | Tells you the input is lost, and does what you chose in **SIGNAL LOSS**. | Plug it in again. SLKTR finds it within a few seconds. Use the same USB port if you can. |
 | Microphone | Turns the microphone off. The decks keep playing. | Plug it in and turn the microphone on again. |
+
+If Windows gives an interface a new ID on another USB port, choose the turntable's input device again in the audio window.
 
 SLKTR remembers your choices. A badge in the audio window shows the state:
 

@@ -15,12 +15,12 @@ This chapter covers the two decks and how to mix from one to the other. To find 
 | Double-click a track in the library | It loads on an empty deck, or on a paused one if both hold a track. |
 | Drag a track from the library or queue to a deck | It loads on that deck. |
 | Click **A** or **B** beside a track | It loads on that deck. |
-| Select a track and press `Enter` | It loads on the deck shown in the **ENTER** heading of the library. Click the heading to change the deck. |
+| Select a track and press `Enter` | It loads on the deck shown in the **ENTER** heading of the library. With two decks on screen, click the heading to change the deck. |
 | Drop a file from your computer onto a deck | It loads on that deck. SLKTR also adds it to your library. |
 
-The track always waits until you press **PLAY**. Only **PREV** and **NEXT** on a deck, and AutoDJ, start a track for you.
+The track always waits until you press **PLAY**. Only **PREV** and **NEXT** on a deck, and AutoDJ, start a track for you. If you pick another track while one is still loading, the newest one loads.
 
-If the deck is already playing, SLKTR asks before it replaces the track. If you confirm, the deck stops and the new track waits.
+If the deck is already playing, or it is on **LIVE** and on, SLKTR asks before it replaces the track. If you confirm, the deck stops and the new track waits. On a **LIVE** deck, it also switches to **FILE**.
 
 You can play WAV, MP3, FLAC, M4A, AAC, Ogg, Opus and AIFF files. A track can be about 46 minutes long. Split longer recordings into parts.
 
@@ -100,10 +100,10 @@ Each track has four hot cues. SLKTR saves them with the track.
 ## Repeat a part with a loop
 
 1. Click **1/2** or **2x** to choose the length: 1, 2, 4, 8, 16 or 32 beats.
-2. Click the middle button to start the loop.
+2. Click the middle button, or press `N` for Deck A or `Shift` + `N` for Deck B, to start the loop.
 3. Click it again to carry on with the track.
 
-You can change the length while the loop plays. The track needs to be analyzed first.
+You can change the length while the loop plays. The track needs to be analyzed first. With one deck on screen, `N` uses that deck. Auto loop needs a track, so it does nothing on a **LIVE** deck.
 
 To choose the exact start and end yourself:
 
@@ -124,23 +124,25 @@ Each deck has four sound bands: **SUB**, **BASS**, **MIDS** and **TOPS**. You ca
 
 The keys go from the lowest band to the highest.
 
-Set **GAIN** so both decks sound equally loud. It changes the level before the sound bands and your headphones, from -12 to +12 dB. If **CLIP** lights up, turn something down, then click the light to reset it.
+Set **GAIN** so both decks sound equally loud. It changes the level before the sound bands and your headphones, from -12 to +12 dB. Normal is straight up. If **CLIP** lights up, turn something down, then click the light to reset it.
 
-**A VOL** and **B VOL** are the volume of each deck. Press `Tab` to see them, or choose **VOL** above the deck's top-right knob. Turning one down also stops that deck's sound from reaching the effects, but you still hear the deck in your headphones.
+**A VOL** and **B VOL** are the volume of each deck, from silent to normal (0 dB). Press `Tab` to see them, or choose **VOL** above the deck's top-right knob. SLKTR remembers the switch. Turning a volume fader down also stops that deck's sound from reaching the effects, but you still hear the deck in your headphones.
+
+A **LIVE** deck has no **GAIN | VOL** switch. When its volume is down and its fader is hidden, a yellow **A VOL** or **B VOL** label appears under **GAIN**. Click it to close the library and show the fader.
 
 > **Try it:** hold `X` to take the bass out of Deck A. Release it on the first beat of the next bar.
 
 ## Choose the isolator mode
 
-Open the menu (`☰`) and choose a mode in the **ISOLATOR** row. It changes both decks, and SLKTR remembers it.
+Open the menu (`☰`) and choose a mode in the **ISOLATOR** row in the **GENERAL** section. It changes both decks, and SLKTR remembers it.
 
-| Mode | Bands | Most boost |
-| --- | --- | --- |
-| **SYSTEM** (Sound System) | **SUB**, **BASS**, **MIDS**, **TOPS** | +12 dB |
-| **CLUB** | **LOW**, **LO-MID**, **HI-MID**, **HIGH** | +6 dB |
-| **STANDARD** | **LOW**, **MID**, **HIGH** | +6 dB |
+| Mode | Bands | Splits | Most boost |
+| --- | --- | --- | --- |
+| **SYSTEM** (Sound System) | **SUB**, **BASS**, **MIDS**, **TOPS** | 90, 300 and 3000 Hz | +12 dB |
+| **CLUB** | **LOW**, **LO-MID**, **HI-MID**, **HIGH** | 250, 1000 and 3500 Hz | +6 dB |
+| **STANDARD** | **LOW**, **MID**, **HIGH** | 300 and 3000 Hz | +6 dB |
 
-In **STANDARD**, **LOW** covers both **SUB** and **BASS**, so the first two band keys do the same thing. The fourth knob in the mixer becomes **FILTER**.
+In **STANDARD**, **LOW** covers both **SUB** and **BASS**, so the first two band keys do the same thing. The fourth knob in the mixer becomes **FILTER**. A controller knob or fader assigned to **SUB** does nothing in **STANDARD**; use the one assigned to **BASS** for **LOW**.
 
 Your settings for each band stay stored when you change mode. A band above +6 dB plays at +6 dB in **CLUB** and **STANDARD**, and goes back to its own level in **SYSTEM**.
 
@@ -211,7 +213,7 @@ It does not work with one deck on screen, with a **LIVE** deck or during an auto
 
 Click **LIVE** on a deck to play sound from an input on your audio interface. The sound goes through the same bands, effects and crossfader as a file.
 
-![A deck on LIVE with nine numbered controls](images/deck-live.webp)
+![A deck on LIVE with ten numbered controls](images/deck-live.webp)
 
 1. **FILE / LIVE.** Switch back to **FILE** to play music from your library.
 2. **Waveform and level meters.** Show the sound coming in.
@@ -220,10 +222,13 @@ Click **LIVE** on a deck to play sound from an input on your audio interface. Th
 5. **ON / OFF and MUTE.** Stop listening to the input, or silence it for a moment.
 6. **Quick settings.** Ready-made settings for a cable from another program, a turntable, a microphone or a clean line. The icons beside them save or reset your own.
 7. **HPF.** Removes deep rumble.
-8. **WIDTH.** Makes the sound narrower or wider. **0%** is mono.
-9. **BUF.** Turn it down for less delay, or up to stop crackles.
+8. **RIAA.** Corrects the sound of a turntable on a line input. Leave it off with a phono input or preamp. It is off each time SLKTR starts.
+9. **WIDTH.** Makes the sound narrower or wider. **0%** is mono.
+10. **BUF.** Turn it down for less delay, or up to stop crackles.
 
-The **RIAA** button between **HPF** and **WIDTH** corrects the sound of a turntable on a line input. Leave it off with a phono input or preamp. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
+**RIAA** works without **ENABLE DVS**. It corrects the tone, not the level. **GAIN** adds at most 12 dB, so a turntable on a line input needs more gain from your interface. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
+
+If the input device of a **LIVE** deck is unplugged, the deck switches to **FILE**. Plug it in and click **LIVE** again.
 
 To control your digital tracks with special records, see [Timecode Vinyl](timecode-vinyl.md).
 
@@ -233,5 +238,5 @@ Press `\` to show one large deck. This suits playing one tune after another and 
 
 ![The window with one large deck and the mixer](images/one-deck.webp)
 
-- `Space`, `1` to `4` and `Z` `X` `C` `V` control the deck on screen.
+- `Space`, `N`, `1` to `4` and `Z` `X` `C` `V` control the deck on screen.
 - **MIX** brings in the next track. SLKTR loads it on the hidden deck, mixes, then shows it.

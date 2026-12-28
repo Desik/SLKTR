@@ -47,7 +47,7 @@ Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered picture
 
 - **Start here:** [Install and first mix](https://slktr.app/docs/getting-started/) · [The screen, part by part](https://slktr.app/docs/the-screen/)
 - **Playing:** [Decks and mixing](https://slktr.app/docs/decks-and-mixing/) · [Library, crates and AutoDJ](https://slktr.app/docs/library-and-autodj/) · [Effects, microphone and sampler](https://slktr.app/docs/mic-effects-and-sampler/)
-- **Your equipment:** [Audio setup](https://slktr.app/docs/audio-setup/) · [Timecode vinyl](https://slktr.app/docs/timecode-vinyl/) · [MIDI controllers](https://slktr.app/docs/midi-controllers/)
+- **Your equipment:** [Audio setup](https://slktr.app/docs/audio-setup/) · [Timecode vinyl](https://slktr.app/docs/timecode-vinyl/) · [MIDI controllers](https://slktr.app/docs/midi-controllers/) · [Test your equipment](https://slktr.app/docs/equipment-tests/)
 - **Help:** [Troubleshooting](https://slktr.app/docs/troubleshooting/) · [Keyboard and mouse](https://slktr.app/docs/keyboard-and-mouse/) · [Settings, updates and files](https://slktr.app/docs/settings-and-files/)
 - **Technical:** [Signal flow](https://slktr.app/docs/signal-flow-and-fx/) · [Command line and AI assistants](https://slktr.app/docs/cli-and-mcp/)
 
@@ -123,7 +123,7 @@ Your system needs:
 
 **Sort by riddim.** Right-click a track and choose **Edit Tags / Riddim...** to set its genre, riddim and tags. A Smart Crate then gathers every track that matches your BPM, key, genre, riddim or tag rules.
 
-**Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds moved files from imported crates. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+**Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds music files that you moved. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads. Hold `Shift` and click **Q** to set the first beat of the bar. You also get beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator.
 
@@ -310,13 +310,14 @@ cargo run -p slktr --release --locked
 cargo run -p slktr --release --locked -- --autoplay
 ```
 
-The workspace has six crates in `crates/`:
+The workspace has seven crates in `crates/`:
 
 | Crate | Contents |
 | --- | --- |
 | `slktr-core` | Library and its database, analysis, importers, MIDI and audio DSP |
 | `slktr-ipc` | Protocol, server and client for the local and TCP connection |
 | `slktr-ui` | Shared UI controls and skins: buttons, knobs, faders, meters, waveforms, popovers and scroll bars |
+| `slktr-hwtest` | The guided equipment tests, their measurements and reports, used by the command line tool and the MCP server |
 | `slktr-app` | The desktop app (`slktr`) |
 | `slktr-cli` | The command line tool |
 | `slktr-mcp` | The MCP server |
@@ -332,7 +333,7 @@ WASAPI stays the default output on Windows in the default build. To compile the 
 
 ### UI gallery
 
-`slktr-ui` has a standalone gallery with **CONTROLS** and **WAVEFORMS** tabs. It shows the knobs, faders, meters, waveforms and all four skins without building the audio engine, library or MIDI code:
+`slktr-ui` has a standalone gallery with four tabs: **CONTROLS**, **WAVEFORMS**, **MODULES** and **MORPH / GRID**. It shows every control, complete modules and responsive layouts in all four skins without building the audio engine, library or MIDI code:
 
 ```sh
 cargo run -p slktr-ui --example gallery
@@ -346,7 +347,7 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-gallery.ps1
 powershell -ExecutionPolicy Bypass -File scripts/dev-gallery.ps1 -Snap gallery.png -Tree gallery.json -Size 1360x720 -Scale 1 -At 0.5 -Once
 ```
 
-Set `SLKTR_GALLERY_THEME` to `matte`, `reggae`, `preamp` or `roots` to choose a skin, and `SLKTR_GALLERY_TAB=waveforms` to open the **WAVEFORMS** tab.
+Set `SLKTR_GALLERY_THEME` to `matte`, `reggae`, `preamp` or `roots` to choose a skin, and `SLKTR_GALLERY_TAB` to `waveforms`, `modules` or `morph` to open that tab.
 
 ### Windows
 
@@ -436,10 +437,10 @@ be opened, the UI starts with a silent output so controls and headless tooling r
 ## Signal path
 
 ```
-Deck A/B source (FILE or LIVE) ─► deck gain ─► 4-way LR4 isolator ─► band gain/kill
-    ├─ per-deck cue tap (post-isolator, pre-crossfader, pre-FX gate)
-    ├─ FX ON  ─► dry + post-isolator echo/reverb sends ─► crossfader ─► music sum
-    └─ FX OFF ─► clean dry bypass (deck stays audible; sends and punch taps are removed)
+Deck A/B source (FILE or LIVE) ─► trim (GAIN) ─► 4-way LR4 isolator ─► band gain/kill
+    ├─ per-deck cue tap (post-isolator, before the channel fader, crossfader and FX gate)
+    ├─ FX ON  ─► dry + post-isolator echo/reverb sends ─► channel fader ─► crossfader ─► music sum
+    └─ FX OFF ─► clean dry bypass ─► channel fader ─► crossfader (deck stays audible; no sends or punch)
 
 music sum + punch taps + siren dry + sample pads
     ─► dub filter (music-only or master) ─► Color Filter (processed path only)
@@ -473,7 +474,7 @@ its channel and message number. Click the control again to remap it, or click aw
 selection.
 
 Learned bindings include the MIDI channel (1–16). Mapping schema 3 adds 14-bit controls, relative
-encoders, soft takeover and LED rules. Schema 1 and 2 profiles still load; entries without a channel match every channel. Relearn both sides of a dual-deck
+encoders, soft takeover and LED rules. Since 0.2.2, a file that was saved before the volume faders existed is updated when it loads: controls on `deck_gain` move to `deck_a_fader` and `deck_b_fader`, and endless encoders stay on the trim. Schema 1 and 2 profiles still load; entries without a channel match every channel. Relearn both sides of a dual-deck
 controller if an older mapping combined them.
 
 ### MIDI parameter reference

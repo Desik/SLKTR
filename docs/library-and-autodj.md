@@ -14,7 +14,7 @@ Press `Tab` to open or close the library. SLKTR never moves, changes or deletes 
 - **Some files:** drop them on the library, a crate or the queue.
 - **Another DJ app:** click **IMPORT**. See [Bring your crates from another app](#bring-your-crates-from-another-app).
 
-You added new music to a folder? Right-click the folder in the list on the left and choose **Rescan Folder**. To take a folder out of the library, choose **Remove Folder**.
+You added new music to a folder? Right-click the folder in the list on the left and choose **Rescan Folder**. Tracks that are away at that moment keep their cues, beat grid and tempo. To take a folder out of the library, choose **Remove Folder**.
 
 ## Bring your crates from another app
 
@@ -26,9 +26,9 @@ You added new music to a folder? Right-click the folder in the list on the left 
 
 Your imported lists appear under **IMPORTED**.
 
-If a track shows **MISSING**, the file has moved. Click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it finds, from your folders and from other apps. Each track keeps its cues, tags, crates and place in the queue.
+If a track shows **MISSING**, the file has moved. Click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it finds, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
 
-SLKTR compares the size or length too, and skips a track when no file is a certain match. It also skips a file that is already in your library with its own cues, tags or crates. The bottom line shows how many tracks it fixed and skipped.
+SLKTR compares the size and length too, and skips a track when no file is a certain match. It also skips a file that is already in your library with its own cues, tags, crates, place in the queue or on a deck. The bottom line shows how many tracks it fixed and skipped. The new folder is not added to the sidebar. Add it to see its tracks there; they are not added twice.
 
 ## Analyze your music
 
@@ -38,7 +38,7 @@ SLKTR needs to know the tempo and key of a track to sync, loop and find matches.
 2. Click **ANALYZE**. The bottom line shows the progress.
 3. Click **CANCEL** if you want to stop. Finished tracks keep their results.
 
-If a tempo is shown at half or double speed, right-click the track and choose **×0.5** or **×2** beside **BPM**. **×1** goes back. This also works on several selected tracks.
+If a tempo is shown at half or double speed, right-click the track and choose **×0.5** or **×2** in the **BPM** row. **×1** goes back. This also works on several selected tracks.
 
 SLKTR skips tracks it has already analyzed. You can keep playing while it works.
 
@@ -76,7 +76,7 @@ Right-click a crate to rename, analyze or delete it. Deleting a crate does not d
 
 ## Let a crate fill itself
 
-A smart crate collects every track that fits your rules. New tracks join it as soon as SLKTR has analyzed them.
+A smart crate collects every track that fits your rules. New tracks join it as soon as SLKTR has analyzed them. During a long **ANALYZE** run, a count in the sidebar can be up to two seconds behind.
 
 1. Click **+** beside **SMART CRATES**.
 2. Give it a name and add your rules.
@@ -125,23 +125,26 @@ If you drop a folder on the queue, its music goes to the library only, so it can
 
 SLKTR loads the next track, waits for the end of this one and mixes them. It plays the queue first. When the queue is empty, it continues down the list you have open. It skips tracks that are missing or already played.
 
+AutoDJ fades the outgoing deck with its volume fader, not **GAIN**. If the next deck's volume is turned down, the bottom line warns you.
+
 ### Take over
 
-Move the crossfader. **AUTO** turns off and you are in control. The bottom line shows **MANUAL TAKEOVER**. Changing a deck's gain, pitch or sound bands does the same.
+Move the crossfader. **AUTO** turns off and you are in control. The bottom line shows **AUTO: MANUAL TAKEOVER**. Changing a deck's **GAIN**, volume fader, pitch or sound bands does the same.
 
-Click **AUTO** again to hand control back.
+With **PICKUP** on, a control that has not reached the value on screen does not stop AutoDJ. Click **AUTO** again to hand control back.
 
 ### Choose how AutoDJ works
 
 Click the arrow beside **AUTO**.
 
-![The AutoDJ settings with three numbered parts](images/autodj-settings.webp)
+![The AutoDJ settings with four numbered parts](images/autodj-settings.webp)
 
 1. **Type.** See the table below.
 2. **Trim silence.** Skips the silence at the start and end of tracks.
-3. **Next.** The track that plays next, or the reason AutoDJ is waiting.
+3. **PLAYED.** How many tracks have played in this session. AutoDJ skips them. Click **CLEAR** to let it play them again.
+4. **Next.** The track that plays next, or the reason AutoDJ is waiting.
 
-**PLAYED** shows how many tracks have played in this session. AutoDJ skips them. Click **CLEAR** to let it play them again.
+A track counts as played when it starts to play, not when it loads. The track that is playing now stays marked after **CLEAR**.
 
 | Type | What it does |
 | --- | --- |
@@ -156,10 +159,10 @@ The style and length come from the [mix settings](decks-and-mixing.md#choose-how
 
 | Message | What to do |
 | --- | --- |
-| **DECK PAUSED** | Start a deck. |
-| **LOOP ACTIVE** | Turn off the loop. |
-| **LIVE INPUT** | Switch both decks to **FILE**. |
-| **NO NEXT TRACK** | Add tracks to the queue, open a crate with tracks you have not played, or [clear **PLAYED**](#choose-how-autodj-works). |
+| **AUTO: DECK PAUSED** | Start a deck. |
+| **AUTO: LOOP ACTIVE** | Turn off the loop. |
+| **AUTO: LIVE INPUT** | Switch both decks to **FILE**. |
+| **AUTO: NO NEXT TRACK** | Add tracks to the queue, open a crate with tracks you have not played, or [clear **PLAYED**](#choose-how-autodj-works). |
 
 ## Start again with an empty library
 

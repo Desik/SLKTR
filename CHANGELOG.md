@@ -2,6 +2,8 @@
 
 ## 0.2.2 - Unreleased
 
+A volume fader for each deck, three isolator modes, tracks that wait for **PLAY**, normal records without timecode, and a guided test for your own equipment.
+
 ### Mixer
 
 - **Separate GAIN and volume.** Each deck now has a trim (**GAIN**) and a channel fader (**A VOL** / **B VOL**). They were one control before. **GAIN** goes from -12 to +12 dB and works before the sound bands and headphones.
@@ -48,6 +50,25 @@
 - **Two layout faults in small windows.** The **RES** and **MIX** values no longer sit on a line, and the input format on **LIVE** decks no longer covers the device list.
 - **Cues survive a moved file.** Rescanning a folder deleted the cues, grid and tempo of tracks that were no longer there.
 - **Tone knobs show their real lowest value.** The microphone **LOW** and **HIGH** knobs showed `−∞ dB` at -12 dB.
+
+### For developers
+
+- **All shared drawing code is in `slktr-ui`.** Buttons, preset pills, badges, toggles, warning labels, platters and transport controls moved out of the app. The crate still depends on Rune only.
+- **The gallery has four tabs.** **MODULES** shows complete parts of the app. **MORPH / GRID** shows them at several widths, as strips, cards and slots.
+- **New crate `slktr-hwtest`.** It holds the equipment tests, their measurements and the report. `slktr-cli` and `slktr-mcp` both use it.
+- **More methods and tools.** The local connection has 38 methods (was 36) and `slktr-mcp` has 47 tools (was 40). New: `midi.monitor` and `midi.targets`.
+- **Control-vinyl recordings.** `scripts/verify.ps1 -DvsFixtures <folder>` runs the timecode checks on real recordings.
+
+### Known limits
+
+- **Not tested on real equipment yet.** Everything in this version was checked with simulated sound and devices. These 23 tests are open, and `slktr-cli test` guides you through most of them:
+  - **Sound:** dropout counts with ASIO, a chosen Windows device and **System Default**; headphones with a deck's volume down; clicks when the isolator mode changes; the jump in level after a double-click on **VOL**; split headphones with a splitter cable.
+  - **MIDI:** volume faders, the middle of band knobs, **PICKUP** after a mode change, older mappings, the load button, a bumped fader during AutoDJ, and two controls for one setting.
+  - **Turntables:** **RIAA** on **LIVE**, a timecode interface or a **LIVE** interface that is unplugged, Sticker Lock, and four recordings of real control vinyl.
+  - **Library and computers:** loading in every way, **RELINK** with a real folder, and the first start on a new Mac and Linux computer.
+- **System Default uses a short sound queue (12 ms).** Its dropout count is a minimum, because very short gaps cannot be seen there. If you hear gaps, choose your device in the audio window.
+- **A LIVE deck does not come back by itself.** If its device is unplugged, the deck goes to **FILE**. Plug it in and choose **LIVE** again.
+- **GAIN on a LIVE deck adds 12 dB at most.** A turntable without a preamp needs more level from your interface.
 
 ## 0.2.1 - 2026-12-28
 

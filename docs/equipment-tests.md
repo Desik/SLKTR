@@ -23,7 +23,7 @@ SLKTR can check itself with your own interface, controller, headphones and turnt
 
 On a Mac or Linux, open a terminal in the folder and type `./slktr-cli test`.
 
-SLKTR shows the equipment it found and asks about the rest, such as a turntable. Then you choose a test from the list. It also shows which tests are not possible now, and what they need.
+SLKTR shows the equipment it found and asks about the rest, such as a turntable. Then you choose a test from the list. It also shows which tests are not possible now, and what they need. The next time, SLKTR shows the answers you gave before and asks once if they are still right.
 
 ## What you will see
 
@@ -81,7 +81,7 @@ Wait while the record takes control again.
 Some tests change a setting, such as the sound buffer or the isolator mode.
 
 - SLKTR asks before each change and puts your own setting back.
-- Before a test, it makes a safety copy of your settings and MIDI mapping. The **RELINK** test also copies your library.
+- Before a test, it makes a safety copy of your settings, sound preset, MIDI mapping and presets, and library. It keeps the last five safety copies.
 - If SLKTR or the terminal closes during a test, SLKTR offers to put your settings back the next time. You can also type `.\slktr-cli test restore`.
 - If your sound buffer was on automatic, SLKTR puts it back as a fixed size. To change it, choose **BUFFER** in **AUDIO I/O & CHANNEL MATRIX**.
 - The **RELINK** test adds three short tracks of its own to your library, and removes them at the end. It does not move or change your own files.

@@ -50,15 +50,19 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 ### The menu
 
-![The menu with seven numbered areas](images/main-menu.webp)
+![The menu with nine numbered areas](images/main-menu.webp)
 
 1. **AUDIO OUTPUTS.** Your speakers, headphones and microphone.
-2. **LANGUAGE.** The language of the tooltips, English or Spanish.
-3. **WAVEFORM.** One color (**MONO**) or three (**3-BAND**), and a smooth outline (**CONT**) or **BARS**.
-4. **WAVE COLORS.** The colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
-5. **AUDIO I/O & CHANNEL MATRIX.** All your sound devices and their settings. See [Audio Setup](audio-setup.md).
-6. **ENABLE DVS.** Turns on control with timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md).
-7. **HELP / MANUAL.** Opens this manual, also without the internet.
+2. **ISOLATOR.** Four sound system bands (**SYSTEM**), four club bands (**CLUB**) or three bands with a filter (**STANDARD**). See [Choose the isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
+3. **KEYS.** How musical keys are written: **STANDARD**, **CAMELOT** or **OPEN KEY**.
+4. **LANGUAGE.** The language of the tooltips, English or Spanish.
+5. **WAVEFORM.** One color (**MONO**) or three (**3-BAND**), and a smooth outline (**CONT**) or **BARS**.
+6. **WAVE COLORS.** The colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
+7. **AUDIO I/O & CHANNEL MATRIX.** All your sound devices and their settings. See [Audio Setup](audio-setup.md).
+8. **ENABLE DVS.** Turns on control with timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md).
+9. **HELP / MANUAL.** Opens this manual, also without the internet.
+
+The menu also has the crossfader curve, the tooltip detail, full screen, **RESCAN DEVICES**, updates and **RESET LIBRARY**.
 
 ## A deck
 
@@ -97,6 +101,8 @@ Both decks have the same controls.
 18. **KEY.** Keeps the musical key the same when you change the speed.
 19. **ZOOM.** How much of the track the close waveform shows.
 
+A **LIVE** deck has no **GAIN | VOL** switch. When its volume is down and its fader is hidden, a yellow **A VOL** or **B VOL** label appears under **GAIN**. Click it to show the fader.
+
 ## Mixer and crossfader
 
 Deck A is on the left and Deck B is on the right.
@@ -121,7 +127,7 @@ Press `Tab` to close the library. Large faders take its place, for working the s
 
 ![The isolator view with six numbered controls](images/isolators.webp)
 
-1. **Sound bands.** The same bands as in the mixer. There are four, or three wider ones in the **Standard** [isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
+1. **Sound bands.** The same bands as in the mixer. There are four, or three wider ones in the **STANDARD** [isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
 2. **KILL.** Cuts the band until you press it again.
 3. **HOLD.** Cuts the band while you hold it.
 4. **A VOL and B VOL.** The volume of each deck. The top is normal volume and the bottom is silent. Your headphones still play the deck when its volume is down. To make a quiet track louder, use **GAIN**.
@@ -145,15 +151,16 @@ Press `Tab` again to bring the library back.
 
 ### Adding music and the queue
 
-![The library buttons and the queue with seven numbered controls](images/screen-queue.webp)
+![The library buttons and the queue with eight numbered controls](images/screen-queue.webp)
 
 1. **+ FOLDER.** Add a folder of music.
 2. **IMPORT.** Bring in crates and playlists from other DJ apps.
 3. **ANALYZE.** Finds the speed, key and loudness of your tracks.
 4. **QUEUE.** Shows or hides the queue.
-5. **A, B and +Q.** Load a track on Deck A or Deck B, or add it to the **QUEUE**.
-6. **NEXT.** Starts the change to the next track now.
-7. **CLEAR.** Empties the queue. Your music files are not deleted.
+5. **ENTER A / ENTER B.** The deck that `Enter` loads. Click it to change the deck. With one deck on screen, it says **LOAD**.
+6. **A, B and +Q.** Load a track on Deck A or Deck B, or add it to the **QUEUE**. A loaded track waits until you press **PLAY**.
+7. **NEXT.** Starts the change to the next track now.
+8. **CLEAR.** Empties the queue. Your music files are not deleted.
 
 ## Effects
 

@@ -14,7 +14,7 @@ Check these in order:
 
 1. **Is the deck playing?** The waveform should move.
 2. **Is the crossfader on the right side?** Double-click it to put it in the middle.
-3. **Are the volumes up?** Look at **GAIN**, **A VOL** and **B VOL**, **MASTER** and the sound bands. A yellow **VOL** on a deck means its volume is down. Press `1` to `4` if a band is cut.
+3. **Are the volumes up?** Look at **GAIN**, **A VOL** and **B VOL**, **MASTER** and the sound bands. A yellow **VOL**, or a yellow **A VOL** or **B VOL** on a **LIVE** deck, means its volume is down. Press `Tab` to see **A VOL** and **B VOL**, or switch the deck knob to **VOL**. Press `1` to `4` if a band is cut.
 4. **Is the right output chosen?** Open the menu and look at **MAIN / MASTER OUT**.
 5. **Is the level meter moving?** If it is, SLKTR works. Check your interface, amplifier and speakers.
 6. **Still nothing?** Open **AUDIO I/O & CHANNEL MATRIX**, press **RESCAN DEVICES**, choose your device and press **APPLY**.
@@ -53,6 +53,11 @@ Some effects and colors look different after the update:
 - **Skin name.** The **RASTA** skin is now called **REGGAE**. SLKTR keeps the skin you chose.
 - **Names.** **PREPARE** is now **QUEUE**, and **STOP ALL** is now **STOP PADS**.
 
+After the 0.2.2 update:
+
+- **Mixer.** **GAIN** is now the trim, from -12 to +12 dB. **A VOL** and **B VOL** are the deck volumes, from silent to 0 dB. Choose **SYSTEM**, **CLUB** or **STANDARD** in the **ISOLATOR** row. See [Choose the isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
+- **Tracks wait for PLAY.** Only **PREV**, **NEXT** and AutoDJ start the next track.
+
 ## No sound in the headphones
 
 - Choose an output under **PHONES OUT** in the menu. **OFF / SPLIT** means there is no separate output.
@@ -69,14 +74,16 @@ Some effects and colors look different after the update:
 
 If the crackles come from one **LIVE** deck, turn its **BUF** knob up.
 
-If the sound is harsh and **CLIP** lights up, it is too loud. Turn down **GAIN**.
+To check for dropouts on Windows, run `slktr-cli audio status`. It counts them for ASIO and normal Windows devices. With **System Default** the count is a minimum, because very short gaps cannot be seen there.
+
+If the sound is harsh and **CLIP** lights up, it is too loud. Turn down **GAIN**, **A VOL**, **B VOL** or **MASTER**.
 
 ## A track does not load
 
 | What you see | What to do |
 | --- | --- |
-| **MISSING** | The file has moved. Click **RELINK** and choose the folder where your music is now. |
-| SLKTR asks before loading | The deck is playing. Confirm, or choose the other deck. |
+| **MISSING** | The file has moved. Click **RELINK** and choose the folder where your music is now. It looks for all missing tracks, from your folders and imported crates. |
+| SLKTR asks before loading | The deck is playing, or a **LIVE** deck is on. Confirm, or choose the other deck. |
 | The track is too long | A track can be about 46 minutes. Split it into parts. |
 | The file does not appear in the library | Check the type: WAV, MP3, FLAC, M4A, AAC, Ogg, Opus or AIFF. Protected files from streaming services do not work. |
 
@@ -92,7 +99,7 @@ If the sound is harsh and **CLIP** lights up, it is too loud. Turn down **GAIN**
 
 Look at the message at the bottom left. See [If AutoDJ waits](library-and-autodj.md#if-autodj-waits).
 
-If it says **MANUAL TAKEOVER**, you moved a control. Click **AUTO** again.
+If it says **AUTO: MANUAL TAKEOVER**, you moved a control. Click **AUTO** again. With **PICKUP** on, a control that has not reached the value on screen does not stop AutoDJ.
 
 ## The library looks empty
 
