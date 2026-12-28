@@ -4,15 +4,22 @@
 //! when an ID is missing, so two identical interfaces stay two separate devices. Nothing here may
 //! run on an audio thread: these calls ask the operating system and can take many milliseconds.
 //!
-//! Hosts: WASAPI on Windows (plus ASIO with the `asio` feature), CoreAudio on macOS, and
-//! `cpal`'s default (ALSA unless another backend is compiled in) on Linux.
+//! Hosts: WASAPI on Windows, CoreAudio on macOS, and `cpal`'s default (ALSA unless another backend
+//! is compiled in) on Linux.
+//!
+//! ASIO is different. Asking `cpal` to list ASIO devices loads every installed driver into this
+//! process, and a driver whose hardware is missing can hang or open its own window. So ASIO
+//! drivers are listed from the Windows registry, and only the one the user picks is ever loaded.
 
+use super::track::ENGINE_RATE;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{SupportedBufferSize, SupportedStreamConfigRange};
+use slktr_core::asio_detect::{AudioBackend, installed_asio_drivers};
 use slktr_core::audio::routing::{DeviceCapabilities, DeviceRef};
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Rates offered to the user when a device supports a continuous range.
 const COMMON_RATES: [u32; 8] = [
@@ -28,29 +35,158 @@ pub(crate) enum Scope {
     All,
 }
 
-/// The hosts to search, default first.
-fn hosts() -> Vec<cpal::Host> {
-    #[allow(unused_mut, reason = "only the asio feature adds a host")]
-    let mut hosts = vec![cpal::default_host()];
-    #[cfg(all(windows, feature = "asio"))]
-    if let Ok(asio) = cpal::host_from_id(cpal::HostId::Asio) {
-        hosts.push(asio);
-    }
-    hosts
-}
-
-/// The hosts that can hold `wanted`. A stable ID names its host, which avoids loading every ASIO
-/// driver to find a WASAPI device.
-fn hosts_for(wanted: &DeviceRef) -> Vec<cpal::Host> {
-    let mut hosts = hosts();
-    if let Some(id) = wanted
+/// The backend a saved or listed device belongs to. A device known only by name is never ASIO.
+pub(crate) fn backend_of(wanted: &DeviceRef) -> AudioBackend {
+    wanted
         .id
         .as_deref()
-        .and_then(|id| cpal::DeviceId::from_str(id).ok())
+        .map_or(AudioBackend::Wasapi, AudioBackend::from_device_id)
+}
+
+/// The one `cpal` host for an ASIO backend, or `None` when it is not compiled in.
+///
+/// It is shared because many drivers refuse to be loaded twice in one process: the same host hands
+/// out the driver that is already running.
+fn asio_host(backend: AudioBackend) -> Option<&'static cpal::Host> {
+    #[cfg(all(windows, any(feature = "asio-new", feature = "asio")))]
     {
-        hosts.retain(|host| host.id() == id.host());
+        use std::sync::OnceLock;
+        #[cfg(feature = "asio-new")]
+        static NEW: OnceLock<Option<cpal::Host>> = OnceLock::new();
+        #[cfg(feature = "asio")]
+        static LEGACY: OnceLock<Option<cpal::Host>> = OnceLock::new();
+        match backend {
+            #[cfg(feature = "asio-new")]
+            AudioBackend::AsioNew => NEW
+                .get_or_init(|| cpal::host_from_id(cpal::HostId::AsioNew).ok())
+                .as_ref(),
+            #[cfg(feature = "asio")]
+            AudioBackend::AsioLegacy => LEGACY
+                .get_or_init(|| cpal::host_from_id(cpal::HostId::Asio).ok())
+                .as_ref(),
+            _ => None,
+        }
     }
-    hosts
+    #[cfg(not(all(windows, any(feature = "asio-new", feature = "asio"))))]
+    {
+        let _ = backend;
+        None
+    }
+}
+
+/// What each ASIO driver that works here reported when it was loaded, by device ID.
+static ASIO_KNOWN: Mutex<Option<HashMap<String, DeviceCapabilities>>> = Mutex::new(None);
+
+fn asio_known() -> MutexGuard<'static, Option<HashMap<String, DeviceCapabilities>>> {
+    ASIO_KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether this is an ASIO driver that has not been loaded yet, so its channels are a guess.
+pub(crate) fn is_unchecked_asio(host: &str, sample_rates: &[u32]) -> bool {
+    AudioBackend::from_host(host).is_asio() && sample_rates.is_empty()
+}
+
+/// Every installed ASIO driver, without loading any. A driver not used yet is listed as stereo
+/// with no sample rates.
+fn asio_entries() -> Vec<DeviceCapabilities> {
+    let backends: Vec<AudioBackend> = AudioBackend::compiled()
+        .iter()
+        .copied()
+        .filter(|backend| backend.is_asio())
+        .collect();
+    if backends.is_empty() {
+        return Vec::new();
+    }
+    let drivers = installed_asio_drivers();
+    let mut entries: Vec<DeviceCapabilities> = drivers
+        .iter()
+        .flat_map(|driver| backends.iter().map(move |backend| (driver, *backend)))
+        .filter_map(|(driver, backend)| {
+            Some(DeviceCapabilities {
+                id: driver.device_id(backend)?,
+                name: driver.name.clone(),
+                host: match backend {
+                    AudioBackend::AsioLegacy => "ASIO",
+                    _ => "ASIOnew",
+                }
+                .to_owned(),
+                input_channels: 0,
+                output_channels: 2,
+                default_input: false,
+                default_output: false,
+                sample_rates: Vec::new(),
+                buffer_frames_min: None,
+                buffer_frames_max: None,
+            })
+        })
+        .collect();
+    fill_known_asio(&mut entries);
+    entries
+}
+
+/// Why SLKTR cannot play through an ASIO driver that did load, if it cannot.
+fn asio_problem(capabilities: &DeviceCapabilities) -> Option<String> {
+    if capabilities.output_channels == 0 {
+        return Some("it has no outputs, or its hardware is not connected".to_owned());
+    }
+    (!capabilities.sample_rates.contains(&ENGINE_RATE))
+        .then(|| format!("it does not run at {} kHz", ENGINE_RATE / 1000))
+}
+
+/// Fills in what loaded ASIO drivers reported. A list made before a driver was loaded still has
+/// the stereo guess for it.
+pub(crate) fn fill_known_asio(devices: &mut [DeviceCapabilities]) {
+    if let Some(known) = asio_known().as_ref() {
+        fill_from(devices, known);
+    }
+}
+
+fn fill_from(devices: &mut [DeviceCapabilities], known: &HashMap<String, DeviceCapabilities>) {
+    for device in devices {
+        if is_unchecked_asio(&device.host, &device.sample_rates)
+            && let Some(known) = known.get(&device.id)
+        {
+            let name = std::mem::take(&mut device.name);
+            *device = DeviceCapabilities {
+                name,
+                ..known.clone()
+            };
+        }
+    }
+}
+
+/// Loads one ASIO driver, and remembers what it can do when SLKTR can play through it.
+fn open_asio_device(wanted: &DeviceRef) -> Option<(cpal::Device, Option<DeviceCapabilities>)> {
+    let id = wanted.id.as_deref()?;
+    let host = asio_host(backend_of(wanted))?;
+    let device = host.device_by_id(&cpal::DeviceId::from_str(id).ok()?)?;
+    let capabilities = describe(host, &device, Scope::Outputs);
+    let mut known = asio_known();
+    let known = known.get_or_insert_default();
+    match &capabilities {
+        Some(capabilities) if asio_problem(capabilities).is_none() => {
+            known.insert(id.to_owned(), capabilities.clone());
+        }
+        // It may have worked before its hardware was unplugged.
+        _ => {
+            known.remove(id);
+        }
+    }
+    Some((device, capabilities))
+}
+
+/// Loads the chosen ASIO driver to see whether it works here, then lets it go. This can take
+/// seconds, or hang with a faulty driver, so it runs on its own thread.
+pub(crate) fn check_asio_device(wanted: &DeviceRef) -> Result<DeviceCapabilities, String> {
+    let (_, capabilities) = open_asio_device(wanted).ok_or("the driver did not start")?;
+    let capabilities = capabilities.ok_or("the driver did not describe itself")?;
+    if let Some(problem) = asio_problem(&capabilities) {
+        return Err(problem);
+    }
+    Ok(DeviceCapabilities {
+        name: wanted.name.clone(),
+        ..capabilities
+    })
 }
 
 pub(crate) fn device_name(device: &cpal::Device) -> Option<String> {
@@ -83,20 +219,21 @@ pub(crate) fn default_output_device() -> Option<cpal::Device> {
 
 /// Finds a connected output. IDs decide when both sides have one; otherwise names do.
 pub(crate) fn find_output_device(wanted: &DeviceRef) -> Option<cpal::Device> {
-    hosts_for(wanted)
-        .iter()
-        .filter_map(|host| host.output_devices().ok())
-        .flatten()
+    if backend_of(wanted).is_asio() {
+        return open_asio_device(wanted).map(|(device, _)| device);
+    }
+    cpal::default_host()
+        .output_devices()
+        .ok()?
         .find(|device| is_wanted(device, wanted))
 }
 
 /// Finds a connected input. IDs decide when both sides have one; otherwise names do.
 #[allow(dead_code, reason = "used by the cpal capture backend")]
 pub(crate) fn find_input_device(wanted: &DeviceRef) -> Option<cpal::Device> {
-    hosts_for(wanted)
-        .iter()
-        .filter_map(|host| host.input_devices().ok())
-        .flatten()
+    cpal::default_host()
+        .input_devices()
+        .ok()?
         .find(|device| is_wanted(device, wanted))
 }
 
@@ -109,31 +246,28 @@ fn is_wanted(device: &cpal::Device, wanted: &DeviceRef) -> bool {
 /// Default devices come first, then alphabetical order. An endpoint without a stable ID has an
 /// empty `id`.
 pub(crate) fn enumerate(scope: Scope) -> Vec<DeviceCapabilities> {
-    let mut found = Vec::new();
-    for (index, host) in hosts().iter().enumerate() {
-        // Only the main host's defaults are what System Default means.
-        let main_host = index == 0;
-        for device in host.devices().into_iter().flatten() {
-            if let Some(device) = describe(host, &device, scope) {
-                merge(&mut found, device);
-            }
-        }
-        // Merging the defaults marks them, and adds one that the host does not list.
-        if let Some(mut device) = host
-            .default_output_device()
-            .and_then(|device| describe(host, &device, scope))
-        {
-            device.default_output = main_host;
+    let mut found = asio_entries();
+    let host = cpal::default_host();
+    for device in host.devices().into_iter().flatten() {
+        if let Some(device) = describe(&host, &device, scope) {
             merge(&mut found, device);
         }
-        if scope == Scope::All
-            && let Some(mut device) = host
-                .default_input_device()
-                .and_then(|device| describe(host, &device, scope))
-        {
-            device.default_input = main_host;
-            merge(&mut found, device);
-        }
+    }
+    // Merging the defaults marks them, and adds one that the host does not list.
+    if let Some(mut device) = host
+        .default_output_device()
+        .and_then(|device| describe(&host, &device, scope))
+    {
+        device.default_output = true;
+        merge(&mut found, device);
+    }
+    if scope == Scope::All
+        && let Some(mut device) = host
+            .default_input_device()
+            .and_then(|device| describe(&host, &device, scope))
+    {
+        device.default_input = true;
+        merge(&mut found, device);
     }
     found.retain(|device| device.output_channels > 0 || device.input_channels > 0);
     found.sort_by_cached_key(|device| {
@@ -370,9 +504,60 @@ mod tests {
     }
 
     #[test]
+    fn only_working_asio_drivers_replace_the_guess_in_an_older_list() {
+        let asio = |id: &str, outputs: u16, rates: &[u32]| DeviceCapabilities {
+            host: "ASIOnew".to_owned(),
+            sample_rates: rates.to_vec(),
+            ..endpoint(id, "Reported name", 0, outputs)
+        };
+        // These must never be remembered: they would vanish from the list, or look ready.
+        assert!(asio_problem(&asio("a", 0, &[48_000])).is_some());
+        assert!(asio_problem(&asio("a", 2, &[44_100])).is_some());
+        assert_eq!(asio_problem(&asio("a", 8, &[44_100, 48_000])), None);
+
+        // The list was made before the check, as when a scan overlaps it.
+        let mut devices = [
+            asio("a", 2, &[]),
+            asio("b", 2, &[]),
+            endpoint("a", "Speakers", 0, 2),
+        ];
+        devices[0].name = "Installed name".to_owned();
+        let known = HashMap::from([("a".to_owned(), asio("a", 8, &[48_000]))]);
+        fill_from(&mut devices, &known);
+        assert_eq!(devices[0].output_channels, 8);
+        assert_eq!(devices[0].name, "Installed name");
+        assert!(!is_unchecked_asio(
+            &devices[0].host,
+            &devices[0].sample_rates
+        ));
+        assert!(is_unchecked_asio(
+            &devices[1].host,
+            &devices[1].sample_rates
+        ));
+        assert_eq!(devices[2], endpoint("a", "Speakers", 0, 2));
+    }
+
+    #[test]
+    fn a_saved_backend_this_build_lacks_is_not_found_instead_of_guessed() {
+        // `asio:` needs the opt-in SDK feature, and `asio_future:` no build has at all.
+        #[cfg(not(all(windows, feature = "asio")))]
+        assert!(find_output_device(&DeviceRef::with_id("asio:Gone", "Gone")).is_none());
+        assert!(
+            find_output_device(&DeviceRef::with_id("asionew:not-a-guid", "Broken")).is_none(),
+            "a damaged driver ID must not load anything"
+        );
+        assert_eq!(
+            backend_of(&DeviceRef::from_name("Voicemeeter Virtual ASIO")),
+            AudioBackend::Wasapi,
+            "a bare name never loads an ASIO driver"
+        );
+    }
+
+    #[test]
     fn listed_outputs_are_found_by_id_after_a_rename() {
         for device in enumerate(Scope::Outputs) {
-            if device.id.is_empty() {
+            // Finding an ASIO device would load its driver.
+            if device.id.is_empty() || AudioBackend::from_host(&device.host).is_asio() {
                 continue;
             }
             let wanted = DeviceRef::with_id(device.id.clone(), "an older name");

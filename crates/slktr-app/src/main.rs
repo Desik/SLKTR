@@ -842,6 +842,11 @@ pub const MIN_WAVE_ZOOM_SECS: f32 = 2.0;
 pub const MAX_WAVE_ZOOM_SECS: f32 = 32.0;
 pub const DEFAULT_WAVE_ZOOM_SECS: f32 = 8.0;
 
+type AsioCheckResult = (
+    String,
+    Result<slktr_core::audio::routing::DeviceCapabilities, String>,
+);
+
 pub struct State {
     pub params: Arc<ParamStore>,
     pub engine: Engine,
@@ -1013,6 +1018,9 @@ pub struct State {
     asio_probing: bool,
     asio_probe_tx: std::sync::mpsc::Sender<slktr_core::asio_detect::AsioProbeSnapshot>,
     asio_probe_rx: std::sync::mpsc::Receiver<slktr_core::asio_detect::AsioProbeSnapshot>,
+    /// Results of loading a chosen ASIO driver on a background thread, by device ID.
+    asio_check_tx: std::sync::mpsc::Sender<AsioCheckResult>,
+    asio_check_rx: std::sync::mpsc::Receiver<AsioCheckResult>,
     /// UI-thread playhead smoother per deck driven by `AtomicDeckTransport` snapshots.
     pub(crate) deck_visual_playhead: [slktr_core::waveform::VisualPlayhead; 2],
     /// Active waveform color mode (`Mono` or `Freq3Band`).
@@ -1265,17 +1273,50 @@ impl State {
     pub(crate) fn trigger_asio_rescan(&mut self) {
         self.asio_probing = true;
         let tx = self.asio_probe_tx.clone();
-        let build_enabled = cfg!(feature = "asio");
         if std::thread::Builder::new()
             .name("slktr-asio-probe".to_owned())
             .spawn(move || {
-                let snapshot = slktr_core::asio_detect::probe_asio(build_enabled);
+                use slktr_core::asio_detect::{AudioBackend, probe_asio};
+                let snapshot = probe_asio(AudioBackend::compiled());
                 let _ = tx.send(snapshot);
             })
             .is_err()
         {
             self.asio_probing = false;
         }
+    }
+
+    /// Loads the chosen ASIO driver on its own thread, so a slow or faulty one cannot stall the UI.
+    pub(crate) fn check_asio_driver(&mut self, device: slktr_core::audio::routing::DeviceRef) {
+        // Tests and snapshots never load a real driver.
+        if cfg!(test) || rune::is_headless() {
+            return;
+        }
+        let Some(id) = device.id.clone() else {
+            return;
+        };
+        let tx = self.asio_check_tx.clone();
+        let failed_id = id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("slktr-asio-check".to_owned())
+            .spawn(move || {
+                let _ = tx.send((id, audio::devices::check_asio_device(&device)));
+            });
+        if spawned.is_err() {
+            let error = "the check could not run".to_owned();
+            let _ = self.asio_check_tx.send((failed_id, Err(error)));
+        }
+    }
+
+    fn poll_asio_checks(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((id, result)) = self.asio_check_rx.try_recv() {
+            if let Some(modal) = self.audio_settings_editor_mut() {
+                modal.finish_asio_check(&id, result);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn poll_asio_probe(&mut self) -> bool {
@@ -1395,6 +1436,7 @@ impl State {
         });
         let (waveform_cache_tx, waveform_cache_rx) = std::sync::mpsc::channel();
         let (asio_probe_tx, asio_probe_rx) = std::sync::mpsc::channel();
+        let (asio_check_tx, asio_check_rx) = std::sync::mpsc::channel();
         let deck_waveform_cache: [Option<Arc<slktr_core::waveform::WaveformCache>>; 2] =
             [None, None];
         let live_playhead_seconds =
@@ -1597,6 +1639,8 @@ impl State {
             asio_probing: false,
             asio_probe_tx,
             asio_probe_rx,
+            asio_check_tx,
+            asio_check_rx,
             deck_visual_playhead,
             waveform_mode: slktr_ui::waveform::WaveformMode::Mono,
             waveform_style: slktr_ui::waveform::WaveformStyle::Bars,
@@ -8386,6 +8430,7 @@ impl State {
         changed |= self.adopt_deck_loads();
         changed |= self.poll_deck_waveform_caches();
         changed |= self.poll_asio_probe();
+        changed |= self.poll_asio_checks();
 
         self.engine.drain_retired_pcm();
         changed |= self.poll_sample_loads();

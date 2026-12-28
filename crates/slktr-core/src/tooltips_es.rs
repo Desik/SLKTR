@@ -568,11 +568,15 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::AudioBackendAsio => Some(tip(
             "Motor de audio ASIO",
-            "Cambia los dispositivos de salida a ASIO para audio de baja latencia cuando esta compilación lo admite.",
+            "Cambia los dispositivos de salida a ASIO para baja latencia. SLKTR solo carga el controlador que elijas.",
         )),
         Id::AudioBackendAsioLocked => Some(tip(
             "ASIO no disponible en esta compilación",
             "Este binario solo usa WASAPI y requiere una compilación con ASIO activado para cambiar a ASIO.",
+        )),
+        Id::AudioBackendAsioSdk => Some(tip(
+            "ASIO (SDK de Steinberg)",
+            "Usa ASIO mediante el backend clásico del SDK de Steinberg. Pruébalo si un controlador no funciona con ASIO.",
         )),
         Id::DvsScopeDeckSelect => Some(tip(
             "Plato del timecode",

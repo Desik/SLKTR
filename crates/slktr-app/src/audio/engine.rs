@@ -1094,10 +1094,15 @@ const _: fn(Option<&str>) -> Vec<super::output::OutputDevice> =
     super::output::phones_output_devices;
 const _: fn(Option<&str>, bool) -> bool = super::output::supports_main_ch34;
 
+fn is_asio(device: &DeviceCapabilities) -> bool {
+    slktr_core::asio_detect::AudioBackend::from_host(&device.host).is_asio()
+}
+
 fn output_devices_from(devices: &[DeviceCapabilities]) -> Vec<super::output::OutputDevice> {
     devices
         .iter()
-        .filter(|device| device.output_channels > 0)
+        // ASIO drivers are chosen in the audio settings, which check them before use.
+        .filter(|device| device.output_channels > 0 && !is_asio(device))
         .map(|device| super::output::OutputDevice {
             id: (!device.id.is_empty()).then(|| device.id.clone()),
             name: device.name.clone(),
@@ -1897,7 +1902,9 @@ impl Engine {
         if refresh && !self.defer_next_device_refresh.swap(false, Ordering::AcqRel) {
             scan.request();
         }
-        (scan.generation(), scan.devices().to_vec())
+        let mut devices = scan.devices().to_vec();
+        super::devices::fill_known_asio(&mut devices);
+        (scan.generation(), devices)
     }
 
     /// Starts a background catalog scan when idle. True while a scan is running.
