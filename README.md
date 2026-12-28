@@ -25,15 +25,17 @@
 </p>
 </details>
 
-## What’s new in 0.2.0
+## What’s new in 0.2.1
 
-- **Multi-channel audio routing.** Send your main mix, headphones and booth to their own stereo outputs, and pick separate inputs for Deck A, Deck B and the Mic. Switching devices fades cleanly over 8 ms so live speakers never click.
-- **Timecode vinyl (DVS) and real vinyl THRU.** Turn on **ENABLE DVS** in the menu to control digital tracks with Serato, Traktor or MixVibes timecode vinyl, calibrate with a live Lissajous scope, Sticker Lock and software RIAA, or pass real records straight through the isolator and dub FX in **THRU** mode.
-- **Bidirectional MIDI feedback and controller presets.** Controller LEDs now follow SLKTR, 14-bit pitch faders and relative encoders track smoothly, and you can load or save JSON presets with soft-takeover pickup.
-- **OS drag-and-drop, English/Spanish tooltips and update checks.** Drop audio files or folders straight from your file manager onto decks, crates or the queue; hover any control for Detailed or Simple tooltips in **EN** or **ES**; and get a subtle header notice when a new version ships.
-- **More control from scripts and AI assistants.** `slktr-cli` and `slktr-mcp` now read and change audio routing, DVS, MIDI and tooltip/language settings, and check for updates (36 JSON-RPC methods and 40 MCP tools).
+- **ASIO on Windows and 44.1 kHz.** Windows users can now choose **ASIO** for the main output: it is built in, new and experimental. **WASAPI** and 48 kHz stay the defaults, and you can also run at 44.1 kHz.
+- **Effect presets.** Each effect now has one **PRESET** button that opens a list, with **Default** first to reset that effect. Click the star beside a preset to save it on a numbered button beside the effect name (up to 3 for Tape Echo and 4 for the others).
+- **Smoother waveforms and faster PREV / NEXT.** Waveforms have a cleaner look, a `MONO` or `3-BAND` view, `CONT` or `BARS` scrolling, and five color sets. **PREV** and **NEXT** no longer freeze the window on a big library, and you can press them several times quickly.
+- **Output settings stay as you set them.** Your channel pairs, cue on the main device and buffer size now come back after a restart (fixed from 0.2.0).
+- **Help and clearer names.** **HELP / MANUAL** in the menu opens the offline manual, or the online one if the file is missing. The old Prepare list is now **QUEUE** (with `+Q` and **Add to Queue**), and the sampler's stop button is **STOP PADS**.
 
 > **Note on DVS hardware testing:** Timecode, `THRU` and multi-channel routing were tested on real equipment. Sticker Lock was added later and has only been checked with simulated audio. [Check known limits before your first gig](https://slktr.app/docs/timecode-vinyl/#known-limits).
+>
+> **New skin name:** **RASTA** is now **REGGAE**. SLKTR keeps the skin you chose.
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -41,7 +43,7 @@
 
 ## Documentation
 
-Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered pictures and a search box. From version 0.2.1, every download also has a copy that works without the internet: open **Manual.html**. We write both from the chapters in `docs/`.
+Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered pictures and a search box. Every download also has a copy that works without the internet: open **Manual.html**. We write both from the chapters in `docs/`.
 
 - **Start here:** [Install and first mix](https://slktr.app/docs/getting-started/) · [The screen, part by part](https://slktr.app/docs/the-screen/)
 - **Playing:** [Decks and mixing](https://slktr.app/docs/decks-and-mixing/) · [Library, crates and AutoDJ](https://slktr.app/docs/library-and-autodj/) · [Effects, microphone and sampler](https://slktr.app/docs/mic-effects-and-sampler/)
@@ -51,17 +53,17 @@ Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered picture
 
 ## Downloads
 
-Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and, from 0.2.1, the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
+Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.2.0-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.2.0-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.2.0-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.2.1-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.2.1-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.2.1-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `windows-x64.zip`.
-2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp).
+2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp), and **Manual.html** for offline help.
 3. Open **slktr.exe**. Open the menu (`☰`), check **MAIN / MASTER OUT**, turn your speakers down and press **Space**. While your library is empty, Deck A starts with a demo riddim.
 
 The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer.
@@ -129,7 +131,7 @@ Your system needs:
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
-**Map a controller.** Click **MIDI**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The learn bar also loads starter presets.
+**Map a controller.** Click **MIDI**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The MIDI Learn row at the bottom of the window has a controller preset list and buttons to save, load, export and import mappings.
 
 </details>
 
@@ -306,15 +308,43 @@ cargo run -p slktr --release --locked
 cargo run -p slktr --release --locked -- --autoplay
 ```
 
-The workspace has five crates in `crates/`:
+The workspace has six crates in `crates/`:
 
 | Crate | Contents |
 | --- | --- |
 | `slktr-core` | Library and its database, analysis, importers, MIDI and audio DSP |
 | `slktr-ipc` | Protocol, server and client for the local and TCP connection |
+| `slktr-ui` | Shared UI controls and skins: buttons, knobs, faders, meters, waveforms, popovers and scroll bars |
 | `slktr-app` | The desktop app (`slktr`) |
 | `slktr-cli` | The command line tool |
 | `slktr-mcp` | The MCP server |
+
+### Cargo features
+
+The `slktr` package has two features for ASIO:
+
+- `asio-new` is on by default. It builds the built-in ASIO backend for Windows and needs no extra tools. It has no effect on macOS or Linux.
+- `asio` is opt-in. It builds the classic ASIO backend and needs LLVM/Clang and the Steinberg ASIO SDK.
+
+WASAPI stays the default output on Windows in the default build. To compile the classic backend too, run `scripts/verify.ps1 -AsioLegacy` or `scripts/build-release.ps1 -AsioLegacy`.
+
+### UI gallery
+
+`slktr-ui` has a standalone gallery with **CONTROLS** and **WAVEFORMS** tabs. It shows the knobs, faders, meters, waveforms and all four skins without building the audio engine, library or MIDI code:
+
+```sh
+cargo run -p slktr-ui --example gallery
+```
+
+On Windows, `scripts/dev-gallery.ps1` watches the crate and restarts the gallery when a file changes:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/dev-gallery.ps1
+# Render one picture and stop:
+powershell -ExecutionPolicy Bypass -File scripts/dev-gallery.ps1 -Snap gallery.png -Tree gallery.json -Size 1360x720 -Scale 1 -At 0.5 -Once
+```
+
+Set `SLKTR_GALLERY_THEME` to `matte`, `reggae`, `preamp` or `roots` to choose a skin, and `SLKTR_GALLERY_TAB=waveforms` to open the **WAVEFORMS** tab.
 
 ### Windows
 
@@ -377,11 +407,16 @@ package for your own use on a newer distribution, set `SLKTR_MAX_GLIBC`, for exa
 # Windows x64: fast watch-and-restart with dev_state save/restore and lld-link relinking
 powershell -ExecutionPolicy Bypass -File scripts/dev-hot.ps1
 
+# Windows x64: tests, format check, clippy and build (at most 8 tests at once)
+powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
+
 # Other platforms / plain CLI
 rune dev
 cargo test --workspace --locked
 cargo run -p slktr -- --snap target/slktr.png --size 1600x960 --scale 1
 ```
+
+On a Windows desktop, run tests through `scripts/verify.ps1`, not plain `cargo test`. Many tests start a full audio engine, and plain `cargo test` runs one per CPU thread, which can make the desktop unresponsive. The script runs at most 8 tests at once, checks that the gallery example compiles, runs `cargo fmt --check` and clippy, and builds the app (`-Release` for a release build; `-AsioLegacy` to also compile the classic ASIO backend).
 
 `scripts/dev-hot.ps1` runs Rune's watch-and-restart dev loop. Windows builds use rustup's
 bundled `rust-lld` in `lld-link` mode through `.cargo/config.toml` and
@@ -405,7 +440,7 @@ Deck A/B source (FILE or LIVE) ─► deck gain ─► 4-way LR4 isolator ─►
     └─ FX OFF ─► clean dry bypass (deck stays audible; sends and punch taps are removed)
 
 music sum + punch taps + siren dry + sample pads
-    ─► dub filter (music-only or master) ─► Colour Filter (processed path only)
+    ─► dub filter (music-only or master) ─► Color Filter (processed path only)
     ─► sum with the FX-OFF clean bypass
     ─► Bus Glue ─► master gain ─► limiter
     ─┬─► recorder (stereo master)
@@ -425,12 +460,12 @@ The default map is an 8-fader + master layout: faders 1–4 are Deck A bands, 5�
 and fader 9 is master, with crossfader, deck sends and effect controls on the knobs. The status
 line in the footer shows the connected port; **RESCAN** drops and reopens the connection.
 
-**MIDI LEARN** in the top utility bar arms MIDI learn. Click a control, then move a controller or
+Click **MIDI** in the top bar (or press `F6`) to arm MIDI learn. The MIDI Learn row then appears at
+the bottom of the window, left of **REC**. Click a control, then move a controller or
 send a Note On; the next message is bound to that parameter or momentary action. Backspace/Delete
-or the learn bar’s **CLEAR** removes the armed target’s bindings. Mappings auto-save to the platform config directory
+or the learn row’s **CLEAR** removes the armed target’s bindings. Mappings auto-save to the platform config directory
 (`SLKTR/mapping.json` on Windows, `slktr/mapping.json` under the XDG config directory on
-Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn bar also exposes
-built-in reset, save/load and JSON export/import. While Learn is on, the selected control stays
+Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn row’s controller preset is a list, and its buttons are **DEF**, **SAV**, **LOD**, **EXP** and **IMP**: restore the built-in map, save or load the mapping file, and export or import JSON. While Learn is on, the selected control stays
 highlighted and the footer shows **WAITING** until a CC or Note On arrives, then **MAPPED** with
 its channel and message number. Click the control again to remap it, or click away to clear the
 selection.
@@ -443,9 +478,9 @@ controller if an older mapping combined them.
 
 | Index | Key | Control |
 | --- | --- | --- |
-| 139 | `color_filter_enabled` | Colour Filter ON/OFF |
-| 140 | `color_filter_sweep` | Colour Filter SWEEP (bipolar LP/HP) |
-| 141 | `color_filter_resonance` | Colour Filter RES |
+| 139 | `color_filter_enabled` | Color Filter ON/OFF |
+| 140 | `color_filter_sweep` | Color Filter SWEEP (bipolar LP/HP) |
+| 141 | `color_filter_resonance` | Color Filter RES |
 | 142 | `bus_glue_enabled` | Bus Glue ON/OFF |
 | 143 | `bus_glue_threshold` | Bus Glue THRESH |
 | 144 | `bus_glue_mix` | Bus Glue MIX |
