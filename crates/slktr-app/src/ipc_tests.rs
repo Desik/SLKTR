@@ -1030,3 +1030,124 @@ fn audio_set_does_not_interrupt_a_playing_deck_without_force() {
     assert_eq!(state.engine.audio_wanted_routing().buffer_frames, Some(256));
     assert!(state.engine.is_playing_deck(1));
 }
+
+#[test]
+fn deck_status_reports_mixer_values_in_every_isolator_mode() {
+    use slktr_ipc::protocol::{AppSet, AppSetParams, BandStatus, IsolatorMode, LiveInputStatus};
+
+    fn check_bands(bands: &[BandStatus], expected: &[(&str, f32, f32, bool)]) {
+        assert_eq!(bands.len(), expected.len());
+        for (band, &(name, stored, playing, killed)) in bands.iter().zip(expected) {
+            assert_eq!(band.name, name);
+            assert_eq!(band.stored_db, stored, "{name}");
+            assert_eq!(band.playing_db, playing, "{name}");
+            assert_eq!(band.killed, killed, "{name}");
+            assert!(band.stored_db.is_finite() && band.playing_db.is_finite());
+        }
+    }
+
+    let (mut state, mut client, _) = serve(None);
+    state.params.set(ParamId::DECK_GAINS[0], 3.5);
+    state.params.set(ParamId::DECK_FADERS[0], -8.0);
+    state.params.set_bool(ParamId::DECK_MONITOR_CUES[0], true);
+    state.params.set(ParamId::BAND_GAINS[0][0], 10.0);
+    state.params.set(ParamId::BAND_GAINS[0][1], 8.0);
+    state.params.set(ParamId::BAND_GAINS[0][2], -3.0);
+    state.params.set(ParamId::BAND_GAINS[0][3], 2.0);
+    state.params.set_bool(ParamId::BAND_KILLS[0][2], true);
+    state.live_buf_ms[0] = 20.0;
+    state.live_hpf_hz[0] = 35.0;
+    state.live_width_pct[0] = 100.0;
+    state.live_riaa[0] = true;
+
+    for mode in [
+        IsolatorMode::SoundSystem,
+        IsolatorMode::Club,
+        IsolatorMode::Standard,
+    ] {
+        let params = AppSetParams {
+            isolator_mode: Some(mode),
+            ..Default::default()
+        };
+        drive(&mut state, || client.call::<AppSet>(&params)).unwrap();
+        let status = drive(&mut state, || client.call::<DeckStatus>(&A)).unwrap();
+        let mixer = status.mixer.expect("deck.status includes the mixer");
+        assert!(mixer.gain_db.is_finite() && mixer.volume_db.is_finite());
+        assert_eq!(mixer.gain_db, 3.5);
+        assert_eq!(mixer.volume_db, -8.0);
+        assert!(mixer.headphone_cue);
+        assert_eq!(
+            mixer.live,
+            LiveInputStatus {
+                riaa: true,
+                hpf_hz: 35.0,
+                width_percent: 100.0,
+                buffer_ms: 20.0,
+            }
+        );
+        match mode {
+            IsolatorMode::SoundSystem => check_bands(
+                &mixer.bands,
+                &[
+                    ("SUB", 10.0, 10.0, false),
+                    ("BASS", 8.0, 8.0, false),
+                    ("MIDS", -3.0, -3.0, true),
+                    ("TOPS", 2.0, 2.0, false),
+                ],
+            ),
+            IsolatorMode::Club => check_bands(
+                &mixer.bands,
+                &[
+                    ("LOW", 10.0, 6.0, false),
+                    ("LO-MID", 8.0, 6.0, false),
+                    ("HI-MID", -3.0, -3.0, true),
+                    ("HIGH", 2.0, 2.0, false),
+                ],
+            ),
+            IsolatorMode::Standard => check_bands(
+                &mixer.bands,
+                &[
+                    ("LOW", 8.0, 6.0, false),
+                    ("MID", -3.0, -3.0, true),
+                    ("HIGH", 2.0, 2.0, false),
+                ],
+            ),
+        }
+    }
+}
+
+#[test]
+fn app_status_reports_built_time_and_live_state_fields() {
+    let (mut state, mut client, _) = serve(None);
+    let before = drive(&mut state, || client.call::<AppStatus>(&NoParams {})).unwrap();
+    let built = before.built.as_deref().expect("built time");
+    assert_eq!(built.len(), 16);
+    assert_eq!(built.as_bytes()[4], b'-');
+    assert_eq!(built.as_bytes()[7], b'-');
+    assert_eq!(built.as_bytes()[10], b' ');
+    assert_eq!(built.as_bytes()[13], b':');
+    assert_eq!(built.bytes().filter(u8::is_ascii_digit).count(), 12);
+    assert_eq!(before.recording, Some(false));
+    assert_eq!(before.auto_dj, Some(false));
+    assert_eq!(before.enter_deck, Some(DeckId::A));
+    assert_eq!(before.cue_split, Some(false));
+
+    state.recording = RecordingUi::Capturing(0);
+    state.autodj.config.auto_enabled = true;
+    state.crate_deck = 1;
+    state.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+    let after = drive(&mut state, || client.call::<AppStatus>(&NoParams {})).unwrap();
+    assert_eq!(after.built.as_deref(), Some(built));
+    assert_eq!(after.recording, Some(true));
+    assert_eq!(after.auto_dj, Some(true));
+    assert_eq!(after.enter_deck, Some(DeckId::B));
+    assert_eq!(after.cue_split, Some(true));
+}
+
+#[test]
+fn utc_text_formats_utc_dates() {
+    assert_eq!(crate::ipc_host::utc_text(0), "1970-01-01 00:00");
+    assert_eq!(crate::ipc_host::utc_text(951_782_400), "2000-02-29 00:00");
+    assert_eq!(crate::ipc_host::utc_text(1_798_502_340), "2026-12-28 23:59");
+    assert_eq!(crate::ipc_host::utc_text(1_798_761_600), "2027-01-01 00:00");
+}

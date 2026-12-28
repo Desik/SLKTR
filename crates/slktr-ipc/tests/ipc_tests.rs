@@ -147,6 +147,35 @@ fn status(deck: DeckId) -> DeckStatusResult {
             lock: DvsLockState::Locked,
             riaa: true,
         }),
+        mixer: Some(DeckMixerStatus {
+            gain_db: if a { 3.5 } else { -2.0 },
+            volume_db: if a { -8.0 } else { 0.0 },
+            bands: if a {
+                vec![
+                    BandStatus {
+                        name: "SUB".into(),
+                        stored_db: 10.0,
+                        playing_db: 6.0,
+                        killed: true,
+                    },
+                    BandStatus {
+                        name: "LOW".into(),
+                        stored_db: -3.0,
+                        playing_db: -3.0,
+                        killed: false,
+                    },
+                ]
+            } else {
+                vec![]
+            },
+            headphone_cue: a,
+            live: LiveInputStatus {
+                riaa: !a,
+                hpf_hz: 35.0,
+                width_percent: 100.0,
+                buffer_ms: 20.0,
+            },
+        }),
     }
 }
 
@@ -248,6 +277,7 @@ fn audio_status() -> AudioStatusResult {
         running: true,
         output: Some("Interface".into()),
         output_id: Some("wasapi:1".into()),
+        system_default: Some(true),
         engine_sample_rate: 48_000,
         device_sample_rate: 44_100,
         buffer_frames: Some(256),
@@ -370,6 +400,64 @@ fn midi_presets() -> MidiPresetListResult {
     .unwrap()
 }
 
+fn midi_monitor() -> MidiMonitorResult {
+    MidiMonitorResult {
+        latest: 8,
+        missed: 2,
+        events: vec![
+            MidiMonitorEvent {
+                number: 6,
+                source: "ch1:cc19".into(),
+                value: 127,
+                target: Some("param:deck_a_fader".into()),
+                before: Some(-60.0),
+                after: Some(0.0),
+                waiting: false,
+            },
+            MidiMonitorEvent {
+                number: 7,
+                source: "ch1:cc16".into(),
+                value: 10,
+                target: Some("param:deck_a_echo_send".into()),
+                before: Some(0.5),
+                after: Some(0.5),
+                waiting: true,
+            },
+            MidiMonitorEvent {
+                number: 8,
+                source: "ch2:pitch_bend".into(),
+                value: 8192,
+                target: None,
+                before: None,
+                after: None,
+                waiting: false,
+            },
+        ],
+    }
+}
+
+fn midi_targets() -> MidiTargetsResult {
+    MidiTargetsResult {
+        targets: vec![
+            MidiTarget {
+                source: "any:cc1".into(),
+                target: "param:crossfader".into(),
+                relative: false,
+            },
+            MidiTarget {
+                source: "ch2:cc10".into(),
+                target: "param:deck_a_pitch".into(),
+                relative: true,
+            },
+            MidiTarget {
+                source: "any:pitch_bend".into(),
+                target: "action:play_pause".into(),
+                relative: false,
+            },
+        ],
+    }
+}
+
 fn update_status() -> UpdateStatusResult {
     UpdateStatusResult {
         current_version: "0.2.0".into(),
@@ -428,6 +516,11 @@ fn app_status() -> AppStatusResult {
         }),
         audio: Some(audio_status()),
         update: Some(update_status()),
+        built: Some("2026-12-28 19:12".into()),
+        recording: Some(true),
+        auto_dj: Some(true),
+        enter_deck: Some(DeckId::A),
+        cue_split: Some(true),
     }
 }
 
@@ -467,6 +560,8 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
                 binding_count: 40,
                 led_rule_count: 1,
             }),
+            Command::MidiMonitor(_) => Reply::MidiMonitor(midi_monitor()),
+            Command::MidiTargets(_) => Reply::MidiTargets(midi_targets()),
             Command::DvsSet(p) => Reply::DvsDeck(Box::new(dvs_deck(p.deck))),
             Command::DvsCalibrate(p) => Reply::DvsCalibrate(dvs_calibration(p.deck)),
             Command::DvsTelemetry(p) => Reply::DvsTelemetry(Box::new(dvs_telemetry(p))),
@@ -647,6 +742,16 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         overwrite: true,
     };
     assert_eq!(client.call::<MidiPresetSave>(&params).unwrap().name, "Club");
+    assert_eq!(
+        client
+            .call::<MidiMonitor>(&MidiMonitorParams { after: Some(5) })
+            .unwrap(),
+        midi_monitor()
+    );
+    assert_eq!(
+        client.call::<MidiTargets>(&NoParams {}).unwrap(),
+        midi_targets()
+    );
 
     let a = DeckParams { deck: DeckId::A };
     let deck = json!({"deck": "a"});
@@ -859,8 +964,18 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
                 overwrite: false,
             }),
         ),
+        (
+            "midi.monitor",
+            json!({"after": 5}),
+            Command::MidiMonitor(MidiMonitorParams { after: Some(5) }),
+        ),
+        (
+            "midi.targets",
+            Value::Null,
+            Command::MidiTargets(NoParams {}),
+        ),
     ];
-    assert_eq!(Command::METHODS.len(), 36);
+    assert_eq!(Command::METHODS.len(), 38);
     for method in Command::METHODS {
         assert!(
             calls.iter().any(|call| call.0 == *method),
@@ -1001,7 +1116,30 @@ fn replies_from_an_older_app_still_load() {
         assert_eq!(serde_json::to_value(parsed).unwrap(), old, "{newer}");
     }
     check(&status(DeckId::A), "dvs");
+    check(&status(DeckId::A), "mixer");
     check(&app_status(), "audio");
+    for field in ["built", "recording", "auto_dj", "enter_deck", "cue_split"] {
+        check(&app_status(), field);
+    }
+}
+
+/// Clients keep working when an app from a newer version adds result fields.
+#[test]
+fn clients_ignore_unknown_result_fields() {
+    fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
+        value: &T,
+        field: &str,
+        extra: Value,
+    ) {
+        let mut json = serde_json::to_value(value).unwrap();
+        json.as_object_mut().unwrap().insert(field.into(), extra);
+        let parsed: T = serde_json::from_value(json).unwrap();
+        assert_eq!(&parsed, value, "{field}");
+    }
+    check(&app_status(), "future_field", json!({"nested": [1, 2, 3]}));
+    check(&status(DeckId::A), "future_mixer", json!(true));
+    check(&midi_monitor(), "future_flag", json!("x"));
+    check(&midi_targets(), "future_list", json!([]));
 }
 
 /// An app from before tooltip settings were exposed still answers `app.status`.

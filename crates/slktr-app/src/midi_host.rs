@@ -4,25 +4,106 @@
 use crate::{ParamId, RecordingUi, State, Tx, action_label};
 use slktr_core::midi::feedback::{FeedbackEngine, FeedbackSnapshot};
 use slktr_core::midi::mapping::{
-    BindingKey, BindingKind, BindingResolution, BindingSource, Dispatch, LearnTarget, MappingTable,
-    MidiAction, RelativeEncoding, SoftTakeoverTracker,
+    BindingKey, BindingKind, BindingMode, BindingResolution, BindingSource, Dispatch, LearnTarget,
+    MappingTable, MidiAction, RelativeEncoding, ResolvedDispatch, SoftTakeoverTracker,
 };
 use slktr_core::midi::output::{MidiOutHub, MidiOutMessage};
 use slktr_core::midi::presets::{builtin_presets, find_builtin_preset, validate_preset_name};
 use slktr_core::midi::{AssembledEvent, Cc14Assembler, MidiEvent, MidiHub};
+use slktr_core::params::IsolatorMode;
 use slktr_core::preset::{self, MidiSettings};
 use slktr_ipc::protocol::{
     INVALID_PARAMS, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
-    MidiPortsResult, MidiPresetInfo, MidiPresetListResult, MidiPresetLoadParams,
-    MidiPresetSaveParams, MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams,
-    MidiStatusResult, RpcError,
+    MidiMonitorEvent, MidiMonitorParams, MidiMonitorResult, MidiPortsResult, MidiPresetInfo,
+    MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult,
+    MidiRelativeEncoding, MidiSetParams, MidiStatusResult, MidiTarget, MidiTargetsResult, RpcError,
 };
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const MIN_LEARN_TIMEOUT_MS: u64 = 1;
 const MAX_LEARN_TIMEOUT_MS: u64 = 600_000;
 const MIN_SENSITIVITY: f32 = 0.01;
 const MAX_SENSITIVITY: f32 = 10.0;
+
+/// Fixed-size ring of handled MIDI messages. It records only for ten seconds after a request.
+struct MidiMonitor {
+    events: VecDeque<MidiMonitorEvent>,
+    next_number: u64,
+    latest: u64,
+    recording_until: Option<Instant>,
+}
+
+impl MidiMonitor {
+    const CAPACITY: usize = 256;
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn new() -> Self {
+        Self {
+            events: VecDeque::with_capacity(Self::CAPACITY),
+            next_number: 1,
+            latest: 0,
+            recording_until: None,
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.is_recording_at(Instant::now())
+    }
+
+    fn is_recording_at(&self, now: Instant) -> bool {
+        self.recording_until.is_some_and(|until| now < until)
+    }
+
+    fn record(&mut self, mut event: MidiMonitorEvent) {
+        if !self.is_recording() {
+            return;
+        }
+        event.number = self.next_number;
+        self.next_number += 1;
+        self.latest = event.number;
+        if self.events.len() == Self::CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn request(&mut self, after: Option<u64>) -> MidiMonitorResult {
+        self.request_at(Instant::now(), after)
+    }
+
+    fn request_at(&mut self, now: Instant, after: Option<u64>) -> MidiMonitorResult {
+        let active = self.is_recording_at(now);
+        self.recording_until = now.checked_add(Self::WINDOW);
+        let empty = MidiMonitorResult {
+            latest: self.latest,
+            missed: 0,
+            events: Vec::new(),
+        };
+        let Some(after) = after else {
+            return empty;
+        };
+        if !active || after >= self.latest {
+            return empty;
+        }
+        let first = self
+            .events
+            .front()
+            .map_or(self.latest + 1, |event| event.number);
+        let missed = first.saturating_sub(after + 1);
+        let events = self
+            .events
+            .iter()
+            .filter(|event| event.number > after)
+            .cloned()
+            .collect();
+        MidiMonitorResult {
+            latest: self.latest,
+            missed,
+            events,
+        }
+    }
+}
 
 pub(crate) struct MidiHost {
     pub out: MidiOutHub,
@@ -31,6 +112,7 @@ pub(crate) struct MidiHost {
     pub soft_takeover: SoftTakeoverTracker,
     pub active_preset: String,
     pub last_dropped_in: u64,
+    monitor: MidiMonitor,
     last_learn_timeout_secs: Option<u64>,
     out_batch: Vec<MidiOutMessage>,
 }
@@ -60,6 +142,7 @@ impl MidiHost {
             soft_takeover: SoftTakeoverTracker::new(),
             active_preset,
             last_dropped_in: 0,
+            monitor: MidiMonitor::new(),
             last_learn_timeout_secs: None,
             out_batch: Vec::with_capacity(64),
         }
@@ -74,15 +157,63 @@ impl MidiHost {
     }
 }
 
+enum MidiMonitorInput {
+    Raw(MidiEvent),
+    Control14 {
+        channel: u8,
+        controller: u8,
+        value: u16,
+    },
+}
+
+impl MidiMonitorInput {
+    fn parts(self) -> (String, u16) {
+        match self {
+            Self::Raw(event) => {
+                let value = match event {
+                    MidiEvent::Control { value, .. } => u16::from(value),
+                    MidiEvent::Note { velocity, .. } => u16::from(velocity),
+                    MidiEvent::PitchBend { value, .. } => value,
+                };
+                (format_midi_source(event), value)
+            }
+            Self::Control14 {
+                channel,
+                controller,
+                value,
+            } => (
+                format_midi_control(Some(channel), BindingKind::Cc, controller),
+                value,
+            ),
+        }
+    }
+}
+
+fn format_midi_control(channel: Option<u8>, kind: BindingKind, number: u8) -> String {
+    let prefix = match channel {
+        Some(channel) => format!("ch{channel}"),
+        None => "any".to_owned(),
+    };
+    match kind {
+        BindingKind::Cc => format!("{prefix}:cc{number}"),
+        BindingKind::Note => format!("{prefix}:note{number}"),
+        BindingKind::PitchBend => format!("{prefix}:pitch_bend"),
+    }
+}
+
 fn format_midi_source(event: MidiEvent) -> String {
     match event {
         MidiEvent::Control {
             channel,
             controller,
             ..
-        } => format!("ch{channel}:cc{controller}"),
-        MidiEvent::Note { channel, note, .. } => format!("ch{channel}:note{note}"),
-        MidiEvent::PitchBend { channel, .. } => format!("ch{channel}:pitch_bend"),
+        } => format_midi_control(Some(channel), BindingKind::Cc, controller),
+        MidiEvent::Note { channel, note, .. } => {
+            format_midi_control(Some(channel), BindingKind::Note, note)
+        }
+        MidiEvent::PitchBend { channel, .. } => {
+            format_midi_control(Some(channel), BindingKind::PitchBend, 0)
+        }
     }
 }
 
@@ -279,7 +410,26 @@ impl State {
     /// explicit 14-bit CC assembly, soft-takeover pickup, and parameter/action dispatch.
     pub(crate) fn handle_midi_event(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
         // Before MIDI Learn, which would swallow or bind the release.
+        let held_release = if self.midi_host.monitor.is_recording() {
+            let target = self.mapping.target_for_event(event);
+            Some((
+                target,
+                target.and_then(|target| self.midi_monitor_param_value(target)),
+            ))
+        } else {
+            None
+        };
         if self.release_held_midi(event) {
+            if let Some((target, before)) = held_release {
+                let after = target.and_then(|target| self.midi_monitor_param_value(target));
+                self.record_midi_monitor(
+                    MidiMonitorInput::Raw(event),
+                    target.map(|target| target.canonical_key()),
+                    before,
+                    after,
+                    false,
+                );
+            }
             return true;
         }
 
@@ -342,6 +492,11 @@ impl State {
                 controller,
                 value,
             } => {
+                let input = MidiMonitorInput::Control14 {
+                    channel,
+                    controller,
+                    value,
+                };
                 let probe = MidiEvent::Control {
                     channel,
                     controller,
@@ -355,14 +510,18 @@ impl State {
                     Some(&mut self.midi_host.soft_takeover),
                     soft_takeover,
                 ) else {
+                    self.finish_midi_monitor(input, None, None);
                     return learned;
                 };
+                let before = self.midi_monitor_before(&resolved);
                 if resolved.accepted()
                     && let Some(mapped) = resolved.mapped_param()
                 {
                     self.apply_midi_override_for_param(mapped);
                 }
-                match self.mapping.apply(&resolved, &self.params) {
+                let dispatch = self.mapping.apply(&resolved, &self.params);
+                self.finish_midi_monitor(input, Some(&resolved), before);
+                match dispatch {
                     Dispatch::Handled => {
                         if resolved.mapped_param() == Some(ParamId::MIC_ENABLED) {
                             let _ = self.engine.sync_mic_source();
@@ -388,12 +547,16 @@ impl State {
                 }
             }
             AssembledEvent::Raw(raw) => {
+                let input = MidiMonitorInput::Raw(raw);
                 let resolved = self.mapping.resolve(
                     raw,
                     &self.params,
                     Some(&mut self.midi_host.soft_takeover),
                     soft_takeover,
                 );
+                let before = resolved
+                    .as_ref()
+                    .and_then(|resolved| self.midi_monitor_before(resolved));
                 if let Some(resolved) = &resolved
                     && resolved.accepted()
                     && let Some(mapped) = resolved.mapped_param()
@@ -401,12 +564,16 @@ impl State {
                     self.apply_midi_override_for_param(mapped);
                 }
                 if self.hold_with_midi(raw) {
+                    self.finish_midi_monitor(input, resolved.as_ref(), before);
                     return true;
                 }
                 let Some(resolved) = resolved else {
+                    self.finish_midi_monitor(input, None, None);
                     return learned;
                 };
-                match self.mapping.apply(&resolved, &self.params) {
+                let dispatch = self.mapping.apply(&resolved, &self.params);
+                self.finish_midi_monitor(input, Some(&resolved), before);
+                match dispatch {
                     Dispatch::Handled => {
                         if resolved.mapped_param() == Some(ParamId::MIC_ENABLED) {
                             let _ = self.engine.sync_mic_source();
@@ -434,6 +601,83 @@ impl State {
         }
     }
 
+    // ── MIDI monitor ─────────────────────────────────────────────────────────────────────
+
+    fn midi_monitor_before(&self, resolved: &ResolvedDispatch) -> Option<f32> {
+        if !self.midi_host.monitor.is_recording() {
+            return None;
+        }
+        let target = self.mapping.resolved_target(resolved)?;
+        self.midi_monitor_param_value(target)
+    }
+
+    /// The value a mapped parameter shows. A band gain is the gain that plays.
+    fn midi_monitor_param_value(&self, target: LearnTarget) -> Option<f32> {
+        let LearnTarget::Param(id) = target else {
+            return None;
+        };
+        let value = match id.band_gain_slot() {
+            Some((deck, band)) => self.params.effective_band_db(deck, band),
+            None => self.params.get(id),
+        };
+        Some(if value.is_finite() { value } else { 0.0 })
+    }
+
+    fn midi_monitor_waiting(&self, resolved: &ResolvedDispatch) -> bool {
+        if resolved.accepted() {
+            return false;
+        }
+        match resolved.mapped_param() {
+            Some(id) => {
+                let hidden = matches!(id.band_gain_slot(), Some((_, 0)))
+                    && self.params.isolator_mode() == IsolatorMode::Standard;
+                !hidden
+            }
+            None => false,
+        }
+    }
+
+    fn finish_midi_monitor(
+        &mut self,
+        input: MidiMonitorInput,
+        resolved: Option<&ResolvedDispatch>,
+        before: Option<f32>,
+    ) {
+        if !self.midi_host.monitor.is_recording() {
+            return;
+        }
+        let target = resolved.and_then(|resolved| self.mapping.resolved_target(resolved));
+        let after = target.and_then(|target| self.midi_monitor_param_value(target));
+        let waiting = resolved.is_some_and(|resolved| self.midi_monitor_waiting(resolved));
+        self.record_midi_monitor(
+            input,
+            target.map(|target| target.canonical_key()),
+            before,
+            after,
+            waiting,
+        );
+    }
+
+    fn record_midi_monitor(
+        &mut self,
+        input: MidiMonitorInput,
+        target: Option<String>,
+        before: Option<f32>,
+        after: Option<f32>,
+        waiting: bool,
+    ) {
+        let (source, value) = input.parts();
+        self.midi_host.monitor.record(MidiMonitorEvent {
+            number: 0,
+            source,
+            value,
+            target,
+            before,
+            after,
+            waiting,
+        });
+    }
+
     // ── IPC handlers (`midi.*`) ──────────────────────────────────────────────────────────
 
     pub(crate) fn ipc_midi_ports(&mut self, refresh: bool) -> MidiPortsResult {
@@ -446,6 +690,25 @@ impl State {
         MidiPortsResult {
             inputs: MidiHub::list_input_ports(),
             outputs: MidiOutHub::list_output_ports(),
+        }
+    }
+
+    pub(crate) fn ipc_midi_monitor(&mut self, params: MidiMonitorParams) -> MidiMonitorResult {
+        self.midi_host.monitor.request(params.after)
+    }
+
+    pub(crate) fn ipc_midi_targets(&self) -> MidiTargetsResult {
+        MidiTargetsResult {
+            targets: self
+                .mapping
+                .bindings()
+                .iter()
+                .map(|binding| MidiTarget {
+                    source: format_midi_control(binding.channel, binding.kind, binding.number),
+                    target: binding.target().canonical_key(),
+                    relative: binding.mode == BindingMode::Relative,
+                })
+                .collect(),
         }
     }
 
@@ -776,8 +1039,8 @@ mod tests {
     use slktr_core::midi::output::MidiOutHub;
     use slktr_core::params::{IsolatorMode, band_fader_to_db};
     use slktr_ipc::protocol::{
-        MidiLearnBindParams, MidiLearnStartParams, MidiPresetLoadParams, MidiRelativeEncoding,
-        MidiSetParams,
+        MidiLearnBindParams, MidiLearnStartParams, MidiMonitorParams, MidiPresetLoadParams,
+        MidiRelativeEncoding, MidiSetParams,
     };
 
     #[test]
@@ -1168,5 +1431,229 @@ mod tests {
         assert_eq!(state.params.get(learned), picked);
         send(&mut state, cc(1, 10, 127)); // crosses picked value: applies
         assert_ne!(state.params.get(learned), picked);
+    }
+
+    #[test]
+    fn midi_targets_lists_omni_bindings_and_relative_encoders() {
+        let mut state = State::new();
+        let targets = state.ipc_midi_targets();
+        assert_eq!(targets.targets.len(), state.mapping.bindings().len());
+        assert!(targets.targets.iter().any(|target| {
+            target.source == "any:cc1" && target.target == "param:crossfader" && !target.relative
+        }));
+
+        let mut changed = false;
+        state
+            .ipc_midi_learn_bind(
+                MidiLearnBindParams {
+                    target: "param:deck_a_pitch".into(),
+                    channel: Some(2),
+                    cc: Some(10),
+                    note: None,
+                    pitch_bend: None,
+                    fourteen_bit: None,
+                    relative: Some(MidiRelativeEncoding::BinaryOffset),
+                    sensitivity: None,
+                    invert: None,
+                },
+                &mut changed,
+            )
+            .expect("relative bind");
+        state.mapping.learn_action_binding(
+            MidiAction::PlayPause,
+            MidiEvent::PitchBend {
+                channel: 3,
+                value: 8192,
+            },
+        );
+        let targets = state.ipc_midi_targets();
+        assert!(targets.targets.iter().any(|target| {
+            target.source == "ch2:cc10" && target.target == "param:deck_a_pitch" && target.relative
+        }));
+        assert!(targets.targets.iter().any(|target| {
+            target.source == "ch3:pitch_bend"
+                && target.target == "action:play_pause"
+                && !target.relative
+        }));
+    }
+
+    #[test]
+    fn midi_monitor_is_off_until_asked_and_keeps_numbers_rising() {
+        let mut state = State::new();
+        send(&mut state, cc(1, 16, 100));
+        let first = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+        assert_eq!(first.latest, 0);
+        assert_eq!(first.missed, 0);
+        assert!(first.events.is_empty());
+
+        send(&mut state, cc(1, 16, 100));
+        let events = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+        assert_eq!(events.latest, 1);
+        assert_eq!(events.events.len(), 1);
+        assert_eq!(events.events[0].number, 1);
+
+        // The window ran out: the next call starts again with no events.
+        state.midi_host.monitor.recording_until = None;
+        send(&mut state, cc(1, 16, 80));
+        let resumed = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+        assert_eq!(resumed.latest, 1);
+        assert!(resumed.events.is_empty());
+        send(&mut state, cc(1, 16, 60));
+        let next = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
+        assert_eq!(next.latest, 2);
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.events[0].number, 2);
+
+        // A number from another app run is ahead of this one.
+        let ahead = state.ipc_midi_monitor(MidiMonitorParams { after: Some(99) });
+        assert_eq!(ahead.latest, 2);
+        assert!(ahead.events.is_empty());
+    }
+
+    #[test]
+    fn midi_monitor_reports_fader_before_after_and_target() {
+        let mut state = State::new();
+        state.params.set(ParamId::DECK_B_FADER, -60.0);
+        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+        send(&mut state, cc(1, 2, 127));
+        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+        assert_eq!(result.latest, 1);
+        let event = &result.events[0];
+        assert_eq!(event.source, "ch1:cc2");
+        assert_eq!(event.value, 127);
+        assert_eq!(event.target.as_deref(), Some("param:deck_b_fader"));
+        assert_eq!(event.before, Some(-60.0));
+        assert_eq!(event.after, Some(state.params.get(ParamId::DECK_B_FADER)));
+        assert!(event.after.unwrap() > -60.0);
+        assert!(!event.waiting);
+    }
+
+    #[test]
+    fn midi_monitor_reports_playing_band_gain_and_ignores_hidden_bands() {
+        let mut state = State::new();
+        state.set_isolator_mode(IsolatorMode::Standard);
+        state.params.set(ParamId::BAND_GAINS[0][1], 10.0);
+        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+        send(&mut state, cc(1, 23, 64));
+        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+        let event = &result.events[0];
+        assert_eq!(event.before, Some(6.0));
+        assert_eq!(event.after, Some(state.params.effective_band_db(0, 1)));
+        assert!(!event.waiting);
+
+        // A hidden SUB gain in Standard mode is ignored, not waiting for pickup.
+        state.params.set(ParamId::BAND_GAIN[0], 0.0);
+        let low = state.params.effective_band_db(0, 0);
+        send(&mut state, cc(1, 19, 100));
+        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
+        let event = &result.events[0];
+        assert_eq!(event.target.as_deref(), Some("param:sub_gain"));
+        assert_eq!(event.before, Some(low));
+        assert_eq!(event.after, Some(low));
+        assert!(!event.waiting);
+        assert_eq!(state.params.get(ParamId::BAND_GAIN[0]), 0.0);
+    }
+
+    #[test]
+    fn midi_monitor_reports_pickup_waiting_without_changing_the_value() {
+        let mut state = State::new();
+        state.settings.midi.soft_takeover = true;
+        let fader = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
+        set_mid(&mut state, fader);
+        let before = state.params.get(fader);
+        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+        send(&mut state, cc(1, 16, 0));
+        let waiting = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+        let event = &waiting.events[0];
+        assert!(event.waiting);
+        assert_eq!(event.before, Some(before));
+        assert_eq!(event.after, Some(before));
+        assert_eq!(event.target.as_deref(), Some("param:deck_a_echo_send"));
+        assert_eq!(state.params.get(fader), before);
+
+        send(&mut state, cc(1, 16, 100));
+        let applied = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
+        let event = &applied.events[0];
+        assert!(!event.waiting);
+        assert_eq!(event.before, Some(before));
+        assert_eq!(event.after, Some(state.params.get(fader)));
+        assert_ne!(event.after, Some(before));
+    }
+
+    #[test]
+    fn midi_monitor_does_not_change_what_messages_do() {
+        #[allow(clippy::type_complexity)]
+        fn run(record: bool) -> (Vec<(ParamId, f32)>, Vec<bool>, bool, Option<BindingKey>) {
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            state.set_isolator_mode(IsolatorMode::Standard);
+            state.params.set(ParamId::DECK_B_FADER, -40.0);
+            let mut tx = Tx::default();
+            let events = [
+                cc(1, 2, 100),
+                cc(1, 16, 0),
+                cc(1, 16, 64),
+                cc(1, 23, 127),
+                MidiEvent::Note {
+                    channel: 1,
+                    note: 37,
+                    velocity: 127,
+                },
+                MidiEvent::Note {
+                    channel: 1,
+                    note: 29,
+                    velocity: 127,
+                },
+                MidiEvent::Note {
+                    channel: 1,
+                    note: 29,
+                    velocity: 0,
+                },
+                cc(1, 1, 12),
+            ];
+            if record {
+                let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+            }
+            let mut results = Vec::new();
+            for event in events {
+                results.push(state.handle_midi_event(event, &mut tx));
+                if record {
+                    let _ = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+                }
+            }
+            let armed = state
+                .learn
+                .arm_with_timeout(ParamId::DECK_A_ECHO_SEND.into(), None);
+            results.push(state.handle_midi_event(cc(1, 40, 50), &mut tx));
+            let bound = state
+                .mapping
+                .binding_key_for_target(ParamId::DECK_A_ECHO_SEND.into());
+            (state.params.snapshot(), results, armed, bound)
+        }
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn midi_monitor_ring_overflow_counts_missed_entries() {
+        let mut state = State::new();
+        let start = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+        assert_eq!(start.latest, 0);
+        let mut tx = Tx::default();
+        for i in 0..300u32 {
+            let value = (i % 128) as u8;
+            assert!(state.handle_midi_event(cc(1, 2, value), &mut tx));
+        }
+        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+        assert_eq!(result.latest, 300);
+        assert_eq!(result.events.len(), 256);
+        assert_eq!(result.missed, 44);
+        assert_eq!(result.events.first().unwrap().number, 45);
+        assert_eq!(result.events.last().unwrap().number, 300);
+        assert!(serde_json::to_vec(&result).unwrap().len() < slktr_ipc::MAX_FRAME_BYTES / 2);
+
+        let rest = state.ipc_midi_monitor(MidiMonitorParams { after: Some(300) });
+        assert_eq!(rest.latest, 300);
+        assert_eq!(rest.missed, 0);
+        assert!(rest.events.is_empty());
     }
 }

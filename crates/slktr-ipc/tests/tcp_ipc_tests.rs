@@ -43,6 +43,7 @@ fn status() -> DeckStatusResult {
         quantize: false,
         load_error: None,
         dvs: None,
+        mixer: None,
     }
 }
 

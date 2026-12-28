@@ -213,6 +213,11 @@ methods! {
     MidiPresetLoad = "midi.preset_load" (MidiPresetLoadParams) -> MidiStatusResult;
     /// Saves the active mapping as a preset.
     MidiPresetSave = "midi.preset_save" (MidiPresetSaveParams) -> MidiPresetSaveResult;
+    /// Reads recent MIDI messages, what they moved and whether pickup still holds them back. The
+    /// app records only for ten seconds after each call, so the first call starts the recording.
+    MidiMonitor = "midi.monitor" (MidiMonitorParams) -> MidiMonitorResult;
+    /// Lists what the active mapping can move, one entry per binding.
+    MidiTargets = "midi.targets" (NoParams) -> MidiTargetsResult;
 }
 
 /// Authenticates one TCP connection. The server answers it itself, so it is not a [`Command`]
@@ -771,6 +776,15 @@ pub struct MidiPortsParams {
     pub refresh: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiMonitorParams {
+    /// Return only messages with a higher number. Leave it out to start: that returns no messages,
+    /// only the latest number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+}
+
 /// Partial update for `midi.set`. At least one field must be set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -949,6 +963,21 @@ pub struct AppStatusResult {
     /// Cached update availability, when reported by the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateStatusResult>,
+    /// When this app file was built, UTC, e.g. `2026-12-28 19:12`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<String>,
+    /// A take is being recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<bool>,
+    /// AutoDJ is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dj: Option<bool>,
+    /// The deck that `Enter` and a controller's load button use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter_deck: Option<DeckId>,
+    /// Headphone SPLIT is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_split: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1134,6 +1163,9 @@ pub struct AudioStatusResult {
     /// Main output device name.
     pub output: Option<String>,
     pub output_id: Option<String>,
+    /// The DJ left the main output on System Default. `None` from apps before 0.2.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_default: Option<bool>,
     /// Rate the engine renders at now. It can differ from the chosen rate when the output device
     /// does not support that one.
     pub engine_sample_rate: u32,
@@ -1282,6 +1314,49 @@ pub struct MidiLearnStatusResult {
     pub timeout_remaining_ms: Option<u64>,
 }
 
+/// One MIDI message, after the app handled it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MidiMonitorEvent {
+    pub number: u64,
+    /// The control, e.g. `ch1:cc19`.
+    pub source: String,
+    /// `0..=127`, or `0..=16383` for 14-bit controls and pitch bend.
+    pub value: u16,
+    /// What the control is mapped to, e.g. `param:deck_a_fader`. `None` when it is not mapped.
+    pub target: Option<String>,
+    /// The mapped setting before and after the message, in its own unit. A band gain is the gain
+    /// that plays. `None` for actions.
+    pub before: Option<f32>,
+    pub after: Option<f32>,
+    /// Pickup held the message back: the control has not reached the value on screen yet.
+    pub waiting: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MidiMonitorResult {
+    /// Number of the newest message. Pass it as `after` in the next call.
+    pub latest: u64,
+    /// Messages that were dropped because the list was full.
+    pub missed: u64,
+    /// Oldest first.
+    pub events: Vec<MidiMonitorEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiTarget {
+    /// The control, e.g. `ch1:cc19`. `any` replaces the channel when every channel counts.
+    pub source: String,
+    /// e.g. `param:deck_a_fader`.
+    pub target: String,
+    /// An endless encoder.
+    pub relative: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiTargetsResult {
+    pub targets: Vec<MidiTarget>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiPresetInfo {
     pub name: String,
@@ -1372,6 +1447,45 @@ pub struct DeckStatusResult {
     /// DVS summary, when reported by the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dvs: Option<DvsDeckSummary>,
+    /// The deck's mixer channel, when reported by the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixer: Option<DeckMixerStatus>,
+}
+
+/// One deck's channel in the mixer, as the DJ sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeckMixerStatus {
+    /// GAIN, `-12.0..=12.0`.
+    pub gain_db: f32,
+    /// A VOL or B VOL, `-60.0..=0.0`. `-60.0` is silent.
+    pub volume_db: f32,
+    /// Lowest first. Standard has three bands, the other modes four.
+    pub bands: Vec<BandStatus>,
+    /// The deck plays in the headphones.
+    pub headphone_cue: bool,
+    /// The quick settings of a LIVE deck. They keep their values while the deck plays files.
+    pub live: LiveInputStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BandStatus {
+    /// As on screen, e.g. `SUB` or `LO-MID`.
+    pub name: String,
+    /// The stored gain. It can be above what the isolator mode allows.
+    pub stored_db: f32,
+    /// The gain that plays. `-60.0` is silent.
+    pub playing_db: f32,
+    /// KILL or HOLD cuts the band.
+    pub killed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveInputStatus {
+    pub riaa: bool,
+    /// `0.0` is off.
+    pub hpf_hz: f32,
+    pub width_percent: f32,
+    pub buffer_ms: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1422,6 +1536,8 @@ pub enum Reply {
     MidiLearnStatus(Box<MidiLearnStatusResult>),
     MidiPresetList(MidiPresetListResult),
     MidiPresetSave(MidiPresetSaveResult),
+    MidiMonitor(MidiMonitorResult),
+    MidiTargets(MidiTargetsResult),
     Reload(ReloadResult),
 }
 

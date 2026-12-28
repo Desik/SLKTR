@@ -21,7 +21,7 @@ use crate::dvs::{
 use crate::library_io::LibraryJob;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::track_meta::{LibrarySidebarSelection, path_cache_key};
-use crate::{MASTER_NONE, ParamId, PendingModal, State, deck_label};
+use crate::{MASTER_NONE, ParamId, PendingModal, RecordingUi, State, deck_label};
 use slktr_core::audio::dvs::{DvsMode as CoreDvsMode, PhonoEq};
 use slktr_core::audio::routing::{
     ChannelPair, DeviceRef, HotplugState as CoreHotplugState, InputMode, OutputAssignment,
@@ -32,12 +32,13 @@ use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode}
 use slktr_ipc::protocol::{
     APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
     AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
-    Command, ConsoleKind, DeckId, DeckSource, DeckStatusResult, DvsCalibrateAction, DvsMode,
-    DvsSetParams, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams,
-    FxStatusResult, FxSummary, HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute,
-    IsolatorMode, LayoutKind, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams,
-    MicStatusResult, MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind,
-    ReverbStatus, RpcError, TooltipMode, UpdateStatusResult,
+    BandStatus, Command, ConsoleKind, DeckId, DeckMixerStatus, DeckSource, DeckStatusResult,
+    DvsCalibrateAction, DvsMode, DvsSetParams, EchoDivision, EchoStatus, FxReturnStatus,
+    FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult, FxSummary,
+    HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute, IsolatorMode, LayoutKind,
+    LiveInputStatus, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams, MicStatusResult,
+    MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
+    TooltipMode, UpdateStatusResult,
 };
 use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
 use std::net::SocketAddr;
@@ -45,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// A request is waiting for the UI thread.
 const QUEUED: u8 = 0;
@@ -358,6 +359,49 @@ fn finite(value: f64) -> f64 {
 
 fn finite_f32(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC from Unix seconds.
+pub(crate) fn utc_text(unix_seconds: u64) -> String {
+    // Days to a civil date, after Howard Hinnant's algorithm.
+    let days = (unix_seconds / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let minutes = unix_seconds / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        minutes / 60 % 24,
+        minutes % 60
+    )
+}
+
+static BUILT_UTC: OnceLock<Option<String>> = OnceLock::new();
+
+/// When this app file was built, UTC. Read once.
+fn built_utc() -> Option<String> {
+    BUILT_UTC
+        .get_or_init(|| {
+            let modified = std::env::current_exe()
+                .ok()?
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?;
+            let seconds = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+            Some(utc_text(seconds))
+        })
+        .clone()
 }
 
 fn ipc_isolator_mode(mode: CoreIsolatorMode) -> IsolatorMode {
@@ -814,6 +858,8 @@ impl State {
             Command::MidiPresetSave(params) => {
                 self.ipc_midi_preset_save(params).map(Reply::MidiPresetSave)
             }
+            Command::MidiMonitor(params) => Ok(Reply::MidiMonitor(self.ipc_midi_monitor(params))),
+            Command::MidiTargets(_) => Ok(Reply::MidiTargets(self.ipc_midi_targets())),
             Command::AppPing(_) | Command::DeckLoad(_) | Command::LibraryReload(_) => {
                 Err(RpcError::internal("command was routed incorrectly"))
             }
@@ -1130,6 +1176,14 @@ impl State {
             fx: Some(self.ipc_fx_summary()),
             audio: Some(self.ipc_audio_status()),
             update: Some(self.ipc_update_status()),
+            built: built_utc(),
+            recording: Some(matches!(self.recording, RecordingUi::Capturing(_))),
+            auto_dj: Some(self.autodj.config.auto_enabled),
+            enter_deck: Some(match self.active_crate_deck() {
+                0 => DeckId::A,
+                _ => DeckId::B,
+            }),
+            cue_split: Some(self.params.get_bool(ParamId::CUE_SPLIT_MONO)),
         }
     }
 
@@ -1344,6 +1398,7 @@ impl State {
             running,
             output: active.main.as_ref().map(|d| d.name.clone()),
             output_id: active.main.as_ref().and_then(|d| d.id.clone()),
+            system_default: Some(wanted.master.device.is_none()),
             engine_sample_rate,
             // The output stream runs at the engine's rate, so the two agree.
             device_sample_rate: engine_sample_rate,
@@ -2004,6 +2059,33 @@ impl State {
             quantize: self.deck_quantize[deck],
             load_error: self.deck_last_load_error[deck].clone(),
             dvs: Some(self.dvs_deck_summary(deck)),
+            mixer: Some(self.deck_mixer_status(deck)),
+        }
+    }
+
+    fn deck_mixer_status(&self, deck: usize) -> DeckMixerStatus {
+        let mode = self.params.isolator_mode();
+        let bands = mode
+            .control_bands()
+            .iter()
+            .map(|&band| BandStatus {
+                name: mode.band_label(band).to_owned(),
+                stored_db: finite_f32(self.params.get(ParamId::BAND_GAINS[deck][band])),
+                playing_db: finite_f32(self.params.effective_band_db(deck, band)),
+                killed: self.params.effective_band_killed(deck, band),
+            })
+            .collect();
+        DeckMixerStatus {
+            gain_db: finite_f32(self.params.get(ParamId::DECK_GAINS[deck])),
+            volume_db: finite_f32(self.params.get(ParamId::DECK_FADERS[deck])),
+            bands,
+            headphone_cue: self.params.get_bool(ParamId::DECK_MONITOR_CUES[deck]),
+            live: LiveInputStatus {
+                riaa: self.live_riaa[deck],
+                hpf_hz: finite_f32(self.live_hpf_hz[deck]),
+                width_percent: finite_f32(self.live_width_pct[deck]),
+                buffer_ms: finite_f32(self.live_buf_ms[deck]),
+            },
         }
     }
 

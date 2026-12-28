@@ -1246,6 +1246,16 @@ impl MappingTable {
             .map(Binding::key)
     }
 
+    /// The target of the binding that matches `event`, without changing pickup state.
+    pub fn target_for_event(&self, event: MidiEvent) -> Option<LearnTarget> {
+        self.binding_for(event).map(Binding::target)
+    }
+
+    /// The target of the binding a resolved message matched.
+    pub fn resolved_target(&self, resolved: &ResolvedDispatch) -> Option<LearnTarget> {
+        self.bindings.get(resolved.binding).map(Binding::target)
+    }
+
     pub fn mapped_param(&self, event: MidiEvent) -> Option<ParamId> {
         match self.binding_for(event)?.target {
             Target::Param { id, .. } => Some(id),

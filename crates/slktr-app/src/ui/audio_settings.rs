@@ -2051,6 +2051,7 @@ mod tests {
             running: true,
             output: None,
             output_id: None,
+            system_default: None,
             engine_sample_rate: ENGINE_RATE,
             device_sample_rate: ENGINE_RATE,
             buffer_frames: None,
