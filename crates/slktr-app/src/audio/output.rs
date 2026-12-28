@@ -990,6 +990,8 @@ pub(crate) struct OutputController {
     hotplug: HotplugState,
     headless: bool,
     automatic_fallback: bool,
+    /// The saved ASIO driver is left alone until the user applies the audio settings again.
+    asio_bypassed: bool,
     /// The rate the mixer runs at now, set whenever a main stream opens.
     engine_rate: u32,
     last_generation: u64,
@@ -1040,6 +1042,7 @@ impl OutputController {
             hotplug: HotplugState::Lost,
             headless: false,
             automatic_fallback: false,
+            asio_bypassed: false,
             engine_rate: ENGINE_RATE,
             last_generation: 0,
             main: None,
@@ -1099,13 +1102,19 @@ impl OutputController {
     }
 
     /// Opens the saved routing at launch: every device by its ID, with its rate, pair, buffer and
-    /// booth.
-    pub(crate) fn open_saved(&mut self, shared: Arc<Shared>, routing: AudioRoutingConfig) {
+    /// booth. `bypass_asio` keeps a saved ASIO driver unloaded and starts on System Default.
+    pub(crate) fn open_saved(
+        &mut self,
+        shared: Arc<Shared>,
+        routing: AudioRoutingConfig,
+        bypass_asio: bool,
+    ) {
         self.wanted = if routing.validate().is_ok() {
             routing
         } else {
             AudioRoutingConfig::default()
         };
+        self.asio_bypassed = bypass_asio;
         self.automatic_fallback = false;
         self.open_wanted(&shared);
     }
@@ -1134,6 +1143,8 @@ impl OutputController {
             Some(device) => {
                 let opened = if self.headless {
                     Err("named output unavailable in headless mode".to_owned())
+                } else if self.skips(&device) {
+                    Err("skipped after an unexpected exit".to_owned())
                 } else {
                     devices::find_output_device(&device)
                         .ok_or_else(|| "device not found".to_owned())
@@ -1151,6 +1162,11 @@ impl OutputController {
         self.refresh_role(Role::Cue);
         self.refresh_role(Role::Booth);
         self.update_state();
+    }
+
+    /// Whether `device` is an ASIO driver that must not load by itself.
+    fn skips(&self, device: &DeviceRef) -> bool {
+        self.asio_bypassed && devices::backend_of(device).is_asio()
     }
 
     /// The rate the user chose. An old or damaged setting means the default.
@@ -1707,6 +1723,14 @@ impl OutputController {
         Some(&device.name)
     }
 
+    /// Whether the main stream plays on an ASIO driver.
+    pub(crate) fn plays_asio(&self) -> bool {
+        self.main
+            .as_ref()
+            .and_then(|main| main.selected.as_ref())
+            .is_some_and(|device| devices::backend_of(device).is_asio())
+    }
+
     pub(crate) fn headless(&self) -> bool {
         self.headless
     }
@@ -1795,6 +1819,7 @@ impl OutputController {
             ));
         }
         // APPLY is the user's go-ahead to load a driver that failed at launch.
+        self.asio_bypassed = false;
         let restarts_main = self.restarts_main(&config);
         let old = std::mem::replace(&mut self.wanted, config);
         self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
@@ -1859,7 +1884,7 @@ impl OutputController {
         };
         if !self.main_satisfied() {
             let present = match &self.wanted.master.device {
-                Some(device) => present(device),
+                Some(device) => present(device) && !self.skips(device),
                 None => devices.iter().any(|device| device.default_output),
             };
             if self.main_gate.should_try(present) {
@@ -2162,14 +2187,14 @@ mod tests {
         };
         let mut output = controller();
         output.headless = true;
-        output.open_saved(shared(), saved.clone());
+        output.open_saved(shared(), saved.clone(), false);
         assert_eq!(output.wanted(), &saved, "a missing device keeps the choice");
         assert_eq!(output.selected(), None);
         assert_ne!(output.hotplug(), HotplugState::Ready);
 
         let mut clash = saved;
         clash.cue = Some(clash.master.clone());
-        output.open_saved(shared(), clash);
+        output.open_saved(shared(), clash, false);
         assert_eq!(output.wanted(), &AudioRoutingConfig::default());
     }
 

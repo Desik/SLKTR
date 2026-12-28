@@ -7,6 +7,7 @@ pub use slktr_core::audio::{
     sampler, siren, tape_echo, track, transport,
 };
 
+mod asio_guard;
 mod backspin;
 pub(crate) mod capture;
 pub(crate) mod control;

@@ -5,6 +5,7 @@
 //! swapped with `arc-swap`. The render callback never allocates.
 #![forbid(unsafe_code)]
 
+use super::asio_guard;
 use super::backspin::{BackspinCell, BackspinOrder};
 use super::biquad::{Biquad, LinkwitzRiley, Smoothed};
 use super::capture::{CaptureHost, CaptureState};
@@ -1097,6 +1098,10 @@ pub struct Engine {
     /// not start another scan from inside the poll handler.
     defer_next_device_refresh: AtomicBool,
     output_scan: Mutex<OutputScan>,
+    /// Present while a saved ASIO driver is still starting after launch.
+    asio_start: Mutex<Option<asio_guard::StartGuard>>,
+    /// The driver that was skipped at launch, until the UI has told the user.
+    skipped_asio: Mutex<Option<String>>,
     /// The rate the inputs and key-lock were set up for.
     input_rate: AtomicU32,
 }
@@ -1340,7 +1345,24 @@ impl Engine {
             dvs_slots,
         );
         let mut controller = OutputController::new(shared.clone(), dsp, headless);
-        controller.open_saved(shared.clone(), routing);
+        // A saved ASIO driver loads into this process. If it ended the last launch, skip it.
+        let mut asio_start = None;
+        let mut skipped_asio = None;
+        if !headless
+            && !cfg!(test)
+            && let Some(device) = &routing.master.device
+            && super::devices::backend_of(device).is_asio()
+        {
+            match asio_guard::begin(&crate::preset::config_dir(), &device.name) {
+                asio_guard::Launch::Start(guard) => asio_start = guard,
+                asio_guard::Launch::Skip(driver) => skipped_asio = Some(driver),
+            }
+        }
+        controller.open_saved(shared.clone(), routing, skipped_asio.is_some());
+        if !controller.plays_asio() {
+            // It was refused without a crash, so there is nothing left to guard.
+            asio_start = None;
+        }
         let selection = Self::output_selection(&controller);
         let output = Mutex::new(controller);
 
@@ -1354,6 +1376,8 @@ impl Engine {
         };
 
         let engine = Self {
+            asio_start: Mutex::new(asio_start),
+            skipped_asio: Mutex::new(skipped_asio),
             input_rate: AtomicU32::new(ENGINE_RATE),
             shared,
             writing: AtomicBool::new(false),
@@ -2037,6 +2061,26 @@ impl Engine {
                     shared.keylock_generation[deck].fetch_add(1, ORDER);
                 }
             });
+    }
+
+    /// Ends the launch guard once the ASIO driver has really played. Call it on every UI tick.
+    pub(crate) fn settle_asio_start(&self) {
+        let mut guard = self
+            .asio_start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() && self.rendered_seconds() >= asio_guard::PROVEN_AFTER.as_secs_f64() {
+            *guard = None;
+        }
+    }
+
+    /// The message about an ASIO driver that was skipped at launch, once.
+    pub(crate) fn take_skipped_asio_notice(&self) -> Option<String> {
+        self.skipped_asio
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .map(|driver| asio_guard::skipped_notice(&driver))
     }
 
     /// Starts a background catalog scan when idle. True while a scan is running.

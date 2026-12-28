@@ -1814,6 +1814,9 @@ impl State {
             state.status =
                 format!("The last library changes were not saved when SLKTR closed: {error}");
         }
+        if let Some(notice) = state.engine.take_skipped_asio_notice() {
+            state.status = notice;
+        }
         state.sync_single_deck_audio();
         state.rebuild_library_cache();
         for deck in 0..2 {
@@ -8456,6 +8459,7 @@ impl State {
         changed |= self.poll_deck_waveform_caches();
         changed |= self.poll_asio_probe();
         changed |= self.poll_asio_checks();
+        self.engine.settle_asio_start();
 
         self.engine.drain_retired_pcm();
         changed |= self.poll_sample_loads();
