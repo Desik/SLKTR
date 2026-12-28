@@ -273,6 +273,34 @@ impl WaveformColorPresetId {
     }
 }
 
+/// Color view of the deck waveforms. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformView {
+    #[default]
+    Mono,
+    ThreeBand,
+}
+
+/// Drawing style of the deck waveforms. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformShape {
+    #[default]
+    Bars,
+    Continuous,
+}
+
+/// Reads a saved choice. An unknown one becomes the default instead of refusing the whole file.
+fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
 /// Reads a saved skin. The two names 0.2.0 used load as the same skin under its new name, and saving
 /// always writes the new one. Any other unknown skin becomes the default: refusing it would refuse
 /// the whole settings file, and the user would lose every other setting with it.
@@ -535,6 +563,10 @@ pub struct AppSettings {
     /// Empty by default so header favorite pills stay hidden until the user stars a preset.
     #[serde(default)]
     pub fx_preset_favorites: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub waveform_view: WaveformView,
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub waveform_shape: WaveformShape,
     /// Skin-independent waveform color preset for 3-band and stem modes.
     #[serde(default)]
     pub waveform_color_preset: WaveformColorPresetId,
@@ -570,6 +602,8 @@ impl Default for AppSettings {
             tooltip_mode: TooltipMode::default(),
             locale: Locale::default(),
             fx_preset_favorites: BTreeMap::new(),
+            waveform_view: WaveformView::default(),
+            waveform_shape: WaveformShape::default(),
             waveform_color_preset: WaveformColorPresetId::default(),
             waveform_custom_colors: BTreeMap::new(),
             waveform_ghost_opacity_pct: default_waveform_ghost_opacity_pct(),
@@ -2981,6 +3015,35 @@ mod tests {
             assert!(loaded.dvs_enabled);
             assert_eq!(loaded.locale, Locale::Es);
             assert_eq!(serde_json::to_value(&loaded).unwrap()["theme"], written);
+        }
+    }
+
+    #[test]
+    fn waveform_view_and_shape_are_kept_and_fall_back_to_the_defaults() {
+        let mut saved = serde_json::to_value(AppSettings {
+            waveform_view: WaveformView::ThreeBand,
+            waveform_shape: WaveformShape::Continuous,
+            dvs_enabled: true,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        let load = |saved: &serde_json::Value| -> AppSettings {
+            serde_json::from_value(saved.clone()).unwrap()
+        };
+        let kept = load(&saved);
+        assert_eq!(kept.waveform_view, WaveformView::ThreeBand);
+        assert_eq!(kept.waveform_shape, WaveformShape::Continuous);
+
+        saved["waveform_view"] = json!("stem_split");
+        saved["waveform_shape"] = json!(7);
+        let unknown = load(&saved);
+        let fields = saved.as_object_mut().unwrap();
+        fields.remove("waveform_view");
+        fields.remove("waveform_shape");
+        for settings in [unknown, load(&saved)] {
+            assert_eq!(settings.waveform_view, WaveformView::Mono);
+            assert_eq!(settings.waveform_shape, WaveformShape::Bars);
+            assert!(settings.dvs_enabled);
         }
     }
 

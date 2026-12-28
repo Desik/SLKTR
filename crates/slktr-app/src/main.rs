@@ -1025,7 +1025,7 @@ pub struct State {
     pub(crate) deck_visual_playhead: [slktr_core::waveform::VisualPlayhead; 2],
     /// Active waveform color mode (`Mono` or `Freq3Band`).
     pub waveform_mode: slktr_ui::waveform::WaveformMode,
-    /// Active waveform drawing style (`Continuous` default or `Bars`).
+    /// Active waveform drawing style (`Bars` default or `Continuous`).
     pub waveform_style: slktr_ui::waveform::WaveformStyle,
     pub deck_quantize: [bool; 2],
     pub loop_beats: [u8; 2],
@@ -1374,6 +1374,14 @@ impl State {
             ParamId::SINGLE_DECK_MODE,
             settings.layout == LayoutMode::SingleDeck,
         );
+        let waveform_mode = match settings.waveform_view {
+            preset::WaveformView::Mono => slktr_ui::waveform::WaveformMode::Mono,
+            preset::WaveformView::ThreeBand => slktr_ui::waveform::WaveformMode::Freq3Band,
+        };
+        let waveform_style = match settings.waveform_shape {
+            preset::WaveformShape::Bars => slktr_ui::waveform::WaveformStyle::Bars,
+            preset::WaveformShape::Continuous => slktr_ui::waveform::WaveformStyle::Continuous,
+        };
         #[cfg(debug_assertions)]
         staging::apply_transport_stage(&params);
         let library_file = target.clone();
@@ -1661,8 +1669,8 @@ impl State {
             asio_check_tx,
             asio_check_rx,
             deck_visual_playhead,
-            waveform_mode: slktr_ui::waveform::WaveformMode::Mono,
-            waveform_style: slktr_ui::waveform::WaveformStyle::Bars,
+            waveform_mode,
+            waveform_style,
             deck_quantize: [false; 2],
             loop_beats: [4; 2],
             beat_jump_size: [4, 4],
@@ -3452,16 +3460,32 @@ impl State {
         changed
     }
 
-    /// Sets the deck waveform color mode (`Mono` or `Freq3Band`) and repaints both decks.
+    /// Sets the deck waveform color mode, saves the ones the menu offers, and repaints both decks.
     pub fn set_waveform_mode(&mut self, mode: slktr_ui::waveform::WaveformMode) {
+        use slktr_ui::waveform::WaveformMode as Mode;
         self.waveform_mode = mode;
+        let view = match mode {
+            Mode::Mono => Some(preset::WaveformView::Mono),
+            Mode::Freq3Band => Some(preset::WaveformView::ThreeBand),
+            Mode::StemComposite | Mode::StemSplit => None,
+        };
+        if let Some(view) = view {
+            self.settings.waveform_view = view;
+            let _ = preset::save_settings(&self.settings);
+        }
         self.live_zoom_wave_rev[0].bump();
         self.live_zoom_wave_rev[1].bump();
     }
 
-    /// Sets the deck waveform drawing style (`Continuous` or `Bars`) and repaints both decks.
+    /// Sets the deck waveform drawing style, saves it, and repaints both decks.
     pub fn set_waveform_style(&mut self, style: slktr_ui::waveform::WaveformStyle) {
+        use slktr_ui::waveform::WaveformStyle as Style;
         self.waveform_style = style;
+        self.settings.waveform_shape = match style {
+            Style::Bars => preset::WaveformShape::Bars,
+            Style::Continuous => preset::WaveformShape::Continuous,
+        };
+        let _ = preset::save_settings(&self.settings);
         self.live_zoom_wave_rev[0].bump();
         self.live_zoom_wave_rev[1].bump();
     }
