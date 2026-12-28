@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.2.1 - 2026-12-28
+
+ASIO on Windows, 44.1 kHz playback, effect presets with favorites, smoother waveforms and clearer names.
+
+### Audio devices and sample rate
+
+- **44.1 kHz or 48 kHz.** Choose the rate in the **RATE** row of **AUDIO I/O & CHANNEL MATRIX**; 48 kHz stays the default. Changing the rate while playing pauses the sound for a moment. Tracks keep their place, speed, loops and sync, but echo tails and playing pads stop. You cannot change the rate while recording. Loaded tracks keep playing; load them again for the best quality. 88.2 and 96 kHz are shown but cannot be chosen. If the device refuses the rate, SLKTR uses the other one, says so and keeps your choice.
+- **ASIO on Windows, built in and experimental.** Choose an installed ASIO driver for the main output; **WASAPI** stays the default. **CUE** and **BOOTH** can use other pairs of the same driver or a normal Windows device. Deck, mic and timecode inputs stay on WASAPI. SLKTR lists installed drivers without loading them, loads only the one you choose and checks the driver before **APPLY** is available. SLKTR does not install drivers.
+- **ASIO crash guard.** If SLKTR closes while a saved ASIO driver is starting, that driver is skipped at every launch. SLKTR uses **System Default** and says why. **APPLY** (even with unchanged settings), choosing an output in the menu or `audio set` (anything except booth level alone) tries it again.
+- **Device buttons open lists.** Every device button in the audio window opens a list of devices. A click no longer goes straight to the next device.
+
+### Waveforms and decks
+
+- **Smoother, clearer waveforms.** The **WAVEFORM** menu row offers `MONO` or `3-BAND`, and `CONT` or `BARS` (default: `MONO` and `BARS`). The **WAVE COLORS** row offers `RGB`, `RBX`, `DUB`, `COOL` and `IR` and colors the 3-band view. SLKTR remembers all of these choices. In 3-band view, a band you cut or hold dims in the waveform.
+- **Knob rings.** Every knob shows its level as a colored ring.
+
+### Effects
+
+- **Effect presets.** Each effect has one **PRESET** button in place of the old arrows, showing the preset name or **PRESET** when none is chosen. Click it for the list, right-click for the next preset, `Shift`+right-click for the previous one, or use the mouse wheel over it. A mark shows when you changed the sound.
+- **Favorite presets.** Click the star beside a preset in the list to add it. It gets a number, and a numbered button appears beside the effect name: up to 3 for TAPE ECHO and 4 for the other effects. With no favorites, there are no buttons. Favorites are saved.
+- **Default preset.** Every list starts with **Default**, which resets that effect. TAPE ECHO, REVERB and DUB FILTER each have 7 choices, and DUB SIREN has 21 (20 siren sounds plus **Default**).
+- **New effect layouts.** TAPE ECHO groups **SYNC**, `1/8D`, `TAP` and `PP` in one block and moves `CLK` to the header beside the preset. DUB SIREN puts **FIRE** with **LATCH** below and labels the wave buttons `OSC` and `LFO`. Effects that are off are dimmed.
+- **Dub Filter starts on, but neutral.** It starts **ON** with **CUT** at 20 kHz, so it does not change the sound until you turn **CUT**.
+
+### Library, MIDI and menu
+
+- **MIDI Learn in one row.** MIDI Learn is now one row at the bottom of the window, left of **REC**, and it no longer pushes the panels up. The controller preset is a list, and the buttons are still `DEF`, `SAV`, `LOD`, `EXP` and `IMP`.
+- **HELP / MANUAL.** The new **HELP / MANUAL** item in the menu opens `Manual.html` offline. If the file is missing, it opens the online manual.
+- **PREPARE is now QUEUE.** The list is now **QUEUE**, the button beside a track is `+Q` (was `+P`), and the right-click item is **Add to Queue**.
+- **STOP ALL is now STOP PADS.** The sampler's stop button is labeled **STOP PADS**.
+- **RASTA is now REGGAE.** The skin has a new name. If you used it, SLKTR still starts with it.
+- **Tooltip corrections.** The loop tooltip now explains that `L` and `O` repeat the whole track, while the button repeats beats. The update tooltip says checks run once a day. Both are fixed in English and Spanish.
+
+### Command line and AI assistants
+
+- **Sample rate from scripts.** `slktr-cli audio set --rate 44100|48000` and the same rate setting in the `slktr_audio_set` MCP tool set the sample rate. The number of methods and tools is unchanged: 36 and 40.
+
+### For developers
+
+- **UI crate.** The knobs, faders, meters, waveforms and skins now live in the `slktr-ui` crate, with a `gallery` example that has **CONTROLS** and **WAVEFORMS** tabs. The README explains the gallery and `scripts/dev-gallery.ps1`.
+- **ASIO Cargo features.** `asio-new` is on by default and builds the built-in ASIO backend for Windows with no extra tools. `asio` is opt-in and needs LLVM/Clang and the Steinberg ASIO SDK; it has not been tested. To compile the classic backend too, run `scripts/verify.ps1 -AsioLegacy` or `scripts/build-release.ps1 -AsioLegacy`.
+
+### Fixes
+
+- **Output settings stay after a restart.** 0.2.0 forgot the channel pairs, cue on the main device and buffer size at restart, though the window still showed the saved values. They are now kept.
+- **PREV / NEXT no longer freeze the window.** A big library (tested with 15,081 tracks) no longer stalls the window, and you can press the buttons several times quickly.
+- **Small windows.** On small laptop windows, controls in the library, sidebar and mixer no longer overlap or get cut off, and the mic input list opens in the right place.
+
+### Known issues
+
+- **PREV / NEXT can pause briefly on a TIME sort.** When the library is sorted by TIME and a track's length is new, the buttons can pause for a moment.
+- **An ASIO driver that crashes can close SLKTR.** The crash guard then skips it at the next start.
+- **ASIO dropouts are not counted.** With ASIO, the dropout count stays at 0 even if you hear a gap.
+- **ASIO is for outputs only.** Deck, mic and timecode inputs use normal Windows devices.
+
 ## 0.2.0 - 2026-12-26
 
 Multi-channel audio routing, opt-in pure-Rust timecode vinyl (DVS) with real-vinyl `THRU`, bidirectional MIDI controller feedback, OS drag-and-drop, English/Spanish hover tooltips, and hardware-faithful deck polish.
