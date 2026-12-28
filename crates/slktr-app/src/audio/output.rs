@@ -984,6 +984,8 @@ pub(crate) struct ActiveOutputs {
     pub buffer_frames: Option<u32>,
 }
 
+const SKIPPED: &str = "skipped after an unexpected exit";
+
 pub(crate) struct OutputController {
     /// The user's choice. Fallback and recovery never change it.
     wanted: AudioRoutingConfig,
@@ -1141,10 +1143,10 @@ impl OutputController {
         match self.wanted.master.device.clone() {
             None => self.open_system_default(shared),
             Some(device) => {
-                let opened = if self.headless {
+                let opened = if self.skips(&device) {
+                    Err(SKIPPED.to_owned())
+                } else if self.headless {
                     Err("named output unavailable in headless mode".to_owned())
-                } else if self.skips(&device) {
-                    Err("skipped after an unexpected exit".to_owned())
                 } else {
                     devices::find_output_device(&device)
                         .ok_or_else(|| "device not found".to_owned())
@@ -1510,6 +1512,10 @@ impl OutputController {
         device: &DeviceRef,
         pair: ChannelPair,
     ) -> Result<String, String> {
+        // CUE or BOOTH can name the skipped driver too.
+        if self.skips(device) {
+            return Err(SKIPPED.to_owned());
+        }
         if self.headless {
             return Err("unavailable in headless mode".into());
         }
@@ -1723,6 +1729,16 @@ impl OutputController {
         Some(&device.name)
     }
 
+    /// Whether the saved ASIO driver is left alone until the user applies an output.
+    pub(crate) fn skips_asio(&self) -> bool {
+        self.asio_bypassed
+    }
+
+    /// The user chose an output, so a skipped driver may load again.
+    pub(crate) fn allow_asio(&mut self) {
+        self.asio_bypassed = false;
+    }
+
     /// Whether the main stream plays on an ASIO driver.
     pub(crate) fn plays_asio(&self) -> bool {
         self.main
@@ -1819,7 +1835,7 @@ impl OutputController {
             ));
         }
         // APPLY is the user's go-ahead to load a driver that failed at launch.
-        self.asio_bypassed = false;
+        self.allow_asio();
         let restarts_main = self.restarts_main(&config);
         let old = std::mem::replace(&mut self.wanted, config);
         self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
@@ -2196,6 +2212,57 @@ mod tests {
         clash.cue = Some(clash.master.clone());
         output.open_saved(shared(), clash, false);
         assert_eq!(output.wanted(), &AudioRoutingConfig::default());
+    }
+
+    #[test]
+    fn a_skipped_asio_driver_stays_closed_until_the_routing_is_applied() {
+        let driver = DeviceRef::with_id("asionew:gone", "Studio ASIO");
+        let assigned = |pair| OutputAssignment {
+            device: Some(driver.clone()),
+            pair,
+        };
+        let saved = AudioRoutingConfig {
+            master: assigned(ChannelPair::CH_1_2),
+            cue: Some(assigned(ChannelPair::CH_3_4)),
+            ..Default::default()
+        };
+        let present = [DeviceCapabilities {
+            id: "asionew:gone".into(),
+            name: "Studio ASIO".into(),
+            host: "ASIOnew".into(),
+            input_channels: 0,
+            output_channels: 4,
+            default_input: false,
+            default_output: false,
+            sample_rates: vec![ENGINE_RATE],
+            buffer_frames_min: None,
+            buffer_frames_max: None,
+        }];
+        let shared = shared();
+        let mut output = controller();
+        output.headless = true;
+        output.open_saved(shared.clone(), saved.clone(), true);
+        let closed = |output: &OutputController| {
+            assert!(output.skips_asio());
+            assert!(output.note.contains(SKIPPED), "{}", output.note);
+            assert!(
+                output.phones_note.contains(SKIPPED),
+                "{}",
+                output.phones_note
+            );
+            assert_eq!(output.wanted(), &saved, "the choice is kept");
+        };
+        closed(&output);
+        // Neither a rescan, a returning device nor the booth level is a retry.
+        output.restore(shared.clone(), &[]);
+        output.restore(shared.clone(), &present);
+        output.set_booth_gain_db(0.0);
+        closed(&output);
+
+        // APPLY with nothing changed tries it. Here it then meets the headless rule.
+        output.apply_routing(shared, saved).unwrap();
+        assert!(!output.skips_asio());
+        assert!(!output.note.contains(SKIPPED), "{}", output.note);
     }
 
     #[test]

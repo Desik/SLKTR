@@ -2222,4 +2222,42 @@ mod tests {
             .unwrap();
         assert_eq!(state.settings.audio_routing.sample_rate, Some(48_000));
     }
+
+    #[test]
+    fn only_an_applied_output_lets_a_skipped_asio_driver_load_again() {
+        let dir = std::env::temp_dir().join(format!("slktr-asio-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = State::new();
+        state.settings.audio_routing = AudioRoutingConfig::default();
+        let mut changed = false;
+
+        let record = state.engine.skip_asio_for_test(&dir);
+        let _ = state.ipc_audio_status();
+        state.engine.settle_asio_start();
+        state.engine.restore_output_if_needed(true);
+        let booth = AudioSetParams {
+            booth_gain_db: Some(-6.0),
+            ..Default::default()
+        };
+        state.ipc_audio_set(booth, &mut changed).unwrap();
+        let refused = AudioSetParams {
+            sample_rate: Some(96_000),
+            ..Default::default()
+        };
+        assert!(state.ipc_audio_set(refused, &mut changed).is_err());
+        assert!(record.exists(), "none of these is a retry");
+
+        // The window sends this for APPLY with nothing changed. The CLI and MCP use it too.
+        let same = AudioSetParams {
+            master_pair: Some("1/2".to_owned()),
+            ..Default::default()
+        };
+        state.ipc_audio_set(same, &mut changed).unwrap();
+        assert!(!record.exists(), "APPLY");
+
+        state.engine.skip_asio_for_test(&dir);
+        state.engine.switch_output_device(None);
+        assert!(!record.exists(), "the OUT menu");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

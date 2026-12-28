@@ -1102,6 +1102,8 @@ pub struct Engine {
     asio_start: Mutex<Option<asio_guard::StartGuard>>,
     /// The driver that was skipped at launch, until the UI has told the user.
     skipped_asio: Mutex<Option<String>>,
+    /// Lets the driver load at launch again after the user applied an output.
+    skip_reset: Mutex<asio_guard::SkipReset>,
     /// The rate the inputs and key-lock were set up for.
     input_rate: AtomicU32,
 }
@@ -1345,17 +1347,17 @@ impl Engine {
             dvs_slots,
         );
         let mut controller = OutputController::new(shared.clone(), dsp, headless);
-        // A saved ASIO driver loads into this process. If it ended the last launch, skip it.
+        // A saved ASIO driver loads into this process. If it ended an earlier launch, skip it.
+        let guard_dir = (!headless && !cfg!(test)).then(crate::preset::config_dir);
         let mut asio_start = None;
         let mut skipped_asio = None;
-        if !headless
-            && !cfg!(test)
+        if let Some(dir) = &guard_dir
             && let Some(device) = &routing.master.device
             && super::devices::backend_of(device).is_asio()
         {
-            match asio_guard::begin(&crate::preset::config_dir(), &device.name) {
+            match asio_guard::begin(dir, device) {
                 asio_guard::Launch::Start(guard) => asio_start = guard,
-                asio_guard::Launch::Skip(driver) => skipped_asio = Some(driver),
+                asio_guard::Launch::Skip => skipped_asio = Some(device.name.clone()),
             }
         }
         controller.open_saved(shared.clone(), routing, skipped_asio.is_some());
@@ -1378,6 +1380,7 @@ impl Engine {
         let engine = Self {
             asio_start: Mutex::new(asio_start),
             skipped_asio: Mutex::new(skipped_asio),
+            skip_reset: Mutex::new(asio_guard::SkipReset::new(guard_dir)),
             input_rate: AtomicU32::new(ENGINE_RATE),
             shared,
             writing: AtomicBool::new(false),
@@ -1891,10 +1894,12 @@ impl Engine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let phones = output.phones_output();
+        output.allow_asio();
         output.reopen(self.shared.clone(), device, phones);
         let selection = Self::output_selection(&output);
         drop(output);
         self.follow_output_rate();
+        self.output_applied();
         selection
     }
 
@@ -2063,7 +2068,7 @@ impl Engine {
             });
     }
 
-    /// Ends the launch guard once the ASIO driver has really played. Call it on every UI tick.
+    /// Ends the launch guard, and an applied retry, once the ASIO driver has really played. Call it on every UI tick.
     pub(crate) fn settle_asio_start(&self) {
         let mut guard = self
             .asio_start
@@ -2072,6 +2077,40 @@ impl Engine {
         if guard.is_some() && self.rendered_seconds() >= asio_guard::PROVEN_AFTER.as_secs_f64() {
             *guard = None;
         }
+        drop(guard);
+        self.settle_skip_reset();
+    }
+
+    /// The user chose an output, and opening it did not end SLKTR.
+    fn output_applied(&self) {
+        self.skip_reset
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .applied(self.rendered_seconds());
+        self.settle_skip_reset();
+    }
+
+    fn settle_skip_reset(&self) {
+        let mut reset = self
+            .skip_reset
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reset.is_pending() {
+            let plays_asio = self
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .plays_asio();
+            reset.settle(plays_asio, self.rendered_seconds());
+        }
+    }
+
+    /// Whether the saved ASIO driver is left alone until the user applies an output.
+    pub(crate) fn skips_asio(&self) -> bool {
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .skips_asio()
     }
 
     /// The message about an ASIO driver that was skipped at launch, once.
@@ -2142,6 +2181,7 @@ impl Engine {
             Self::output_selection(&output)
         };
         self.follow_output_rate();
+        self.output_applied();
         {
             let mut input = self.lock_input();
             input.set_assignment(0, routing.decks[0].clone());
@@ -2237,6 +2277,13 @@ impl Engine {
         drop(output);
         self.follow_output_rate();
         Some(selection)
+    }
+
+    /// Skips ASIO as after a crashed launch, with its record in `dir`. Returns the record.
+    #[cfg(test)]
+    pub(crate) fn skip_asio_for_test(&self, dir: &std::path::Path) -> std::path::PathBuf {
+        *self.skip_reset.lock().unwrap() = asio_guard::SkipReset::new(Some(dir.to_path_buf()));
+        asio_guard::skip_for_test(dir)
     }
 
     #[cfg(test)]

@@ -1037,12 +1037,22 @@ impl State {
     }
 
     pub(crate) fn edit_audio_settings(&mut self, edit: impl FnOnce(&mut AudioSettingsModal)) {
+        let skips_asio = self.engine.skips_asio();
         let Some(modal) = self.audio_settings_editor_mut() else {
             return;
         };
         modal.error = None;
         modal.notice = None;
         edit(modal);
+        // The check loads the driver. One that ended an earlier launch waits for APPLY.
+        if skips_asio
+            && same_device(
+                modal.draft.master.device.as_ref(),
+                modal.baseline.master.device.as_ref(),
+            )
+        {
+            return;
+        }
         if let Some(driver) = modal.begin_asio_check() {
             self.check_asio_driver(driver);
         }
