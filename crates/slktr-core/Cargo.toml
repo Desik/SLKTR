@@ -10,6 +10,11 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Set by `slktr` to match the ASIO backends compiled into its `cpal`. This crate does not use `cpal`.
+asio-new = []
+asio = []
+
 [dependencies]
 hound.workspace = true
 lofty.workspace = true

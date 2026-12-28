@@ -93,7 +93,6 @@ impl StreamHealth {
 /// Maps a `cpal` error onto the kinds the recovery policy knows. Anything unknown is fatal.
 pub(crate) fn classify_error(kind: cpal::ErrorKind) -> StreamErrorKind {
     match kind {
-        cpal::ErrorKind::Xrun => StreamErrorKind::Xrun,
         cpal::ErrorKind::RealtimeDenied => StreamErrorKind::RealtimeDenied,
         cpal::ErrorKind::DeviceChanged => StreamErrorKind::DeviceChanged,
         cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::HostUnavailable => {
@@ -532,15 +531,21 @@ where
         channels: config.channels,
     });
     let health = control.health.clone();
+    let block_health = control.health.clone();
     let stream = device
         .build_input_stream::<T, _, _>(
             config,
-            move |data: &[T], _| process_capture_block(&mut processor, data),
+            move |data: &[T], info: &cpal::CallbackInfo| {
+                if info.xrun() {
+                    block_health.record(StreamErrorKind::Xrun);
+                }
+                process_capture_block(&mut processor, data);
+            },
             move |error| health.record(classify_error(error.kind())),
             None,
         )
         .map_err(|error| error.to_string())?;
-    stream.play().map_err(|error| error.to_string())?;
+    stream.start().map_err(|error| error.to_string())?;
     Ok(OpenCapture {
         stream: Box::new(stream),
         control,
@@ -705,8 +710,8 @@ mod tests {
     #[test]
     fn recoverable_errors_never_end_a_stream_or_hide_a_fatal_one() {
         let health = StreamHealth::default();
+        health.record(StreamErrorKind::Xrun);
         for kind in [
-            cpal::ErrorKind::Xrun,
             cpal::ErrorKind::RealtimeDenied,
             cpal::ErrorKind::DeviceChanged,
         ] {
@@ -718,7 +723,7 @@ mod tests {
 
         health.record(classify_error(cpal::ErrorKind::DeviceNotAvailable));
         health.record(classify_error(cpal::ErrorKind::BackendError));
-        health.record(classify_error(cpal::ErrorKind::Xrun));
+        health.record(StreamErrorKind::Xrun);
         assert_eq!(health.fatal(), Some(StreamErrorKind::DeviceNotAvailable));
     }
 }

@@ -296,7 +296,6 @@ impl StreamHealth {
 
 fn classify(kind: cpal::ErrorKind) -> StreamErrorKind {
     match kind {
-        cpal::ErrorKind::Xrun => StreamErrorKind::Xrun,
         cpal::ErrorKind::RealtimeDenied => StreamErrorKind::RealtimeDenied,
         cpal::ErrorKind::DeviceChanged => StreamErrorKind::DeviceChanged,
         cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::HostUnavailable => {
@@ -616,6 +615,8 @@ fn start_stream(
     ramp: Arc<RampControl>,
     mut mix: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<cpal::Stream, String> {
+    let block_health = health.clone();
+    let on_xrun = move || block_health.record(generation, StreamErrorKind::Xrun);
     let on_error = move |error: cpal::Error| health.record(generation, classify(error.kind()));
     let channels = usize::from(config.channels).max(1);
     let output_ramp = OutputRamp::new(config.sample_rate);
@@ -630,31 +631,42 @@ fn start_stream(
     let stream = match format {
         SampleFormat::F32 => endpoint.build_output_stream::<f32, _, _>(
             config,
-            move |output: &mut [f32], _| render(output),
+            move |output: &mut [f32], info: &cpal::CallbackInfo| {
+                if info.xrun() {
+                    on_xrun();
+                }
+                render(output);
+            },
             on_error,
             None,
         ),
-        SampleFormat::I32 => converting_stream::<i32>(endpoint, config, on_error, render),
-        SampleFormat::I24 => converting_stream::<cpal::I24>(endpoint, config, on_error, render),
-        SampleFormat::I16 => converting_stream::<i16>(endpoint, config, on_error, render),
-        SampleFormat::F64 => converting_stream::<f64>(endpoint, config, on_error, render),
+        SampleFormat::I32 => converting_stream::<i32>(endpoint, config, on_xrun, on_error, render),
+        SampleFormat::I24 => {
+            converting_stream::<cpal::I24>(endpoint, config, on_xrun, on_error, render)
+        }
+        SampleFormat::I16 => converting_stream::<i16>(endpoint, config, on_xrun, on_error, render),
+        SampleFormat::F64 => converting_stream::<f64>(endpoint, config, on_xrun, on_error, render),
         other => return Err(format!("sample format {other} is not supported")),
     }
     .map_err(|error| error.to_string())?;
-    stream.play().map_err(|error| error.to_string())?;
+    stream.start().map_err(|error| error.to_string())?;
     Ok(stream)
 }
 
 fn converting_stream<T: SizedSample + FromSample<f32>>(
     endpoint: &cpal::Device,
     config: cpal::StreamConfig,
+    on_xrun: impl Fn() + Send + 'static,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
     mut render: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
     let mut scratch = vec![0.0f32; BLOCK_FRAMES * usize::from(config.channels).max(1)];
     endpoint.build_output_stream::<T, _, _>(
         config,
-        move |output: &mut [T], _| {
+        move |output: &mut [T], info: &cpal::CallbackInfo| {
+            if info.xrun() {
+                on_xrun();
+            }
             for block in output.chunks_mut(scratch.len()) {
                 let mixed = scratch.get_mut(..block.len()).unwrap_or_default();
                 render(mixed);
@@ -1975,9 +1987,9 @@ mod tests {
         output.set_ring(Role::Cue, Some(producer)).unwrap();
         output.set_ring_flag(Role::Cue, true).unwrap();
 
+        health.record(7, StreamErrorKind::Xrun);
+        health.record(7, StreamErrorKind::Xrun);
         for kind in [
-            cpal::ErrorKind::Xrun,
-            cpal::ErrorKind::Xrun,
             cpal::ErrorKind::RealtimeDenied,
             cpal::ErrorKind::DeviceChanged,
         ] {

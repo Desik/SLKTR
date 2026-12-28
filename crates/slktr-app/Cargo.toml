@@ -12,11 +12,14 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+default = ["asio-new"]
+# Pure-Rust ASIO for Windows. Needs no LLVM and no Steinberg SDK, and does nothing elsewhere.
+asio-new = ["cpal/asio-new", "slktr-core/asio-new"]
 # Development-only live UI patching (rune/hot + subsecond). Never enable in release builds;
 # src/main.rs rejects it when debug assertions are off.
 hot = ["rune/hot"]
-# Optional Windows ASIO backend via cpal (requires Steinberg ASIO SDK at build time).
-asio = ["cpal/asio"]
+# Opt-in classic ASIO backend. Needs LLVM/Clang and the Steinberg ASIO SDK at build time.
+asio = ["cpal/asio", "slktr-core/asio"]
 
 [dependencies]
 slktr-core.workspace = true

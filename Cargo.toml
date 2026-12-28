@@ -34,7 +34,9 @@ slktr-ui = { path = "crates/slktr-ui" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6365b8198c58fc295ca0a532d671b5c98f9c8cb3", features = ["native-file-dialog", "tooling"] }
 arc-swap = "1.7"
 clap = { version = "4.6", features = ["derive", "env"] }
-cpal = { version = "0.18", features = ["realtime"] }
+# Unreleased 0.19 code, pinned because only it has `asio-new` (ASIO without LLVM or the Steinberg
+# SDK). Move back to crates.io once 0.19 is published.
+cpal = { git = "https://github.com/RustAudio/cpal", rev = "371bcadeaae13d0f8f05a78da10f324c745fa83c", features = ["realtime"] }
 hound = "3.5"
 # Blocking local sockets only; never enable its `tokio` feature.
 interprocess = { version = "2.4", default-features = false }
