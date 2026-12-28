@@ -457,16 +457,24 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
 /// between Deck A and Deck B Isolators whenever the Isolator row is visible (Selector Mode or DJ
 /// Mode with `LIBRARY` toggled OFF). Matches `dj_master_panel`'s exact width.
 pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> El {
+    let dual = state.settings.layout == LayoutMode::DualDeck;
+    // Short windows: a lower crossfader row and slightly smaller dials keep the RES and MIX values
+    // clear of the divider below them.
+    let short = dual && extra_height < 46.0;
     // Share the extra vertical space between both dials and their surrounding gaps.
-    let dial = if state.settings.layout == LayoutMode::SingleDeck && state.library_visible {
+    let dial = if !dual && state.library_visible {
         (22. + extra_height * 0.25).min(36.)
     } else {
         (22.0 + extra_height * 0.35).min(50.0)
     };
+    let dial = if short {
+        dial.min(18.6 + extra_height * 0.5)
+    } else {
+        dial
+    };
     let p = palette(state.settings.theme);
     let color_on = state.params.get_bool(ParamId::COLOR_FILTER_ENABLED);
     let glue_on = state.params.get_bool(ParamId::BUS_GLUE_ENABLED);
-    let dual = state.settings.layout == LayoutMode::DualDeck;
 
     let color_block = col()
         .h_full()
@@ -632,13 +640,17 @@ pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> 
         .child(upper_row);
 
     if dual {
+        let mut crossfader = crossfader_widget(state);
+        if short {
+            crossfader = crossfader.h(32.0).min_h(32.0);
+        }
         bay = bay.child(
             col()
                 .w_full()
                 .items_center()
                 .pt(4.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-                .child(crossfader_widget(state)),
+                .child(crossfader),
         );
     }
 

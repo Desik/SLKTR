@@ -1903,11 +1903,8 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
     // Keep the stream readout, health badge, ON/OFF switch and MUTE at full content width; the IN
     // selector (capped at 50% via w_frac) gives up width first so metadata never turns into an ellipsis.
     let right = row()
-        .grow(1.0)
-        .min_w(0.0)
         .shrink_by(0.0)
         .items_center()
-        .justify_end()
         .gap(5.0)
         .child(info_text)
         .child(live_health_badge(state, deck))
@@ -1922,6 +1919,7 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
         .gap(4.0)
         .child(label("IN", TYPE_META, 800.0, p.dim).shrink_by(0.0))
         .child(device)
+        .child(el().grow(1.0).min_w(0.0))
         .child(right)
 }
 
