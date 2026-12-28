@@ -536,7 +536,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::AudioSettingsDevice => tip("Sound device", "Choose the sound card or speakers to use."),
         Id::AudioSettingsSampleRate => tip(
             "Sample rate",
-            "Choose how many audio samples the device handles each second.",
+            "SLKTR runs at 44.1 or 48 kHz. Use the rate your interface is set to. Most music files are 44.1 kHz. Changing it restarts the audio for a moment.",
         ),
         Id::AudioSettingsBufferSize => tip(
             "Buffer size",

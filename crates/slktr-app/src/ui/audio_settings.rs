@@ -19,7 +19,7 @@ use slktr_core::asio_detect::{
     ASIO4ALL_URL, AudioBackend, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL, asio_status_copy,
 };
 use slktr_core::audio::routing::{AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment};
-use slktr_core::audio::track::ENGINE_RATE;
+use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{
     AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
@@ -338,6 +338,70 @@ impl AudioSettingsModal {
         })
     }
 
+    fn draft_rate(&self) -> u32 {
+        self.draft.sample_rate.unwrap_or(ENGINE_RATE)
+    }
+
+    fn device_supports_rate(device: &AudioDevice, rate: u32) -> bool {
+        device.sample_rates.is_empty() || device.sample_rates.contains(&rate)
+    }
+
+    /// The chosen main device when it lists its rates and does not list `rate`.
+    fn master_device_lacking_rate(&self, rate: u32) -> Option<&AudioDevice> {
+        self.device(Slot::Master)
+            .filter(|device| !Self::device_supports_rate(device, rate))
+    }
+
+    /// Why a rate chip cannot be chosen. A saved choice stays available so it can be seen.
+    fn rate_blocked_reason(&self, candidate: u32, current: u32) -> Option<String> {
+        if !ENGINE_RATES.contains(&candidate) {
+            return Some("SLKTR runs at 44.1 or 48 kHz.".to_owned());
+        }
+        if candidate == current {
+            return None;
+        }
+        self.master_device_lacking_rate(candidate)
+            .map(|_| format!("This device does not support {}.", rate_label(candidate)))
+    }
+
+    /// What the user should know about the chosen rate before APPLY. It does not stop APPLY.
+    fn rate_warning(&self) -> Option<String> {
+        let rate = self.draft_rate();
+        if !ENGINE_RATES.contains(&rate) {
+            return None;
+        }
+        let device = self.master_device_lacking_rate(rate)?;
+        let other = ENGINE_RATES
+            .iter()
+            .copied()
+            .find(|candidate| *candidate != rate)?;
+        if !Self::device_supports_rate(device, other) {
+            return None;
+        }
+        Some(format!(
+            "{} does not support {}. SLKTR will run at {} and keep your choice.",
+            device.name,
+            rate_label(rate),
+            rate_label(other)
+        ))
+    }
+
+    /// A main device that supports neither engine rate stops APPLY.
+    fn device_rate_error(&self) -> Option<String> {
+        let device = self.device(Slot::Master)?;
+        if device.sample_rates.is_empty()
+            || ENGINE_RATES
+                .iter()
+                .any(|rate| device.sample_rates.contains(rate))
+        {
+            return None;
+        }
+        Some(format!(
+            "{} does not support 44.1 or 48 kHz. Choose another output device.",
+            device.name
+        ))
+    }
+
     /// What the user should know about channels before APPLY. It does not stop APPLY.
     fn channel_warning(&self) -> Option<String> {
         let moved: Vec<String> = self
@@ -615,12 +679,9 @@ impl AudioSettingsModal {
     /// A pair the device lacks is only reported for slots the user changed: saved routing for an
     /// unplugged interface must not block an unrelated edit, and the engine handles it.
     pub(crate) fn validation_error(&self) -> Option<String> {
-        let rate = self.draft.sample_rate.unwrap_or(ENGINE_RATE);
-        if rate != ENGINE_RATE {
-            return Some(format!(
-                "The engine runs at {}. Choose that sample rate.",
-                rate_label(ENGINE_RATE)
-            ));
+        let rate = self.draft_rate();
+        if !ENGINE_RATES.contains(&rate) {
+            return Some("SLKTR runs at 44.1 or 48 kHz. Choose one of those rates.".to_owned());
         }
         if self.needs_driver() {
             return Some(
@@ -638,6 +699,9 @@ impl AudioSettingsModal {
                 ),
                 _ => format!("Checking {}...", device.name),
             });
+        }
+        if let Some(problem) = self.device_rate_error() {
+            return Some(problem);
         }
         for slot in Slot::OUTPUTS.into_iter().chain(Slot::INPUTS) {
             if self.touched(slot)
@@ -714,12 +778,11 @@ impl AudioSettingsModal {
         let (deck_a_input_device, deck_a_input_pair) = changes(Slot::DeckA);
         let (deck_b_input_device, deck_b_input_pair) = changes(Slot::DeckB);
         let (mic_input_device, mic_input_pair) = changes(Slot::Mic);
+        let draft_rate = self.draft_rate();
+        let baseline_rate = self.baseline.sample_rate.unwrap_or(ENGINE_RATE);
         AudioSetParams {
             output_device,
-            sample_rate: self
-                .draft
-                .sample_rate
-                .filter(|rate| *rate != self.baseline.sample_rate.unwrap_or(ENGINE_RATE)),
+            sample_rate: (draft_rate != baseline_rate).then_some(draft_rate),
             buffer_frames: self
                 .draft
                 .buffer_frames
@@ -894,6 +957,26 @@ fn step(index: usize, len: usize, back: bool) -> usize {
 
 fn rate_label(rate: u32) -> String {
     format!("{} kHz", f64::from(rate) / 1000.0)
+}
+
+fn buffer_hint(frames: Option<u32>, rate: u32) -> String {
+    match frames {
+        None => "Automatic: the device chooses".to_owned(),
+        Some(frames) => format!(
+            "{frames} frames = {:.1} ms",
+            f64::from(frames) * 1000.0 / f64::from(rate)
+        ),
+    }
+}
+
+fn rate_mismatch_note(chosen: u32, real: u32) -> Option<String> {
+    (ENGINE_RATES.contains(&chosen) && chosen != real).then(|| {
+        format!(
+            "The device did not accept {}, so SLKTR runs at {}. Your choice is kept. Check the rate in the device's own settings.",
+            rate_label(chosen),
+            rate_label(real)
+        )
+    })
 }
 
 impl State {
@@ -1297,36 +1380,48 @@ fn status_badges(p: &Palette, engine: AudioEngineState, status: &AudioStatusResu
         .child(badge(p, format!("HOT-PLUG {hotplug}"), hotplug_ink))
 }
 
-fn banner(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -> Option<El> {
-    let mut lines: Vec<(Color, &str)> = Vec::new();
+fn banner(
+    p: &Palette,
+    modal: &AudioSettingsModal,
+    status: &AudioStatusResult,
+    saved_rate: u32,
+) -> Option<El> {
+    let mut lines: Vec<(Color, String)> = Vec::new();
     if let Some(error) = &modal.error {
-        lines.push((p.red, error));
+        lines.push((p.red, error.clone()));
     }
     if let Some(error) = &status.last_error {
-        lines.push((p.red, error));
+        lines.push((p.red, error.clone()));
     }
     match status.hotplug {
         HotplugState::Ready => {}
         HotplugState::Fallback => lines.push((
             p.amber,
-            "A chosen output is not available, so SLKTR uses a substitute. Your choice is kept.",
+            "A chosen output is not available, so SLKTR uses a substitute. Your choice is kept."
+                .to_owned(),
         )),
         HotplugState::Lost => lines.push((
             p.red,
-            "Audio output lost. Reconnect the device, or choose another one and press APPLY.",
+            "Audio output lost. Reconnect the device, or choose another one and press APPLY."
+                .to_owned(),
         )),
         HotplugState::Recovering => {
-            lines.push((p.amber, "Reconnecting to the chosen output."));
+            lines.push((p.amber, "Reconnecting to the chosen output.".to_owned()));
         }
+    }
+    if status.running
+        && let Some(note) = rate_mismatch_note(saved_rate, status.engine_sample_rate)
+    {
+        lines.push((p.amber, note));
     }
     if status.device_generation != modal.devices.generation {
         lines.push((
             p.amber,
-            "The device list has changed. Press RESCAN DEVICES to update it.",
+            "The device list has changed. Press RESCAN DEVICES to update it.".to_owned(),
         ));
     }
     if let Some(notice) = &modal.notice {
-        lines.push((p.muted, notice));
+        lines.push((p.muted, notice.clone()));
     }
     if lines.is_empty() {
         return None;
@@ -1347,7 +1442,7 @@ fn banner(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -
             .children(
                 lines
                     .into_iter()
-                    .map(|(ink, line)| label(line, TYPE_BUTTON_SMALL, 600.0, ink).wrap().w_full()),
+                    .map(|(ink, line)| label(&line, TYPE_BUTTON_SMALL, 600.0, ink).wrap().w_full()),
             ),
     )
 }
@@ -1473,34 +1568,23 @@ fn engine_section(p: &Palette, modal: &AudioSettingsModal, state: &State) -> El 
         )
         .child(backend_switcher(p, modal, AudioBackend::compiled()));
 
-    let rate = modal.draft.sample_rate.unwrap_or(ENGINE_RATE);
-    let supported = |candidate: &u32| {
-        device.is_none_or(|device| {
-            device.sample_rates.is_empty() || device.sample_rates.contains(candidate)
-        })
-    };
-    let rates = setting_row(p, "RATE").children(
-        STANDARD_RATES
-            .into_iter()
-            .filter(|candidate| *candidate == ENGINE_RATE || supported(candidate))
-            .map(|candidate| {
-                chip(
-                    p,
-                    format!("audio-settings-rate-{candidate}"),
-                    &rate_label(candidate),
-                    format!("Sample rate {}", rate_label(candidate)),
-                    candidate == rate,
-                    (candidate != ENGINE_RATE)
-                        .then(|| format!("The engine runs at {}.", rate_label(ENGINE_RATE))),
-                    TooltipId::AudioSettingsSampleRate,
-                    move |state| {
-                        state.edit_audio_settings(|modal| {
-                            modal.draft.sample_rate = Some(candidate);
-                        });
-                    },
-                )
-            }),
-    );
+    let rate = modal.draft_rate();
+    let rates = setting_row(p, "RATE").children(STANDARD_RATES.into_iter().map(|candidate| {
+        chip(
+            p,
+            format!("audio-settings-rate-{candidate}"),
+            &rate_label(candidate),
+            format!("Sample rate {}", rate_label(candidate)),
+            candidate == rate,
+            modal.rate_blocked_reason(candidate, rate),
+            TooltipId::AudioSettingsSampleRate,
+            move |state| {
+                state.edit_audio_settings(|modal| {
+                    modal.draft.sample_rate = Some(candidate);
+                });
+            },
+        )
+    }));
 
     let min = device.and_then(|device| device.buffer_frames_min);
     let max = device.and_then(|device| device.buffer_frames_max);
@@ -1519,13 +1603,7 @@ fn engine_section(p: &Palette, modal: &AudioSettingsModal, state: &State) -> El 
             },
         )
     }));
-    let hint = match modal.draft.buffer_frames {
-        None => "Automatic: the device chooses".to_owned(),
-        Some(frames) => format!(
-            "{frames} frames = {:.1} ms",
-            f64::from(frames) * 1000.0 / f64::from(ENGINE_RATE)
-        ),
-    };
+    let hint = buffer_hint(modal.draft.buffer_frames, rate);
     buffers = buffers.child(label(&hint, TYPE_META, 550.0, p.dim).pl(4.0));
 
     col()
@@ -1783,6 +1861,12 @@ pub(crate) fn audio_settings_modal(
     let status = state.ipc_audio_status();
     let problem = modal.validation_error();
     let warning = modal.channel_warning();
+    let rate_note = modal.rate_warning();
+    let saved_rate = state
+        .settings
+        .audio_routing
+        .sample_rate
+        .unwrap_or(ENGINE_RATE);
     let title = "AUDIO I/O & CHANNEL MATRIX";
 
     let close = el()
@@ -1888,10 +1972,19 @@ pub(crate) fn audio_settings_modal(
         .on_background_press(|_: &mut State| {})
         .child(header)
         .child(status_badges(p, state.audio_engine_state(), &status));
-    if let Some(banner) = banner(p, modal, &status) {
+    if let Some(banner) = banner(p, modal, &status, saved_rate) {
         card = card.child(banner);
     }
     card = card.child(body);
+    if let Some(note) = &rate_note {
+        card = card.child(
+            label(note, TYPE_BUTTON_SMALL, 600.0, p.amber)
+                .key("audio-settings-rate-note")
+                .wrap()
+                .w_full()
+                .shrink_by(0.0),
+        );
+    }
     if let Some(warning) = &warning {
         card = card.child(
             label(warning, TYPE_BUTTON_SMALL, 600.0, p.amber)
@@ -2379,5 +2472,130 @@ mod tests {
             modal.dropdown_options(AudioMatrixSlot::Master),
             vec![("Studio ASIO · 8 ch".to_owned(), true)]
         );
+    }
+
+    #[test]
+    fn choosing_44_1_and_returning_to_48_sends_and_saves_the_rate() {
+        let ready = status(HotplugState::Ready);
+        let mut editor = modal(AudioRoutingConfig::default());
+        assert_eq!(editor.build_audio_set_params(&ready), None);
+        editor.draft.sample_rate = Some(44_100);
+        assert_eq!(editor.validation_error(), None);
+        assert_eq!(
+            editor.build_audio_set_params(&ready),
+            Some(AudioSetParams {
+                sample_rate: Some(44_100),
+                ..Default::default()
+            })
+        );
+
+        let mut back = modal(AudioRoutingConfig {
+            sample_rate: Some(44_100),
+            ..Default::default()
+        });
+        back.draft.sample_rate = Some(48_000);
+        assert_eq!(back.validation_error(), None);
+        assert_eq!(
+            back.build_audio_set_params(&ready),
+            Some(AudioSetParams {
+                sample_rate: Some(48_000),
+                ..Default::default()
+            })
+        );
+
+        // An old file's None and Some(48_000) are the same 48 kHz choice.
+        let mut same = modal(AudioRoutingConfig::default());
+        same.draft.sample_rate = Some(48_000);
+        assert_eq!(same.build_audio_set_params(&ready), None);
+        let mut cleared = modal(AudioRoutingConfig {
+            sample_rate: Some(44_100),
+            ..Default::default()
+        });
+        cleared.draft.sample_rate = None;
+        assert_eq!(
+            cleared.build_audio_set_params(&ready),
+            Some(AudioSetParams {
+                sample_rate: Some(48_000),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_device_without_the_chosen_rate_warns_but_still_allows_apply() {
+        let mut studio = hosted_device("studio", "Studio ASIO", "ASIO", 0, 2);
+        studio.sample_rates = vec![48_000];
+        let routing = |rate| AudioRoutingConfig {
+            master: OutputAssignment {
+                device: Some(DeviceRef::with_id("studio", "Studio ASIO")),
+                pair: ChannelPair::CH_1_2,
+            },
+            sample_rate: Some(rate),
+            ..Default::default()
+        };
+        let devices = || AudioDevicesResult {
+            generation: 1,
+            devices: vec![studio.clone()],
+        };
+        let modal = AudioSettingsModal::new(routing(44_100), devices());
+        assert_eq!(modal.validation_error(), None, "APPLY stays allowed");
+        assert_eq!(
+            modal.rate_warning().as_deref(),
+            Some(
+                "Studio ASIO does not support 44.1 kHz. SLKTR will run at 48 kHz and keep your choice."
+            )
+        );
+        assert_eq!(
+            modal.rate_blocked_reason(44_100, 44_100),
+            None,
+            "the current choice stays visible and selected"
+        );
+        assert_eq!(
+            modal.rate_blocked_reason(44_100, 48_000).as_deref(),
+            Some("This device does not support 44.1 kHz.")
+        );
+        assert_eq!(
+            modal.rate_blocked_reason(88_200, 48_000).as_deref(),
+            Some("SLKTR runs at 44.1 or 48 kHz.")
+        );
+    }
+
+    #[test]
+    fn a_device_with_neither_engine_rate_blocks_apply() {
+        let mut legacy = hosted_device("legacy", "Legacy Box", "WASAPI", 0, 2);
+        legacy.sample_rates = vec![96_000];
+        let routing = AudioRoutingConfig {
+            master: OutputAssignment {
+                device: Some(DeviceRef::with_id("legacy", "Legacy Box")),
+                pair: ChannelPair::CH_1_2,
+            },
+            sample_rate: Some(44_100),
+            ..Default::default()
+        };
+        let modal = AudioSettingsModal::new(
+            routing,
+            AudioDevicesResult {
+                generation: 1,
+                devices: vec![legacy],
+            },
+        );
+        assert_eq!(
+            modal.validation_error().as_deref(),
+            Some("Legacy Box does not support 44.1 or 48 kHz. Choose another output device.")
+        );
+        assert_eq!(modal.rate_warning(), None);
+    }
+
+    #[test]
+    fn rate_text_follows_the_draft_and_reports_a_fallback() {
+        assert_eq!(buffer_hint(Some(256), 44_100), "256 frames = 5.8 ms");
+        assert_eq!(buffer_hint(Some(256), 48_000), "256 frames = 5.3 ms");
+        assert_eq!(
+            rate_mismatch_note(44_100, 48_000).as_deref(),
+            Some(
+                "The device did not accept 44.1 kHz, so SLKTR runs at 48 kHz. Your choice is kept. Check the rate in the device's own settings."
+            )
+        );
+        assert_eq!(rate_mismatch_note(48_000, 48_000), None);
     }
 }

@@ -523,7 +523,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::AudioSettingsSampleRate => Some(tip(
             "Frecuencia de muestreo",
-            "Elige cuántas muestras de audio procesa el dispositivo por segundo.",
+            "SLKTR funciona a 44,1 o 48 kHz. Usa la frecuencia a la que está ajustada tu interfaz. La mayoría de los archivos de música son de 44,1 kHz. Al cambiarla, el audio se reinicia un momento.",
         )),
         Id::AudioSettingsBufferSize => Some(tip(
             "Tamaño del búfer",
