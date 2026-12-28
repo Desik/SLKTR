@@ -8,17 +8,19 @@
 //! can be reviewed without compiling audio, SQLite or MIDI crates.
 
 use rune::{
-    AppSpec, Color, Cursor, Cx, Drag, El, Live, Phase, ScrollSpec, Shape, TextStyle, Tx,
-    canvas_with, col, el, row, spacer, text,
+    AppSpec, Color, Cursor, Cx, Drag, El, Live, Phase, ScrollSpec, Shape, Tx, canvas_with, col, el,
+    row, spacer,
 };
 use slktr_ui::button::{
-    self, button_face, deck_state_button, dense_chip, icon_momentary_button, labeled_icon_button,
-    momentary_button, tiny_button,
+    TextButton, TextButtonColors, deck_state_button, dense_chip, icon_momentary_button,
+    labeled_icon_button, momentary_button, text_button, tiny_button,
 };
 use slktr_ui::crossfader::{
     CROSSFADER_GAP, CROSSFADER_SLIDER_H, CROSSFADER_TOTAL_W, CROSSFADER_WIDGET_H,
-    crossfader_position_at, crossfader_thumb_rect, crossfader_track_children, crossfader_travel,
+    crossfader_position_at, crossfader_side_button_face, crossfader_thumb_rect,
+    crossfader_track_children, crossfader_travel,
 };
+use slktr_ui::deck::{PLAY_PULSE_STATIC_OPACITY, play_pulse_opacity_for};
 use slktr_ui::fader::{
     BAND_FADER_TRAVEL, BAND_FILL_FLOOR, UNITY_FADER_FRACTION, fader_thumb_rect,
     vertical_fader_track,
@@ -38,8 +40,8 @@ use slktr_ui::popover::{
 };
 use slktr_ui::scrollbar::{ScrollBarState, with_scroll_bar};
 use slktr_ui::theme::{
-    self, CONTROL_H, HARDWARE_RADIUS, Palette, TYPE_BRAND, TYPE_BUTTON, TYPE_BUTTON_SMALL,
-    TYPE_PANEL_TITLE, ThemeId,
+    self, CONTROL_H, HARDWARE_RADIUS, Palette, TYPE_BRAND, TYPE_BUTTON_SMALL, TYPE_PANEL_TITLE,
+    ThemeId,
 };
 use slktr_ui::waveform::{
     GHOST_ALPHA_MAX, GHOST_MUTED_ALPHA, WaveformColorPreset, WaveformColumn, WaveformMode,
@@ -47,6 +49,18 @@ use slktr_ui::waveform::{
 };
 use slktr_ui::wheel::{WHEEL_STEP, wheel_edit, wheel_moved};
 use std::sync::OnceLock;
+
+#[path = "gallery/mock.rs"]
+mod mock;
+#[path = "gallery/modules.rs"]
+mod modules;
+#[path = "gallery/morph.rs"]
+mod morph;
+#[path = "gallery/showcase.rs"]
+mod showcase;
+
+use mock::MockState;
+use morph::MorphState;
 
 const GALLERY_W: f32 = 1360.0;
 const GALLERY_H: f32 = 720.0;
@@ -85,10 +99,20 @@ enum GalleryTab {
     #[default]
     Controls,
     Waveforms,
+    Modules,
+    Morph,
 }
 
 struct Gallery {
     tab: GalleryTab,
+    mock: MockState,
+    controls_scroll: ScrollBarState,
+    modules_scroll: ScrollBarState,
+    morph: MorphState,
+    morph_scroll: ScrollBarState,
+    play_pulse: Live<f32>,
+    initial_scroll: f32,
+    scroll_applied: bool,
     wave_mode: WaveformMode,
     wave_style: WaveformStyle,
     wave_muted: [bool; 4],
@@ -139,6 +163,15 @@ fn initial_theme() -> ThemeId {
     parse_theme(raw.as_deref())
 }
 
+/// Initial vertical scroll offset in points for the CONTROLS, MODULES and MORPH stages.
+fn initial_scroll() -> f32 {
+    std::env::var("SLKTR_GALLERY_SCROLL")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|points| points.is_finite() && *points > 0.0)
+        .unwrap_or(0.0)
+}
+
 fn initial_tab() -> GalleryTab {
     match std::env::var("SLKTR_GALLERY_TAB")
         .ok()
@@ -148,6 +181,8 @@ fn initial_tab() -> GalleryTab {
         .as_deref()
     {
         Some("waveforms" | "waveform" | "waves" | "wave") => GalleryTab::Waveforms,
+        Some("modules" | "module") => GalleryTab::Modules,
+        Some("morph" | "morph/grid" | "morph / grid" | "morph_grid" | "grid") => GalleryTab::Morph,
         _ => GalleryTab::Controls,
     }
 }
@@ -158,6 +193,14 @@ impl Default for Gallery {
         let crossfader = -0.18;
         let gallery = Self {
             tab: initial_tab(),
+            mock: MockState::new(),
+            controls_scroll: ScrollBarState::new(),
+            modules_scroll: ScrollBarState::new(),
+            morph: MorphState::from_env(),
+            morph_scroll: ScrollBarState::new(),
+            play_pulse: Live::new(PLAY_PULSE_STATIC_OPACITY),
+            initial_scroll: initial_scroll(),
+            scroll_applied: false,
             wave_mode: WaveformMode::Mono,
             wave_style: WaveformStyle::Bars,
             wave_muted: [false; 4],
@@ -241,6 +284,10 @@ fn auto_scroll_phase(t: f64) -> f32 {
 
 fn poll(state: &mut Gallery, t: f64, _tx: &mut Tx) -> bool {
     state.update_meters(t);
+    let pulse = play_pulse_opacity_for(t as f32, rune::is_headless());
+    if (state.play_pulse.get() - pulse).abs() > 1.0e-4 {
+        state.play_pulse.set(pulse);
+    }
     if state.tab == GalleryTab::Waveforms && state.wave_auto {
         let next = auto_scroll_phase(t);
         if (next - state.wave_scroll).abs() > 1.0e-4 {
@@ -266,6 +313,8 @@ fn view(state: &Gallery, _cx: &mut Cx<Gallery>) -> El {
     let body = match state.tab {
         GalleryTab::Controls => controls_body(state, p),
         GalleryTab::Waveforms => waveforms_body(state, p),
+        GalleryTab::Modules => modules::modules_body(state, p),
+        GalleryTab::Morph => morph::morph_body(state, p),
     };
     col()
         .key("gallery-root")
@@ -279,7 +328,7 @@ fn view(state: &Gallery, _cx: &mut Cx<Gallery>) -> El {
 }
 
 fn controls_body(state: &Gallery, p: &Palette) -> El {
-    row()
+    let first_screen = row()
         .key("gallery-body")
         .w_full()
         .h(BODY_H)
@@ -287,7 +336,39 @@ fn controls_body(state: &Gallery, p: &Palette) -> El {
         .gap(12.0)
         .child(left_column(state, p))
         .child(middle_column(state, p))
-        .child(right_column(state, p))
+        .child(right_column(state, p));
+    let content = col()
+        .key("gallery-controls-content")
+        .w_full()
+        .min_w(0.0)
+        .pr(12.0)
+        .gap(12.0)
+        .child(first_screen)
+        .child(showcase::controls_extra(state, p));
+    let viewport = col()
+        .key("gallery-controls-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .on_layout_tx(|state: &mut Gallery, _rect: [f32; 4], tx: &mut Tx| {
+            modules::apply_initial_scroll(state, tx, "gallery-controls-viewport");
+        })
+        .child(content);
+    let scroller = with_scroll_bar::<Gallery>(
+        p,
+        &state.controls_scroll,
+        "gallery-controls-viewport",
+        "Scroll controls gallery",
+        viewport,
+    );
+    col()
+        .key("gallery-controls")
+        .w_full()
+        .h(BODY_H)
+        .shrink_by(0.0)
+        .child(scroller)
 }
 
 fn header(state: &Gallery, p: &Palette) -> El {
@@ -313,6 +394,18 @@ fn header(state: &Gallery, p: &Palette) -> El {
             "WAVEFORMS",
             GalleryTab::Waveforms,
             state.tab == GalleryTab::Waveforms,
+        ),
+        (
+            "gallery-tab-modules",
+            "MODULES",
+            GalleryTab::Modules,
+            state.tab == GalleryTab::Modules,
+        ),
+        (
+            "gallery-tab-morph",
+            "MORPH / GRID",
+            GalleryTab::Morph,
+            state.tab == GalleryTab::Morph,
         ),
     ]
     .into_iter()
@@ -1540,8 +1633,8 @@ fn middle_column(state: &Gallery, p: &Palette) -> El {
 fn right_column(state: &Gallery, p: &Palette) -> El {
     col()
         .key("gallery-right")
-        .w(344.0)
-        .min_w(344.0)
+        .w(332.0)
+        .min_w(332.0)
         .h_full()
         .gap(12.0)
         .child(buttons_panel(state, p))
@@ -1758,31 +1851,6 @@ fn knobs_panel(state: &Gallery, p: &Palette) -> El {
         )
 }
 
-fn crossfader_side_button(
-    p: &Palette,
-    key: &'static str,
-    letter: &'static str,
-    label: &'static str,
-    active: bool,
-    accent: Color,
-) -> El {
-    button_face(p, key, label, active, accent)
-        .w(26.0)
-        .h(26.0)
-        .min_w(26.0)
-        .min_h(26.0)
-        .shrink_by(0.0)
-        .center()
-        .on_press(move |state: &mut Gallery| {
-            state.crossfader = if letter == "A" { -1.0 } else { 1.0 };
-        })
-        .child(
-            text(letter)
-                .font(TextStyle::new(12.0, 800.0))
-                .color(if active { p.bg } else { accent }),
-        )
-}
-
 fn faders_panel(state: &Gallery, p: &Palette) -> El {
     let accents = [p.band_colors[0], p.band_colors[1], p.band_colors[2]];
     let captions = ["LOW", "MID", "HIGH"];
@@ -1885,23 +1953,31 @@ fn faders_panel(state: &Gallery, p: &Palette) -> El {
         .shrink_by(0.0)
         .items_center()
         .gap(CROSSFADER_GAP)
-        .child(crossfader_side_button(
-            p,
-            "gallery-xf-a",
-            "A",
-            "Auto-crossfade to Deck A",
-            a_active,
-            p.deck_a,
-        ))
+        .child(
+            crossfader_side_button_face(
+                p,
+                "gallery-xf-a",
+                "A",
+                "Auto-crossfade to Deck A",
+                a_active,
+                p.deck_a,
+                false,
+            )
+            .on_press(|state: &mut Gallery| state.crossfader = -1.0),
+        )
         .child(center)
-        .child(crossfader_side_button(
-            p,
-            "gallery-xf-b",
-            "B",
-            "Auto-crossfade to Deck B",
-            b_active,
-            p.deck_b,
-        ));
+        .child(
+            crossfader_side_button_face(
+                p,
+                "gallery-xf-b",
+                "B",
+                "Auto-crossfade to Deck B",
+                b_active,
+                p.deck_b,
+                false,
+            )
+            .on_press(|state: &mut Gallery| state.crossfader = 1.0),
+        );
     let cross_col = col()
         .w(CROSSFADER_TOTAL_W)
         .min_w(CROSSFADER_TOTAL_W)
@@ -2138,20 +2214,30 @@ fn buttons_panel(state: &Gallery, p: &Palette) -> El {
         .items_center()
         .gap(8.0)
         .child(
-            button_face(p, "gallery-face-filter", "Filter", state.filter, p.green)
-                .h(CONTROL_H)
-                .px(9.0)
-                .center()
-                .on_press(|s: &mut Gallery| s.filter = !s.filter)
-                .child(button::button_label(p, "FILTER", state.filter, TYPE_BUTTON)),
+            text_button(
+                TextButton {
+                    label: "Filter".to_owned(),
+                    height: Some(CONTROL_H),
+                    min_height: Some(CONTROL_H),
+                    pad_x: 9.0,
+                    ..TextButton::new("gallery-face-filter", "FILTER")
+                },
+                TextButtonColors::solid(p, state.filter, p.green),
+            )
+            .on_press(|s: &mut Gallery| s.filter = !s.filter),
         )
         .child(
-            button_face(p, "gallery-face-rec", "Record", state.rec, p.red)
-                .h(CONTROL_H)
-                .px(9.0)
-                .center()
-                .on_press(|s: &mut Gallery| s.rec = !s.rec)
-                .child(button::button_label(p, "REC", state.rec, TYPE_BUTTON)),
+            text_button(
+                TextButton {
+                    label: "Record".to_owned(),
+                    height: Some(CONTROL_H),
+                    min_height: Some(CONTROL_H),
+                    pad_x: 9.0,
+                    ..TextButton::new("gallery-face-rec", "REC")
+                },
+                TextButtonColors::solid(p, state.rec, p.red),
+            )
+            .on_press(|s: &mut Gallery| s.rec = !s.rec),
         );
     let chip_row = row()
         .w_full()

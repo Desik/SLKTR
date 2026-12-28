@@ -18,6 +18,7 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 $uiDir = Join-Path $appRoot "crates\slktr-ui"
 $srcDir = Join-Path $uiDir "src"
 $galleryPath = Join-Path $uiDir "examples\gallery.rs"
+$galleryDir = Join-Path $uiDir "examples\gallery"
 $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
 if (-not (Test-Path -LiteralPath $galleryPath -PathType Leaf)) {
@@ -105,6 +106,9 @@ function Get-SourceStamp {
         $items += Get-ChildItem -LiteralPath $srcDir -Recurse -File -ErrorAction SilentlyContinue
     }
     $items += Get-Item -LiteralPath $galleryPath
+    if (Test-Path -LiteralPath $galleryDir) {
+        $items += Get-ChildItem -LiteralPath $galleryDir -Recurse -File -ErrorAction SilentlyContinue
+    }
     $cargoToml = Join-Path $uiDir "Cargo.toml"
     if (Test-Path -LiteralPath $cargoToml) { $items += Get-Item -LiteralPath $cargoToml }
     return ($items | Sort-Object FullName | ForEach-Object {
@@ -155,7 +159,7 @@ if ($Once) {
     exit $LASTEXITCODE
 }
 
-Write-Host "SLKTR UI gallery watch: $srcDir and $galleryPath"
+Write-Host "SLKTR UI gallery watch: $srcDir, $galleryPath and $galleryDir\*.rs"
 Write-Host "Cargo: $($cargo.Source) | workspace: $appRoot"
 Write-Host "Press Ctrl+C to stop."
 

@@ -10,6 +10,7 @@ pub mod deck;
 pub mod fader;
 pub mod icons;
 pub mod knob;
+pub mod layout;
 pub mod learn;
 pub mod meter;
 pub mod pill;
