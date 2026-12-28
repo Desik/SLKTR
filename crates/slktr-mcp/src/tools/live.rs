@@ -670,7 +670,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             object(
                 json!({
                     "output_device": text("Main output device ID or name; empty string or `default` for the system default."),
-                    "sample_rate": count(1, u32::MAX, "Sample rate in Hz; it must be one the device supports."),
+                    "sample_rate": count(1, u32::MAX, "Sample rate in Hz: 44100 or 48000. SLKTR keeps the choice; if the device lacks it, SLKTR runs at the other rate."),
                     "buffer_frames": count(1, u32::MAX, "Buffer size in frames. Smaller has less delay but may crackle."),
                     "master_pair": text("Output channel pair of the main mix, such as `1/2`."),
                     "cue_pair": text("Output channel pair of the headphones, such as `3/4`, or `off`."),

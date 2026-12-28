@@ -537,7 +537,7 @@ pub struct AudioSetParams {
     /// Device ID or name, or `""` / `"default"` for the system default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_device: Option<String>,
-    /// Hz.
+    /// Output sample rate in Hz: `44100` or `48000`. Changing it restarts the audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1119,7 +1119,10 @@ pub struct AudioStatusResult {
     /// Main output device name.
     pub output: Option<String>,
     pub output_id: Option<String>,
+    /// Rate the engine renders at now. It can differ from the chosen rate when the output device
+    /// does not support that one.
     pub engine_sample_rate: u32,
+    /// Rate of the active output device's stream.
     pub device_sample_rate: u32,
     pub buffer_frames: Option<u32>,
     pub output_latency_ms: Option<f32>,
@@ -1328,7 +1331,7 @@ pub struct DeckStatusResult {
     pub is_playing: bool,
     pub playhead_samples: u64,
     pub playhead_seconds: f64,
-    /// Rate of `playhead_samples`.
+    /// Rate of `playhead_samples`: the loaded track's own rate in Hz.
     pub sample_rate: u32,
     /// `0.0` without a track.
     pub duration_seconds: f64,

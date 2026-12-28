@@ -80,6 +80,10 @@ mod tests {
         );
         // Options that were not given are not sent.
         assert_eq!(set("set --cue off").unwrap(), json!({"cue_pair": "off"}));
+        assert_eq!(
+            set("set --rate 44100").unwrap(),
+            json!({"sample_rate": 44100})
+        );
         for bad in ["set", "set --force", "set --rate 0"] {
             assert!(set(bad).is_err(), "{bad}");
         }

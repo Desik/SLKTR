@@ -479,7 +479,7 @@ pub struct AudioSetArgs {
     /// Main output device, or `default` for the system default
     #[arg(long = "output", value_name = "DEV")]
     pub output_device: Option<String>,
-    /// Sample rate
+    /// Sample rate: 44100 or 48000
     #[arg(long = "rate", value_name = "HZ", value_parser = clap::value_parser!(u32).range(1..))]
     pub sample_rate: Option<u32>,
     /// Buffer size; smaller has less delay but may crackle
