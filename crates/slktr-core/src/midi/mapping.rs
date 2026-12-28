@@ -217,6 +217,15 @@ enum Target {
     Action(MidiAction),
 }
 
+/// Identifies one physical control as a mapping table keys it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingKey {
+    pub kind: BindingKind,
+    pub number: u8,
+    /// The binding's configured channel: `None` listens on all channels.
+    pub channel: Option<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub channel: Option<u8>,
@@ -241,6 +250,14 @@ impl Binding {
         match self.target {
             Target::Param { id, .. } => LearnTarget::Param(id),
             Target::Action(action) => LearnTarget::Action(action),
+        }
+    }
+
+    pub fn key(&self) -> BindingKey {
+        BindingKey {
+            kind: self.kind,
+            number: self.number,
+            channel: self.channel,
         }
     }
 }
@@ -735,17 +752,19 @@ struct Pickup {
     picked_up: bool,
 }
 
-/// Stops a parameter from jumping when a physical control is not where the software value is.
-/// The control takes over only once it reaches or crosses the current value.
-#[derive(Clone, Debug)]
-pub struct SoftTakeoverTracker {
-    params: Box<[Pickup]>,
+#[derive(Clone, Copy, Debug)]
+struct TakeoverEntry {
+    key: BindingKey,
+    target: ParamId,
+    pickup: Pickup,
 }
 
-impl Default for SoftTakeoverTracker {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Stops a parameter from jumping when a physical control is not where the software value is.
+/// The control takes over only once it reaches or crosses the current value. State is kept per
+/// binding, so two controls on one parameter pick up independently.
+#[derive(Clone, Debug, Default)]
+pub struct SoftTakeoverTracker {
+    entries: Vec<TakeoverEntry>,
 }
 
 impl SoftTakeoverTracker {
@@ -756,26 +775,68 @@ impl SoftTakeoverTracker {
 
     pub fn new() -> Self {
         Self {
-            params: vec![Pickup::default(); ParamId::COUNT].into_boxed_slice(),
+            entries: Vec::new(),
         }
     }
 
     /// Forgets every control, for example after a preset or controller change.
     pub fn reset(&mut self) {
-        self.params.fill(Pickup::default());
+        self.entries.clear();
     }
 
+    /// Forgets every binding that targets `id`, for example after an isolator mode change.
     pub fn reset_param(&mut self, id: ParamId) {
-        self.params[id.index()] = Pickup::default();
+        self.entries.retain(|entry| entry.target != id);
+    }
+
+    /// Forgets one binding, for example after it was learned again or upgraded to 14 bits.
+    pub fn forget(&mut self, key: BindingKey) {
+        self.entries.retain(|entry| entry.key != key);
+    }
+
+    /// Drops every entry whose address and target no longer match a binding in `table`.
+    pub fn retain_in_table(&mut self, table: &MappingTable) {
+        self.entries.retain(|entry| {
+            table.bindings.iter().any(|binding| {
+                binding.key() == entry.key
+                    && matches!(binding.target, Target::Param { id, .. } if id == entry.target)
+            })
+        });
     }
 
     /// Returns the position to apply, or `None` while the control has not picked up. Both
     /// positions are normalized to 0..=1.
-    pub fn filter(&mut self, id: ParamId, hw_norm: f32, current_norm: f32) -> Option<f32> {
+    pub fn filter(
+        &mut self,
+        key: BindingKey,
+        target: ParamId,
+        hw_norm: f32,
+        current_norm: f32,
+    ) -> Option<f32> {
         if !hw_norm.is_finite() {
             return None;
         }
-        let state = &mut self.params[id.index()];
+        let index = match self.entries.iter().position(|entry| entry.key == key) {
+            Some(index) => {
+                if self.entries[index].target != target {
+                    self.entries[index] = TakeoverEntry {
+                        key,
+                        target,
+                        pickup: Pickup::default(),
+                    };
+                }
+                index
+            }
+            None => {
+                self.entries.push(TakeoverEntry {
+                    key,
+                    target,
+                    pickup: Pickup::default(),
+                });
+                self.entries.len() - 1
+            }
+        };
+        let state = &mut self.entries[index].pickup;
         let previous = state.last_hw.replace(hw_norm);
         let distance = (hw_norm - current_norm).abs();
 
@@ -791,7 +852,7 @@ impl SoftTakeoverTracker {
 }
 
 /// One control message, reduced to what a binding needs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Input {
     Note { on: bool },
     Value { value: u16, centre: u16, max: u16 },
@@ -1157,12 +1218,32 @@ impl MappingTable {
     }
 
     fn binding_at(&self, kind: BindingKind, number: u8, channel: u8) -> Option<&Binding> {
+        self.binding_index_at(kind, number, channel)
+            .map(|index| &self.bindings[index])
+    }
+
+    fn binding_index_for(&self, event: MidiEvent) -> Option<usize> {
+        let (kind, number) = event_address(event);
+        self.binding_index_at(kind, number, event.channel())
+    }
+
+    fn binding_index_at(&self, kind: BindingKind, number: u8, channel: u8) -> Option<usize> {
         self.bindings
             .iter()
-            .filter(|b| {
+            .enumerate()
+            .filter(|(_, b)| {
                 b.kind == kind && b.number == number && b.channel.is_none_or(|c| c == channel)
             })
-            .max_by_key(|b| b.channel.is_some())
+            .max_by_key(|(_, b)| b.channel.is_some())
+            .map(|(index, _)| index)
+    }
+
+    /// The key of the binding currently mapped to `target`, if any.
+    pub fn binding_key_for_target(&self, target: LearnTarget) -> Option<BindingKey> {
+        self.bindings
+            .iter()
+            .find(|binding| binding.target() == target)
+            .map(Binding::key)
     }
 
     pub fn mapped_param(&self, event: MidiEvent) -> Option<ParamId> {
@@ -1198,6 +1279,71 @@ impl MappingTable {
         self.dispatch_with_takeover(event, params, None, false)
     }
 
+    /// Resolves one message without changing a parameter: runs soft-takeover once and captures
+    /// the accepted position. Pass the result to [`Self::apply`] after stopping AutoDJ if needed.
+    /// Returns `None` when no binding matches the message.
+    pub fn resolve(
+        &self,
+        event: MidiEvent,
+        params: &ParamStore,
+        soft_takeover: Option<&mut SoftTakeoverTracker>,
+        global_soft_takeover: bool,
+    ) -> Option<ResolvedDispatch> {
+        let index = self.binding_index_for(event)?;
+        let binding = &self.bindings[index];
+        let tracker = soft_takeover.filter(|_| binding.wants_takeover(global_soft_takeover));
+        self.resolve_binding(index, binding, Input::from(event), params, tracker)
+    }
+
+    /// Resolves a combined MSB/LSB value for MSB controller `controller` without changing a
+    /// parameter. A 7-bit binding gets the high 7 bits. Returns `None` when nothing matches.
+    pub fn resolve_14bit(
+        &self,
+        channel: u8,
+        controller: u8,
+        value_14bit: u16,
+        params: &ParamStore,
+        soft_takeover: Option<&mut SoftTakeoverTracker>,
+        global_soft_takeover: bool,
+    ) -> Option<ResolvedDispatch> {
+        let index = self.binding_index_at(BindingKind::Cc, controller, channel)?;
+        let binding = &self.bindings[index];
+        let value = value_14bit.min(MAX_14BIT);
+        let input = match binding.resolution {
+            BindingResolution::FourteenBit => Input::fourteen_bit(value),
+            BindingResolution::SevenBit => Input::seven_bit((value >> 7) as u8),
+        };
+        let tracker = soft_takeover.filter(|_| binding.wants_takeover(global_soft_takeover));
+        self.resolve_binding(index, binding, input, params, tracker)
+    }
+
+    fn resolve_binding(
+        &self,
+        index: usize,
+        binding: &Binding,
+        input: Input,
+        params: &ParamStore,
+        tracker: Option<&mut SoftTakeoverTracker>,
+    ) -> Option<ResolvedDispatch> {
+        let resolved = binding.resolve(input, params, tracker);
+        Some(ResolvedDispatch {
+            binding: index,
+            input,
+            absolute: resolved.absolute,
+            accepted: resolved.accepted,
+            param: resolved.param,
+        })
+    }
+
+    /// Applies a resolved message. A rejected or ignored movement does nothing.
+    pub fn apply(&self, resolved: &ResolvedDispatch, params: &ParamStore) -> Dispatch {
+        if !resolved.accepted {
+            return Dispatch::Handled;
+        }
+        let binding = &self.bindings[resolved.binding];
+        binding.apply(resolved.input, resolved.absolute, params)
+    }
+
     /// Dispatches one message. Soft-takeover applies to absolute, continuous parameters when
     /// `soft_takeover` is given and the binding, or else `global_soft_takeover`, asks for it.
     pub fn dispatch_with_takeover(
@@ -1207,11 +1353,11 @@ impl MappingTable {
         soft_takeover: Option<&mut SoftTakeoverTracker>,
         global_soft_takeover: bool,
     ) -> Dispatch {
-        let Some(binding) = self.binding_for(event) else {
+        let Some(resolved) = self.resolve(event, params, soft_takeover, global_soft_takeover)
+        else {
             return Dispatch::Unhandled;
         };
-        let tracker = soft_takeover.filter(|_| binding.wants_takeover(global_soft_takeover));
-        binding.dispatch(event.into(), params, tracker)
+        self.apply(&resolved, params)
     }
 
     /// Dispatches a combined MSB/LSB value for MSB controller `controller`. A 7-bit binding gets
@@ -1225,17 +1371,47 @@ impl MappingTable {
         soft_takeover: Option<&mut SoftTakeoverTracker>,
         global_soft_takeover: bool,
     ) -> Dispatch {
-        let Some(binding) = self.binding_at(BindingKind::Cc, controller, channel) else {
+        let Some(resolved) = self.resolve_14bit(
+            channel,
+            controller,
+            value_14bit,
+            params,
+            soft_takeover,
+            global_soft_takeover,
+        ) else {
             return Dispatch::Unhandled;
         };
-        let value = value_14bit.min(MAX_14BIT);
-        let input = match binding.resolution {
-            BindingResolution::FourteenBit => Input::fourteen_bit(value),
-            BindingResolution::SevenBit => Input::seven_bit((value >> 7) as u8),
-        };
-        let tracker = soft_takeover.filter(|_| binding.wants_takeover(global_soft_takeover));
-        binding.dispatch(input, params, tracker)
+        self.apply(&resolved, params)
     }
+}
+
+/// One mapped message after soft-takeover resolution, ready to apply. Holds the accepted absolute
+/// position so parameter restores between resolving and applying cannot change or reject it.
+#[derive(Clone, Debug)]
+pub struct ResolvedDispatch {
+    binding: usize,
+    input: Input,
+    absolute: Option<f32>,
+    accepted: bool,
+    param: Option<ParamId>,
+}
+
+impl ResolvedDispatch {
+    /// True when the movement was accepted; false for a hidden band gain or a pickup wait.
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+
+    /// The parameter the matched binding targets, if it is a parameter binding.
+    pub fn mapped_param(&self) -> Option<ParamId> {
+        self.param
+    }
+}
+
+struct ResolvedBinding {
+    accepted: bool,
+    absolute: Option<f32>,
+    param: Option<ParamId>,
 }
 
 impl Binding {
@@ -1243,16 +1419,61 @@ impl Binding {
         self.soft_takeover.unwrap_or(global)
     }
 
-    fn dispatch(
+    fn resolve(
         &self,
         input: Input,
         params: &ParamStore,
         tracker: Option<&mut SoftTakeoverTracker>,
-    ) -> Dispatch {
+    ) -> ResolvedBinding {
+        let Target::Param { id, law } = self.target else {
+            return ResolvedBinding {
+                accepted: true,
+                absolute: None,
+                param: None,
+            };
+        };
+        // In Standard mode band 0 is hidden behind shared LOW (band 1). Its stored value stays
+        // for Sound System, so a bound SUB gain control must not touch anything here.
+        if let Some((_, 0)) = id.band_gain_slot()
+            && params.isolator_mode() == IsolatorMode::Standard
+        {
+            return ResolvedBinding {
+                accepted: false,
+                absolute: None,
+                param: Some(id),
+            };
+        }
+        if let (Input::Value { value, centre, max }, BindingMode::Absolute) = (input, self.mode)
+            && id.spec().kind == ParamKind::Continuous
+        {
+            let amount = self.absolute_amount(id, law, self.unity, value, centre, max);
+            if let Some(tracker) = tracker {
+                let current = get_normalized(id, law, self.unity, params);
+                let accepted = tracker.filter(self.key(), id, amount, current);
+                return ResolvedBinding {
+                    accepted: accepted.is_some(),
+                    absolute: accepted,
+                    param: Some(id),
+                };
+            }
+            return ResolvedBinding {
+                accepted: true,
+                absolute: Some(amount),
+                param: Some(id),
+            };
+        }
+        ResolvedBinding {
+            accepted: true,
+            absolute: None,
+            param: Some(id),
+        }
+    }
+
+    fn apply(&self, input: Input, absolute: Option<f32>, params: &ParamStore) -> Dispatch {
         let on = input.is_on() != self.invert;
         match self.target {
             Target::Param { id, law } => {
-                self.apply_param(id, law, self.unity, input, params, tracker);
+                self.apply_param(id, law, self.unity, input, absolute, params);
                 Dispatch::Handled
             }
             Target::Action(action) if action.is_momentary() => Dispatch::ActionHold(action, on),
@@ -1280,8 +1501,8 @@ impl Binding {
         law: ParamLaw,
         unity: Option<BindingUnity>,
         input: Input,
+        absolute: Option<f32>,
         params: &ParamStore,
-        tracker: Option<&mut SoftTakeoverTracker>,
     ) {
         // In Standard mode band 0 is hidden behind shared LOW (band 1). Its stored value stays
         // for Sound System, so a bound SUB gain control must not touch anything here.
@@ -1322,34 +1543,39 @@ impl Binding {
                     set_boolean(id, on, params);
                     return;
                 }
-                // Bipolar controls (crossfader, pitch, colour sweep, trim and knob-curve bands)
-                // use CC 64, or 8192 at 14 bits, as physical centre detent: each half of the
-                // travel maps to half of the range, so the detent lands on exact 0.0 while both
-                // ends still reach exact min/max.
-                let amount = if uses_centre_split(id, law, unity) {
-                    if value <= centre {
-                        f32::from(value) / (2.0 * f32::from(centre))
-                    } else {
-                        0.5 + f32::from(value - centre) / (2.0 * f32::from(max - centre))
-                    }
-                } else {
-                    f32::from(value) / f32::from(max)
-                };
-                let centred = shapes_around_centre(id, law, unity);
-                let mut amount = self.shape(amount, centred);
-                if spec.kind == ParamKind::Continuous
-                    && let Some(tracker) = tracker
-                {
-                    let current = get_normalized(id, law, unity, params);
-                    let Some(accepted) = tracker.filter(id, amount, current) else {
-                        return;
-                    };
-                    amount = accepted;
-                }
+                let amount = absolute
+                    .unwrap_or_else(|| self.absolute_amount(id, law, unity, value, centre, max));
                 set_normalized(id, law, unity, amount, params);
             }
             _ => {}
         }
+    }
+
+    /// Absolute travel shaped by centre split, deadzone, curve and invert.
+    fn absolute_amount(
+        &self,
+        id: ParamId,
+        law: ParamLaw,
+        unity: Option<BindingUnity>,
+        value: u16,
+        centre: u16,
+        max: u16,
+    ) -> f32 {
+        // Bipolar controls (crossfader, pitch, colour sweep, trim and knob-curve bands)
+        // use CC 64, or 8192 at 14 bits, as physical centre detent: each half of the
+        // travel maps to half of the range, so the detent lands on exact 0.0 while both
+        // ends still reach exact min/max.
+        let amount = if uses_centre_split(id, law, unity) {
+            if value <= centre {
+                f32::from(value) / (2.0 * f32::from(centre))
+            } else {
+                0.5 + f32::from(value - centre) / (2.0 * f32::from(max - centre))
+            }
+        } else {
+            f32::from(value) / f32::from(max)
+        };
+        let centred = shapes_around_centre(id, law, unity);
+        self.shape(amount, centred)
     }
 
     /// Applies invert, deadzone and curve to an absolute position. On `centred` controls the
@@ -2463,7 +2689,139 @@ mod tests {
         assert_eq!(send(&table, 127), 1.0);
 
         tracker.reset_param(id);
-        assert_eq!(tracker.filter(id, 0.2, 0.8), None);
+        assert_eq!(tracker.filter(table.bindings[0].key(), id, 0.2, 0.8), None);
+    }
+
+    #[test]
+    fn two_controls_on_one_parameter_pick_up_independently() {
+        let id = ParamId::ECHO_SEND;
+        let table = MappingTable::from_profile(&MappingProfile {
+            bindings: vec![
+                cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve),
+                cc_spec(6, BindingMode::Absolute, id, ParamLaw::Curve),
+            ],
+            ..MappingProfile::default()
+        })
+        .unwrap();
+        let params = ParamStore::new();
+        let mut tracker = SoftTakeoverTracker::new();
+        params.set(id, 0.5);
+        let send = |number: u8, value: u8, tracker: &mut SoftTakeoverTracker| {
+            table.dispatch_with_takeover(cc(number, value), &params, Some(tracker), true);
+            params.get(id)
+        };
+        // A moves past the value without landing near it: rejected, remembers 90/127.
+        assert_eq!(send(5, 90, &mut tracker), 0.5);
+        // B starts at 0. Shared state would read A's 90/127 as a crossing and jump.
+        assert_eq!(send(6, 0, &mut tracker), 0.5);
+        // Each control needs its own crossing.
+        assert!((send(5, 20, &mut tracker) - 20.0 / 127.0).abs() < 1.0e-6);
+        assert!((send(6, 90, &mut tracker) - 90.0 / 127.0).abs() < 1.0e-6);
+
+        tracker.reset_param(id);
+        params.set(id, 0.5);
+        assert_eq!(send(5, 20, &mut tracker), 0.5);
+        assert_eq!(send(6, 90, &mut tracker), 0.5);
+    }
+
+    #[test]
+    fn reset_param_clears_every_binding_on_only_that_parameter() {
+        let target = ParamId::ECHO_SEND;
+        let other = ParamId::REVERB_SEND;
+        let table = MappingTable::from_profile(&MappingProfile {
+            bindings: vec![
+                cc_spec(5, BindingMode::Absolute, target, ParamLaw::Curve),
+                cc_spec(6, BindingMode::Absolute, target, ParamLaw::Curve),
+                cc_spec(7, BindingMode::Absolute, other, ParamLaw::Curve),
+            ],
+            ..MappingProfile::default()
+        })
+        .unwrap();
+        let params = ParamStore::new();
+        let mut tracker = SoftTakeoverTracker::new();
+        params.set(target, 0.5);
+        params.set(other, 0.5);
+        let send = |number: u8, value: u8, tracker: &mut SoftTakeoverTracker| {
+            table.dispatch_with_takeover(cc(number, value), &params, Some(tracker), true);
+        };
+        // Pick up all three near the current value.
+        send(5, 64, &mut tracker);
+        send(6, 64, &mut tracker);
+        send(7, 64, &mut tracker);
+        assert!(params.get(target) > 0.5 && params.get(other) > 0.5);
+
+        tracker.reset_param(target);
+        let target_value = params.get(target);
+        send(5, 0, &mut tracker);
+        send(6, 0, &mut tracker);
+        assert_eq!(params.get(target), target_value);
+        // The unrelated parameter keeps its pickup and follows the far move.
+        send(7, 0, &mut tracker);
+        assert_eq!(params.get(other), 0.0);
+    }
+
+    #[test]
+    fn mapping_changes_keep_pickup_only_for_unchanged_bindings() {
+        let a = ParamId::ECHO_SEND;
+        let b = ParamId::REVERB_SEND;
+        let mut table = MappingTable::from_profile(&MappingProfile {
+            bindings: vec![
+                cc_spec(5, BindingMode::Absolute, a, ParamLaw::Curve),
+                cc_spec(6, BindingMode::Absolute, b, ParamLaw::Curve),
+            ],
+            ..MappingProfile::default()
+        })
+        .unwrap();
+        let params = ParamStore::new();
+        let mut tracker = SoftTakeoverTracker::new();
+        params.set(a, 0.5);
+        params.set(b, 0.5);
+        for number in [5, 6] {
+            table.dispatch_with_takeover(cc(number, 64), &params, Some(&mut tracker), true);
+        }
+        assert!(params.get(a) > 0.5 && params.get(b) > 0.5);
+
+        // Move b to another control; a stays on the same binding.
+        table.learn_binding(b, cc(7, 0));
+        tracker.retain_in_table(&table);
+        table.dispatch_with_takeover(cc(5, 127), &params, Some(&mut tracker), true);
+        assert_eq!(params.get(a), 1.0);
+        let b_value = params.get(b);
+        table.dispatch_with_takeover(cc(7, 0), &params, Some(&mut tracker), true);
+        assert_eq!(params.get(b), b_value);
+        assert_eq!(table.dispatch(cc(6, 127), &params), Dispatch::Unhandled);
+
+        // Forgetting one binding makes that control pick up again.
+        let key = table.binding_key_for_target(a.into()).unwrap();
+        tracker.forget(key);
+        params.set(a, 0.5);
+        table.dispatch_with_takeover(cc(5, 0), &params, Some(&mut tracker), true);
+        assert_eq!(params.get(a), 0.5);
+    }
+
+    #[test]
+    fn resolved_pickup_position_survives_a_parameter_change_before_apply() {
+        let id = ParamId::ECHO_SEND;
+        let table = table_of(cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve));
+        let params = ParamStore::new();
+        let mut tracker = SoftTakeoverTracker::new();
+        params.set(id, 0.5);
+
+        let rejected = table
+            .resolve(cc(5, 90), &params, Some(&mut tracker), true)
+            .unwrap();
+        assert!(!rejected.accepted());
+        table.apply(&rejected, &params);
+        assert_eq!(params.get(id), 0.5);
+
+        let crossing = table
+            .resolve(cc(5, 20), &params, Some(&mut tracker), true)
+            .unwrap();
+        assert!(crossing.accepted());
+        // A restore between resolve and apply must not change or reject the accepted value.
+        params.set(id, 0.95);
+        assert_eq!(table.apply(&crossing, &params), Dispatch::Handled);
+        assert!((params.get(id) - 20.0 / 127.0).abs() < 1.0e-6);
     }
 
     #[test]

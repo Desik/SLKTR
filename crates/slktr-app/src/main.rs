@@ -8232,18 +8232,17 @@ impl State {
         }
     }
 
-    /// One dispatch path for the built-in profile, learned bindings and imported profiles.
-    fn apply_midi_override_for_event(&mut self, event: MidiEvent) {
-        if let Some(mapped) = self.mapping.mapped_param(event) {
-            if mapped == ParamId::CROSSFADER {
-                self.handle_manual_crossfader_touch();
-            } else if (self.autodj.config.auto_enabled
-                || self.autodj.is_transitioning()
-                || self.auto_crossfade.target().is_some())
-                && Self::manual_control(mapped)
-            {
-                self.disengage_manual_override();
-            }
+    /// Stops AutoDJ for an accepted MIDI movement, before its new value is applied. `mapped` is
+    /// the parameter the binding targets, if any.
+    fn apply_midi_override_for_param(&mut self, mapped: ParamId) {
+        if mapped == ParamId::CROSSFADER {
+            self.handle_manual_crossfader_touch();
+        } else if (self.autodj.config.auto_enabled
+            || self.autodj.is_transitioning()
+            || self.auto_crossfade.target().is_some())
+            && Self::manual_control(mapped)
+        {
+            self.disengage_manual_override();
         }
     }
 
@@ -11828,9 +11827,22 @@ mod tests {
             value: 64,
         };
         state.mapping.learn_binding(ParamId::CROSSFADER, cc);
-        state.apply_midi_override_for_event(cc);
+        let soft_takeover = state.settings.midi.soft_takeover;
+        let resolved = state
+            .mapping
+            .resolve(
+                cc,
+                &state.params,
+                Some(&mut state.midi_host.soft_takeover),
+                soft_takeover,
+            )
+            .expect("crossfader binding resolves");
+        assert!(resolved.accepted());
+        if let Some(mapped) = resolved.mapped_param() {
+            state.apply_midi_override_for_param(mapped);
+        }
         assert!(matches!(
-            state.mapping.dispatch(cc, &state.params),
+            state.mapping.apply(&resolved, &state.params),
             Dispatch::Handled
         ));
         assert!(!state.autodj_visual_state().auto_owns_crossfader);
