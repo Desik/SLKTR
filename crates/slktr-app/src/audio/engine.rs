@@ -1377,6 +1377,7 @@ impl Engine {
                 initial_position,
                 initial_rate,
                 initially_enabled: false,
+                output_sample_rate: ENGINE_RATE,
             },
         ) {
             Ok(adapter) => {

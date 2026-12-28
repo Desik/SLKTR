@@ -41,13 +41,13 @@ fn note(name: &str) -> f32 {
 
 fn add(
     buffer: &mut [f32],
+    sample_rate: f32,
     start: f32,
     duration: f32,
     gain: f32,
     pan: f32,
     mut voice: impl FnMut(f32) -> f32,
 ) {
-    let sample_rate = ENGINE_RATE as f32;
     let start_frame = (start * sample_rate).max(0.0) as usize;
     let length = (duration * sample_rate) as usize;
     let left_gain = gain * (1.0 - pan).clamp(0.0, 1.0);
@@ -66,7 +66,13 @@ fn add(
 }
 
 pub fn make() -> Result<Track, String> {
-    let sample_rate = ENGINE_RATE as f32;
+    make_at(ENGINE_RATE)
+}
+
+/// Builds the demo loop for an engine at `engine_rate`. Music, tempo and length in seconds are
+/// the same at every supported rate.
+pub fn make_at(engine_rate: u32) -> Result<Track, String> {
+    let sample_rate = engine_rate as f32;
     let beat = 60.0 / BPM;
     let bar = beat * 4.0;
     let duration = bar * BARS as f32;
@@ -82,7 +88,7 @@ pub fn make() -> Result<Track, String> {
             let start = bar_start + beat_index as f32 * beat;
             let skipped = final_bar && beat_index == 3;
             if !skipped {
-                add(&mut buffer, start, 0.42, 0.72, 0.0, |t| {
+                add(&mut buffer, sample_rate, start, 0.42, 0.72, 0.0, |t| {
                     let pitch = 48.0 + 70.0 * (-t * 45.0).exp();
                     let env = (-t * 9.0).exp();
                     (TAU * pitch * t).sin() * env
@@ -94,17 +100,25 @@ pub fn make() -> Result<Track, String> {
         for beat_index in [1usize, 3] {
             let start = bar_start + beat_index as f32 * beat;
             let mut noise = Rng::new(0xA11CE + (bar_index * 17 + beat_index) as u32);
-            add(&mut buffer, start, 0.28, 0.34, 0.04, move |t| {
-                let env = (-t * 22.0).exp();
-                let body = (TAU * 185.0 * t).sin() * 0.45;
-                (noise.noise() * 0.65 + body) * env
-            });
+            add(
+                &mut buffer,
+                sample_rate,
+                start,
+                0.28,
+                0.34,
+                0.04,
+                move |t| {
+                    let env = (-t * 22.0).exp();
+                    let body = (TAU * 185.0 * t).sin() * 0.45;
+                    (noise.noise() * 0.65 + body) * env
+                },
+            );
         }
 
         // Offbeat skank: a short A-minor stab.
         for beat_index in [0usize, 1, 2, 3] {
             let start = bar_start + (beat_index as f32 + 0.5) * beat;
-            add(&mut buffer, start, 0.16, 0.16, 0.28, |t| {
+            add(&mut buffer, sample_rate, start, 0.16, 0.16, 0.28, |t| {
                 let env = (-t * 18.0).exp() * (1.0 - (-t * 600.0).exp());
                 let chord = [(note("A3"), 1.0), (note("C4"), 0.8), (note("E4"), 0.6)];
                 chord
@@ -121,7 +135,7 @@ pub fn make() -> Result<Track, String> {
             let start = bar_start + eighth as f32 * beat * 0.5 + swing;
             let pan = if eighth % 2 == 0 { -0.22 } else { 0.22 };
             let mut noise = Rng::new(0xBEEF + (bar_index * 31 + eighth) as u32);
-            add(&mut buffer, start, 0.07, 0.10, pan, move |t| {
+            add(&mut buffer, sample_rate, start, 0.07, 0.10, pan, move |t| {
                 let env = (-t * 70.0).exp();
                 let high = noise.noise() - noise.noise() * 0.5;
                 high * env
@@ -162,12 +176,20 @@ pub fn make() -> Result<Track, String> {
             let freq = note(name);
             let start = bar_start + offset * beat;
             let note_length = length * beat;
-            add(&mut buffer, start, note_length, 0.42, 0.0, move |t| {
-                let env = (-t * 2.4).exp() * (1.0 - (-t * 900.0).exp());
-                let fundamental = (TAU * freq * t).sin();
-                let harmonic = (TAU * freq * 2.0 * t).sin() * 0.15;
-                (fundamental + harmonic).tanh() * env
-            });
+            add(
+                &mut buffer,
+                sample_rate,
+                start,
+                note_length,
+                0.42,
+                0.0,
+                move |t| {
+                    let env = (-t * 2.4).exp() * (1.0 - (-t * 900.0).exp());
+                    let fundamental = (TAU * freq * t).sin();
+                    let harmonic = (TAU * freq * 2.0 * t).sin() * 0.15;
+                    (fundamental + harmonic).tanh() * env
+                },
+            );
         }
     }
 
@@ -192,5 +214,30 @@ pub fn make() -> Result<Track, String> {
         }
     }
 
-    Track::from_pcm("SLKTR demo riddim", ENGINE_RATE, 2, &buffer)
+    Track::from_pcm_at("SLKTR demo riddim", engine_rate, engine_rate, 2, &buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_length_in_seconds_is_the_same_at_both_rates() {
+        let cd = make_at(44_100).unwrap();
+        let full = make_at(48_000).unwrap();
+        assert_eq!(cd.sample_rate(), 44_100);
+        assert_eq!(full.sample_rate(), 48_000);
+        let expected = 60.0 / f64::from(BPM) * 4.0 * BARS as f64;
+        assert!(
+            (cd.duration() - expected).abs() < 0.001,
+            "{}",
+            cd.duration()
+        );
+        assert!(
+            (full.duration() - expected).abs() < 0.001,
+            "{}",
+            full.duration()
+        );
+        assert!((cd.duration() - full.duration()).abs() < 0.001);
+    }
 }

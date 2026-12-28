@@ -226,7 +226,7 @@ pub struct AudioRoutingConfig {
     /// Booth output trim in tenths of a dB (`-600..=60`, `0` = unity).
     #[serde(default)]
     pub booth_gain_tenth_db: i16,
-    /// Requested sample rate in Hz (`None` = engine default 48,000 Hz).
+    /// Requested sample rate in Hz: `44_100` or `48_000` (`None` = 48,000 Hz, the default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     /// Requested hardware buffer size in frames (`None` = host default).

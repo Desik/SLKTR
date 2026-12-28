@@ -1,10 +1,16 @@
-//! Decoded tracks, normalized to the engine's stereo 48 kHz format.
+//! Decoded tracks, normalized to stereo at the engine's sample rate.
+//!
+//! Every [`Track`] keeps the rate it was made for. Frame positions, loops and cues count that
+//! track's own frames, so a track loaded before the engine rate changed still plays correctly.
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+/// The engine rate when the user has not chosen one. Running engines use their own rate.
 pub const ENGINE_RATE: u32 = 48_000;
+/// The rates the engine can run at.
+pub const ENGINE_RATES: [u32; 2] = [44_100, 48_000];
 /// Maximum interleaved stereo `f32` samples kept in one decoded [`Track`] (1 GiB of PCM).
 pub const MAX_DECODED_SAMPLES: usize = 268_435_456;
 const MAX_DECODED_FRAMES: usize = MAX_DECODED_SAMPLES / 2;
@@ -53,6 +59,7 @@ pub struct Track {
     overview: Arc<[f32]>,
     zoom_peaks: Arc<[f32]>,
     frames: u64,
+    sample_rate: u32,
 }
 
 /// Source metadata paired with a decoded [`Track`] for worker-thread diagnostics.
@@ -73,11 +80,19 @@ impl Track {
         Self::from_file_with_info_cancellable(path, || false)
     }
 
-    /// Decodes a file, checking `cancelled` before and during streaming decode/resampling so a
-    /// superseded worker stops promptly. Only the normalized output is buffered; raw source PCM
-    /// flows through packet-sized buffers directly into the resampler.
     pub fn from_file_with_info_cancellable(
         path: impl AsRef<Path>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<DecodedTrack, String> {
+        Self::decode_file_at(path, ENGINE_RATE, cancelled)
+    }
+
+    /// Decodes a file for an engine at `engine_rate`, checking `cancelled` before and during streaming decode/resampling so a
+    /// superseded worker stops promptly. Only the normalized output is buffered; raw source PCM
+    /// flows through packet-sized buffers directly into the resampler.
+    pub fn decode_file_at(
+        path: impl AsRef<Path>,
+        engine_rate: u32,
         cancelled: impl Fn() -> bool,
     ) -> Result<DecodedTrack, String> {
         let path = path.as_ref();
@@ -103,10 +118,10 @@ impl Track {
                 sample_rate = rate;
                 channels = count;
                 let frames = estimate.map(|n| {
-                    (n as f64 * f64::from(ENGINE_RATE) / f64::from(rate)).round() as usize
+                    (n as f64 * f64::from(engine_rate) / f64::from(rate)).round() as usize
                 });
                 output = StreamOutput::new(frames, &check)?;
-                resampler = Some(StreamingResampler::new(rate)?);
+                resampler = Some(StreamingResampler::new(rate, engine_rate)?);
             } else if rate != sample_rate || count != channels {
                 return Err("Audio stream format changed mid-track".into());
             }
@@ -131,7 +146,7 @@ impl Track {
         }
         let (normalized, output_frames) = output.into_normalized()?;
         Ok(DecodedTrack {
-            track: Self::from_normalized(&name, normalized, output_frames),
+            track: Self::from_normalized(&name, normalized, output_frames, engine_rate),
             source_frames,
             source_rate: sample_rate,
             source_channels: channels,
@@ -144,17 +159,40 @@ impl Track {
         channels: u16,
         samples: &[f32],
     ) -> Result<Self, String> {
-        let (normalized, output_frames) = normalize_pcm(samples, sample_rate, channels, None)?;
-        Ok(Self::from_normalized(name, normalized, output_frames))
+        Self::from_pcm_at(name, ENGINE_RATE, sample_rate, channels, samples)
     }
 
-    fn from_normalized(name: &str, normalized: NormalizedPcm, frames: usize) -> Self {
+    /// Builds a track for an engine at `engine_rate` from PCM at `sample_rate`.
+    pub fn from_pcm_at(
+        name: &str,
+        engine_rate: u32,
+        sample_rate: u32,
+        channels: u16,
+        samples: &[f32],
+    ) -> Result<Self, String> {
+        let (normalized, output_frames) =
+            normalize_pcm(samples, sample_rate, channels, engine_rate, None)?;
+        Ok(Self::from_normalized(
+            name,
+            normalized,
+            output_frames,
+            engine_rate,
+        ))
+    }
+
+    fn from_normalized(
+        name: &str,
+        normalized: NormalizedPcm,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Self {
         Self {
             name: name.to_owned(),
             samples: normalized.samples.into(),
             overview: normalized.overview,
             zoom_peaks: normalized.zoom_peaks,
             frames: frames as u64,
+            sample_rate,
         }
     }
 
@@ -172,7 +210,33 @@ impl Track {
     }
 
     pub fn duration(&self) -> f64 {
-        self.frames as f64 / f64::from(ENGINE_RATE)
+        self.seconds_at(self.frames)
+    }
+
+    /// The rate of this track's frames.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// The nearest frame to a time in seconds. Negative and invalid times give the first frame.
+    pub fn frame_at(&self, seconds: f64) -> u64 {
+        (seconds * f64::from(self.sample_rate)).round().max(0.0) as u64
+    }
+
+    /// The time of a frame in seconds.
+    pub fn seconds_at(&self, frame: u64) -> f64 {
+        frame as f64 / f64::from(self.sample_rate)
+    }
+
+    /// Track frames that pass during one frame of an engine at `engine_rate`, at normal speed.
+    /// Exactly `1.0` when both rates are the same.
+    #[inline]
+    pub fn step_at(&self, engine_rate: u32) -> f64 {
+        if self.sample_rate == engine_rate {
+            1.0
+        } else {
+            f64::from(self.sample_rate) / f64::from(engine_rate)
+        }
     }
 
     /// A fixed-size stereo peak envelope in `0.0..=1.0`, built off the audio thread.
@@ -196,7 +260,7 @@ impl Track {
         self.zoom_peaks.clone()
     }
 
-    /// Cheap shared handle to the interleaved 48 kHz stereo PCM.
+    /// Cheap shared handle to the interleaved stereo PCM at [`Self::sample_rate`].
     ///
     /// The analysis worker downmixes this on its own thread instead of decoding the file a
     /// second time when a deck already holds the track.
@@ -237,7 +301,7 @@ impl Track {
     }
 }
 
-/// Direct 48 kHz normalization: interleaved copies with no interpolation.
+/// Stereo PCM at the engine rate with its peak envelopes.
 struct NormalizedPcm {
     samples: Vec<f32>,
     overview: Arc<[f32]>,
@@ -267,8 +331,12 @@ fn ensure_decoded_frame_limit(frames: usize) -> Result<(), String> {
     }
 }
 
-fn target_output_frames(source_frames: usize, sample_rate: u32) -> Result<usize, String> {
-    let frames = ((source_frames as f64) * f64::from(ENGINE_RATE) / f64::from(sample_rate)).round();
+fn target_output_frames(
+    source_frames: usize,
+    sample_rate: u32,
+    engine_rate: u32,
+) -> Result<usize, String> {
+    let frames = ((source_frames as f64) * f64::from(engine_rate) / f64::from(sample_rate)).round();
     if !frames.is_finite() || frames > MAX_DECODED_FRAMES as f64 {
         return Err(decoded_limit_error());
     }
@@ -422,8 +490,8 @@ fn envelopes_from_stereo(samples: &[f32], frames: usize) -> (Arc<[f32]>, Arc<[f3
 
 /// High-quality streaming resampler selection.
 ///
-/// - 48 kHz sources pass straight through.
-/// - Higher-rate sources (88.2/96/192 kHz and other downsampling ratios) use a windowed-sinc
+/// - Sources at the engine rate pass straight through.
+/// - Higher-rate sources (48 kHz on a 44.1 kHz engine, 88.2/96/192 kHz and so on) use a windowed-sinc
 ///   polyphase FIR low-pass, computed while decoding so raw PCM never accumulates.
 /// - Lower rates keep the existing linear interpolation behavior.
 /// - Rare high-rate ratios with very large denominators fall back to streaming linear
@@ -435,17 +503,17 @@ enum StreamingResampler {
 }
 
 impl StreamingResampler {
-    fn new(sample_rate: u32) -> Result<Self, String> {
-        if sample_rate == ENGINE_RATE {
+    fn new(sample_rate: u32, engine_rate: u32) -> Result<Self, String> {
+        if sample_rate == engine_rate {
             return Ok(Self::Direct);
         }
-        if sample_rate > ENGINE_RATE
+        if sample_rate > engine_rate
             && sample_rate <= 192_000
-            && let Some(sinc) = SincResampler::new(sample_rate)?
+            && let Some(sinc) = SincResampler::new(sample_rate, engine_rate)?
         {
             return Ok(Self::Sinc(sinc));
         }
-        Ok(Self::Linear(LinearResampler::new(sample_rate)))
+        Ok(Self::Linear(LinearResampler::new(sample_rate, engine_rate)))
     }
 
     fn push_frame<E: FnMut(f32, f32) -> Result<(), String>>(
@@ -475,6 +543,7 @@ impl StreamingResampler {
 /// Streaming linear interpolator with a small lookahead ring; mirrors the in-memory linear path.
 struct LinearResampler {
     sample_rate: u32,
+    engine_rate: u32,
     step: u64,
     position: u64,
     emitted: usize,
@@ -484,12 +553,13 @@ struct LinearResampler {
 }
 
 impl LinearResampler {
-    fn new(sample_rate: u32) -> Self {
-        let max_advance = (u64::from(sample_rate) / u64::from(ENGINE_RATE)).max(1) as usize;
+    fn new(sample_rate: u32, engine_rate: u32) -> Self {
+        let max_advance = (u64::from(sample_rate) / u64::from(engine_rate)).max(1) as usize;
         let capacity = (max_advance + 8).next_power_of_two();
         Self {
             sample_rate,
-            step: (u64::from(sample_rate) << 32) / u64::from(ENGINE_RATE),
+            engine_rate,
+            step: (u64::from(sample_rate) << 32) / u64::from(engine_rate),
             position: 0,
             emitted: 0,
             ring: vec![[0.0; 2]; capacity],
@@ -525,7 +595,7 @@ impl LinearResampler {
         if self.loaded == 0 {
             return Err("the track contains no audio".into());
         }
-        let target = target_output_frames(self.loaded, self.sample_rate)?;
+        let target = target_output_frames(self.loaded, self.sample_rate, self.engine_rate)?;
         if self.emitted > target {
             return Err("audio decode produced an unexpected frame count".into());
         }
@@ -653,6 +723,7 @@ struct SincResampler {
     up: u64,
     down: u64,
     sample_rate: u32,
+    engine_rate: u32,
     position: u64,
     emitted: usize,
     ring: Vec<[f32; 2]>,
@@ -661,11 +732,11 @@ struct SincResampler {
 }
 
 impl SincResampler {
-    fn new(sample_rate: u32) -> Result<Option<Self>, String> {
+    fn new(sample_rate: u32, engine_rate: u32) -> Result<Option<Self>, String> {
         let rate = u64::from(sample_rate);
-        let divisor = gcd_u64(rate, u64::from(ENGINE_RATE));
+        let divisor = gcd_u64(rate, u64::from(engine_rate));
         let up = rate / divisor;
-        let down = u64::from(ENGINE_RATE) / divisor;
+        let down = u64::from(engine_rate) / divisor;
         if down > MAX_POLYPHASE_PHASES as u64 {
             return Ok(None);
         }
@@ -689,6 +760,7 @@ impl SincResampler {
             up,
             down,
             sample_rate,
+            engine_rate,
             position: 0,
             emitted: 0,
             ring,
@@ -717,7 +789,7 @@ impl SincResampler {
         if self.loaded == 0 {
             return Err("the track contains no audio".into());
         }
-        let target = target_output_frames(self.loaded, self.sample_rate)?;
+        let target = target_output_frames(self.loaded, self.sample_rate, self.engine_rate)?;
         if self.emitted > target {
             return Err("audio decode produced an unexpected frame count".into());
         }
@@ -799,6 +871,7 @@ fn normalize_pcm(
     samples: &[f32],
     sample_rate: u32,
     channels: u16,
+    engine_rate: u32,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<(NormalizedPcm, usize), String> {
     if samples.is_empty() || channels == 0 {
@@ -814,16 +887,16 @@ fn normalize_pcm(
     }
     // A source shorter than one engine frame still has audio worth loading, so keep at
     // least one output frame instead of rounding it away.
-    let output_frames = (((source_frames as f64) * f64::from(ENGINE_RATE) / f64::from(sample_rate))
+    let output_frames = (((source_frames as f64) * f64::from(engine_rate) / f64::from(sample_rate))
         .round() as usize)
         .max(1);
     ensure_decoded_frame_limit(output_frames)?;
     check_cancelled(cancelled)?;
-    let normalized = if sample_rate == ENGINE_RATE {
+    let normalized = if sample_rate == engine_rate {
         copy_at_engine_rate(samples, channel_count, output_frames, cancelled)?
-    } else if sample_rate > ENGINE_RATE
+    } else if sample_rate > engine_rate
         && sample_rate <= 192_000
-        && let Some(mut resampler) = SincResampler::new(sample_rate)?
+        && let Some(mut resampler) = SincResampler::new(sample_rate, engine_rate)?
     {
         resample_sinc_slice(
             samples,
@@ -836,7 +909,7 @@ fn normalize_pcm(
     } else {
         resample_to_engine_rate(
             samples,
-            sample_rate,
+            [sample_rate, engine_rate],
             channel_count,
             source_frames,
             output_frames,
@@ -904,7 +977,7 @@ fn copy_at_engine_rate(
     })
 }
 
-/// Linear resampling to 48 kHz stereo using a u32.32 fixed-point source position.
+/// Linear resampling to engine-rate stereo using a u32.32 fixed-point source position.
 ///
 /// `step` is the source-frame advance per output frame in 32.32 fixed point. The accumulator
 /// replaces `frame as f64 * ratio`, keeping the hot loop to integer adds/shifts and one `f32`
@@ -912,7 +985,7 @@ fn copy_at_engine_rate(
 /// extreme rates and rounding drift remain in bounds.
 fn resample_to_engine_rate(
     source: &[f32],
-    sample_rate: u32,
+    [sample_rate, engine_rate]: [u32; 2],
     channel_count: usize,
     source_frames: usize,
     output_frames: usize,
@@ -922,7 +995,7 @@ fn resample_to_engine_rate(
     let mut overview = PeakOverview::new(output_frames);
     let mut zoom_peaks = ZoomPeaks::new(output_frames);
     let last_frame = source_frames - 1;
-    let step = (u64::from(sample_rate) << 32) / u64::from(ENGINE_RATE);
+    let step = (u64::from(sample_rate) << 32) / u64::from(engine_rate);
     let mut position = 0u64;
 
     for frame in 0..output_frames {

@@ -12,7 +12,7 @@
 //! interleaved source-supply buffer. `supply`, `advance`, `read_output` and `acknowledge` are
 //! bounded and allocation-free, so `next_frame` never touches the allocator.
 
-use super::track::{ENGINE_RATE, Track};
+use super::track::Track;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use timestretch::{
@@ -20,10 +20,9 @@ use timestretch::{
     SessionError, SourceAccess, StreamSession, TempoRate, Transport,
 };
 
-/// Bypass/enable crossfade length. Five milliseconds is long enough to hide the switch between
-/// the varispeed and key-locked source paths without being audible as a fade.
-const FADE_FRAMES: usize = (ENGINE_RATE as usize) / 200;
-const FADE_STEP: f32 = 1.0 / FADE_FRAMES as f32;
+/// Bypass/enable crossfade length in seconds. Five milliseconds is long enough to hide the switch
+/// between the varispeed and key-locked source paths without being audible as a fade.
+const FADE_SECONDS_DIVISOR: u32 = 200;
 
 const MIN_RATE: f32 = 0.25;
 const MAX_RATE: f32 = 4.0;
@@ -36,7 +35,7 @@ const RING_FRAMES: usize = 8192;
 const HIGH_WATER: usize = 2048;
 /// A keylocked fade-in waits for this much reserve after a seek or underrun.
 const RESUME_RESERVE: usize = 256;
-/// Collection scratch. A session block is at most 4096 frames on current 48 kHz geometry.
+/// Collection scratch. A session block is at most about 4096 frames at 44.1 or 48 kHz.
 const OUTPUT_BLOCK: usize = 4096;
 
 /// Fractional work tokens accrued per output frame. The session renders in atomic blocks, so the
@@ -56,11 +55,14 @@ const MAX_INFLIGHT_FRAMES: usize = 131_072;
 
 #[derive(Clone, Copy, Debug)]
 pub struct KeylockConfig {
+    /// Track frames at the track's own sample rate.
     pub source_frames: u64,
     pub initial_position: u64,
     /// 1.0 = normal playback. Clamped to `0.25..=4.0`.
     pub initial_rate: f32,
     pub initially_enabled: bool,
+    /// Engine rate of the rendered output frames. Zero means the track's own rate.
+    pub output_sample_rate: u32,
 }
 
 /// Preallocated stereo adapter around a key-locked [`StreamSession`].
@@ -71,7 +73,8 @@ pub struct KeylockConfig {
 pub struct KeylockAdapter {
     /// Keeps the decoded track alive for the lifetime of the stream.
     _track: Arc<Track>,
-    /// Cheap handle to the interleaved 48 kHz stereo PCM used to satisfy source requests.
+    /// Cheap handle to the interleaved stereo PCM at the track's own rate used to satisfy source
+    /// requests.
     samples: Arc<[f32]>,
     session: StreamSession,
 
@@ -91,6 +94,8 @@ pub struct KeylockAdapter {
 
     /// Linear 0..1 fade progress; the audible envelope is `smoothstep(phase)`.
     mix_phase: f32,
+    /// Fade progress added per output frame (5 ms at the output rate).
+    fade_step: f32,
     /// User/engine requested key-lock, independent of backspin and end-of-stream.
     enabled: bool,
     backspin: bool,
@@ -129,13 +134,20 @@ impl KeylockAdapter {
         let source_end = requested.min(track_frames);
         let initial_position = config.initial_position.min(source_end);
         let initial_rate = sanitize_rate(config.initial_rate);
+        let source_sample_rate = track.sample_rate();
+        let output_sample_rate = if config.output_sample_rate == 0 {
+            source_sample_rate
+        } else {
+            config.output_sample_rate
+        };
+        let fade_frames = (output_sample_rate as usize / FADE_SECONDS_DIVISOR as usize).max(1);
         let parameters = Parameters::keylock(
             TempoRate::new(f64::from(initial_rate))
                 .map_err(|error| format!("keylock rate {initial_rate}: {error}"))?,
         );
         let session = PreparedSession::new(SessionConfig {
-            source_sample_rate: ENGINE_RATE,
-            output_sample_rate: ENGINE_RATE,
+            source_sample_rate,
+            output_sample_rate,
             channels: 2,
             source_access: SourceAccess::Seekable,
             source_frames: Some(source_end),
@@ -164,6 +176,7 @@ impl KeylockAdapter {
             block: vec![0.0; OUTPUT_BLOCK * 2],
             supply: vec![0.0; SOURCE_BLOCK * 2],
             mix_phase: 0.0,
+            fade_step: 1.0 / fade_frames as f32,
             enabled: config.initially_enabled,
             backspin: false,
             varispeed_bypass: false,
@@ -340,7 +353,7 @@ impl KeylockAdapter {
             if self.mix_phase > 0.0 {
                 // An unexpected underrun mid-fade: hold the last delivered frame and ramp out
                 // rather than cutting to the varispeed path in one sample.
-                self.mix_phase = (self.mix_phase - FADE_STEP).max(0.0);
+                self.mix_phase = (self.mix_phase - self.fade_step).max(0.0);
                 let output = blend(normal, self.last_key, self.mix_phase);
                 if self.mix_phase == 0.0 {
                     self.park_if_idle();
@@ -359,9 +372,9 @@ impl KeylockAdapter {
         let can_ramp_up =
             self.active() && (self.mix_phase > 0.0 || self.ring.len() + 1 >= RESUME_RESERVE);
         if can_ramp_up {
-            self.mix_phase = (self.mix_phase + FADE_STEP).min(1.0);
+            self.mix_phase = (self.mix_phase + self.fade_step).min(1.0);
         } else if self.mix_phase > 0.0 {
-            self.mix_phase = (self.mix_phase - FADE_STEP).max(0.0);
+            self.mix_phase = (self.mix_phase - self.fade_step).max(0.0);
         }
 
         let output = blend(normal, key, self.mix_phase);
@@ -381,11 +394,12 @@ impl KeylockAdapter {
         self.position
     }
 
-    /// Uncompensated stream-session startup latency in source/output frames.
+    /// Uncompensated stream-session startup latency in source frames.
     ///
     /// This is the lookahead the session consumes before its first rendered block becomes
-    /// available (`TimingInfo::startup_source_frames`). Construction prefills it off the audio
-    /// thread, so it does not delay playback; it is exposed for clock alignment audits.
+    /// available (`TimingInfo::startup_source_frames`, in the track's own frames).
+    /// Construction prefills it off the audio thread, so it does not delay playback; it is
+    /// exposed for clock alignment audits.
     pub fn latency_frames(&self) -> usize {
         self.latency
     }
@@ -435,7 +449,11 @@ impl KeylockAdapter {
     /// is available. A callback-thread re-anchor therefore stays bypassed for at least this many
     /// frames; pre-roll a replacement adapter off-thread for sample-accurate re-entry.
     pub fn reprime_frames(&self) -> usize {
-        self.session.timing().seek_history_frames
+        let timing = self.session.timing();
+        let config = self.session.config();
+        let stretch = self.session.applied_parameters().achieved_stretch;
+        (timing.seek_history_frames as f64 * stretch * f64::from(config.output_sample_rate)
+            / f64::from(config.source_sample_rate)) as usize
     }
 
     fn prime(&mut self) -> Result<(), String> {
@@ -759,16 +777,21 @@ fn frame_from_position(position: f64, source_end: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::track::ENGINE_RATE;
 
-    fn sine_track(frames: usize, hz: f32) -> Arc<Track> {
+    fn sine_track_at(frames: usize, hz: f32, sample_rate: u32) -> Arc<Track> {
         let mut samples = Vec::with_capacity(frames * 2);
-        let step = std::f32::consts::TAU * hz / ENGINE_RATE as f32;
+        let step = std::f32::consts::TAU * hz / sample_rate as f32;
         for index in 0..frames {
             let sample = (step * index as f32).sin() * 0.5;
             samples.push(sample);
             samples.push(sample * 0.75);
         }
-        Arc::new(Track::from_pcm("keylock test", ENGINE_RATE, 2, &samples).unwrap())
+        Arc::new(Track::from_pcm_at("keylock test", sample_rate, sample_rate, 2, &samples).unwrap())
+    }
+
+    fn sine_track(frames: usize, hz: f32) -> Arc<Track> {
+        sine_track_at(frames, hz, ENGINE_RATE)
     }
 
     fn config(
@@ -782,7 +805,26 @@ mod tests {
             initial_position,
             initial_rate,
             initially_enabled,
+            output_sample_rate: ENGINE_RATE,
         }
+    }
+
+    fn rising_zero_crossing_hz(samples: &[f32], sample_rate: u32) -> f64 {
+        let mut first = None;
+        let mut last = None;
+        let mut count = 0usize;
+        for (index, pair) in samples.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            if a <= 0.0 && b > 0.0 {
+                let frac = f64::from(-a / (b - a));
+                let time = (index as f64 + frac) / f64::from(sample_rate);
+                first.get_or_insert(time);
+                last = Some(time);
+                count += 1;
+            }
+        }
+        assert!(count > 4, "too few zero crossings");
+        (count - 1) as f64 / (last.unwrap() - first.unwrap())
     }
 
     fn assert_finite(output: [f32; 2], context: &str) {
@@ -1128,5 +1170,49 @@ mod tests {
             .filter(|rate| adapter.set_rate(*rate))
             .count();
         assert_eq!(accepted, MAX_OUTSTANDING_COMMANDS);
+    }
+
+    #[test]
+    fn tempo_advances_source_seconds_and_keeps_pitch_at_every_rate() {
+        for (track_rate, engine_rate) in [(44_100u32, 44_100u32), (48_000, 44_100)] {
+            let track = sine_track_at(track_rate as usize * 4, 440.0, track_rate);
+            for target_rate in [1.0_f32, 1.08] {
+                let context =
+                    format!("{track_rate} Hz track on {engine_rate} Hz engine at {target_rate}");
+                let mut adapter = KeylockAdapter::new(
+                    Arc::clone(&track),
+                    KeylockConfig {
+                        source_frames: track.frames(),
+                        initial_position: 0,
+                        initial_rate: target_rate,
+                        initially_enabled: true,
+                        output_sample_rate: engine_rate,
+                    },
+                )
+                .unwrap();
+                let count = engine_rate as usize / 2;
+                let mut rendered = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let output = adapter.next_frame([0.0, 0.0]);
+                    assert_finite(output, &context);
+                    rendered.push(output[0]);
+                }
+                assert!(adapter.mix() > 0.99, "{context}: mix {}", adapter.mix());
+                let elapsed = count as f64 / f64::from(engine_rate);
+                let advanced = adapter.position_frame() as f64 / f64::from(track_rate);
+                let tempo = advanced / elapsed;
+                assert!(
+                    (tempo - f64::from(target_rate)).abs() < 0.02,
+                    "{context}: advanced {advanced} s in {elapsed} s (tempo {tempo})"
+                );
+                // Skip the fade-in and measure the steady output pitch.
+                let window = &rendered[count / 10..count * 9 / 10];
+                let hz = rising_zero_crossing_hz(window, engine_rate);
+                assert!(
+                    (hz - 440.0).abs() / 440.0 < 0.02,
+                    "{context}: pitch {hz} Hz"
+                );
+            }
+        }
     }
 }
