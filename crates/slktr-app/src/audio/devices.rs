@@ -11,7 +11,7 @@
 //! process, and a driver whose hardware is missing can hang or open its own window. So ASIO
 //! drivers are listed from the Windows registry, and only the one the user picks is ever loaded.
 
-use super::track::ENGINE_RATE;
+use super::track::ENGINE_RATES;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{SupportedBufferSize, SupportedStreamConfigRange};
 use slktr_core::asio_detect::{AudioBackend, installed_asio_drivers};
@@ -129,8 +129,10 @@ fn asio_problem(capabilities: &DeviceCapabilities) -> Option<String> {
     if capabilities.output_channels == 0 {
         return Some("it has no outputs, or its hardware is not connected".to_owned());
     }
-    (!capabilities.sample_rates.contains(&ENGINE_RATE))
-        .then(|| format!("it does not run at {} kHz", ENGINE_RATE / 1000))
+    (!ENGINE_RATES
+        .iter()
+        .any(|rate| capabilities.sample_rates.contains(rate)))
+    .then(|| "it does not run at 44.1 or 48 kHz".to_owned())
 }
 
 /// Fills in what loaded ASIO drivers reported. A list made before a driver was loaded still has
@@ -512,7 +514,8 @@ mod tests {
         };
         // These must never be remembered: they would vanish from the list, or look ready.
         assert!(asio_problem(&asio("a", 0, &[48_000])).is_some());
-        assert!(asio_problem(&asio("a", 2, &[44_100])).is_some());
+        assert!(asio_problem(&asio("a", 2, &[96_000])).is_some());
+        assert_eq!(asio_problem(&asio("a", 2, &[44_100])), None);
         assert_eq!(asio_problem(&asio("a", 8, &[44_100, 48_000])), None);
 
         // The list was made before the check, as when a scan overlaps it.

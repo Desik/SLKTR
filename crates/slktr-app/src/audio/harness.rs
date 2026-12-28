@@ -29,6 +29,11 @@ pub(crate) struct OfflineGraph {
 
 impl OfflineGraph {
     pub(crate) fn new() -> Self {
+        Self::at_rate(ENGINE_RATE)
+    }
+
+    /// A graph whose mixer runs at `sample_rate`, changed the way a device change does it.
+    pub(crate) fn at_rate(sample_rate: u32) -> Self {
         let params = Arc::new(ParamStore::new());
         let shared = Shared::new(params.clone());
         let (producer_a, consumer_a) = super::input::input_ring();
@@ -37,13 +42,15 @@ impl OfflineGraph {
         let stats_a = Arc::new(InputStats::default());
         let stats_b = Arc::new(InputStats::default());
         let stats_mic = Arc::new(InputStats::default());
-        let dsp = Dsp::new(
+        let mut dsp = Dsp::new(
             [
                 InputBus::new(consumer_a, stats_a.clone()),
                 InputBus::new(consumer_b, stats_b.clone()),
             ],
             InputBus::new(consumer_mic, stats_mic),
         );
+        dsp.set_sample_rate(sample_rate);
+        shared.publish_sample_rate(sample_rate);
         Self {
             params,
             shared,
@@ -54,6 +61,12 @@ impl OfflineGraph {
             pending_mic: VecDeque::new(),
             input_stats: [stats_a, stats_b],
         }
+    }
+
+    /// Moves the running graph to another rate between two blocks.
+    pub(crate) fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.dsp.set_sample_rate(sample_rate);
+        self.shared.publish_sample_rate(sample_rate);
     }
 
     /// Queues interleaved stereo samples for one deck's simulated capture stream. The next
@@ -183,16 +196,18 @@ impl OfflineGraph {
     }
 
     pub(crate) fn render_seconds(&mut self, seconds: f32) -> Vec<f32> {
-        let frames = (seconds * ENGINE_RATE as f32).round().max(0.0) as usize;
+        let frames = (seconds * self.shared.sample_rate() as f32)
+            .round()
+            .max(0.0) as usize;
         self.render_frames(frames)
     }
 
     pub(crate) fn position_seconds(&self) -> f64 {
-        self.shared.position_frames() as f64 / f64::from(ENGINE_RATE)
+        self.position_deck_seconds(0)
     }
 
     pub(crate) fn position_deck_seconds(&self, deck: usize) -> f64 {
-        self.shared.deck_position_frames(deck) as f64 / f64::from(ENGINE_RATE)
+        self.shared.deck_position_seconds(deck)
     }
 
     pub(crate) fn meters(&self) -> MeterFrame {
@@ -204,7 +219,7 @@ impl OfflineGraph {
 mod tests {
     use super::*;
     use crate::audio::siren::{Siren, SirenLfoShape, SirenWaveform};
-    use crate::audio::track::TRACK_OVERVIEW_BUCKETS;
+    use crate::audio::track::{ENGINE_RATES, TRACK_OVERVIEW_BUCKETS};
     use crate::params::ParamId;
     use crate::preset::{ModuleKind, factory_presets};
     use std::f32::consts::TAU;
@@ -2890,5 +2905,119 @@ mod tests {
             released > cancel_point && released < cancel_point + 0.1,
             "PLAY continues from the cancel point, not the cue: {cancel_point:.3} -> {released:.3}"
         );
+    }
+
+    /// Track-rate sine at any pairing of file, track and engine rate.
+    fn sine_at(engine_rate: u32, pcm_rate: u32, frequency: f32, seconds: f32) -> Track {
+        let frames = (seconds * pcm_rate as f32) as usize;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|frame| {
+                let phase = f64::from(frequency) * frame as f64 / f64::from(pcm_rate);
+                let sample = (std::f64::consts::TAU * phase.fract()).sin() as f32 * 0.25;
+                [sample, sample]
+            })
+            .collect();
+        Track::from_pcm_at("sine", engine_rate, pcm_rate, 2, &samples).unwrap()
+    }
+
+    /// Frequency of the left channel from the time between its first and last rising zero crossing.
+    fn frequency_of(output: &[f32], sample_rate: u32) -> f64 {
+        let left: Vec<f64> = output.iter().step_by(2).map(|s| f64::from(*s)).collect();
+        let crossings: Vec<f64> = left
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0] < 0.0 && pair[1] >= 0.0)
+            .map(|(index, pair)| index as f64 + pair[0] / (pair[0] - pair[1]))
+            .collect();
+        let (first, last) = (crossings[0], crossings[crossings.len() - 1]);
+        (crossings.len() - 1) as f64 * f64::from(sample_rate) / (last - first)
+    }
+
+    #[test]
+    fn decks_keep_speed_pitch_and_cues_at_every_pairing_of_track_and_engine_rate() {
+        for engine_rate in ENGINE_RATES {
+            for track_rate in ENGINE_RATES {
+                for pitch in [0.0_f32, 8.0] {
+                    let label = format!("track {track_rate}, engine {engine_rate}, {pitch} %");
+                    let speed = 1.0 + f64::from(pitch) / 100.0;
+                    let mut graph = OfflineGraph::at_rate(engine_rate);
+                    set_unity(&graph);
+                    graph.set_track(sine_at(track_rate, track_rate, 1_000.0, 6.0));
+                    graph.params.set(ParamId::DECK_PITCHES[0], pitch);
+                    // Let the pitch and gains settle, then measure from a known place.
+                    graph.play();
+                    graph.render_seconds(0.5);
+                    let start = graph.position_deck_seconds(0);
+                    let output = graph.render_seconds(2.0);
+                    let moved = graph.position_deck_seconds(0) - start;
+                    assert!(
+                        (moved - 2.0 * speed).abs() < 1.0e-3,
+                        "{label}: moved {moved} s"
+                    );
+                    let heard = frequency_of(&output, engine_rate);
+                    assert!(
+                        (heard / (1_000.0 * speed) - 1.0).abs() < 1.0e-3,
+                        "{label}: {heard} Hz"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_and_a_rate_change_while_playing_keep_their_time() {
+        let mut graph = OfflineGraph::at_rate(48_000);
+        set_unity(&graph);
+        graph.set_track(sine_at(48_000, 44_100, 1_000.0, 8.0));
+        graph.play();
+        graph.render_seconds(1.0);
+        let before = graph.position_deck_seconds(0);
+        graph.set_sample_rate(44_100);
+        assert_eq!(
+            graph.position_deck_seconds(0),
+            before,
+            "the playhead jumped"
+        );
+        let output = graph.render_seconds(1.5);
+        assert!((graph.position_deck_seconds(0) - before - 1.5).abs() < 1.0e-3);
+        // Skip the first 100 ms, where every control settles again.
+        let heard = frequency_of(&output[4_410 * 2..], 44_100);
+        assert!((heard - 1_000.0).abs() < 1.0, "{heard} Hz");
+
+        // A half-second loop in seconds stays half a second at the new engine rate.
+        graph.params.set(ParamId::DECK_LOOP_STARTS[0], 3.0);
+        graph.params.set(ParamId::DECK_LOOP_ENDS[0], 3.5);
+        graph.params.set_bool(ParamId::DECK_LOOP_ABS[0], true);
+        graph.render_seconds(1.0);
+        for _ in 0..40 {
+            graph.render_seconds(0.1);
+            let position = graph.position_deck_seconds(0);
+            assert!(
+                (2.999..3.501).contains(&position),
+                "left the loop: {position}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rate_change_does_not_fire_old_pads_or_make_the_mix_unsafe() {
+        let mut graph = OfflineGraph::new();
+        set_unity(&graph);
+        graph.set_sample(3, sine_at(48_000, 48_000, 500.0, 0.2));
+        graph.trigger_sample(3);
+        graph.render_seconds(0.5);
+        for rate in [44_100, 48_000, 44_100] {
+            graph.set_sample_rate(rate);
+            let output = graph.render_seconds(0.3);
+            assert!(
+                rms(&output) < 1.0e-4,
+                "an old pad trigger played again at {rate}"
+            );
+        }
+        graph.trigger_sample(3);
+        let output = graph.render_seconds(0.15);
+        assert!(rms(&output) > 0.01, "pads still work");
+        let heard = frequency_of(&output[2_205 * 2..], 44_100);
+        assert!((heard - 500.0).abs() < 1.5, "{heard} Hz");
     }
 }

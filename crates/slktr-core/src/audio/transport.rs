@@ -152,25 +152,20 @@ pub fn beat_jump_target_samples(
     Some(target as u64)
 }
 
-/// Beat jump using the analysis' effective BPM when available, else `fallback_bpm`, at the
-/// engine's 48 kHz sample rate.
+/// Beat jump using the analysis' effective BPM when available, else `fallback_bpm`. `sample_rate`
+/// is the track's own, because the positions count its frames.
 pub fn beat_jump_target_for_analysis(
     current_samples: u64,
     track_len_samples: u64,
     beats: i32,
     analysis: Option<&TrackAnalysis>,
     fallback_bpm: Option<f64>,
+    sample_rate: u32,
 ) -> Option<u64> {
     let bpm = analysis
         .and_then(TrackAnalysis::effective_bpm)
         .or(fallback_bpm)?;
-    beat_jump_target_samples(
-        current_samples,
-        track_len_samples,
-        beats,
-        bpm,
-        super::track::ENGINE_RATE,
-    )
+    beat_jump_target_samples(current_samples, track_len_samples, beats, bpm, sample_rate)
 }
 
 #[cfg(test)]
@@ -342,30 +337,36 @@ mod tests {
         let mut analysis = TrackAnalysis::default();
         analysis.set_bpm(120.0, 1.0);
         assert_eq!(
-            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&analysis), None),
+            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&analysis), None, 48_000),
             Some(196_000)
         );
         analysis.bpm_multiplier = BpmMultiplier::Double;
         assert_eq!(
-            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&analysis), Some(90.0)),
+            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&analysis), Some(90.0), 48_000),
             Some(148_000)
+        );
+
+        // Four beats at 120 BPM are two seconds of a 44.1 kHz track too.
+        assert_eq!(
+            beat_jump_target_for_analysis(44_100, 500_000, 4, None, Some(120.0), 44_100),
+            Some(132_300)
         );
 
         let empty = TrackAnalysis::default();
         assert_eq!(
-            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&empty), Some(120.0)),
+            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&empty), Some(120.0), 48_000),
             Some(196_000)
         );
         assert_eq!(
-            beat_jump_target_for_analysis(100_000, 500_000, 4, None, Some(120.0)),
+            beat_jump_target_for_analysis(100_000, 500_000, 4, None, Some(120.0), 48_000),
             Some(196_000)
         );
         assert_eq!(
-            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&empty), None),
+            beat_jump_target_for_analysis(100_000, 500_000, 4, Some(&empty), None, 48_000),
             None
         );
         assert_eq!(
-            beat_jump_target_for_analysis(100_000, 0, 4, Some(&analysis), None),
+            beat_jump_target_for_analysis(100_000, 0, 4, Some(&analysis), None, 48_000),
             None
         );
     }

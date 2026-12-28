@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use super::input::{CAPTURE_SLOTS, FeedState, InputDeviceInfo};
-use super::track::ENGINE_RATE;
 
 /// Length of each raw DVS ring at the capture device's native rate.
 const DVS_RING_MS: usize = 250;
@@ -399,6 +398,8 @@ pub(crate) struct CaptureRequest {
     pub device_id: String,
     /// Channels needed by every slot that will share the stream.
     pub min_channels: u16,
+    /// Used only when the device does not name a rate of its own.
+    pub engine_rate: u32,
 }
 
 /// A running capture stream. Dropping `stream` stops it and returns every ring through `control`.
@@ -460,9 +461,13 @@ fn is_supported_format(format: SampleFormat) -> bool {
 }
 
 /// The device's own format when it has enough channels, otherwise the smallest format that does.
+///
+/// The device's own rate comes first, not the engine's. Windows offers every common rate and
+/// converts it out of sight, which would blur timecode; the feed resamples to the engine rate.
 fn select_input_config(
     device: &cpal::Device,
     min_channels: u16,
+    engine_rate: u32,
 ) -> Result<(cpal::StreamConfig, SampleFormat), String> {
     let default = device
         .default_input_config()
@@ -475,7 +480,7 @@ fn select_input_config(
     }
     let native_rate = default
         .as_ref()
-        .map_or(ENGINE_RATE, |config| config.sample_rate());
+        .map_or(engine_rate, |config| config.sample_rate());
     device
         .supported_input_configs()
         .map_err(|error| error.to_string())?
@@ -511,7 +516,8 @@ pub(crate) fn open_capture(request: &CaptureRequest) -> Result<OpenCapture, Stri
     let device = cpal::default_host()
         .device_by_id(&id)
         .ok_or("the device is not connected")?;
-    let (config, sample_format) = select_input_config(&device, request.min_channels)?;
+    let (config, sample_format) =
+        select_input_config(&device, request.min_channels, request.engine_rate)?;
     match sample_format {
         SampleFormat::F32 => build_stream::<f32>(&device, config),
         SampleFormat::I32 => build_stream::<i32>(&device, config),

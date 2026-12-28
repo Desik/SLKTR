@@ -8,7 +8,7 @@
 
 use crate::State;
 use crate::audio::Engine;
-use crate::audio::track::{ENGINE_RATE, ZOOM_PEAK_STRIDE_FRAMES};
+use crate::audio::track::{ENGINE_RATE, ENGINE_RATES, ZOOM_PEAK_STRIDE_FRAMES};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
 use crate::track_meta::{
     HotCue, ImportedPlaylist, ImportedTrack, LibraryRowId, TrackAnalysis, is_valid_bpm,
@@ -542,10 +542,16 @@ fn bass_swap_swap_fraction(
 
 // ── Trim silence / intro-outro bounds ───────────────────────────────────────────────────────
 
-/// Bucket duration in track seconds for one zoom-peak bucket (128 frames at 48 kHz).
-#[inline]
-fn zoom_peak_bucket_seconds() -> f64 {
-    ZOOM_PEAK_STRIDE_FRAMES as f64 / f64::from(ENGINE_RATE)
+/// Track seconds in one zoom-peak bucket: 128 frames at the track's own rate, which follows from
+/// how many buckets cover its length.
+fn zoom_peak_bucket_seconds(buckets: usize, duration_sec: f64) -> f64 {
+    let stride = ZOOM_PEAK_STRIDE_FRAMES as f64;
+    let miss = |rate: u32| (duration_sec * f64::from(rate) / stride - buckets as f64).abs();
+    let rate = ENGINE_RATES
+        .into_iter()
+        .min_by(|a, b| miss(*a).total_cmp(&miss(*b)))
+        .unwrap_or(ENGINE_RATE);
+    stride / f64::from(rate)
 }
 
 fn valid_bounds(bounds: (f64, f64), duration: f64) -> bool {
@@ -586,7 +592,7 @@ pub(crate) fn compute_trim_silence_bounds(
     else {
         return fallback;
     };
-    let bucket_secs = zoom_peak_bucket_seconds();
+    let bucket_secs = zoom_peak_bucket_seconds(peaks.len(), duration_sec);
     let cue_in = (first as f64 * bucket_secs).clamp(0.0, duration_sec);
     let mix_out = ((last + 1) as f64 * bucket_secs).min(duration_sec);
     if !cue_in.is_finite() || !mix_out.is_finite() || cue_in >= mix_out {
@@ -649,7 +655,7 @@ pub(crate) fn compute_intro_outro_bounds(
     if peaks.is_empty() {
         return trim_bounds;
     }
-    let bucket_secs = zoom_peak_bucket_seconds();
+    let bucket_secs = zoom_peak_bucket_seconds(peaks.len(), duration_sec);
     let start_bucket = ((trim_bounds.0 / bucket_secs).floor().max(0.0) as usize).min(peaks.len());
     let end_bucket =
         ((trim_bounds.1 / bucket_secs).ceil().max(0.0) as usize).clamp(start_bucket, peaks.len());
@@ -4664,8 +4670,16 @@ mod tests {
 
     #[test]
     fn trim_silence_and_automix_type_modes() {
+        // Ten seconds of peaks tell the two engine rates apart.
+        for rate in ENGINE_RATES {
+            let buckets = (10.0 * f64::from(rate) / ZOOM_PEAK_STRIDE_FRAMES as f64).ceil();
+            assert_eq!(
+                zoom_peak_bucket_seconds(buckets as usize, 10.0),
+                ZOOM_PEAK_STRIDE_FRAMES as f64 / f64::from(rate)
+            );
+        }
         // Trim Silence skips leading/trailing peaks below -48 dBFS at zoom-bucket resolution.
-        let bucket = zoom_peak_bucket_seconds();
+        let bucket = ZOOM_PEAK_STRIDE_FRAMES as f64 / f64::from(ENGINE_RATE);
         let duration = 64.0 * bucket;
         let mut peaks = vec![0.001_f32; 64];
         peaks[5..=42].fill(0.5);
@@ -4907,7 +4921,7 @@ mod tests {
 
     #[test]
     fn auto_cue_bounds_reports_silence_and_intro_outro_trims() {
-        let bucket = zoom_peak_bucket_seconds();
+        let bucket = ZOOM_PEAK_STRIDE_FRAMES as f64 / f64::from(ENGINE_RATE);
         let duration = 64.0 * bucket;
         let mut peaks = vec![0.001_f32; 64];
         peaks[20..=43].fill(0.5);

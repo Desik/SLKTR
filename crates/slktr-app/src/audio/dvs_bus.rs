@@ -30,8 +30,8 @@ const MAX_RETIRED_PER_COMMAND: usize = 2;
 const RETIRE_SLOTS: usize = COMMAND_SLOTS * MAX_RETIRED_PER_COMMAND + 4;
 /// Longer captures are processed in slices of this many frames.
 const SCRATCH_FRAMES: usize = 4_096;
-/// Engine frames without any capture before the decoder is fed silence (150 ms).
-const STARVED_FRAMES: usize = ENGINE_RATE as usize * 150 / 1_000;
+/// Time without any capture before the decoder is fed silence.
+const STARVED_MS: usize = 150;
 /// Level reported when nothing is attached.
 const SILENCE_DB: f32 = -96.0;
 
@@ -42,8 +42,8 @@ const MAX_CUSHION_MS: usize = 50;
 const MAX_BURST_MS: usize = 100;
 /// Backlog above the cushion that counts as wasted latency.
 const EXCESS_MS: usize = 5;
-/// How often wasted latency is measured (500 ms).
-const BACKLOG_WINDOW: usize = ENGINE_RATE as usize / 2;
+/// How often wasted latency is measured.
+const BACKLOG_WINDOW_MS: usize = 500;
 
 /// Turns raw capture into engine-rate audio for a deck's channel strip.
 ///
@@ -54,6 +54,8 @@ const BACKLOG_WINDOW: usize = ENGINE_RATE as usize / 2;
 /// Owns heap memory: build and drop it off the audio thread.
 pub(crate) struct ThruProcessor {
     capture_rate: u32,
+    /// Engine rate this processor resamples its capture input into.
+    engine_rate: u32,
     /// Capture frames per engine frame.
     step: f64,
     swap: bool,
@@ -71,7 +73,9 @@ pub(crate) struct ThruProcessor {
     streaming: bool,
     cushion: usize,
     lowest_backlog: usize,
+    /// Engine frames rendered since the backlog window started.
     window_frames: usize,
+    backlog_window: usize,
 
     /// Interpolation runs from `previous` to `next`; at 1.0 and above, more input is due.
     phase: f64,
@@ -85,12 +89,20 @@ pub(crate) struct ThruProcessor {
 }
 
 impl ThruProcessor {
-    /// Allocates and computes filter coefficients. Call off the audio thread.
+    /// Allocates and computes filter coefficients for the 48 kHz default engine rate. Call off
+    /// the audio thread.
     pub(crate) fn new(capture_rate: u32, config: DvsConfig) -> Self {
+        Self::with_engine_rate(capture_rate, ENGINE_RATE, config)
+    }
+
+    /// Allocates and computes filter coefficients for `engine_rate`. Call off the audio thread.
+    pub(crate) fn with_engine_rate(capture_rate: u32, engine_rate: u32, config: DvsConfig) -> Self {
         let capture_rate = capture_rate.clamp(8_000, 768_000);
+        let engine_rate = engine_rate.max(1);
         let mut thru = Self {
             capture_rate,
-            step: f64::from(capture_rate) / f64::from(ENGINE_RATE),
+            engine_rate,
+            step: f64::from(capture_rate) / f64::from(engine_rate),
             swap: false,
             gain: 1.0,
             dc: DcBlocker::new(capture_rate),
@@ -103,6 +115,7 @@ impl ThruProcessor {
             cushion: 0,
             lowest_backlog: usize::MAX,
             window_frames: 0,
+            backlog_window: engine_rate as usize * BACKLOG_WINDOW_MS / 1_000,
             phase: 0.0,
             previous: [0.0; 2],
             next: [0.0; 2],
@@ -117,6 +130,28 @@ impl ThruProcessor {
 
     pub(crate) fn capture_rate(&self) -> u32 {
         self.capture_rate
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn engine_rate(&self) -> u32 {
+        self.engine_rate
+    }
+
+    /// Changes the engine rate the output is resampled to. Keeps learned latency and fades from
+    /// the last output so replacing or reconfiguring the rate does not click.
+    pub(crate) fn set_engine_rate(&mut self, engine_rate: u32) {
+        let engine_rate = engine_rate.max(1);
+        if engine_rate == self.engine_rate {
+            return;
+        }
+        self.engine_rate = engine_rate;
+        self.step = f64::from(self.capture_rate) / f64::from(engine_rate);
+        self.backlog_window = engine_rate as usize * BACKLOG_WINDOW_MS / 1_000;
+        self.clear_input();
+        self.lowest_backlog = usize::MAX;
+        self.window_frames = 0;
+        self.phase = 0.0;
+        self.splice = true;
     }
 
     /// Applies RIAA, gain and channel swap from the next rendered frame. Real-time safe.
@@ -253,7 +288,7 @@ impl ThruProcessor {
     fn trim_backlog(&mut self, rendered: usize) {
         self.lowest_backlog = self.lowest_backlog.min(self.len);
         self.window_frames += rendered;
-        if self.window_frames < BACKLOG_WINDOW {
+        if self.window_frames < self.backlog_window {
             return;
         }
         let keep = self.cushion + self.ms(MIN_CUSHION_MS);
@@ -271,7 +306,7 @@ impl ThruProcessor {
 
     /// Capture frames that `frames` engine frames will consume.
     fn input_needed(&self, frames: usize) -> usize {
-        if self.capture_rate == ENGINE_RATE {
+        if self.capture_rate == self.engine_rate {
             frames
         } else {
             (self.phase + self.step * frames.saturating_sub(1) as f64) as usize
@@ -280,7 +315,7 @@ impl ThruProcessor {
 
     #[inline]
     fn next_frame(&mut self) -> Option<[f32; 2]> {
-        if self.capture_rate == ENGINE_RATE {
+        if self.capture_rate == self.engine_rate {
             return self.next_input();
         }
         while self.phase >= 1.0 {
@@ -575,6 +610,8 @@ pub(crate) struct DvsDeckSlot {
     status: Arc<DvsSlotStatusBus>,
     machine: DvsMachine,
     calibrator: DvsCalibrator,
+    /// Engine rate the state machine, calibrator and THRU output run at.
+    engine_rate: u32,
     scratch: Box<[f32]>,
     /// Part of the capture's own drop count that telemetry already includes.
     seen_dropped: u64,
@@ -584,6 +621,26 @@ pub(crate) struct DvsDeckSlot {
 }
 
 impl DvsDeckSlot {
+    /// Update the engine rate on the audio side. The decoder keeps running at the capture rate
+    /// and keeps its lock state; the state machine, calibrator and THRU processor scale to the
+    /// new engine rate. Call off the audio thread.
+    pub(crate) fn set_sample_rate(&mut self, rate: u32) {
+        let old_rate = self.engine_rate;
+        if rate == 0 || rate == old_rate {
+            return;
+        }
+        self.engine_rate = rate;
+        self.starved_frames = self.starved_frames.saturating_mul(rate as usize) / old_rate as usize;
+        self.machine.set_sample_rate(rate);
+        self.calibrator.set_sample_rate(rate);
+        if let Some(thru) = &mut self.thru {
+            thru.set_engine_rate(rate);
+        }
+        self.status
+            .publish_machine(self.machine.effective_mode(), self.machine.state());
+        self.status.publish_calibration(self.calibrator.state());
+    }
+
     /// Applies waiting commands. Call once per output callback, before `process_block`.
     pub(crate) fn drain_commands(&mut self) {
         for _ in 0..COMMAND_SLOTS {
@@ -766,20 +823,21 @@ impl DvsDeckSlot {
 
             // Counting once keeps the work bounded while the capture side keeps writing.
             let mut waiting = capture.available_frames();
+            let starved_limit = self.engine_rate as usize * STARVED_MS / 1_000;
             if waiting > 0 {
                 self.starved_frames = 0;
             } else {
                 let before = self.starved_frames;
                 self.starved_frames = before.saturating_add(engine_frames);
-                if self.starved_frames > STARVED_FRAMES
+                if self.starved_frames > starved_limit
                     && let Some(decoder) = &mut decoder
                 {
                     // A stalled device must read as a lost signal, not as a record still turning.
-                    if before <= STARVED_FRAMES {
+                    if before <= starved_limit {
                         decoder.notify_discontinuity();
                     }
                     let gap = engine_frames.saturating_mul(capture.sample_rate() as usize)
-                        / ENGINE_RATE as usize;
+                        / self.engine_rate as usize;
                     let silence = &mut self.scratch[..gap.min(SCRATCH_FRAMES) * 2];
                     silence.fill(0.0);
                     result = Some(decoder.process_stereo_block_with_telemetry(
@@ -941,6 +999,8 @@ struct DeckControl {
 /// Commands that do not fit in the ring come back as the error, so nothing is lost.
 pub(crate) struct DvsBusControl {
     decks: [DeckControl; DVS_DECKS],
+    /// Engine rate used when building a THRU resampler for a capture.
+    engine_rate: u32,
 }
 
 /// Builds both decks, with nothing attached and the scopes running.
@@ -951,6 +1011,7 @@ pub(crate) fn dvs_bus() -> ([DvsDeckSlot; DVS_DECKS], DvsBusControl) {
         [slot_a, slot_b],
         DvsBusControl {
             decks: [control_a, control_b],
+            engine_rate: ENGINE_RATE,
         },
     )
 }
@@ -971,6 +1032,7 @@ fn deck_pair() -> (DvsDeckSlot, DeckControl) {
             status: status.clone(),
             machine: DvsMachine::new(DvsDeckSettings::default()),
             calibrator: DvsCalibrator::new(),
+            engine_rate: ENGINE_RATE,
             scratch: vec![0.0; SCRATCH_FRAMES * 2].into_boxed_slice(),
             seen_dropped: 0,
             starved_frames: 0,
@@ -992,6 +1054,20 @@ fn deck_pair() -> (DvsDeckSlot, DeckControl) {
 
 #[allow(clippy::result_large_err)] // The caller must get the capture ring or decoder back.
 impl DvsBusControl {
+    /// Sets the engine rate used when building a THRU resampler for a capture. Keeps every
+    /// existing deck setting and attachment untouched; the engine side updates running slots
+    /// through [`DvsDeckSlot::set_sample_rate`].
+    pub(crate) fn set_engine_rate(&mut self, rate: u32) {
+        if rate > 0 {
+            self.engine_rate = rate;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn engine_rate(&self) -> u32 {
+        self.engine_rate
+    }
+
     /// Queues a command. A full ring hands it back instead of waiting.
     pub(crate) fn send(
         &mut self,
@@ -1004,14 +1080,15 @@ impl DvsBusControl {
             .map_err(|PushError::Full(command)| command)
     }
 
-    /// Follows `capture`, with a THRU processor built here for its sample rate.
+    /// Follows `capture`, with a THRU processor built here for its sample rate and this
+    /// control's engine rate.
     pub(crate) fn attach_capture(
         &mut self,
         deck: usize,
         capture: DvsCapture,
     ) -> Result<(), DvsAudioCommand> {
         let rate = capture.sample_rate();
-        let thru = ThruProcessor::new(rate, self.decks[deck].config);
+        let thru = ThruProcessor::with_engine_rate(rate, self.engine_rate, self.decks[deck].config);
         self.send(deck, DvsAudioCommand::AttachCapture { capture, thru })?;
         self.decks[deck].capture_rate = Some(rate);
         Ok(())
@@ -1024,13 +1101,15 @@ impl DvsBusControl {
         Ok(())
     }
 
-    /// Installs what [`Self::prepare_decoder`] built.
+    /// Installs what [`Self::prepare_decoder`] built, resampling THRU to this control's engine
+    /// rate.
     pub(crate) fn set_decoder(
         &mut self,
         deck: usize,
         decoder: Box<DvsDecoder>,
-        thru: ThruProcessor,
+        mut thru: ThruProcessor,
     ) -> Result<(), DvsAudioCommand> {
+        thru.set_engine_rate(self.engine_rate);
         let config = decoder.config();
         let format = decoder.format().id;
         self.send(deck, DvsAudioCommand::SetDecoder { decoder, thru })?;
@@ -1568,5 +1647,93 @@ mod tests {
             }
             assert_eq!(out, [[0.0; 2]; 256], "{rate} Hz");
         }
+    }
+
+    fn thru_tone_hz(capture_rate: u32, engine_rate: u32, hz: f32) -> f32 {
+        let mut thru =
+            ThruProcessor::with_engine_rate(capture_rate, engine_rate, DvsConfig::default());
+        let engine_block = engine_rate as usize / 100; // 10 ms
+        let capture_block = capture_rate as usize / 100; // 10 ms
+        let mut previous = 0.0f32;
+        let mut crossings = 0usize;
+        let mut measured_frames = 0usize;
+        let mut peak = 0.0f32;
+        for block in 0..150 {
+            let input = tone(
+                capture_rate,
+                hz,
+                0.3,
+                block * capture_block..(block + 1) * capture_block,
+            );
+            let mut out = [[9.0f32; 2]; 480];
+            let out = &mut out[..engine_block];
+            let live = thru.process_block(&input, out);
+            if block >= 20 {
+                assert_eq!(
+                    live, engine_block,
+                    "{capture_rate} -> {engine_rate}: block {block} stopped early"
+                );
+                for frame in out.iter() {
+                    peak = peak.max(frame[0].abs());
+                    if (previous < 0.0 && frame[0] >= 0.0) || (previous > 0.0 && frame[0] <= 0.0) {
+                        crossings += 1;
+                    }
+                    previous = frame[0];
+                    measured_frames += 1;
+                }
+            }
+        }
+        assert!(peak > 0.1, "{capture_rate} -> {engine_rate}: peak {peak}");
+        let duration = measured_frames as f32 / engine_rate as f32;
+        crossings as f32 / (2.0 * duration)
+    }
+
+    fn starvation_reported_ms(engine_rate: u32) -> f32 {
+        let ([mut slot, _other], mut control) = dvs_bus();
+        control.set_engine_rate(engine_rate);
+        slot.set_sample_rate(engine_rate);
+        let format = TimecodeId::SeratoVinylA.format();
+        let (decoder, thru) = DvsBusControl::prepare_decoder(96_000, &format, DvsConfig::default());
+        sent(control.set_decoder(0, decoder, thru));
+        let (feed, capture) = dvs_ring(96_000);
+        sent(control.attach_capture(0, capture));
+        slot.drain_commands();
+        let _keep_feed = feed;
+        let block = engine_rate as usize / 100; // 10 ms
+        for count in 1..=100 {
+            let result = slot.process_block(block, None).expect("decoder active");
+            if result.discontinuity {
+                return count as f32 * 1000.0 / 100.0;
+            }
+        }
+        panic!("starvation never reported at {engine_rate} Hz");
+    }
+
+    #[test]
+    fn thru_resamples_to_both_engine_rates_and_starvation_is_time_based() {
+        for (capture_rate, engine_rate) in [
+            (44_100, 44_100),
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (48_000, 48_000),
+            (96_000, 44_100),
+            (96_000, 48_000),
+        ] {
+            let measured = thru_tone_hz(capture_rate, engine_rate, 1_000.0);
+            assert!(
+                (measured - 1_000.0).abs() < 1.0,
+                "{capture_rate} -> {engine_rate}: tone {measured} Hz"
+            );
+        }
+        let starved_44 = starvation_reported_ms(44_100);
+        let starved_48 = starvation_reported_ms(48_000);
+        assert!(
+            (starved_44 - 160.0).abs() < 1.0,
+            "44.1 kHz starvation at {starved_44} ms"
+        );
+        assert!(
+            (starved_48 - 160.0).abs() < 1.0,
+            "48 kHz starvation at {starved_48} ms"
+        );
     }
 }

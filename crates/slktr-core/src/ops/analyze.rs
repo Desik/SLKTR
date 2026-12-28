@@ -188,6 +188,7 @@ fn analyze(
                 path,
                 fingerprint,
                 pcm: None,
+                pcm_sample_rate: 0,
             });
         } else {
             failed += 1;

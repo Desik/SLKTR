@@ -55,12 +55,13 @@ pub const MAX_INPUT_BLOCK_FRAMES: usize = 4_096;
 /// render callback ever pays for draining the whole ring at once.
 const INPUT_DRAIN_FRAMES_PER_BLOCK: usize = MAX_INPUT_BLOCK_FRAMES;
 const INPUT_CHANNELS: usize = 2;
-pub const INPUT_RING_SAMPLES: usize = ENGINE_RATE as usize * INPUT_CHANNELS * 4; // 4 seconds stereo
+pub const INPUT_RING_SAMPLES: usize = ENGINE_RATE as usize * INPUT_CHANNELS * 4; // 4 seconds stereo at 48 kHz
 const _: () = assert!(INPUT_RING_SAMPLES.is_multiple_of(INPUT_CHANNELS));
 const _: () = assert!(INPUT_RING_SAMPLES >= INPUT_CHANNELS);
 /// Rolling peak-envelope history bins per live deck (~4.8 s at 25 ms per bin).
 pub const INPUT_WAVEFORM_BINS: usize = 192;
-/// 25 ms of engine-rate frames per waveform bin (1200 frames at 48 kHz).
+/// 25 ms of engine-rate frames per waveform bin (1200 frames at 48 kHz), for tests.
+#[cfg(test)]
 const INPUT_WAVEFORM_BIN_FRAMES: usize = ENGINE_RATE as usize / 40;
 
 pub const DEFAULT_LIVE_BUFFER_MS: f32 = 25.0;
@@ -79,9 +80,12 @@ pub const DEFAULT_LIVE_WIDTH_PCT: f32 = 100.0;
 
 const ORDER: Ordering = Ordering::Relaxed;
 
+/// Prefill and fade frame counts at the default 48 kHz rate, for existing tests.
+#[cfg(test)]
 const PREFILL_FRAMES: usize = (ENGINE_RATE as usize * 25) / 1000;
+#[cfg(test)]
 const FADE_FRAMES: usize = (ENGINE_RATE as usize * 4) / 1000;
-const HPF_FADE_FRAMES: usize = FADE_FRAMES;
+#[cfg(test)]
 const MUTE_RAMP_FRAMES: usize = (ENGINE_RATE as usize * 5) / 1000;
 /// Soft backlog ceiling: target + 55 ms (default 25 ms target -> ~80 ms total). Virtual-cable
 /// bursts above this are trimmed straight back to the current target so live monitoring never
@@ -91,7 +95,10 @@ const HPF_Q: f32 = FRAC_1_SQRT_2;
 /// Largest sample magnitude accepted (+36 dBFS, the same as THRU). A corrupt driver sample beyond
 /// this could overflow the filters behind it, and they would then stay NaN.
 const MAX_INPUT_SAMPLE: f32 = 64.0;
-const LONG_OUTAGE_FRAMES: usize = (ENGINE_RATE as usize * 250) / 1000;
+const FADE_MS: usize = 4;
+const MUTE_RAMP_MS: usize = 5;
+const LONG_OUTAGE_MS: usize = 250;
+const WAVEFORM_BIN_MS: usize = 25;
 const MAX_DRIFT: f32 = 0.005;
 const SERVO_DEADBAND: f32 = 0.025;
 const SERVO_GAIN: f32 = 0.4;
@@ -128,14 +135,31 @@ pub(crate) fn clamp_live_width_pct(pct: f32) -> f32 {
 }
 
 #[inline]
-fn target_frames_for_ms(ms: f32) -> usize {
-    (ms * ENGINE_RATE as f32 / 1000.0).round().max(1.0) as usize
+fn frames_for_ms(rate: u32, ms: usize) -> usize {
+    ((rate as usize * ms) / 1_000).max(1)
+}
+
+#[inline]
+fn target_frames_for_ms_at(ms: f32, rate: u32) -> usize {
+    (ms * rate as f32 / 1000.0).round().max(1.0) as usize
 }
 
 /// Soft backlog trim ceiling for a target: target + 55 ms.
 #[inline]
+fn trim_high_frames_at(target_frames: usize, rate: u32) -> usize {
+    target_frames + (rate as usize * TRIM_MARGIN_MS) / 1_000
+}
+
+#[cfg(test)]
+#[inline]
+fn target_frames_for_ms(ms: f32) -> usize {
+    target_frames_for_ms_at(ms, ENGINE_RATE)
+}
+
+#[cfg(test)]
+#[inline]
 fn trim_high_frames(target_frames: usize) -> usize {
-    target_frames + (ENGINE_RATE as usize * TRIM_MARGIN_MS) / 1000
+    trim_high_frames_at(target_frames, ENGINE_RATE)
 }
 
 #[inline]
@@ -161,11 +185,11 @@ fn bits_to_peak(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
 
-/// Converts normalized stereo frames (already divided by the two channels) at the engine rate
-/// into milliseconds. Do not pass raw interleaved sample counts here: that would double stereo.
+/// Converts normalized stereo frames (already divided by the two channels) at `rate` into
+/// milliseconds. Do not pass raw interleaved sample counts here: that would double stereo.
 #[inline]
-fn frames_to_ms(frames: usize) -> f32 {
-    frames as f32 * 1000.0 / ENGINE_RATE as f32
+fn frames_to_ms(frames: usize, rate: u32) -> f32 {
+    frames as f32 * 1000.0 / rate as f32
 }
 
 pub struct InputStats {
@@ -401,6 +425,9 @@ pub struct InputBus {
     stats: Arc<InputStats>,
     buffer: Box<[f32]>,
     frames: usize,
+    sample_rate: u32,
+    /// Configured jitter-buffer target in milliseconds, kept across rate changes.
+    target_ms: f32,
     target_frames: usize,
     primed: bool,
     starved: bool,
@@ -437,7 +464,9 @@ impl InputBus {
             stats,
             buffer: vec![0.0; MAX_INPUT_BLOCK_FRAMES * 2].into_boxed_slice(),
             frames: 0,
-            target_frames: PREFILL_FRAMES,
+            sample_rate: ENGINE_RATE,
+            target_ms: DEFAULT_LIVE_BUFFER_MS,
+            target_frames: target_frames_for_ms_at(DEFAULT_LIVE_BUFFER_MS, ENGINE_RATE),
             primed: false,
             starved: false,
             need_full_prefill: true,
@@ -466,12 +495,58 @@ impl InputBus {
         self.stats.set_muted(muted);
     }
 
+    #[allow(dead_code)]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    #[inline]
+    fn fade_frames(&self) -> usize {
+        frames_for_ms(self.sample_rate, FADE_MS)
+    }
+
+    #[inline]
+    fn mute_ramp_frames(&self) -> usize {
+        frames_for_ms(self.sample_rate, MUTE_RAMP_MS)
+    }
+
+    #[inline]
+    fn long_outage_frames(&self) -> usize {
+        frames_for_ms(self.sample_rate, LONG_OUTAGE_MS)
+    }
+
+    #[inline]
+    fn waveform_bin_frames(&self) -> usize {
+        frames_for_ms(self.sample_rate, WAVEFORM_BIN_MS)
+    }
+
+    /// Switches the bus to a different engine rate. Call off the audio thread while no stream
+    /// renders. Keeps the configured buffer target, HPF cutoff and stereo width, recalculates
+    /// their frame counts, resets the jitter/fade/filter state and counters, and drops audio
+    /// already in the ring that was resampled for the old rate.
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        if rate == 0 || rate == self.sample_rate {
+            return;
+        }
+        self.sample_rate = rate;
+        self.target_frames = target_frames_for_ms_at(self.target_ms, rate);
+        self.muted = self.stats.is_muted();
+        self.clear_state();
+        while self.consumer.pop().is_ok() {}
+        self.drain_pending = false;
+        // Reset counters and partial waveform state without bumping the session generation, so a
+        // feed reopened by the controller at the new rate stays current regardless of call order.
+        self.stats.reset();
+        self.stats.clear_waveform();
+    }
+
     /// Sets the jitter-buffer target in milliseconds, clamped to 15..=80 ms (default 25 ms).
     /// The prefill threshold and soft trim ceiling scale with the target; an existing stream
     /// glides to the new target through the fill servo or the click-free crossfade trim.
     pub fn set_buffer_target_ms(&mut self, ms: f32) {
         let ms = clamp_live_buffer_ms(ms);
-        self.target_frames = target_frames_for_ms(ms);
+        self.target_ms = ms;
+        self.target_frames = target_frames_for_ms_at(ms, self.sample_rate);
     }
 
     /// Sets the live-input high-pass cutoff. Non-finite values or anything below 20 Hz (including
@@ -489,14 +564,16 @@ impl InputBus {
             return;
         }
         if !self.hpf_active {
-            self.hpf_left = Biquad::highpass(ENGINE_RATE as f32, hz, HPF_Q);
-            self.hpf_right = Biquad::highpass(ENGINE_RATE as f32, hz, HPF_Q);
+            self.hpf_left = Biquad::highpass(self.sample_rate as f32, hz, HPF_Q);
+            self.hpf_right = Biquad::highpass(self.sample_rate as f32, hz, HPF_Q);
             self.hpf_hz = hz;
             self.hpf_active = true;
             self.hpf_wet = 0.0;
         } else if (hz - self.hpf_hz).abs() > 0.01 {
-            self.hpf_left.set_highpass(ENGINE_RATE as f32, hz, HPF_Q);
-            self.hpf_right.set_highpass(ENGINE_RATE as f32, hz, HPF_Q);
+            self.hpf_left
+                .set_highpass(self.sample_rate as f32, hz, HPF_Q);
+            self.hpf_right
+                .set_highpass(self.sample_rate as f32, hz, HPF_Q);
             self.hpf_hz = hz;
         }
     }
@@ -561,8 +638,8 @@ impl InputBus {
         self.hpf_wet = 0.0;
         let hz = clamp_live_hpf_hz(self.hpf_hz);
         if self.hpf_active && hz > 0.0 {
-            self.hpf_left = Biquad::highpass(ENGINE_RATE as f32, hz, HPF_Q);
-            self.hpf_right = Biquad::highpass(ENGINE_RATE as f32, hz, HPF_Q);
+            self.hpf_left = Biquad::highpass(self.sample_rate as f32, hz, HPF_Q);
+            self.hpf_right = Biquad::highpass(self.sample_rate as f32, hz, HPF_Q);
             self.hpf_hz = hz;
         } else {
             self.hpf_left = Biquad::identity();
@@ -653,13 +730,15 @@ impl InputBus {
             }
         }
 
+        let fade_frames = self.fade_frames();
+        let waveform_bin_frames = self.waveform_bin_frames();
         if frame_count == 0 {
-            let fill_ms = frames_to_ms(self.available_frames());
+            let fill_ms = frames_to_ms(self.available_frames(), self.sample_rate);
             self.stats.record_block(0.0, 0.0, fill_ms);
             return;
         }
 
-        let trim_high = trim_high_frames(self.target_frames);
+        let trim_high = trim_high_frames_at(self.target_frames, self.sample_rate);
         if !self.primed {
             let available = self.available_frames();
             if available > trim_high {
@@ -668,7 +747,7 @@ impl InputBus {
                 self.drift = 0.0;
             }
             let available = self.available_frames();
-            let long_outage = self.outage_frames >= LONG_OUTAGE_FRAMES;
+            let long_outage = self.outage_frames >= self.long_outage_frames();
             let short_resume = (self.target_frames / 2).max(1);
             let threshold = if self.need_full_prefill || !self.starved || long_outage {
                 self.target_frames
@@ -690,7 +769,7 @@ impl InputBus {
                 self.outage_frames = 0;
                 let from = self.last_out;
                 self.fade = FadeState::In {
-                    remaining: FADE_FRAMES,
+                    remaining: fade_frames,
                     from,
                 };
             }
@@ -709,7 +788,7 @@ impl InputBus {
                     self.drift = 0.0;
                     let from = self.last_out;
                     self.fade = FadeState::In {
-                        remaining: FADE_FRAMES,
+                        remaining: fade_frames,
                         from,
                     };
                 }
@@ -720,23 +799,23 @@ impl InputBus {
 
         let mut block_peak_left = 0.0f32;
         let mut block_peak_right = 0.0f32;
-        // The ring has already been resampled to ENGINE_RATE by FeedState (capture_rate /
-        // ENGINE_RATE, not inverted), so the base consumption ratio here is exactly 1.0 ring
+        // The ring has already been resampled to the engine rate by FeedState (capture_rate /
+        // engine_rate, not inverted), so the base consumption ratio here is exactly 1.0 ring
         // frame per output frame. Positive servo drift raises the step above 1.0 to consume
         // more ring frames and drain an over-full buffer; negative drift slows consumption to
         // refill a low buffer.
         let step = 1.0 + self.drift;
         let target_mute = if self.muted { 0.0 } else { 1.0 };
-        let mute_step = 1.0 / MUTE_RAMP_FRAMES as f32;
+        let mute_step = 1.0 / self.mute_ramp_frames() as f32;
         // Waveform history accumulates pre-mute raw input peaks into 25 ms bins. The in-progress
         // bin lives in InputStats so teardown/clear_waveform can reset it atomically with the ring.
         let mut waveform_peak = bits_to_peak(self.stats.waveform_bin_peak.load(ORDER));
         let mut waveform_frames = self.stats.waveform_bin_frames.load(ORDER) as usize;
-        if waveform_frames >= INPUT_WAVEFORM_BIN_FRAMES {
+        if waveform_frames >= waveform_bin_frames {
             waveform_frames = 0;
             waveform_peak = 0.0;
         }
-        let hpf_fade_step = 1.0 / HPF_FADE_FRAMES as f32;
+        let hpf_fade_step = 1.0 / fade_frames as f32;
 
         for index in 0..frame_count {
             let mut raw = [0.0f32, 0.0f32];
@@ -758,7 +837,7 @@ impl InputBus {
                                 self.stats.record_underrun();
                             }
                             self.fade = FadeState::Out {
-                                remaining: FADE_FRAMES,
+                                remaining: fade_frames,
                                 from: self.last_out,
                             };
                             break;
@@ -782,7 +861,7 @@ impl InputBus {
                 waveform_peak = raw_peak;
             }
             waveform_frames += 1;
-            if waveform_frames >= INPUT_WAVEFORM_BIN_FRAMES {
+            if waveform_frames >= waveform_bin_frames {
                 self.stats.push_waveform_bin(waveform_peak);
                 waveform_peak = 0.0;
                 waveform_frames = 0;
@@ -809,7 +888,7 @@ impl InputBus {
             let shaped = match self.fade {
                 FadeState::Steady => filtered,
                 FadeState::Out { remaining, from } => {
-                    let gain = remaining as f32 / FADE_FRAMES as f32;
+                    let gain = remaining as f32 / fade_frames as f32;
                     let out = [from[0] * gain, from[1] * gain];
                     if remaining <= 1 {
                         self.fade = FadeState::Silent;
@@ -822,7 +901,7 @@ impl InputBus {
                     out
                 }
                 FadeState::In { remaining, from } => {
-                    let progress = (FADE_FRAMES - remaining) as f32 / FADE_FRAMES as f32;
+                    let progress = (fade_frames - remaining) as f32 / fade_frames as f32;
                     let out = [
                         filtered[0] * progress + from[0] * (1.0 - progress),
                         filtered[1] * progress + from[1] * (1.0 - progress),
@@ -883,7 +962,7 @@ impl InputBus {
             .waveform_bin_frames
             .store(waveform_frames as u32, ORDER);
 
-        let fill_ms = frames_to_ms(self.available_frames());
+        let fill_ms = frames_to_ms(self.available_frames(), self.sample_rate);
         self.stats
             .record_block(block_peak_left, block_peak_right, fill_ms);
     }
@@ -925,6 +1004,9 @@ pub(crate) struct FeedState {
     /// format is adopted cleanly instead of reusing stale rate/channel values.
     source_rate: u32,
     channels: u16,
+    /// Engine rate this feed resamples into. Updated by the controller when the engine rate
+    /// changes; defaults to the 48 kHz engine rate.
+    engine_rate: u32,
 }
 
 #[inline]
@@ -947,7 +1029,18 @@ impl FeedState {
             session_gen: 0,
             source_rate: 0,
             channels: 0,
+            engine_rate: ENGINE_RATE,
         }
+    }
+
+    /// Changes the engine rate this feed resamples to. Resets interpolation state so no stale
+    /// phase or previous frame from the old rate leaks into the new one.
+    pub(crate) fn set_engine_rate(&mut self, rate: u32) {
+        if rate == 0 || rate == self.engine_rate {
+            return;
+        }
+        self.engine_rate = rate;
+        self.reset_resampler();
     }
 
     /// False once the slot left this session, so a callback already under way writes nothing.
@@ -990,8 +1083,9 @@ impl FeedState {
         let channels = usize::from(channels.max(1));
         // Capture-to-output resampling ratio. step > 1.0 (e.g. 96 kHz -> 48 kHz) consumes more
         // source frames per output frame; step < 1.0 (44.1 kHz -> 48 kHz) emits more output
-        // frames per source frame. The InputBus then sees a ring already at ENGINE_RATE.
-        let step = source_rate as f32 / ENGINE_RATE as f32;
+        // frames per source frame. Equal rates give step 1.0 and exact pass-through. The
+        // InputBus then sees a ring already at the engine rate.
+        let step = source_rate as f32 / self.engine_rate as f32;
         let mut overrun_recorded = false;
 
         for frame in samples.chunks_exact(channels) {
@@ -1105,6 +1199,8 @@ pub struct LiveInputController {
     connected: [Option<CaptureRoute>; CAPTURE_SLOTS],
     state: [CaptureState; CAPTURE_SLOTS],
     detach_timeout: Duration,
+    /// Engine rate the capture feeds resample to. Defaults to the 48 kHz engine rate.
+    engine_rate: u32,
 }
 
 impl LiveInputController {
@@ -1132,7 +1228,33 @@ impl LiveInputController {
             connected: std::array::from_fn(|_| None),
             state: Default::default(),
             detach_timeout: DETACH_TIMEOUT,
+            engine_rate: ENGINE_RATE,
         }
+    }
+
+    /// Changes the engine sample rate. Running captures are closed and the wanted ones reopened
+    /// through the normal sync path, keeping each slot's assignment, mode and live state, so
+    /// every feed resamples to the new rate. Call off the audio thread.
+    pub fn set_engine_rate(&mut self, rate: u32) {
+        if rate == 0 || rate == self.engine_rate {
+            return;
+        }
+        self.engine_rate = rate;
+        for feed in self.feeds.iter_mut().flatten() {
+            feed.set_engine_rate(rate);
+        }
+        for slot in 0..CAPTURE_SLOTS {
+            let heard = self.streams.iter().any(|stream| stream.heard[slot]);
+            if self.connected[slot].is_some() || heard {
+                self.disconnect(slot);
+            }
+        }
+        self.sync();
+    }
+
+    #[allow(dead_code)]
+    pub fn engine_rate(&self) -> u32 {
+        self.engine_rate
     }
 
     pub fn devices(&self) -> Vec<InputDeviceInfo> {
@@ -1364,11 +1486,13 @@ impl LiveInputController {
 
     /// Takes back rings the callbacks have let go of. DVS rings are simply freed here.
     fn collect_retired(&mut self) {
+        let engine_rate = self.engine_rate;
         let feeds = &mut self.feeds;
         let mut keep = |retired: RetiredCaptureResource| {
-            if let CaptureSink::Bus(feed) = retired.sink
+            if let CaptureSink::Bus(mut feed) = retired.sink
                 && let Some(home) = feeds.get_mut(retired.slot)
             {
+                feed.set_engine_rate(engine_rate);
                 *home = Some(feed);
             }
         };
@@ -1418,6 +1542,7 @@ impl LiveInputController {
                 let open = (self.host.open)(&CaptureRequest {
                     device_id: id.clone(),
                     min_channels: channels,
+                    engine_rate: self.engine_rate,
                 })?;
                 self.streams.push(CaptureStream {
                     id: id.clone(),
@@ -1457,6 +1582,7 @@ impl LiveInputController {
             CaptureSink::Dvs(feed)
         } else {
             let mut feed = self.feeds[slot].take().ok_or("the input ring is in use")?;
+            feed.set_engine_rate(self.engine_rate);
             feed.reset_for_session(session);
             CaptureSink::Bus(feed)
         };
@@ -2035,6 +2161,7 @@ mod tests {
             session_gen: 0,
             source_rate: 0,
             channels: 0,
+            engine_rate: ENGINE_RATE,
         };
         (feed, consumer, stats)
     }
@@ -2173,6 +2300,7 @@ mod tests {
             session_gen: 0,
             source_rate: 0,
             channels: 0,
+            engine_rate: ENGINE_RATE,
         };
         let mut bus = InputBus::new(consumer, stats.clone());
         let source_rate = 44_100u32;
@@ -2267,6 +2395,7 @@ mod tests {
             session_gen: 0,
             source_rate: 0,
             channels: 0,
+            engine_rate: ENGINE_RATE,
         };
         let mut bus = InputBus::new(consumer, stats.clone());
         let delta = TAU * 440.0 / capture_rate as f32;
@@ -2649,7 +2778,7 @@ mod tests {
         assert!(low < 0.0, "low fill must request negative drift, got {low}");
         assert!(low >= -MAX_DRIFT, "drift must stay gentle, got {low}");
         // buffer_ms takes frames, not interleaved stereo samples.
-        assert!((frames_to_ms(PREFILL_FRAMES) - 25.0).abs() < 1.0e-4);
+        assert!((frames_to_ms(PREFILL_FRAMES, ENGINE_RATE) - 25.0).abs() < 1.0e-4);
     }
 
     #[test]
@@ -3550,6 +3679,7 @@ mod tests {
             session_gen: 0,
             source_rate: 0,
             channels: 0,
+            engine_rate: ENGINE_RATE,
         };
         let mut bus = InputBus::new(consumer, stats.clone());
         let block = 480usize;
@@ -3841,5 +3971,260 @@ mod tests {
                 .fold(0.0, |peak, sample| peak.max(sample.abs()));
         }
         assert!((0.4..0.6).contains(&peak), "input did not recover: {peak}");
+    }
+
+    fn measure_capture_combo(capture_rate: u32, engine_rate: u32) {
+        let (producer, consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
+        let stats = Arc::new(InputStats::default());
+        let mut feed = FeedState::new(producer, stats.clone());
+        feed.set_engine_rate(engine_rate);
+        let mut bus = InputBus::new(consumer, stats.clone());
+        bus.set_sample_rate(engine_rate);
+        assert_eq!(bus.sample_rate(), engine_rate);
+
+        let block = engine_rate as usize / 100; // 10 ms
+        let source_block = capture_rate as usize / 100; // 10 ms
+        let blocks = 2_000usize; // 20 s
+        let delta = std::f64::consts::TAU * 1_000.0 / f64::from(capture_rate);
+        let mut source_phase = 0.0f64;
+        let mut samples = Vec::with_capacity(source_block * 2);
+        let mut previous = 0.0f32;
+        let mut crossings = 0usize;
+        let mut measured_frames = 0usize;
+        let mut early_fill = 0.0f32;
+        let mut peak = 0.0f32;
+        for index in 0..blocks {
+            samples.clear();
+            for _ in 0..source_block {
+                let value = (source_phase.sin() * 0.4) as f32;
+                samples.push(value);
+                samples.push(-value);
+                source_phase += delta;
+                if source_phase >= std::f64::consts::TAU {
+                    source_phase -= std::f64::consts::TAU;
+                }
+            }
+            feed.push_samples(&samples, capture_rate, 2);
+            let out = render_block(&mut bus, block);
+            if index == 500 {
+                early_fill = stats.buffer_ms();
+            }
+            if index >= 100 {
+                for frame in &out {
+                    peak = peak.max(frame[0].abs());
+                    if (previous < 0.0 && frame[0] >= 0.0) || (previous > 0.0 && frame[0] <= 0.0) {
+                        crossings += 1;
+                    }
+                    previous = frame[0];
+                    measured_frames += 1;
+                }
+            }
+        }
+        assert_eq!(
+            stats.underruns(),
+            0,
+            "{capture_rate} -> {engine_rate}: underruns"
+        );
+        assert_eq!(
+            stats.overruns(),
+            0,
+            "{capture_rate} -> {engine_rate}: overruns"
+        );
+        assert!(peak > 0.3, "{capture_rate} -> {engine_rate}: peak {peak}");
+        let duration = measured_frames as f32 / engine_rate as f32;
+        let measured_hz = crossings as f32 / (2.0 * duration);
+        assert!(
+            (measured_hz - 1_000.0).abs() < 1.0,
+            "{capture_rate} -> {engine_rate}: tone {measured_hz} Hz"
+        );
+        let late_fill = stats.buffer_ms();
+        assert!(
+            (early_fill - 15.0).abs() < 4.0,
+            "{capture_rate} -> {engine_rate}: early fill {early_fill} ms"
+        );
+        assert!(
+            (late_fill - early_fill).abs() < 2.0,
+            "{capture_rate} -> {engine_rate}: fill drifted {early_fill} -> {late_fill} ms"
+        );
+    }
+
+    #[test]
+    fn capture_and_engine_rates_keep_tone_and_buffer_level_without_drift() {
+        for (capture_rate, engine_rate) in [
+            (44_100, 44_100),
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (48_000, 48_000),
+        ] {
+            measure_capture_combo(capture_rate, engine_rate);
+        }
+    }
+
+    #[test]
+    fn capture_equal_rates_are_bit_exact_pass_through() {
+        for rate in [44_100u32, 48_000] {
+            let (producer, mut consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
+            let stats = Arc::new(InputStats::default());
+            let mut feed = FeedState::new(producer, stats);
+            feed.set_engine_rate(rate);
+            let frames = 300usize;
+            let mut input = Vec::with_capacity(frames * 2);
+            for index in 0..frames {
+                input.push((index as f32 * 0.003).sin());
+                input.push(0.5 - index as f32 * 0.001);
+            }
+            feed.push_samples(&input, rate, 2);
+            let mut out = Vec::new();
+            while consumer.slots() >= INPUT_CHANNELS {
+                out.push([consumer.pop().unwrap(), consumer.pop().unwrap()]);
+            }
+            assert_eq!(out.len(), frames - 1, "rate {rate}");
+            for (index, frame) in out.iter().enumerate() {
+                assert_eq!(frame[0], input[index * 2], "rate {rate} left {index}");
+                assert_eq!(frame[1], input[index * 2 + 1], "rate {rate} right {index}");
+            }
+        }
+    }
+
+    fn hpf_level_db(rate: u32, frequency: f32) -> f32 {
+        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+        bus.set_sample_rate(rate);
+        bus.set_hpf_hz(100.0);
+        let block = rate as usize / 100;
+        let target = bus.target_frames;
+        let delta = TAU * frequency / rate as f32;
+        let mut phase = 0.0f32;
+        let push = |producer: &mut Producer<f32>, frames: usize, phase: &mut f32| {
+            for _ in 0..frames {
+                let value = phase.sin() * 0.4;
+                producer.push(value).unwrap();
+                producer.push(value).unwrap();
+                *phase += delta;
+                if *phase >= TAU {
+                    *phase -= TAU;
+                }
+            }
+        };
+        push(&mut producer, target, &mut phase);
+        let mut samples = Vec::new();
+        for index in 0..80 {
+            push(&mut producer, block, &mut phase);
+            let out = render_block(&mut bus, block);
+            if index >= 20 {
+                samples.extend(out.iter().map(|frame| frame[0]));
+            }
+        }
+        assert_eq!(stats.underruns(), 0);
+        let reference = 0.4 / 2.0f32.sqrt();
+        20.0 * (rms(&samples) / reference).log10()
+    }
+
+    #[test]
+    fn live_timing_and_filter_response_are_equal_in_ms_at_both_rates() {
+        let mut low_db = Vec::new();
+        let mut high_db = Vec::new();
+        for rate in [44_100u32, 48_000] {
+            let (_producer, mut bus, _stats) = test_bus(INPUT_RING_SAMPLES);
+            bus.set_sample_rate(rate);
+            let ms = |frames: usize| frames as f32 * 1000.0 / rate as f32;
+            assert!((ms(bus.target_frames) - 25.0).abs() < 0.05, "rate {rate}");
+            bus.set_buffer_target_ms(45.0);
+            assert!((ms(bus.target_frames) - 45.0).abs() < 0.05, "rate {rate}");
+            assert!((ms(bus.fade_frames()) - 4.0).abs() < 0.05, "rate {rate}");
+            assert!(
+                (ms(bus.mute_ramp_frames()) - 5.0).abs() < 0.05,
+                "rate {rate}"
+            );
+            assert!(
+                (ms(bus.long_outage_frames()) - 250.0).abs() < 0.05,
+                "rate {rate}"
+            );
+            low_db.push(hpf_level_db(rate, 30.0));
+            high_db.push(hpf_level_db(rate, 1_000.0));
+
+            // Long outage (> 250 ms) needs the full target before resuming at either rate.
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            bus.set_sample_rate(rate);
+            let block = rate as usize / 100;
+            let target = bus.target_frames;
+            push_stereo(&mut producer, 0.4, -0.3, target);
+            let _ = render_block(&mut bus, block);
+            for _ in 0..35 {
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(stats.underruns(), 1, "rate {rate}");
+            push_stereo(&mut producer, 0.4, -0.3, target - target / 10);
+            let out = render_block(&mut bus, block);
+            assert!(
+                out.iter().all(|frame| frame[0] == 0.0),
+                "rate {rate}: long outage resumed before full prefill"
+            );
+            push_stereo(&mut producer, 0.4, -0.3, target / 10 + 64);
+            let out = render_block(&mut bus, block);
+            assert!(
+                out.iter().any(|frame| frame[0].abs() > 0.1),
+                "rate {rate}: stream did not resume after full prefill"
+            );
+        }
+        assert!(low_db[0] < -15.0 && low_db[1] < -15.0, "{low_db:?}");
+        assert!(
+            (low_db[0] - low_db[1]).abs() < 0.2,
+            "30 Hz attenuation differs by rate: {low_db:?}"
+        );
+        assert!(
+            high_db.iter().all(|db| db.abs() < 0.5) && (high_db[0] - high_db[1]).abs() < 0.1,
+            "1 kHz response differs by rate: {high_db:?}"
+        );
+    }
+
+    #[test]
+    fn changing_engine_rate_reopens_live_deck_and_mic_and_keeps_settings() {
+        let (mut input, rings, opened) = test_controller();
+        input.set_assignment(CAPTURE_DECK_A, assignment("one", 0, InputMode::Live));
+        input.set_assignment(CAPTURE_MIC, assignment("mic", 0, InputMode::Live));
+        input.set_live(CAPTURE_DECK_A, true);
+        input.set_live(CAPTURE_MIC, true);
+        input.sync();
+        assert_eq!(
+            input.state(CAPTURE_DECK_A),
+            &open_state("one", false, false)
+        );
+        assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
+        let deck_assignment = input.assignment(CAPTURE_DECK_A).cloned();
+        let mic_assignment = input.assignment(CAPTURE_MIC).cloned();
+        let opens_before = opened.lock().unwrap().len();
+        assert_eq!(opens_before, 2);
+
+        input.set_engine_rate(44_100);
+        input.sync();
+        assert_eq!(input.engine_rate(), 44_100);
+        assert_eq!(input.assignment(CAPTURE_DECK_A), deck_assignment.as_ref());
+        assert_eq!(input.assignment(CAPTURE_MIC), mic_assignment.as_ref());
+        assert!(input.is_live(CAPTURE_DECK_A) && input.is_live(CAPTURE_MIC));
+        assert_eq!(
+            input.state(CAPTURE_DECK_A),
+            &open_state("one", false, false)
+        );
+        assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
+        {
+            let opened = opened.lock().unwrap();
+            assert_eq!(opened.len(), opens_before + 2, "both streams reopened");
+            assert!(
+                opened[..opens_before]
+                    .iter()
+                    .all(|(_, processor)| processor.is_none()),
+                "old streams closed"
+            );
+        }
+
+        // The reopened feeds resample the 48 kHz device into the 44.1 kHz engine.
+        run_callback(&opened, opens_before);
+        run_callback(&opened, opens_before + 1);
+        let deck_samples = rings[CAPTURE_DECK_A].slots();
+        assert!(
+            (56..=60).contains(&deck_samples),
+            "48 kHz -> 44.1 kHz frame count: {deck_samples} samples"
+        );
+        assert_eq!(rings[CAPTURE_MIC].slots(), deck_samples);
     }
 }

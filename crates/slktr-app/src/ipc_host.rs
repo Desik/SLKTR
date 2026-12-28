@@ -26,7 +26,7 @@ use slktr_core::audio::dvs::{DvsMode as CoreDvsMode, PhonoEq};
 use slktr_core::audio::routing::{
     ChannelPair, DeviceRef, HotplugState as CoreHotplugState, InputMode, OutputAssignment,
 };
-use slktr_core::audio::track::ENGINE_RATE;
+use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
 use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode};
 use slktr_ipc::protocol::{
     APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
@@ -1301,9 +1301,10 @@ impl State {
             input_route("mic", self.engine.mic_input_state(), &wanted.mic),
         ];
         let full_duplex = audible && inputs.iter().any(|route| route.active);
+        let engine_sample_rate = self.engine.sample_rate();
         let output_latency_ms = active
             .buffer_frames
-            .map(|frames| frames as f32 * 1000.0 / ENGINE_RATE as f32);
+            .map(|frames| frames as f32 * 1000.0 / engine_sample_rate as f32);
         let hotplug = match self.engine.audio_hotplug_state() {
             CoreHotplugState::Ready => IpcHotplugState::Ready,
             CoreHotplugState::Fallback => IpcHotplugState::Fallback,
@@ -1322,8 +1323,9 @@ impl State {
             running,
             output: active.main.as_ref().map(|d| d.name.clone()),
             output_id: active.main.as_ref().and_then(|d| d.id.clone()),
-            engine_sample_rate: ENGINE_RATE,
-            device_sample_rate: ENGINE_RATE,
+            engine_sample_rate,
+            // The output stream runs at the engine's rate, so the two agree.
+            device_sample_rate: engine_sample_rate,
             buffer_frames: active.buffer_frames,
             output_latency_ms,
             full_duplex,
@@ -1372,10 +1374,20 @@ impl State {
             next.master.device = resolve_device(raw);
         }
         if let Some(rate) = params.sample_rate {
-            if rate == 0 {
+            if !ENGINE_RATES.contains(&rate) {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
-                    "sample_rate must be positive",
+                    "sample_rate must be 44100 or 48000",
+                ));
+            }
+            let current = self
+                .settings
+                .audio_routing
+                .sample_rate
+                .unwrap_or(ENGINE_RATE);
+            if rate != current && self.engine.is_recording() {
+                return Err(RpcError::rejected(
+                    "Stop the recording before you change the sample rate.",
                 ));
             }
             next.sample_rate = Some(rate);
@@ -1917,7 +1929,7 @@ impl State {
         let live = self.deck_source_live(deck);
         let loading = self.deck_loading(deck);
         let snapshot = self.engine.deck_transport_snapshot(deck);
-        let sample_rate = crate::audio::track::ENGINE_RATE;
+        let sample_rate = self.engine.track_deck_sample_rate(deck);
         let duration = if live {
             0.0
         } else {
@@ -2159,4 +2171,55 @@ fn carry_runtime(old: &mut CrateList, new: &mut CrateList) {
     new.expanded_virtual = std::mem::take(&mut old.expanded_virtual);
     new.selected_row = old.selected_row;
     new.query = std::mem::take(&mut old.query);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slktr_core::audio::routing::AudioRoutingConfig;
+
+    #[test]
+    fn audio_set_accepts_only_the_engine_rates() {
+        let mut state = State::new();
+        state.settings.audio_routing = AudioRoutingConfig::default();
+        let mut changed = false;
+        let refused = state
+            .ipc_audio_set(
+                AudioSetParams {
+                    sample_rate: Some(96_000),
+                    ..Default::default()
+                },
+                &mut changed,
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, INVALID_PARAMS);
+        assert!(
+            refused.message.contains("44100 or 48000"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(state.settings.audio_routing.sample_rate, None);
+
+        state
+            .ipc_audio_set(
+                AudioSetParams {
+                    sample_rate: Some(44_100),
+                    ..Default::default()
+                },
+                &mut changed,
+            )
+            .unwrap();
+        assert_eq!(state.settings.audio_routing.sample_rate, Some(44_100));
+
+        state
+            .ipc_audio_set(
+                AudioSetParams {
+                    sample_rate: Some(48_000),
+                    ..Default::default()
+                },
+                &mut changed,
+            )
+            .unwrap();
+        assert_eq!(state.settings.audio_routing.sample_rate, Some(48_000));
+    }
 }

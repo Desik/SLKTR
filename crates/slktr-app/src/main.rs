@@ -3414,7 +3414,7 @@ impl State {
         self.deck_waveform_gen[deck] = self.deck_waveform_gen[deck].wrapping_add(1).max(1);
         let generation = self.deck_waveform_gen[deck];
         self.deck_waveform_cache[deck] = None;
-        if let Some(samples) = self.engine.track_deck_samples(deck) {
+        if let Some((samples, sample_rate)) = self.engine.track_deck_pcm(deck) {
             let tx = self.waveform_cache_tx.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("slktr-wave-{deck}"))
@@ -3422,7 +3422,7 @@ impl State {
                     let started = Instant::now();
                     let cache = Arc::new(slktr_core::waveform::WaveformCache::from_stereo_pcm(
                         &samples,
-                        audio::track::ENGINE_RATE,
+                        sample_rate,
                     ));
                     let lr_cache_ms = started.elapsed().as_secs_f64() * 1000.0;
                     if lr_cache_ms > 16.0 {
@@ -6504,6 +6504,7 @@ impl State {
                             path,
                             fingerprint,
                             pcm: None,
+                            pcm_sample_rate: audio::track::ENGINE_RATE,
                         }) {
                             return;
                         }
@@ -6661,7 +6662,7 @@ impl State {
         &mut self,
         path: PathBuf,
         fingerprint: FileFingerprint,
-        pcm: Option<Arc<[f32]>>,
+        pcm: Option<(Arc<[f32]>, u32)>,
     ) -> bool {
         if fingerprint.is_empty() {
             return false;
@@ -6686,10 +6687,15 @@ impl State {
                 .retain(|request| path_cache_key(&request.path) != key);
         }
         self.analysis_seen.insert(key, fingerprint);
+        let (pcm, pcm_sample_rate) = match pcm {
+            Some((samples, rate)) => (Some(samples), rate),
+            None => (None, audio::track::ENGINE_RATE),
+        };
         let request = AnalysisRequest {
             path,
             fingerprint,
             pcm,
+            pcm_sample_rate,
         };
         if let Err(request) = self.analysis_worker.submit(request) {
             self.analysis_backlog.push_back(request);
@@ -6961,7 +6967,7 @@ impl State {
                     // Checked after the read, so the samples cannot be a newer track's.
                     let pcm = self
                         .engine
-                        .track_deck_samples(deck)
+                        .track_deck_pcm(deck)
                         .filter(|_| !self.engine.deck_load_landed(deck));
                     self.queue_analysis(path, fingerprint, pcm);
                 }
@@ -8815,7 +8821,7 @@ impl State {
             let visual_position = self.deck_visual_playhead[deck].update(
                 time,
                 snapshot,
-                audio::track::ENGINE_RATE,
+                self.engine.track_deck_sample_rate(deck),
                 duration,
             );
             self.deck_positions[deck] = position;

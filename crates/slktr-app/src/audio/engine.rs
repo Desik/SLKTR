@@ -32,7 +32,7 @@ use super::output::OutputController;
 use super::sampler::{PAD_COUNT, PadPlayMode, SampleBank, Sampler};
 use super::siren::{Siren, SirenLfoShape, SirenWaveform};
 use super::tape_echo::division_seconds;
-use super::track::{ENGINE_RATE, PlaybackDecodeGuard, Track};
+use super::track::{ENGINE_RATE, ENGINE_RATES, PlaybackDecodeGuard, Track};
 use super::transport::{AtomicDeckTransport, DeckTransportSnapshot, beat_jump_target_for_analysis};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
 use crate::preset::PhonesOutput;
@@ -326,22 +326,33 @@ trait CaptureStore: Send + Sync + 'static {
     fn push(&mut self, stereo: [f32; 2]);
     fn frames(&self) -> usize;
     fn full(&self) -> bool;
+    fn sample_rate(&self) -> u32;
     fn export(&self, path: &std::path::Path) -> Result<(), String>;
 }
 
 struct RamTake {
     samples: Vec<f32>,
     limit: usize,
+    sample_rate: u32,
 }
 
 impl RamTake {
+    #[cfg(test)]
     fn reserve(frames: usize) -> Result<Self, String> {
+        Self::reserve_at(frames, ENGINE_RATE)
+    }
+
+    fn reserve_at(frames: usize, sample_rate: u32) -> Result<Self, String> {
         let limit = frames.checked_mul(2).ok_or("recording too large")?;
         let mut samples = Vec::new();
         samples
             .try_reserve_exact(limit)
             .map_err(|e| e.to_string())?;
-        Ok(Self { samples, limit })
+        Ok(Self {
+            samples,
+            limit,
+            sample_rate,
+        })
     }
 }
 
@@ -360,8 +371,12 @@ impl CaptureStore for RamTake {
         self.samples.len() == self.limit
     }
 
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     fn export(&self, path: &std::path::Path) -> Result<(), String> {
-        Engine::save_recording(path, &self.samples)
+        Engine::save_recording_at(path, &self.samples, self.sample_rate)
     }
 }
 
@@ -411,7 +426,7 @@ impl<S: CaptureStore> Recording<S> {
         };
         Some(TakeInfo {
             id: self.id,
-            seconds: store.frames() as f64 / f64::from(ENGINE_RATE),
+            seconds: store.frames() as f64 / f64::from(store.sample_rate()),
             full: store.full(),
         })
     }
@@ -629,12 +644,26 @@ impl DeckShared {
             .unwrap_or_else(|| self.position.load(ORDER))
     }
 
+    /// The rate that this deck's frame positions count: the loaded track's own.
+    fn track_rate(&self) -> u32 {
+        self.track
+            .load()
+            .as_ref()
+            .map_or(ENGINE_RATE, |track| track.sample_rate())
+    }
+
+    fn frame_at(&self, seconds: f64) -> u64 {
+        (seconds * f64::from(self.track_rate())).round() as u64
+    }
+
     fn load_slot(&self) -> MutexGuard<'_, DeckLoadSlot> {
         self.load.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 pub struct Shared {
+    /// The rate this engine renders at. It changes only while no stream is running.
+    sample_rate: AtomicU32,
     rendered_frames: AtomicU64,
     fader_muted: [AtomicBool; DECK_COUNT],
     // Transient deck-local wash targets, independent of the shared music and master filters.
@@ -683,6 +712,7 @@ impl Shared {
     pub(crate) fn new(params: Arc<ParamStore>) -> Self {
         Self {
             params,
+            sample_rate: AtomicU32::new(ENGINE_RATE),
             decks: std::array::from_fn(|_| DeckShared::new()),
             fx_hold: std::array::from_fn(|_| AtomicBool::new(false)),
             mic_ptt_hold: AtomicBool::new(false),
@@ -715,6 +745,27 @@ impl Shared {
             single_deck_side: AtomicU8::new(0),
             recorded_frames: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(ORDER)
+    }
+
+    /// Publishes the mixer's new rate. The output controller calls it with [`Dsp::set_sample_rate`]
+    /// while no stream renders. Returns true when the rate changed.
+    pub(crate) fn publish_sample_rate(&self, rate: u32) -> bool {
+        let old = self.sample_rate.swap(rate, ORDER);
+        if old == rate {
+            return false;
+        }
+        // Rendered time must not jump, and a running take cannot mix two rates.
+        let rendered = self.rendered_frames.load(ORDER) as f64 * f64::from(rate) / f64::from(old);
+        self.rendered_frames.store(rendered as u64, ORDER);
+        self.recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
+        true
     }
 
     /// Sets one deck's runtime FX-hold paddle. The gate is `FX enabled XOR held`, so holding
@@ -760,6 +811,11 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn deck_position_frames(&self, deck: usize) -> u64 {
         self.decks[deck].position.load(ORDER)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deck_position_seconds(&self, deck: usize) -> f64 {
+        self.deck_position_frames(deck) as f64 / f64::from(self.decks[deck].track_rate())
     }
 
     #[cfg(test)]
@@ -863,6 +919,7 @@ impl Shared {
                 &track,
                 playhead,
                 (1.0 + pitch_percent / 100.0).clamp(0.5, 2.0),
+                self.sample_rate(),
             )
         } else {
             None
@@ -929,6 +986,7 @@ impl Shared {
                 beats,
                 analysis.as_deref(),
                 fallback_bpm,
+                track.sample_rate(),
             ) else {
                 return false;
             };
@@ -1039,6 +1097,8 @@ pub struct Engine {
     /// not start another scan from inside the poll handler.
     defer_next_device_refresh: AtomicBool,
     output_scan: Mutex<OutputScan>,
+    /// The rate the inputs and key-lock were set up for.
+    input_rate: AtomicU32,
 }
 
 type ListOutputs = fn() -> Vec<DeviceCapabilities>;
@@ -1146,7 +1206,10 @@ fn main_supports_ch34_from(
             .find(|device| device.output_channels > 0 && device.default_output),
     };
     endpoint.is_some_and(|device| {
-        device.output_channels >= 4 && device.sample_rates.contains(&ENGINE_RATE)
+        device.output_channels >= 4
+            && ENGINE_RATES
+                .iter()
+                .any(|rate| device.sample_rates.contains(rate))
     })
 }
 
@@ -1291,6 +1354,7 @@ impl Engine {
         };
 
         let engine = Self {
+            input_rate: AtomicU32::new(ENGINE_RATE),
             shared,
             writing: AtomicBool::new(false),
             output,
@@ -1308,6 +1372,7 @@ impl Engine {
         // Kick off the initial catalog scan so the first menu or modal open already has a
         // cache and never waits for a host enumeration on the UI thread.
         engine.request_device_scan();
+        engine.follow_output_rate();
         // The caller decides whether optional demo synthesis is needed after the persisted
         // session has been inspected, so a real library can skip it during startup.
         eprintln!("slktr audio: {}", engine.output_note());
@@ -1331,7 +1396,7 @@ impl Engine {
     ) -> Result<TrackSummary, String> {
         let track = Arc::new(track);
         let keylock = prepare_keylock
-            .then(|| Self::prepare_keylock(deck, &track, 0, 1.0))
+            .then(|| Self::prepare_keylock(deck, &track, 0, 1.0, shared.sample_rate()))
             .flatten();
         let _load = shared.decks[deck].load_slot();
         Self::replace_track(shared, deck, track, keylock, autoplay)
@@ -1349,7 +1414,7 @@ impl Engine {
         let track = Arc::new(track);
         // Decoding and key-lock preparation stay outside the guard.
         let keylock = prepare_keylock
-            .then(|| Self::prepare_keylock(deck, &track, 0, 1.0))
+            .then(|| Self::prepare_keylock(deck, &track, 0, 1.0, shared.sample_rate()))
             .flatten();
         let mut load = shared.decks[deck].load_slot();
         // Read here, not at request time: Global Stop may have cancelled it meanwhile.
@@ -1369,6 +1434,7 @@ impl Engine {
         track: &Arc<Track>,
         initial_position: u64,
         initial_rate: f32,
+        engine_rate: u32,
     ) -> Option<Box<KeylockAdapter>> {
         match KeylockAdapter::new(
             track.clone(),
@@ -1377,7 +1443,7 @@ impl Engine {
                 initial_position,
                 initial_rate,
                 initially_enabled: false,
-                output_sample_rate: ENGINE_RATE,
+                output_sample_rate: engine_rate,
             },
         ) {
             Ok(adapter) => {
@@ -1447,7 +1513,7 @@ impl Engine {
         if deck >= DECK_COUNT {
             return Err(format!("deck {deck} is out of range"));
         }
-        let track = demo::make()?;
+        let track = demo::make_at(self.sample_rate())?;
         Self::publish_track(&self.shared, deck, track, false, false)
     }
 
@@ -1465,7 +1531,7 @@ impl Engine {
         }
         let track = {
             let _decode_guard = PlaybackDecodeGuard::enter();
-            Track::from_file(path)?
+            Track::decode_file_at(path, self.sample_rate(), || false)?.track
         };
         Self::publish_track(&self.shared, deck, track, true, true)
     }
@@ -1510,7 +1576,7 @@ impl Engine {
             let result = {
                 let _decode_guard = PlaybackDecodeGuard::enter();
                 let decode_started = Instant::now();
-                Track::from_file_with_info_cancellable(&path, || {
+                Track::decode_file_at(&path, shared.sample_rate(), || {
                     state.load_slot().current(request).is_none()
                 })
                 .and_then(|decoded| {
@@ -1662,7 +1728,7 @@ impl Engine {
             return;
         }
         let seconds = seconds.clamp(0.0, duration);
-        let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
+        let frame = self.shared.decks[deck].frame_at(seconds);
         self.shared.decks[deck].track_ended.store(false, ORDER);
         self.shared.decks[deck].seek.post(SeekKind::Hard, frame);
         self.notify_dvs_transport_jump(deck);
@@ -1680,7 +1746,7 @@ impl Engine {
             return false;
         }
         let seconds = seconds.clamp(0.0, duration);
-        let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
+        let frame = self.shared.decks[deck].frame_at(seconds);
         let state = &self.shared.decks[deck];
         state.track_ended.store(false, ORDER);
         state.seek.post(SeekKind::Smoothed, frame);
@@ -1802,7 +1868,10 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let phones = output.phones_output();
         output.reopen(self.shared.clone(), device, phones);
-        Self::output_selection(&output)
+        let selection = Self::output_selection(&output);
+        drop(output);
+        self.follow_output_rate();
+        selection
     }
 
     /// Selects the dedicated headphone route.
@@ -1834,7 +1903,10 @@ impl Engine {
         } else {
             output.set_phones(phones);
         }
-        Self::output_selection(&output)
+        let selection = Self::output_selection(&output);
+        drop(output);
+        self.follow_output_rate();
+        selection
     }
 
     /// Cached output catalog for boot: derives the outputs, phones list and Main Ch 3/4
@@ -1908,6 +1980,65 @@ impl Engine {
         (scan.generation(), devices)
     }
 
+    /// Brings the inputs, timecode and key-lock to the mixer's rate after the output was opened.
+    ///
+    /// Tracks and pads stay loaded: they keep their own rate and play at the right speed.
+    fn follow_output_rate(&self) {
+        let rate = self.sample_rate();
+        if self.input_rate.swap(rate, ORDER) == rate {
+            return;
+        }
+        self.lock_dvs().set_engine_rate(rate);
+        self.lock_input().set_engine_rate(rate);
+        for deck in 0..DECK_COUNT {
+            let old = self.shared.keylock[deck]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let had_keylock = old.is_some();
+            if let Some(old) = old {
+                let _ = self.shared.pcm.protect_keylock(old);
+            }
+            self.shared.keylock_generation[deck].fetch_add(1, ORDER);
+            if had_keylock {
+                self.rebuild_keylock(deck, rate);
+            }
+        }
+    }
+
+    /// Prepares key-lock for the loaded track again on a worker. The deck plays without it until
+    /// then.
+    fn rebuild_keylock(&self, deck: usize, rate: u32) {
+        let shared = self.shared.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("deck-{deck}-keylock"))
+            .spawn(move || {
+                let state = &shared.decks[deck];
+                let Some(track) = state.track.load_full() else {
+                    return;
+                };
+                let position = state.effective_position();
+                let Some(adapter) = Self::prepare_keylock(deck, &track, position, 1.0, rate) else {
+                    return;
+                };
+                // The load slot serializes this with a track that lands meanwhile.
+                let _load = state.load_slot();
+                let current = state.track.load_full();
+                if shared.sample_rate() != rate
+                    || !current.is_some_and(|current| Arc::ptr_eq(&current, &track))
+                {
+                    return;
+                }
+                let mut slot = shared.keylock[deck]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slot.is_none() {
+                    *slot = Some(adapter);
+                    shared.keylock_generation[deck].fetch_add(1, ORDER);
+                }
+            });
+    }
+
     /// Starts a background catalog scan when idle. True while a scan is running.
     pub fn request_device_scan(&self) -> bool {
         let mut scan = self
@@ -1966,6 +2097,7 @@ impl Engine {
             output.apply_routing(self.shared.clone(), routing.clone())?;
             Self::output_selection(&output)
         };
+        self.follow_output_rate();
         {
             let mut input = self.lock_input();
             input.set_assignment(0, routing.decks[0].clone());
@@ -2054,11 +2186,13 @@ impl Engine {
             .output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if output.restore(self.shared.clone(), &devices) {
-            Some(Self::output_selection(&output))
-        } else {
-            None
+        if !output.restore(self.shared.clone(), &devices) {
+            return None;
         }
+        let selection = Self::output_selection(&output);
+        drop(output);
+        self.follow_output_rate();
+        Some(selection)
     }
 
     #[cfg(test)]
@@ -2713,7 +2847,7 @@ impl Engine {
             return;
         }
         let seconds = (fraction.clamp(0.0, 1.0) as f64) * duration;
-        let frame = (seconds * f64::from(ENGINE_RATE)).round() as u64;
+        let frame = self.shared.decks[deck].frame_at(seconds);
         self.shared.decks[deck].track_ended.store(false, ORDER);
         self.shared.decks[deck].seek.post(SeekKind::Hard, frame);
     }
@@ -2725,8 +2859,16 @@ impl Engine {
     /// Playhead including a queued or unlanded seek, so chained actions build on each other.
     pub fn position_deck_seconds(&self, deck: usize) -> f64 {
         self.shared.decks.get(deck).map_or(0.0, |state| {
-            state.effective_position() as f64 / f64::from(ENGINE_RATE)
+            state.effective_position() as f64 / f64::from(state.track_rate())
         })
+    }
+
+    /// The rate of the deck's frame positions, such as `playhead_samples`: the loaded track's own.
+    pub fn track_deck_sample_rate(&self, deck: usize) -> u32 {
+        self.shared
+            .decks
+            .get(deck)
+            .map_or(ENGINE_RATE, DeckShared::track_rate)
     }
 
     pub fn position_seconds(&self) -> f64 {
@@ -2768,16 +2910,18 @@ impl Engine {
         })
     }
 
-    /// Returns the decoded 48 kHz stereo PCM for a deck without copying it. The analysis worker
+    /// Returns the decoded stereo PCM for a deck, with its sample rate, without copying it. The analysis worker
     /// downmixes this on its own thread, avoiding a second decode when the deck already holds
     /// the track.
-    pub fn track_deck_samples(&self, deck: usize) -> Option<Arc<[f32]>> {
+    ///
+    /// The second value is the rate of the samples.
+    pub fn track_deck_pcm(&self, deck: usize) -> Option<(Arc<[f32]>, u32)> {
         self.shared.decks.get(deck).and_then(|state| {
             state
                 .track
                 .load()
                 .as_ref()
-                .map(|track| track.samples_shared())
+                .map(|track| (track.samples_shared(), track.sample_rate()))
         })
     }
 
@@ -2918,7 +3062,8 @@ impl Engine {
     }
 
     pub fn start_recording(&self) -> Result<(), String> {
-        let take = RamTake::reserve(RECORD_MAX_SECONDS * ENGINE_RATE as usize)?;
+        let rate = self.sample_rate();
+        let take = RamTake::reserve_at(RECORD_MAX_SECONDS * rate as usize, rate)?;
         let mut recording = self
             .shared
             .recording
@@ -2930,7 +3075,16 @@ impl Engine {
     }
 
     pub(crate) fn recorded_seconds(&self) -> usize {
-        self.shared.recorded_frames.load(ORDER) as usize / ENGINE_RATE as usize
+        self.shared.recorded_frames.load(ORDER) as usize / self.sample_rate() as usize
+    }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        let recording = self
+            .shared
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        matches!(recording.state, TakeState::Capturing(_))
     }
 
     pub(crate) fn discard_recording(&self, id: u64) -> bool {
@@ -2971,13 +3125,22 @@ impl Engine {
         Some(result)
     }
 
+    #[cfg(test)]
     pub fn save_recording(
         path: impl AsRef<std::path::Path>,
         samples: &[f32],
     ) -> Result<(), String> {
+        Self::save_recording_at(path, samples, ENGINE_RATE)
+    }
+
+    fn save_recording_at(
+        path: impl AsRef<std::path::Path>,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<(), String> {
         let spec = hound::WavSpec {
             channels: 2,
-            sample_rate: ENGINE_RATE,
+            sample_rate,
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         };
@@ -3022,16 +3185,25 @@ impl Engine {
             }
         }
         output.recover(self.shared.clone(), &failure);
-        Some((failure, Self::output_selection(&output)))
+        let selection = Self::output_selection(&output);
+        drop(output);
+        self.follow_output_rate();
+        Some((failure, selection))
     }
 
     pub fn meters(&self) -> MeterFrame {
         self.shared.meters.take()
     }
 
+    /// The rate the engine renders at now. It can differ from the chosen rate when a device does
+    /// not support that one.
+    pub fn sample_rate(&self) -> u32 {
+        self.shared.sample_rate()
+    }
+
     /// Output time advances only when the mixer renders audio.
     pub fn rendered_seconds(&self) -> f64 {
-        self.shared.rendered_frames.load(ORDER) as f64 / f64::from(ENGINE_RATE)
+        self.shared.rendered_frames.load(ORDER) as f64 / f64::from(self.sample_rate())
     }
 
     pub fn fader_muted(&self, deck: usize) -> bool {
@@ -3144,8 +3316,7 @@ pub(crate) struct Crossover {
 }
 
 impl Crossover {
-    pub(crate) fn new() -> Self {
-        let sample_rate = ENGINE_RATE as f32;
+    pub(crate) fn new(sample_rate: f32) -> Self {
         let mut crossover = Self {
             sub_low: LinkwitzRiley::lowpass(sample_rate, 90.0),
             sub_high: LinkwitzRiley::highpass(sample_rate, 90.0),
@@ -3218,6 +3389,8 @@ pub(crate) type CueCmdTx = Producer<Option<Producer<f32>>>;
 pub(crate) type CueRetireRx = Consumer<Producer<f32>>;
 
 pub(crate) struct Dsp {
+    /// The rate this mixer renders at. Decks may hold tracks with another rate.
+    sample_rate: u32,
     crossovers: [[Crossover; 2]; DECK_COUNT],
     decks: [Deck; DECK_COUNT],
     clock: MasterClock,
@@ -3315,14 +3488,16 @@ impl Dsp {
     ) -> Self {
         let (cue_cmd_tx, cue_cmd_rx) = RingBuffer::new(8);
         let (cue_retire_tx, cue_retire_rx) = RingBuffer::new(8);
+        let rate = ENGINE_RATE as f32;
         Self {
-            crossovers: std::array::from_fn(|_| [Crossover::new(), Crossover::new()]),
+            sample_rate: ENGINE_RATE,
+            crossovers: std::array::from_fn(|_| [Crossover::new(rate), Crossover::new(rate)]),
             decks: std::array::from_fn(|_| Deck::new()),
             clock: MasterClock::new(),
             keylock: [KeylockDeckState::default(); DECK_COUNT],
             input_buses,
             mic_bus,
-            mic: MicChannel::new(ENGINE_RATE as f32),
+            mic: MicChannel::new(rate),
             deck_gains: std::array::from_fn(|_| Smoothed::with_coeff(1.0, 0.002)),
             crossfade: std::array::from_fn(|_| {
                 Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002)
@@ -3348,29 +3523,29 @@ impl Dsp {
                 Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
                 Smoothed::with_coeff(1.0, PUNCH_SMOOTH_COEFF),
             ],
-            fx_rack: SoundSystemFxRack::new(ENGINE_RATE as f32),
-            deck_filters: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
-            wash: std::array::from_fn(|_| DubFilter::new(ENGINE_RATE as f32)),
-            dub_filter_music: DubFilter::new(ENGINE_RATE as f32),
-            dub_filter_master: DubFilter::new(ENGINE_RATE as f32),
+            fx_rack: SoundSystemFxRack::new(rate),
+            deck_filters: std::array::from_fn(|_| DubFilter::new(rate)),
+            wash: std::array::from_fn(|_| DubFilter::new(rate)),
+            dub_filter_music: DubFilter::new(rate),
+            dub_filter_master: DubFilter::new(rate),
             filter_routing: Smoothed::with_coeff(0.0, 0.002),
             inserts: Inserts::new(),
             echo_send: Smoothed::with_coeff(1.0, 0.002),
             reverb_send: Smoothed::with_coeff(1.0, 0.002),
             echo_punch: Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF),
             reverb_punch: Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF),
-            echo_punch_bp: SendBandpass::new(ENGINE_RATE as f32),
-            reverb_punch_bp: SendBandpass::new(ENGINE_RATE as f32),
+            echo_punch_bp: SendBandpass::new(rate),
+            reverb_punch_bp: SendBandpass::new(rate),
             master: Smoothed::with_coeff(1.0, 0.002),
             limiter_ceiling: Smoothed::with_coeff(db_to_gain(-0.5), 0.002),
             phones: Smoothed::with_coeff(0.8, 0.004),
             limiter: LookaheadLimiter::new(ENGINE_RATE),
-            siren: Siren::new(ENGINE_RATE as f32),
+            siren: Siren::new(rate),
             siren_dry: Smoothed::with_coeff(1.0, 0.002),
             siren_echo: Smoothed::with_coeff(0.3, 0.002),
             siren_reverb: Smoothed::with_coeff(0.0, 0.002),
-            sampler: Sampler::new(ENGINE_RATE as f32),
-            sampler_crossovers: [Crossover::new(), Crossover::new()],
+            sampler: Sampler::new(rate),
+            sampler_crossovers: [Crossover::new(rate), Crossover::new(rate)],
             sampler_routing: Smoothed::with_coeff(0.0, 0.002),
             cue_route: Arc::new(AtomicU8::new(CUE_ROUTE_OFF)),
             cue_producer: None,
@@ -3384,6 +3559,86 @@ impl Dsp {
             dvs_thru_buf: Box::new([[[0.0; 2]; 4_096]; DECK_COUNT]),
             dvs_thru_fade: std::array::from_fn(|_| Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF)),
             dvs_forced_pause: [false; DECK_COUNT],
+        }
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Moves the mixer to another rate. Call it off the audio thread while no stream renders.
+    ///
+    /// Playheads, sync, timecode and pad triggers stay. Effect tails and sounding pads end, and the
+    /// next block sets every control from the parameters again.
+    pub(crate) fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate == self.sample_rate {
+            return;
+        }
+        self.sample_rate = sample_rate;
+        let rate = sample_rate as f32;
+        self.crossovers = std::array::from_fn(|_| [Crossover::new(rate), Crossover::new(rate)]);
+        self.sampler_crossovers = [Crossover::new(rate), Crossover::new(rate)];
+        self.mic = MicChannel::new(rate);
+        self.fx_rack = SoundSystemFxRack::new(rate);
+        self.deck_filters = std::array::from_fn(|_| DubFilter::new(rate));
+        self.wash = std::array::from_fn(|_| DubFilter::new(rate));
+        self.dub_filter_music = DubFilter::new(rate);
+        self.dub_filter_master = DubFilter::new(rate);
+        self.inserts = Inserts::with_sample_rate(sample_rate);
+        self.echo_punch_bp = SendBandpass::new(rate);
+        self.reverb_punch_bp = SendBandpass::new(rate);
+        self.limiter = LookaheadLimiter::new(sample_rate);
+        self.siren = Siren::new(rate);
+        self.sampler.set_sample_rate(rate);
+        for deck in &mut self.decks {
+            deck.set_sample_rate(sample_rate);
+        }
+        for bus in self.input_buses.iter_mut().chain([&mut self.mic_bus]) {
+            bus.set_sample_rate(sample_rate);
+        }
+        for slot in &mut self.dvs_slots {
+            slot.set_sample_rate(sample_rate);
+        }
+        // Same coefficients as in the constructor, converted to keep their time.
+        let retime = |smoother: &mut Smoothed, coeff_48k: f32| {
+            *smoother = Smoothed::at_rate(smoother.current(), coeff_48k, rate);
+        };
+        for smoother in self
+            .deck_gains
+            .iter_mut()
+            .chain(&mut self.crossfade)
+            .chain(&mut self.cue_gains)
+            .chain(self.band_gains.iter_mut().flatten())
+            .chain(&mut self.deck_echo_sends)
+            .chain(&mut self.deck_reverb_sends)
+            .chain([
+                &mut self.cue_mix,
+                &mut self.filter_routing,
+                &mut self.echo_send,
+                &mut self.reverb_send,
+                &mut self.master,
+                &mut self.limiter_ceiling,
+                &mut self.siren_dry,
+                &mut self.siren_echo,
+                &mut self.siren_reverb,
+                &mut self.sampler_routing,
+            ])
+        {
+            retime(smoother, 0.002);
+        }
+        for smoother in [&mut self.cue_split, &mut self.phones] {
+            retime(smoother, 0.004);
+        }
+        for smoother in self.band_kill_gains.iter_mut().flatten() {
+            retime(smoother, KILL_SMOOTH_COEFF);
+        }
+        for smoother in self
+            .deck_fx_gates
+            .iter_mut()
+            .chain(&mut self.dvs_thru_fade)
+            .chain([&mut self.echo_punch, &mut self.reverb_punch])
+        {
+            retime(smoother, PUNCH_SMOOTH_COEFF);
         }
     }
 
@@ -3440,9 +3695,9 @@ impl Dsp {
             loaded_b.as_ref().map(|track| track.as_ref()),
         ];
         let transports: [DeckTransport; DECK_COUNT] = std::array::from_fn(|deck| {
-            let loop_start =
-                (params.get(ParamId::DECK_LOOP_STARTS[deck]) * ENGINE_RATE as f32) as f64;
-            let loop_end = (params.get(ParamId::DECK_LOOP_ENDS[deck]) * ENGINE_RATE as f32) as f64;
+            let track_rate = tracks[deck].map_or(ENGINE_RATE, Track::sample_rate) as f32;
+            let loop_start = (params.get(ParamId::DECK_LOOP_STARTS[deck]) * track_rate) as f64;
+            let loop_end = (params.get(ParamId::DECK_LOOP_ENDS[deck]) * track_rate) as f64;
             let loop_ab = params.get_bool(ParamId::DECK_LOOP_ABS[deck])
                 && loop_end > loop_start
                 && loop_start >= 0.0
@@ -3519,10 +3774,15 @@ impl Dsp {
             let nudge_ratio = (params.get(ParamId::DECK_NUDGES[deck]) / 100.0).clamp(-0.2, 0.2);
             let internal_rate = pitch_ratio + nudge_ratio;
             let track_frames = transport.track.map_or(0, Track::frames);
+            // The timecode machine counts engine frames, the deck counts the track's own.
+            let step = transport
+                .track
+                .map_or(1.0, |track| track.step_at(self.sample_rate));
+            let to_engine = |frames: f64| if step == 1.0 { frames } else { frames / step };
             let action = self.dvs_slots[deck].step_block(
                 thru_len,
-                self.decks[deck].position(),
-                track_frames,
+                to_engine(self.decks[deck].position()),
+                to_engine(track_frames as f64) as u64,
                 internal_rate,
                 self.dvs_thru_fade[deck].current() > 1.0e-5,
                 &mut self.dvs_thru_buf[deck][..thru_len],
@@ -3531,6 +3791,11 @@ impl Dsp {
             if let Some(frame) = action.seek_to_frame
                 && transport.track.is_some()
             {
+                let frame = if step == 1.0 {
+                    frame
+                } else {
+                    (frame as f64 * step).round() as u64
+                };
                 let clamped = frame.min(track_frames.saturating_sub(1));
                 self.decks[deck].seek_smoothed(clamped);
                 smoothed_seek[deck] = Some(clamped);
@@ -3577,7 +3842,8 @@ impl Dsp {
                 );
             DeckClockInput {
                 analysis: if live || thru { None } else { analyses[deck] },
-                position_seconds: self.decks[deck].position() / f64::from(ENGINE_RATE),
+                position_seconds: self.decks[deck].position()
+                    / f64::from(tracks[deck].map_or(ENGINE_RATE, Track::sample_rate)),
                 playback_rate: self.decks[deck].playback_rate(),
                 playing: (transports[deck].playing || dvs_running) && !live && !thru,
                 master: params.get_bool(ParamId::DECK_MASTERS[deck]),
@@ -3603,8 +3869,7 @@ impl Dsp {
                 && !cue_seek_override[deck]
             {
                 let last_frame = track.frames().saturating_sub(1);
-                let frame =
-                    ((seconds * f64::from(ENGINE_RATE)).round().max(0.0) as u64).min(last_frame);
+                let frame = track.frame_at(seconds).min(last_frame);
                 self.decks[deck].seek_smoothed(frame);
                 clock_seek[deck] = Some(frame);
             }
@@ -3752,10 +4017,10 @@ impl Dsp {
         }
 
         let cue_frames: [u64; DECK_COUNT] = std::array::from_fn(|deck| {
-            let cue = (params.get(ParamId::DECK_CUE_POINTS[deck]) as f64 * f64::from(ENGINE_RATE))
-                .round()
-                .max(0.0) as u64;
-            tracks[deck].map_or(cue, |track| cue.min(track.frames().saturating_sub(1)))
+            let cue = params.get(ParamId::DECK_CUE_POINTS[deck]) as f64;
+            tracks[deck].map_or(0, |track| {
+                track.frame_at(cue).min(track.frames().saturating_sub(1))
+            })
         });
         for deck in 0..DECK_COUNT {
             let can_spin = !live_sources[deck] && tracks[deck].is_some();

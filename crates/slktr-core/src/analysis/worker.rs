@@ -27,9 +27,9 @@ const QUEUE_CAPACITY: usize = 8;
 /// decoding a track for playback.
 const BULK_DEFER_POLL_MS: u64 = 5;
 
-/// Analysis is capped at ten minutes of mono audio (28.8 million samples, about 115 MB) so a
-/// long DJ set cannot balloon memory on the worker thread. Tempo and key are stable enough
-/// from the first ten minutes.
+/// Analysis is capped at ten minutes of mono audio at 48 kHz (28.8 million samples, about 115 MB;
+/// about 10.9 minutes at 44.1 kHz) so a long DJ set cannot balloon memory on the worker thread.
+/// Tempo and key are stable enough from the first ten minutes.
 const MAX_MONO_SAMPLES: usize = ENGINE_RATE as usize * 600;
 
 /// About -80 dBFS: a track that never gets louder is treated as silent.
@@ -40,13 +40,42 @@ const SILENCE: f32 = 1.0e-4;
 const CONSTANT_GRID_TOLERANCE: f64 = 0.05;
 const CONSTANT_GRID_MIN_TOLERANCE_SECONDS: f64 = 0.015;
 
-/// One analysis job. `pcm` is the deck's interleaved 48 kHz stereo buffer when the track is
-/// already loaded; otherwise the worker decodes the file itself.
+/// One analysis job. `pcm` is the deck's interleaved stereo buffer at `pcm_sample_rate` when the
+/// track is already loaded; otherwise the worker decodes the file itself.
 #[derive(Clone, Debug)]
 pub struct AnalysisRequest {
     pub path: PathBuf,
     pub fingerprint: FileFingerprint,
     pub pcm: Option<Arc<[f32]>>,
+    /// The track's own sample rate for `pcm`. Zero means the default engine rate.
+    pub pcm_sample_rate: u32,
+}
+
+impl AnalysisRequest {
+    /// Builds a request. Pass the deck track's sample rate with its shared PCM, or zero when
+    /// there is no PCM or the rate is unknown.
+    pub fn new(
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        pcm: Option<Arc<[f32]>>,
+        pcm_sample_rate: u32,
+    ) -> Self {
+        Self {
+            path,
+            fingerprint,
+            pcm,
+            pcm_sample_rate,
+        }
+    }
+
+    /// Sample rate of the shared deck PCM.
+    fn effective_pcm_rate(&self) -> u32 {
+        if self.pcm_sample_rate == 0 {
+            ENGINE_RATE
+        } else {
+            self.pcm_sample_rate
+        }
+    }
 }
 
 /// One finished job. Failures carry the path and fingerprint so the caller can clear pending
@@ -588,11 +617,11 @@ fn analyze_request_with_control(
     if let Some(stop) = check_control(control) {
         return AnalysisRun::stopped(stop);
     }
-    // Deck PCM is always the whole track, at the engine rate.
+    // Deck PCM is always the whole track, at the deck track's own sample rate.
     if duration.is_none()
         && let Some(pcm) = &request.pcm
     {
-        *duration = decoded_seconds((pcm.len() / 2) as u64, ENGINE_RATE, false);
+        *duration = decoded_seconds((pcm.len() / 2) as u64, request.effective_pcm_rate(), false);
     }
     // The caller's fingerprint is authoritative for cache validity.
     tag_analysis.fingerprint = request.fingerprint;
@@ -671,7 +700,7 @@ fn analyze_audio(
     if let Some(stop) = check_control(control) {
         return Err(AudioAnalysisError::Stopped(stop));
     }
-    let mut sample_rate = ENGINE_RATE;
+    let mut sample_rate = request.effective_pcm_rate();
     let mono = match &request.pcm {
         Some(pcm) => {
             let mono = downmix_stereo(pcm);
@@ -1010,7 +1039,11 @@ mod tests {
     }
 
     fn click_track(seconds: f64, bpm: f64) -> Vec<f32> {
-        let rate = ENGINE_RATE as usize;
+        click_track_at(seconds, bpm, ENGINE_RATE)
+    }
+
+    fn click_track_at(seconds: f64, bpm: f64, sample_rate: u32) -> Vec<f32> {
+        let rate = sample_rate as usize;
         let frames = (seconds * rate as f64) as usize;
         let beat_frames = ((60.0 / bpm) * rate as f64).round() as usize;
         let mut samples = vec![0.0f32; frames * 2];
@@ -1101,6 +1134,7 @@ mod tests {
                 path: path.clone(),
                 fingerprint: fingerprint(),
                 pcm: Some(pcm),
+                pcm_sample_rate: ENGINE_RATE,
             },
             false,
         );
@@ -1147,6 +1181,53 @@ mod tests {
         assert_eq!(worker.pending(), 0);
         assert!(!worker.busy());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn deck_pcm_at_44_1_and_48_khz_gives_the_same_tempo_and_grid() {
+        let mut worker = AnalysisWorker::new();
+        let mut results = Vec::new();
+        for rate in [44_100u32, 48_000] {
+            // No file on disk, so the length can only come from the deck PCM and its rate.
+            let path = PathBuf::from(format!("deck-rate-{rate}.wav"));
+            let pcm: Arc<[f32]> = Arc::from(click_track_at(4.0, 120.0, rate).into_boxed_slice());
+            enqueue(
+                &mut worker,
+                AnalysisRequest::new(path, fingerprint(), Some(pcm), rate),
+                false,
+            );
+            let outcome = recv_outcome(&worker, Duration::from_secs(120));
+            assert!(
+                outcome
+                    .duration
+                    .is_some_and(|seconds| (seconds - 4.0).abs() < 0.01),
+                "{rate} Hz: duration {:?}",
+                outcome.duration
+            );
+            let analysis = outcome
+                .result
+                .expect("the synthetic click track should analyze");
+            let bpm = analysis
+                .bpm
+                .expect("a 120 BPM click track should yield a tempo");
+            let grid = analysis.beat_grid.expect("a tempo should come with a grid");
+            assert!(
+                (0.0..0.25).contains(&grid.first_beat_seconds),
+                "{rate} Hz: first beat at {} s",
+                grid.first_beat_seconds
+            );
+            results.push((bpm, grid.first_beat_seconds));
+        }
+        let (bpm_44, beat_44) = results[0];
+        let (bpm_48, beat_48) = results[1];
+        assert!(
+            (bpm_44 - bpm_48).abs() <= 2.0,
+            "BPM differs between sample rates: {bpm_44} vs {bpm_48}"
+        );
+        assert!(
+            (beat_44 - beat_48).abs() <= 0.02,
+            "grid offset differs between sample rates: {beat_44} vs {beat_48}"
+        );
     }
 
     #[test]
@@ -1240,6 +1321,7 @@ mod tests {
                 path: path.clone(),
                 fingerprint: fingerprint(),
                 pcm: Some(pcm),
+                pcm_sample_rate: ENGINE_RATE,
             },
             false,
         );
@@ -1292,6 +1374,7 @@ mod tests {
                 path: path.clone(),
                 fingerprint: fingerprint(),
                 pcm: Some(pcm),
+                pcm_sample_rate: ENGINE_RATE,
             },
             false,
         );
@@ -1410,6 +1493,7 @@ mod tests {
                 path: bulk_path.clone(),
                 fingerprint: fingerprint(),
                 pcm: Some(Arc::clone(&pcm)),
+                pcm_sample_rate: ENGINE_RATE,
             },
             true,
         );
@@ -1431,6 +1515,7 @@ mod tests {
                 path: bulk_path.clone(),
                 fingerprint: fingerprint(),
                 pcm: Some(Arc::clone(&pcm)),
+                pcm_sample_rate: ENGINE_RATE,
             },
             true,
         );
@@ -1440,6 +1525,7 @@ mod tests {
                 path: regular_path.clone(),
                 fingerprint: fingerprint(),
                 pcm: Some(pcm),
+                pcm_sample_rate: ENGINE_RATE,
             },
             false,
         );
@@ -1465,6 +1551,7 @@ mod tests {
             path: "busy.wav".into(),
             fingerprint: fingerprint(),
             pcm: None,
+            pcm_sample_rate: ENGINE_RATE,
         };
         assert!(worker.submit_bulk(request).is_err());
         worker.cancel_bulk();
@@ -1481,6 +1568,7 @@ mod tests {
                 path: regular_path.clone(),
                 fingerprint: fingerprint(),
                 pcm: None,
+                pcm_sample_rate: ENGINE_RATE,
             }]),
             bulk: VecDeque::from([BulkRequest {
                 generation: 0,
@@ -1488,6 +1576,7 @@ mod tests {
                     path: bulk_path.clone(),
                     fingerprint: fingerprint(),
                     pcm: None,
+                    pcm_sample_rate: ENGINE_RATE,
                 },
             }]),
             generation: 0,
@@ -1558,6 +1647,7 @@ mod tests {
                     modified_unix_ms: Some(1),
                 },
                 pcm: Some(Arc::clone(&pcm)),
+                pcm_sample_rate: ENGINE_RATE,
             });
             assert!(ok);
         }
@@ -1583,6 +1673,7 @@ mod tests {
             path: PathBuf::from("pool-cancelled.wav"),
             fingerprint: fingerprint(),
             pcm: Some(pcm),
+            pcm_sample_rate: ENGINE_RATE,
         }));
     }
 }

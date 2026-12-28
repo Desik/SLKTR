@@ -116,9 +116,12 @@ impl CaptureHost {
         let callback = TestCallback::default();
         let opened = callback.clone();
         let host = Self {
-            open: Box::new(move |_| {
+            open: Box::new(move |request| {
                 let (processor, control) = CaptureProcessor::new(CaptureFormat {
-                    sample_rate: ENGINE_RATE,
+                    sample_rate: {
+                        let rate = request.engine_rate;
+                        if rate == 0 { ENGINE_RATE } else { rate }
+                    },
                     channels: 2,
                 });
                 *opened.lock().unwrap() = Some(processor);
@@ -146,9 +149,12 @@ impl CaptureHost {
                     sample_rate: ENGINE_RATE,
                 }]
             }),
-            open: Box::new(|_| {
+            open: Box::new(|request| {
                 let (processor, control) = CaptureProcessor::new(CaptureFormat {
-                    sample_rate: ENGINE_RATE,
+                    sample_rate: {
+                        let rate = request.engine_rate;
+                        if rate == 0 { ENGINE_RATE } else { rate }
+                    },
                     channels: 2,
                 });
                 Ok(OpenCapture {

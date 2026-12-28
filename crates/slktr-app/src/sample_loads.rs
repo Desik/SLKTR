@@ -115,11 +115,12 @@ impl State {
             return;
         };
         let file = path.clone();
+        let engine_rate = self.engine.sample_rate();
         let worker = std::thread::Builder::new()
             .name("pad-decode".into())
             .spawn(move || {
                 let _decode_guard = PlaybackDecodeGuard::enter();
-                Track::from_file(file)
+                Track::decode_file_at(file, engine_rate, || false).map(|decoded| decoded.track)
             });
         self.status = match worker {
             Ok(worker) => {

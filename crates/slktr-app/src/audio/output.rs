@@ -19,7 +19,7 @@
 use super::devices::{self, Scope};
 use super::engine::{CUE_ROUTE_MAIN_CH34, Dsp, Shared};
 use super::graph::{CueReceiver, cue_ring};
-use super::track::ENGINE_RATE;
+use super::track::{ENGINE_RATE, ENGINE_RATES};
 use crate::params::ParamId;
 use crate::preset::PhonesOutput;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -127,7 +127,11 @@ pub fn supports_main_ch34(device_name: Option<&str>, headless: bool) -> bool {
         Some(name) => devices::find_output_device(&DeviceRef::from_name(name)),
         None => devices::default_output_device(),
     };
-    endpoint.is_some_and(|endpoint| max_main_channels(&endpoint) >= 4)
+    endpoint.is_some_and(|endpoint| {
+        ENGINE_RATES
+            .iter()
+            .any(|rate| max_main_channels(&endpoint, *rate) >= 4)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -145,25 +149,25 @@ fn format_rank(format: SampleFormat) -> Option<u8> {
     }
 }
 
-/// Highest usable channel count at the engine rate. The mixer runs at that rate only, so the main
-/// device must too.
-fn max_main_channels(device: &cpal::Device) -> u16 {
+/// Highest usable channel count at `engine_rate`. The mixer runs at the main device's rate.
+fn max_main_channels(device: &cpal::Device, engine_rate: u32) -> u16 {
     device
         .supported_output_configs()
         .into_iter()
         .flatten()
         .filter(|range| {
             format_rank(range.sample_format()).is_some()
-                && (range.min_sample_rate()..=range.max_sample_rate()).contains(&ENGINE_RATE)
+                && (range.min_sample_rate()..=range.max_sample_rate()).contains(&engine_rate)
         })
         .map(|range| range.channels())
         .max()
         .unwrap_or(0)
 }
 
-/// Selects the smallest channel count that holds `min_channels` at the engine rate.
+/// Selects the smallest channel count that holds `min_channels` at `engine_rate`.
 fn select_main_config(
     device: &cpal::Device,
+    engine_rate: u32,
     min_channels: u16,
     buffer_frames: Option<u32>,
 ) -> Result<(cpal::StreamConfig, SampleFormat), String> {
@@ -172,13 +176,13 @@ fn select_main_config(
         .map_err(|error| error.to_string())?
         .filter(|range| {
             range.channels() >= min_channels
-                && (range.min_sample_rate()..=range.max_sample_rate()).contains(&ENGINE_RATE)
+                && (range.min_sample_rate()..=range.max_sample_rate()).contains(&engine_rate)
         })
         .filter_map(|range| Some((format_rank(range.sample_format())?, range)))
         .min_by_key(|(rank, range)| (range.channels(), *rank));
     let Some((_, range)) = best else {
         return Err(format!(
-            "no {min_channels}-channel configuration at {ENGINE_RATE} Hz"
+            "no {min_channels}-channel configuration at {engine_rate} Hz"
         ));
     };
     let buffer_size = buffer_frames.map_or(cpal::BufferSize::Default, |frames| {
@@ -190,7 +194,8 @@ fn select_main_config(
     Ok((
         cpal::StreamConfig {
             channels: range.channels(),
-            sample_rate: ENGINE_RATE,
+            // Always explicit: never leave the rate to the driver or to `cpal`.
+            sample_rate: engine_rate,
             buffer_size,
         },
         range.sample_format(),
@@ -207,6 +212,7 @@ fn holds_pair(pair: ChannelPair, channels: u16) -> bool {
 /// run at any rate; `CueReceiver` resamples from the engine rate.
 fn select_separate_config(
     device: &cpal::Device,
+    engine_rate: u32,
     pair: ChannelPair,
 ) -> Result<(cpal::StreamConfig, SampleFormat), String> {
     let best = device
@@ -217,12 +223,12 @@ fn select_separate_config(
         })
         .filter_map(|range| {
             let rank = format_rank(range.sample_format())?;
-            let rate = ENGINE_RATE.clamp(range.min_sample_rate(), range.max_sample_rate());
+            let rate = engine_rate.clamp(range.min_sample_rate(), range.max_sample_rate());
             Some((range.channels(), rate, rank, range.sample_format()))
         })
         // Stereo beats mono, then fewer spare channels, then the closest rate.
         .min_by_key(|(channels, rate, rank, _)| {
-            (*channels == 1, *channels, rate.abs_diff(ENGINE_RATE), *rank)
+            (*channels == 1, *channels, rate.abs_diff(engine_rate), *rank)
         });
     let (channels, sample_rate, format) = match best {
         Some((channels, rate, _, format)) => (channels, rate, format),
@@ -422,6 +428,17 @@ impl Drop for RenderLease {
                 drop(error.into_inner());
             }
         }
+    }
+}
+
+impl RenderCore {
+    /// Moves the mixer to `rate` while no stream owns it.
+    fn retune(&mut self, shared: &Shared, rate: u32) {
+        if self.dsp.sample_rate() != rate {
+            self.dsp.set_sample_rate(rate);
+            self.matrix.set_sample_rate(rate);
+        }
+        shared.publish_sample_rate(rate);
     }
 }
 
@@ -689,8 +706,8 @@ struct RuneOpened {
     idle: Option<Box<RenderCore>>,
 }
 
-fn rune_spec() -> AudioOutputSpec {
-    AudioOutputSpec::new(rune::SampleFormat::F32, ENGINE_RATE, 2)
+fn rune_spec(sample_rate: u32) -> AudioOutputSpec {
+    AudioOutputSpec::new(rune::SampleFormat::F32, sample_rate, 2)
 }
 
 fn rune_render_spec(
@@ -698,11 +715,12 @@ fn rune_render_spec(
     core: Box<RenderCore>,
     control: Arc<RampControl>,
 ) -> (AudioOutputSpec, DspReturn) {
+    let sample_rate = core.dsp.sample_rate();
     let (lease, retire) = RenderLease::new(StreamDsp { shared, core });
     // Rune asks for a shared callback. Only its one render thread ever locks this, so the lock
     // always succeeds and never waits.
     let lease = Mutex::new(lease);
-    let output_ramp = OutputRamp::new(ENGINE_RATE);
+    let output_ramp = OutputRamp::new(sample_rate);
     let render = move |output: &mut [f32], info: rune::AudioRenderInfo| {
         let channels = usize::from(info.channels()).max(1);
         if output_ramp.is_silent() {
@@ -716,7 +734,7 @@ fn rune_render_spec(
         }
         output.len() / channels
     };
-    let spec = rune_spec()
+    let spec = rune_spec(sample_rate)
         .target_latency(Duration::from_millis(12))
         .app_name("SLKTR")
         .stream_name("SLKTR dub engine")
@@ -738,54 +756,92 @@ fn open_default_sink(spec: AudioOutputSpec) -> Result<AudioOutput, rune::AudioOu
     AudioOutput::open(spec)
 }
 
+/// The rate a routing asks for. `None`, and a rate the engine lacks, mean the default.
+pub(crate) fn chosen_rate(routing: &AudioRoutingConfig) -> u32 {
+    routing
+        .sample_rate
+        .filter(|rate| ENGINE_RATES.contains(rate))
+        .unwrap_or(ENGINE_RATE)
+}
+
+fn rate_name(rate: u32) -> String {
+    format!("{} kHz", f64::from(rate) / 1000.0)
+}
+
+/// The engine rates to try, starting with `rate`.
+fn rates_from(rate: u32) -> [u32; 2] {
+    let [low, high] = ENGINE_RATES;
+    if rate == low {
+        [low, high]
+    } else {
+        [high, low]
+    }
+}
+
+/// Opens System Default at `rate`, or at the other engine rate when the device refuses that one.
+/// Without a device the mixer runs on a silent clock, so the app still works.
 fn open_rune_default(
     shared: Arc<Shared>,
-    core: Box<RenderCore>,
+    mut core: Box<RenderCore>,
     ramp: Arc<RampControl>,
+    rate: u32,
 ) -> RuneOpened {
-    let (spec, retire) = rune_render_spec(shared.clone(), core, Arc::clone(&ramp));
-    let error = match open_default_sink(spec) {
-        Ok(output) => {
-            output.play();
-            return RuneOpened {
-                output,
-                note: "Audio engine running".to_owned(),
-                silent: false,
-                retire: Some(retire),
-                idle: None,
-            };
-        }
-        Err(error) => error.to_string(),
-    };
-    let mut note = format!("Audio unavailable: {error}");
-    let mut idle = None;
-    if let Some(core) = recover_core(&retire) {
-        // Keep the mixer running on a silent clock, so the app still works without a device.
-        let (spec, retire) = rune_render_spec(shared, core, ramp);
-        match AudioOutput::open_silent(spec) {
+    let rates = rates_from(rate);
+    let mut problem = String::new();
+    for rate in rates {
+        core.retune(&shared, rate);
+        let (spec, retire) = rune_render_spec(shared.clone(), core, Arc::clone(&ramp));
+        match open_default_sink(spec) {
             Ok(output) => {
                 output.play();
                 return RuneOpened {
                     output,
-                    note: format!("Silent output: {error}"),
-                    silent: true,
+                    note: "Audio engine running".to_owned(),
+                    silent: false,
                     retire: Some(retire),
                     idle: None,
                 };
             }
-            Err(error) => {
-                note = format!("Audio unavailable: {error}");
-                idle = recover_core(&retire);
+            Err(error) if problem.is_empty() => problem = error.to_string(),
+            Err(_) => {}
+        }
+        let Some(recovered) = recover_core(&retire) else {
+            return RuneOpened::dead(format!("Audio unavailable: {problem}"), None);
+        };
+        core = recovered;
+    }
+    core.retune(&shared, rates[0]);
+    let (spec, retire) = rune_render_spec(shared, core, ramp);
+    match AudioOutput::open_silent(spec) {
+        Ok(output) => {
+            output.play();
+            RuneOpened {
+                output,
+                note: format!("Silent output: {problem}"),
+                silent: true,
+                retire: Some(retire),
+                idle: None,
             }
         }
+        Err(error) => {
+            RuneOpened::dead(format!("Audio unavailable: {error}"), recover_core(&retire))
+        }
     }
-    RuneOpened {
-        output: AudioOutput::open_silent(rune_spec().on_render(|output, _| output.len() / 2))
+}
+
+impl RuneOpened {
+    /// Nothing plays; `idle` is the mixer, when it could be saved.
+    fn dead(note: String, idle: Option<Box<RenderCore>>) -> Self {
+        Self {
+            output: AudioOutput::open_silent(
+                rune_spec(ENGINE_RATE).on_render(|output, _| output.len() / 2),
+            )
             .expect("the silent audio sink is always available"),
-        note,
-        silent: true,
-        retire: None,
-        idle,
+            note,
+            silent: true,
+            retire: None,
+            idle,
+        }
     }
 }
 
@@ -934,6 +990,8 @@ pub(crate) struct OutputController {
     hotplug: HotplugState,
     headless: bool,
     automatic_fallback: bool,
+    /// The rate the mixer runs at now, set whenever a main stream opens.
+    engine_rate: u32,
     last_generation: u64,
 
     main: Option<MainStream>,
@@ -982,6 +1040,7 @@ impl OutputController {
             hotplug: HotplugState::Lost,
             headless: false,
             automatic_fallback: false,
+            engine_rate: ENGINE_RATE,
             last_generation: 0,
             main: None,
             cue: None,
@@ -1039,7 +1098,8 @@ impl OutputController {
         self.open_wanted(&shared);
     }
 
-    /// Opens the saved routing at launch: every device by its ID, with its pair, buffer and booth.
+    /// Opens the saved routing at launch: every device by its ID, with its rate, pair, buffer and
+    /// booth.
     pub(crate) fn open_saved(&mut self, shared: Arc<Shared>, routing: AudioRoutingConfig) {
         self.wanted = if routing.validate().is_ok() {
             routing
@@ -1093,6 +1153,11 @@ impl OutputController {
         self.update_state();
     }
 
+    /// The rate the user chose. An old or damaged setting means the default.
+    pub(crate) fn wanted_rate(&self) -> u32 {
+        chosen_rate(&self.wanted)
+    }
+
     /// System Default: `cpal` when extra channels or a buffer size are wanted, otherwise Rune.
     fn open_system_default(&mut self, shared: &Arc<Shared>) {
         let mut problem = None;
@@ -1100,7 +1165,8 @@ impl OutputController {
             && let Some(endpoint) = devices::default_output_device()
         {
             let device = devices::device_ref(&endpoint);
-            let plan = self.plan_for(device.as_ref(), max_main_channels(&endpoint));
+            let rate = self.main_rates(&endpoint)[0];
+            let plan = self.plan_for(device.as_ref(), max_main_channels(&endpoint, rate));
             if plan.required_channels() > 2 || self.wanted.buffer_frames.is_some() {
                 match self.open_cpal_main(shared, &endpoint, false) {
                     Ok(()) => return,
@@ -1182,17 +1248,51 @@ impl OutputController {
 
     // --- Main stream ---
 
+    /// The engine rates to try on `endpoint`: the chosen one first, unless only the other is
+    /// supported.
+    fn main_rates(&self, endpoint: &cpal::Device) -> [u32; 2] {
+        let [chosen, other] = rates_from(self.wanted_rate());
+        if max_main_channels(endpoint, chosen) == 0 && max_main_channels(endpoint, other) > 0 {
+            [other, chosen]
+        } else {
+            [chosen, other]
+        }
+    }
+
+    /// Opens the main device at the chosen rate, or at the other one when it refuses that.
     fn open_cpal_main(
         &mut self,
         shared: &Arc<Shared>,
         endpoint: &cpal::Device,
         named: bool,
     ) -> Result<(), String> {
+        let [first, second] = self.main_rates(endpoint);
+        let Err(error) = self.open_cpal_main_at(shared, endpoint, named, first) else {
+            return Ok(());
+        };
+        // Some drivers list a rate and then refuse it, such as one that follows another program.
+        eprintln!("slktr audio: output refused {}: {error}", rate_name(first));
+        self.open_cpal_main_at(shared, endpoint, named, second)
+            .map_err(|_| error)
+    }
+
+    fn open_cpal_main_at(
+        &mut self,
+        shared: &Arc<Shared>,
+        endpoint: &cpal::Device,
+        named: bool,
+        rate: u32,
+    ) -> Result<(), String> {
         let device = devices::device_ref(endpoint);
         let needed = self
-            .plan_for(device.as_ref(), max_main_channels(endpoint))
+            .plan_for(device.as_ref(), max_main_channels(endpoint, rate))
             .required_channels();
-        let (mut config, format) = select_main_config(endpoint, needed, self.wanted.buffer_frames)?;
+        let (mut config, format) =
+            select_main_config(endpoint, rate, needed, self.wanted.buffer_frames)?;
+        if let Some(core) = self.idle.as_mut() {
+            core.retune(shared, rate);
+        }
+        self.engine_rate = rate;
         // The first block can render before this function returns, so the plan goes first.
         self.set_plan(self.plan_for(device.as_ref(), config.channels))?;
 
@@ -1241,6 +1341,14 @@ impl OutputController {
             Some(pair) => format!("OUT {name} (Main Ch {pair})"),
             None => format!("OUT {name}"),
         };
+        if rate != self.wanted_rate() {
+            self.note = format!(
+                "{} at {}, because it did not accept {}",
+                self.note,
+                rate_name(rate),
+                rate_name(self.wanted_rate())
+            );
+        }
         self.main = Some(MainStream {
             backend: Backend::Cpal(stream),
             generation,
@@ -1265,7 +1373,8 @@ impl OutputController {
             return;
         };
         let ramp = Arc::new(RampControl::new());
-        let opened = open_rune_default(shared.clone(), core, Arc::clone(&ramp));
+        let opened = open_rune_default(shared.clone(), core, Arc::clone(&ramp), self.wanted_rate());
+        self.engine_rate = shared.sample_rate();
         self.main_retire = opened.retire;
         self.idle = opened.idle;
         self.note = opened.note;
@@ -1391,7 +1500,8 @@ impl OutputController {
         let endpoint =
             devices::find_output_device(device).ok_or_else(|| "device not found".to_owned())?;
         let device = devices::device_ref(&endpoint).unwrap_or_else(|| device.clone());
-        let (config, format) = select_separate_config(&endpoint, pair)?;
+        let engine_rate = self.engine_rate;
+        let (config, format) = select_separate_config(&endpoint, engine_rate, pair)?;
         let reopening = self.separate(role).as_ref();
         if reopening.is_some_and(|stream| stream.device == device) {
             // Some drivers cannot open one device twice.
@@ -1401,7 +1511,7 @@ impl OutputController {
         let health = Arc::new(StreamHealth::default());
         let ramp = Arc::new(RampControl::new());
         let (producer, consumer) = cue_ring();
-        let mut receiver = CueReceiver::with_pair(consumer, ENGINE_RATE, config.sample_rate, pair);
+        let mut receiver = CueReceiver::with_pair(consumer, engine_rate, config.sample_rate, pair);
         let channels = usize::from(config.channels);
         let stream = start_stream(
             &endpoint,
@@ -1676,11 +1786,15 @@ impl OutputController {
         config: AudioRoutingConfig,
     ) -> Result<(), String> {
         config.validate()?;
-        if let Some(rate) = config.sample_rate.filter(|rate| *rate != ENGINE_RATE) {
+        if let Some(rate) = config
+            .sample_rate
+            .filter(|rate| !ENGINE_RATES.contains(rate))
+        {
             return Err(format!(
-                "sample rate {rate} Hz is not supported; the engine runs at {ENGINE_RATE} Hz"
+                "sample rate {rate} Hz is not supported; the engine runs at 44100 or 48000 Hz"
             ));
         }
+        // APPLY is the user's go-ahead to load a driver that failed at launch.
         let restarts_main = self.restarts_main(&config);
         let old = std::mem::replace(&mut self.wanted, config);
         self.matrix.set_booth_gain(self.wanted.booth_gain_linear());
@@ -1714,6 +1828,7 @@ impl OutputController {
         !self.main_plays_on(config.master.device.as_ref())
             || config.master != self.wanted.master
             || config.buffer_frames != self.wanted.buffer_frames
+            || chosen_rate(config) != self.wanted_rate()
             || on_main(config) != on_main(&self.wanted)
     }
 
@@ -1985,7 +2100,8 @@ mod tests {
         output.wanted.cue = cue_from_phones(PhonesOutput::Device("phones".into()));
         output.cue = Some(SeparateStream {
             _backend: Backend::Rune(
-                AudioOutput::open_silent(rune_spec().on_render(|out, _| out.len() / 2)).unwrap(),
+                AudioOutput::open_silent(rune_spec(ENGINE_RATE).on_render(|out, _| out.len() / 2))
+                    .unwrap(),
             ),
             generation: 7,
             health: health.clone(),
