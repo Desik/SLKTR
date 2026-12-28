@@ -1,23 +1,29 @@
-//! Optional harness for recorded real-vinyl DVS fixtures.
+//! Optional harness for recorded real-vinyl DVS fixtures, plus synthetic self-tests.
 //!
-//! These tests are ignored by default because they need WAV recordings that are not shipped in
-//! the repository. Point `SLKTR_DVS_FIXTURE_DIR` at a folder that holds them (or place them in
-//! `target/dvs-fixtures/`), then run:
+//! The four fixture tests are ignored by default because they need WAV recordings that are not
+//! shipped in the repository. They run and exit through the helper script, which applies the test
+//! thread limit and a temporary settings folder, and points the harness at the folder that holds
+//! the recordings:
 //!
 //! ```text
-//! cargo test -p slktr-core --test dvs_wav_fixtures -- --ignored --nocapture
+//! pwsh -NoProfile -File scripts/verify.ps1 -DvsFixtures <folder>
 //! ```
 //!
 //! Expected files: `clean_playback.wav`, `scratch.wav`, `needle_drop.wav`, `worn_noisy.wav`
 //! (stereo 44.1/48/88.2/96 kHz PCM or 32-bit float WAV).
+//!
+//! The `synthetic_*` tests are normal tests that run with the rest of the suite. Their signals
+//! are generated timecode, not recordings of real vinyl. They write short WAV files to a
+//! temporary folder, load them with the same loader, and run the same four checks.
 
 #![forbid(unsafe_code)]
 
 use slktr_core::audio::deck::DeckDrive;
 use slktr_core::audio::dvs::{
     DvsBlock, DvsDeckSettings, DvsDecoder, DvsDriveAction, DvsMachine, DvsMachineState, DvsMode,
-    DvsStepInput, LfsrTable, LockState, PhonoEq, TimecodeId,
+    DvsStepInput, LfsrTable, LockState, PhonoEq, TimecodeFormat, TimecodeId,
 };
+use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 
 /// The DVS state machine measures block lengths in 48 kHz engine frames.
@@ -115,15 +121,16 @@ struct Fixture {
 
 const README_HINT: &str = "Expected a stereo 44.1/48/88.2/96 kHz PCM or 32-bit float WAV fixture.";
 
-/// Loads `name` from the fixture folder. A missing file prints a clear skip message and returns
-/// `None`, so running the ignored tests without recordings passes with guidance instead of
-/// failing. A file that exists but has the wrong format fails with a clear hint.
-fn load_fixture(name: &str) -> Option<Fixture> {
-    let path = fixture_dir().join(name);
+/// Loads `name` from the fixture folder `folder`. A missing file prints a clear message that the
+/// recording was NOT tested and returns `None`, so the ignored tests report a skip with guidance
+/// instead of failing. A file that exists but has the wrong format fails with a clear hint.
+fn load_fixture(folder: &Path, name: &str) -> Option<Fixture> {
+    let path = folder.join(name);
     if !path.is_file() {
         eprintln!(
-            "SKIP {name}: no fixture at {}.\n  Set SLKTR_DVS_FIXTURE_DIR to the folder that \
-             holds your recorded control-vinyl WAV fixtures.",
+            "SKIP {name}: no fixture at {}.\n  This recording was NOT tested. Set \
+             SLKTR_DVS_FIXTURE_DIR to the folder that holds your recorded control-vinyl WAV \
+             fixtures.",
             path.display()
         );
         return None;
@@ -370,19 +377,14 @@ fn panic_without_lock(fixture: &Fixture, run: &FixtureRun, settings: &DvsDeckSet
     );
 }
 
-// ── Ignored fixture tests ───────────────────────────────────────────────────────────────────
+// ── Fixture checks (shared by the ignored tests and the synthetic self-tests) ──────────────
 
-#[test]
-#[ignore = "needs clean_playback.wav in SLKTR_DVS_FIXTURE_DIR"]
-fn clean_playback_locks_and_tracks_nominal_pitch() {
-    let Some(fixture) = load_fixture("clean_playback.wav") else {
-        return;
-    };
-    let settings = base_settings(DvsMode::Abs);
-    let run = run_fixture(&fixture, settings);
+/// Checks steady forward playback in ABS mode: lock, speed, decoded position and playhead.
+fn check_clean_playback(fixture: &Fixture, settings: DvsDeckSettings) {
+    let run = run_fixture(fixture, settings);
     assert_run_finite(&run);
     assert_min_duration(
-        &fixture,
+        fixture,
         3.0,
         "at least 5 s of steady forward playback at the record's nominal speed",
     );
@@ -392,7 +394,7 @@ fn clean_playback_locks_and_tracks_nominal_pitch() {
         .iter()
         .position(|block| block.dvs.lock == LockState::Locked)
     else {
-        panic_without_lock(&fixture, &run, &settings);
+        panic_without_lock(fixture, &run, &settings);
     };
     let lock_seconds = run.blocks[first_lock].start_seconds;
     assert!(
@@ -562,17 +564,12 @@ fn clean_playback_locks_and_tracks_nominal_pitch() {
     );
 }
 
-#[test]
-#[ignore = "needs scratch.wav in SLKTR_DVS_FIXTURE_DIR"]
-fn scratch_recovers_lock_and_returns_to_nominal_speed() {
-    let Some(fixture) = load_fixture("scratch.wav") else {
-        return;
-    };
-    let settings = base_settings(DvsMode::Rel);
-    let run = run_fixture(&fixture, settings);
+/// Checks a scratch in REL mode: backward strokes are seen, then the end is steady forward.
+fn check_scratch_recovery(fixture: &Fixture, settings: DvsDeckSettings) {
+    let run = run_fixture(fixture, settings);
     assert_run_finite(&run);
     assert_min_duration(
-        &fixture,
+        fixture,
         3.0,
         "about 1 s of steady playback, several back-and-forth scratches, then at least 2 s of \
          steady forward playback",
@@ -666,17 +663,12 @@ fn scratch_recovers_lock_and_returns_to_nominal_speed() {
     }
 }
 
-#[test]
-#[ignore = "needs needle_drop.wav in SLKTR_DVS_FIXTURE_DIR"]
-fn needle_drop_relocks_after_position_jump_and_abs_seeks() {
-    let Some(fixture) = load_fixture("needle_drop.wav") else {
-        return;
-    };
-    let settings = base_settings(DvsMode::Abs);
-    let run = run_fixture(&fixture, settings);
+/// Checks a needle move in ABS mode: position jump, relock, seek and final tracking.
+fn check_needle_drop(fixture: &Fixture, settings: DvsDeckSettings) {
+    let run = run_fixture(fixture, settings);
     assert_run_finite(&run);
     assert_min_duration(
-        &fixture,
+        fixture,
         3.0,
         "about 1 s of steady playback, a needle lift and drop at least 5 s away, then at least \
          2 s of steady playback",
@@ -809,14 +801,9 @@ fn needle_drop_relocks_after_position_jump_and_abs_seeks() {
     );
 }
 
-#[test]
-#[ignore = "needs worn_noisy.wav in SLKTR_DVS_FIXTURE_DIR"]
-fn worn_noisy_fixture_is_handled_gracefully() {
-    let Some(fixture) = load_fixture("worn_noisy.wav") else {
-        return;
-    };
-    let settings = base_settings(DvsMode::Rel);
-    let run = run_fixture(&fixture, settings);
+/// Checks a worn or noisy groove in REL mode: bounded values and no runaway drive.
+fn check_worn_noisy(fixture: &Fixture, settings: DvsDeckSettings) {
+    let run = run_fixture(fixture, settings);
     assert_run_finite(&run);
 
     let total = run.blocks.len();
@@ -877,4 +864,405 @@ fn worn_noisy_fixture_is_handled_gracefully() {
             fixture.path.display()
         );
     }
+}
+
+// ── Ignored recorded-fixture tests ─────────────────────────────────────────────────────────
+
+#[test]
+#[ignore = "needs clean_playback.wav in SLKTR_DVS_FIXTURE_DIR"]
+fn clean_playback_locks_and_tracks_nominal_pitch() {
+    let Some(fixture) = load_fixture(&fixture_dir(), "clean_playback.wav") else {
+        return;
+    };
+    check_clean_playback(&fixture, base_settings(DvsMode::Abs));
+}
+
+#[test]
+#[ignore = "needs scratch.wav in SLKTR_DVS_FIXTURE_DIR"]
+fn scratch_recovers_lock_and_returns_to_nominal_speed() {
+    let Some(fixture) = load_fixture(&fixture_dir(), "scratch.wav") else {
+        return;
+    };
+    check_scratch_recovery(&fixture, base_settings(DvsMode::Rel));
+}
+
+#[test]
+#[ignore = "needs needle_drop.wav in SLKTR_DVS_FIXTURE_DIR"]
+fn needle_drop_relocks_after_position_jump_and_abs_seeks() {
+    let Some(fixture) = load_fixture(&fixture_dir(), "needle_drop.wav") else {
+        return;
+    };
+    check_needle_drop(&fixture, base_settings(DvsMode::Abs));
+}
+
+#[test]
+#[ignore = "needs worn_noisy.wav in SLKTR_DVS_FIXTURE_DIR"]
+fn worn_noisy_fixture_is_handled_gracefully() {
+    let Some(fixture) = load_fixture(&fixture_dir(), "worn_noisy.wav") else {
+        return;
+    };
+    check_worn_noisy(&fixture, base_settings(DvsMode::Rel));
+}
+
+// ── Synthetic self-tests ───────────────────────────────────────────────────────────────────
+//
+// Everything below is generated timecode, not a recording of real vinyl. The tests prove that
+// the WAV loader and the four fixture checks work, at the rates and sample formats the harness
+// accepts. They never read SLKTR_DVS_* settings and delete their temporary files on exit.
+
+/// Sample format of a synthetic WAV fixture.
+#[derive(Clone, Copy)]
+enum PcmFormat {
+    Int16,
+    Int24,
+    Float32,
+}
+
+/// A temporary folder that is removed when it goes out of scope.
+struct TempFixtureDir {
+    path: PathBuf,
+}
+
+impl TempFixtureDir {
+    fn new(tag: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("slktr-dvs-synthetic-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temporary fixture folder");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Writes already generated interleaved stereo frames as a WAV file.
+fn write_wav(path: &Path, sample_rate: u32, format: PcmFormat, frames: &[[f64; 2]]) {
+    let (bits_per_sample, sample_format) = match format {
+        PcmFormat::Int16 => (16, hound::SampleFormat::Int),
+        PcmFormat::Int24 => (24, hound::SampleFormat::Int),
+        PcmFormat::Float32 => (32, hound::SampleFormat::Float),
+    };
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate,
+        bits_per_sample,
+        sample_format,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).expect("create synthetic fixture WAV");
+    match format {
+        PcmFormat::Int16 | PcmFormat::Int24 => {
+            let full_scale = ((1_i64 << (bits_per_sample - 1)) - 1) as f64;
+            for &[left, right] in frames {
+                for sample in [left, right] {
+                    let value = (sample.clamp(-1.0, 1.0) * full_scale).round() as i32;
+                    writer
+                        .write_sample(value)
+                        .expect("write synthetic PCM sample");
+                }
+            }
+        }
+        PcmFormat::Float32 => {
+            for &[left, right] in frames {
+                for sample in [left, right] {
+                    writer
+                        .write_sample(sample as f32)
+                        .expect("write synthetic float sample");
+                }
+            }
+        }
+    }
+    writer.finalize().expect("finish synthetic fixture WAV");
+}
+
+/// Generated Serato Vinyl A timecode, like `Turntable` in the app's source tests: one carrier
+/// cycle per LFSR bit, amplitude 0.5 for a `1` bit and 0.25 for a `0` bit, left = cos, right = sin.
+struct SyntheticRecord {
+    format: TimecodeFormat,
+    bits: Vec<bool>,
+    sample_rate: u32,
+    theta: f64,
+    amplitude: f64,
+}
+
+impl SyntheticRecord {
+    fn new(id: TimecodeId, sample_rate: u32, start_seconds: f64) -> Self {
+        let format = id.format();
+        let mut word = format.seed;
+        let mut bits = Vec::with_capacity(format.length as usize);
+        for _ in 0..format.length {
+            bits.push(word & 1 != 0);
+            word = LfsrTable::step_forward(word, format.bits, format.taps);
+        }
+        let mut record = Self {
+            format,
+            bits,
+            sample_rate,
+            theta: 0.0,
+            amplitude: 0.5,
+        };
+        record.drop_at(start_seconds);
+        record
+    }
+
+    fn carrier_hz(&self) -> f64 {
+        f64::from(self.format.carrier_hz)
+    }
+
+    fn drop_at(&mut self, seconds: f64) {
+        // The extra 0.3 of a cycle keeps phase away from zero, as in dvs_tests.rs.
+        self.theta = ((seconds * self.carrier_hz()).floor() + 0.3) * TAU;
+    }
+
+    fn frame(&mut self, velocity: f64) -> [f64; 2] {
+        let index = (self.theta / TAU).floor() as usize;
+        let one = *self
+            .bits
+            .get(index)
+            .expect("synthetic record ran past its length");
+        let envelope = self.amplitude * if one { 1.0 } else { 0.5 };
+        let (sin, cos) = self.theta.sin_cos();
+        self.theta += TAU * self.carrier_hz() * velocity / f64::from(self.sample_rate);
+        [envelope * cos, envelope * sin]
+    }
+
+    /// Generates frames at a fixed signed needle velocity.
+    fn frames_at(&mut self, seconds: f64, velocity: f64) -> Vec<[f64; 2]> {
+        let count = (seconds * f64::from(self.sample_rate)).round() as usize;
+        (0..count).map(|_| self.frame(velocity)).collect()
+    }
+}
+
+/// Fixed-seed xorshift64 noise source for the synthetic worn-record test.
+struct NoiseSource(u64);
+
+impl NoiseSource {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Uniform in `-1.0..1.0`.
+    fn bipolar(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1_u64 << 52) as f64 - 1.0
+    }
+}
+
+/// Deck settings for synthetic files: the generated format and the defaults, with no environment
+/// overrides.
+fn synthetic_settings(mode: DvsMode) -> DvsDeckSettings {
+    DvsDeckSettings {
+        mode,
+        format: TimecodeId::SeratoVinylA,
+        ..DvsDeckSettings::default()
+    }
+}
+
+/// Synthetic steady playback: 3.5 s forward from 5 s into the record.
+fn synthetic_clean_playback(sample_rate: u32) -> Vec<[f64; 2]> {
+    let mut record = SyntheticRecord::new(TimecodeId::SeratoVinylA, sample_rate, 5.0);
+    record.frames_at(3.5, 1.0)
+}
+
+/// Synthetic scratch: 0.6 s forward, 1.0 s of back-and-forth strokes (4 Hz, peak speed 2.5),
+/// then 2.5 s forward.
+fn synthetic_scratch(sample_rate: u32) -> Vec<[f64; 2]> {
+    let mut record = SyntheticRecord::new(TimecodeId::SeratoVinylA, sample_rate, 10.0);
+    let mut frames = record.frames_at(0.6, 1.0);
+    // Four full sine cycles end at speed 0, so the hand is ready for the forward run.
+    let stroke_seconds = 1.0;
+    let stroke_frames = (stroke_seconds * f64::from(sample_rate)).round() as usize;
+    for index in 0..stroke_frames {
+        let seconds = index as f64 / f64::from(sample_rate);
+        let velocity = 2.5 * (TAU * 4.0 * seconds).sin();
+        frames.push(record.frame(velocity));
+    }
+    frames.extend(record.frames_at(2.5, 1.0));
+    frames
+}
+
+/// Synthetic needle move: 0.8 s forward from 5 s, 0.15 s of silence with the needle lifted,
+/// then a drop at 35 s and 2.5 s forward.
+fn synthetic_needle_drop(sample_rate: u32) -> Vec<[f64; 2]> {
+    let mut record = SyntheticRecord::new(TimecodeId::SeratoVinylA, sample_rate, 5.0);
+    let mut frames = record.frames_at(0.8, 1.0);
+    let silent_frames = (0.15 * f64::from(sample_rate)).round() as usize;
+    frames.extend(std::iter::repeat_n([0.0, 0.0], silent_frames));
+    record.drop_at(35.0);
+    frames.extend(record.frames_at(2.5, 1.0));
+    frames
+}
+
+/// Synthetic worn playback: 2.5 s forward from 10 s with deterministic noise, small clicks and
+/// a slow level change.
+fn synthetic_worn_noisy(sample_rate: u32) -> Vec<[f64; 2]> {
+    let mut record = SyntheticRecord::new(TimecodeId::SeratoVinylA, sample_rate, 10.0);
+    let frame_count = (2.5 * f64::from(sample_rate)).round() as usize;
+    let mut noise = NoiseSource(0x9E37_79B9_7F4A_7C15);
+    // Uniform noise has an RMS of peak / sqrt(3). This puts it 30 dB below the carrier peak.
+    let noise_peak = 0.5 * 10.0_f64.powf(-30.0 / 20.0) * 3.0_f64.sqrt();
+    let mut next_click = sample_rate as usize / 10;
+    let mut click = 0.0_f64;
+    let mut frames = Vec::with_capacity(frame_count);
+    for index in 0..frame_count {
+        let seconds = index as f64 / f64::from(sample_rate);
+        let level = 0.9 + 0.15 * (TAU * 0.6 * seconds).sin();
+        let [left, right] = record.frame(1.0);
+        if index == next_click {
+            click = if noise.next() & 1 == 0 { 0.16 } else { -0.16 };
+            let gap = sample_rate as usize / 4
+                + noise.next() as usize % (sample_rate as usize / 8).max(1);
+            next_click += gap;
+        }
+        let click_now = click;
+        click *= 0.4;
+        frames.push([
+            left * level + click_now + noise_peak * noise.bipolar(),
+            right * level - 0.8 * click_now + noise_peak * noise.bipolar(),
+        ]);
+    }
+    frames
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_else(|| "<non-string panic>".to_owned())
+}
+
+#[test]
+fn synthetic_clean_playback_passes_the_fixture_check() {
+    let folder = TempFixtureDir::new("clean");
+    let sample_rate = 44_100;
+    let frames = synthetic_clean_playback(sample_rate);
+    write_wav(
+        &folder.path().join("clean_playback.wav"),
+        sample_rate,
+        PcmFormat::Int16,
+        &frames,
+    );
+    let fixture = load_fixture(folder.path(), "clean_playback.wav")
+        .expect("synthetic clean_playback.wav should load");
+    check_clean_playback(&fixture, synthetic_settings(DvsMode::Abs));
+}
+
+#[test]
+fn synthetic_scratch_passes_the_fixture_check() {
+    let folder = TempFixtureDir::new("scratch");
+    let sample_rate = 48_000;
+    let frames = synthetic_scratch(sample_rate);
+    write_wav(
+        &folder.path().join("scratch.wav"),
+        sample_rate,
+        PcmFormat::Int24,
+        &frames,
+    );
+    let fixture =
+        load_fixture(folder.path(), "scratch.wav").expect("synthetic scratch.wav should load");
+    check_scratch_recovery(&fixture, synthetic_settings(DvsMode::Rel));
+}
+
+#[test]
+fn synthetic_needle_drop_passes_the_fixture_check() {
+    let folder = TempFixtureDir::new("drop");
+    let sample_rate = 44_100;
+    let frames = synthetic_needle_drop(sample_rate);
+    write_wav(
+        &folder.path().join("needle_drop.wav"),
+        sample_rate,
+        PcmFormat::Float32,
+        &frames,
+    );
+    let fixture = load_fixture(folder.path(), "needle_drop.wav")
+        .expect("synthetic needle_drop.wav should load");
+    check_needle_drop(&fixture, synthetic_settings(DvsMode::Abs));
+}
+
+#[test]
+fn synthetic_worn_noisy_passes_the_fixture_check() {
+    let folder = TempFixtureDir::new("worn");
+    let sample_rate = 48_000;
+    let frames = synthetic_worn_noisy(sample_rate);
+    write_wav(
+        &folder.path().join("worn_noisy.wav"),
+        sample_rate,
+        PcmFormat::Int16,
+        &frames,
+    );
+    let fixture = load_fixture(folder.path(), "worn_noisy.wav")
+        .expect("synthetic worn_noisy.wav should load");
+    check_worn_noisy(&fixture, synthetic_settings(DvsMode::Rel));
+}
+
+#[test]
+fn synthetic_loader_skips_missing_and_refuses_mono_or_wrong_rate() {
+    let folder = TempFixtureDir::new("loader");
+
+    // A missing file returns None so the ignored tests can skip and the script can report it.
+    assert!(load_fixture(folder.path(), "missing.wav").is_none());
+
+    // A mono file is refused with a clear message that names the channel problem.
+    let mono_path = folder.path().join("mono.wav");
+    let mono_spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut mono_writer = hound::WavWriter::create(&mono_path, mono_spec).expect("create mono WAV");
+    for index in 0..480 {
+        mono_writer
+            .write_sample((index % 256) as i16)
+            .expect("write mono sample");
+    }
+    mono_writer.finalize().expect("finish mono WAV");
+    let mono = std::panic::catch_unwind(|| load_fixture(folder.path(), "mono.wav"));
+    let mono_panic = match mono {
+        Ok(_) => panic!("mono fixture was accepted"),
+        Err(payload) => panic_text(payload.as_ref()),
+    };
+    assert!(
+        mono_panic.contains("1 channel(s)") && mono_panic.contains("must be stereo"),
+        "mono refusal should explain the channel problem, got: {mono_panic}"
+    );
+
+    // A rate outside the accepted list is refused with a clear message that names the rate.
+    let rate_path = folder.path().join("rate.wav");
+    let rate_spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 22_050,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut rate_writer =
+        hound::WavWriter::create(&rate_path, rate_spec).expect("create unsupported-rate WAV");
+    for _ in 0..480 {
+        rate_writer.write_sample(0_i16).expect("write rate sample");
+        rate_writer.write_sample(0_i16).expect("write rate sample");
+    }
+    rate_writer.finalize().expect("finish unsupported-rate WAV");
+    let rate = std::panic::catch_unwind(|| load_fixture(folder.path(), "rate.wav"));
+    let rate_panic = match rate {
+        Ok(_) => panic!("WAV at 22050 Hz was accepted"),
+        Err(payload) => panic_text(payload.as_ref()),
+    };
+    assert!(
+        rate_panic.contains("22050 Hz") && rate_panic.contains("44.1 or 48 kHz"),
+        "rate refusal should explain the accepted rates, got: {rate_panic}"
+    );
 }

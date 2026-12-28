@@ -1,7 +1,10 @@
 param(
     [switch]$Release,
     # Also compiles the classic ASIO backend. Needs LLVM/Clang and the Steinberg ASIO SDK.
-    [switch]$AsioLegacy
+    [switch]$AsioLegacy,
+    # Folder with recorded control-vinyl WAV fixtures. When given, only the four ignored fixture
+    # tests run against that folder and the script exits.
+    [string]$DvsFixtures
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,32 +20,101 @@ if ($AsioLegacy) {
     $features = @('--features', 'slktr/asio')
 }
 
+# Many app tests run a full audio engine. One per core can starve the desktop, so run fewer at
+# once. A plain `cargo test` has no limit, so always test through this script on a desktop.
+if (-not $env:RUST_TEST_THREADS) {
+    $env:RUST_TEST_THREADS = [Math]::Min(8, [Environment]::ProcessorCount)
+}
+
+# Some tests load and save settings. Give them an empty folder, so they never touch the user's
+# own SLKTR settings and those never change a result.
+function Invoke-WithTestAppData {
+    param([Parameter(Mandatory)][scriptblock]$Action)
+    $userAppData = $env:APPDATA
+    $testAppData = Join-Path ([IO.Path]::GetTempPath()) "slktr-verify-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $testAppData | Out-Null
+    try {
+        $env:APPDATA = $testAppData
+        & $Action
+    } finally {
+        $env:APPDATA = $userAppData
+        Remove-Item -LiteralPath $testAppData -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$fixtureDir = $null
+if ($PSBoundParameters.ContainsKey('DvsFixtures')) {
+    if ([string]::IsNullOrWhiteSpace($DvsFixtures)) {
+        [Console]::Error.WriteLine('Give the fixture folder: -DvsFixtures <folder>')
+        exit 1
+    }
+    if (-not (Test-Path -LiteralPath $DvsFixtures -PathType Container)) {
+        [Console]::Error.WriteLine("DVS fixture folder not found: $DvsFixtures")
+        exit 1
+    }
+    $fixtureDir = (Resolve-Path -LiteralPath $DvsFixtures).Path
+}
+
 Push-Location $appRoot
 try {
+    if ($null -ne $fixtureDir) {
+        $fixtureNames = @(
+            'clean_playback.wav',
+            'scratch.wav',
+            'needle_drop.wav',
+            'worn_noisy.wav'
+        )
+        $found = @()
+        $missing = @()
+        Write-Host "DVS fixture folder: $fixtureDir"
+        foreach ($name in $fixtureNames) {
+            if (Test-Path -LiteralPath (Join-Path $fixtureDir $name) -PathType Leaf) {
+                Write-Host "FOUND   $name"
+                $found += $name
+            } else {
+                Write-Host "MISSING $name"
+                $missing += $name
+            }
+        }
+        if ($found.Count -eq 0) {
+            Write-Host 'Nothing was tested.'
+            Write-Host "0 of 4 recordings tested. Not tested: $($missing -join ', ')"
+            exit 1
+        }
+
+        $oldFixtureDir = $env:SLKTR_DVS_FIXTURE_DIR
+        $env:SLKTR_DVS_FIXTURE_DIR = $fixtureDir
+        $script:verifyExit = 0
+        try {
+            Invoke-WithTestAppData -Action {
+                & cargo test -p slktr-core --test dvs_wav_fixtures --locked -- --ignored --nocapture
+                $script:verifyExit = $LASTEXITCODE
+            }
+        } finally {
+            if ($null -eq $oldFixtureDir) {
+                Remove-Item Env:SLKTR_DVS_FIXTURE_DIR -ErrorAction SilentlyContinue
+            } else {
+                $env:SLKTR_DVS_FIXTURE_DIR = $oldFixtureDir
+            }
+        }
+        $testExit = $script:verifyExit
+        $notTested = if ($missing.Count -gt 0) { $missing -join ', ' } else { 'none' }
+        Write-Host "$($found.Count) of 4 recordings tested. Not tested: $notTested"
+        exit $testExit
+    }
+
     $running = Get-Process -Name 'slktr' -ErrorAction SilentlyContinue
     if ($running) {
         Write-Error "slktr.exe is currently running (PID: $(($running.Id) -join ', ')). Close it before rebuilding."
         exit 1
     }
 
-    # Many app tests run a full audio engine. One per core can starve the desktop, so run fewer at
-    # once. A plain `cargo test` has no limit, so always test through this script on a desktop.
-    if (-not $env:RUST_TEST_THREADS) {
-        $env:RUST_TEST_THREADS = [Math]::Min(8, [Environment]::ProcessorCount)
-    }
-    # Some tests load and save settings. Give them an empty folder, so they never touch the user's
-    # own SLKTR settings and those never change a result.
-    $userAppData = $env:APPDATA
-    $testAppData = Join-Path ([IO.Path]::GetTempPath()) "slktr-verify-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $testAppData | Out-Null
-    try {
-        $env:APPDATA = $testAppData
+    $script:verifyExit = 0
+    Invoke-WithTestAppData -Action {
         & cargo test --workspace --locked @features
-        $testExit = $LASTEXITCODE
-    } finally {
-        $env:APPDATA = $userAppData
-        Remove-Item -LiteralPath $testAppData -Recurse -Force -ErrorAction SilentlyContinue
+        $script:verifyExit = $LASTEXITCODE
     }
+    $testExit = $script:verifyExit
     if ($testExit -ne 0) { exit $testExit }
 
     & cargo check -p slktr-ui --example gallery --locked
