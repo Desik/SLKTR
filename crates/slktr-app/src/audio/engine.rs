@@ -43,7 +43,7 @@ use slktr_core::audio::dvs::{
     DvsCalibrationState, DvsDeckSettings, DvsDriveAction, DvsMachineState, DvsMode,
     DvsTelemetrySnapshot,
 };
-use slktr_core::audio::routing::{DeviceCapabilities, InputMode};
+use slktr_core::audio::routing::{AudioRoutingConfig, DeviceCapabilities, InputMode};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1222,17 +1222,16 @@ pub(crate) fn input_mode_for(mode: DvsMode) -> InputMode {
 
 impl Engine {
     pub fn new(params: Arc<ParamStore>) -> Self {
-        let (engine, _) = Self::new_with_output(params, None, PhonesOutput::Off, false);
+        let (engine, _) = Self::new_with_output(params, AudioRoutingConfig::default(), false);
         let _ = engine.load_demo();
         engine
     }
 
-    /// Boots the engine directly on the persisted output and headphone routes so startup opens
+    /// Boots the engine directly on the saved output routing so startup opens
     /// the audio stream once instead of opening System Default and immediately reopening.
     pub fn new_with_output(
         params: Arc<ParamStore>,
-        device: Option<String>,
-        phones: PhonesOutput,
+        routing: AudioRoutingConfig,
         headless: bool,
     ) -> (Self, OutputSelection) {
         let shared = Arc::new(Shared::new(params));
@@ -1273,7 +1272,7 @@ impl Engine {
             dvs_slots,
         );
         let mut controller = OutputController::new(shared.clone(), dsp, headless);
-        controller.reopen(shared.clone(), device, phones);
+        controller.open_saved(shared.clone(), routing);
         let selection = Self::output_selection(&controller);
         let output = Mutex::new(controller);
 
@@ -1948,7 +1947,7 @@ impl Engine {
     /// Applies a full multi-channel audio routing configuration to outputs and capture slots.
     pub fn apply_audio_routing(
         &self,
-        routing: slktr_core::audio::routing::AudioRoutingConfig,
+        routing: AudioRoutingConfig,
     ) -> Result<OutputSelection, String> {
         routing.validate()?;
         let selection = {
@@ -1977,7 +1976,7 @@ impl Engine {
         output.set_booth_gain_db(db);
     }
 
-    pub fn audio_wanted_routing(&self) -> slktr_core::audio::routing::AudioRoutingConfig {
+    pub fn audio_wanted_routing(&self) -> AudioRoutingConfig {
         self.output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2083,10 +2082,7 @@ impl Engine {
     }
 
     /// Whether [`Self::apply_audio_routing`] would cut sound on any output for `routing`.
-    pub(crate) fn routing_interrupts_output(
-        &self,
-        routing: &slktr_core::audio::routing::AudioRoutingConfig,
-    ) -> bool {
+    pub(crate) fn routing_interrupts_output(&self, routing: &AudioRoutingConfig) -> bool {
         self.output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4609,7 +4605,7 @@ mod tests {
     fn device_lists_answer_from_cache_while_background_enumeration_is_blocked() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let params = Arc::new(ParamStore::new());
-        let (engine, _) = Engine::new_with_output(params, None, PhonesOutput::Off, true);
+        let (engine, _) = Engine::new_with_output(params, AudioRoutingConfig::default(), true);
         let calls = Arc::new(AtomicUsize::new(0));
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -6098,7 +6094,7 @@ mod tests {
 
         // Cue then play on an ended deck resumes at the cue instead of restarting at zero.
         let params = Arc::new(ParamStore::new());
-        let (engine, _) = Engine::new_with_output(params, None, PhonesOutput::Off, true);
+        let (engine, _) = Engine::new_with_output(params, AudioRoutingConfig::default(), true);
         let track = test_dc(4 * second as usize, 0.25);
         Engine::publish_track(&engine.shared, 0, track, false, false).unwrap();
         engine.shared.set_deck_position(0, 4 * second);

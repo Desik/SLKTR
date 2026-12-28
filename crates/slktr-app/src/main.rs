@@ -1328,8 +1328,7 @@ impl State {
         let initial_phones = settings.phones_output.clone();
         let (engine, output_selection) = Engine::new_with_output(
             params.clone(),
-            settings.output_device.clone(),
-            settings.phones_output.clone(),
+            settings.audio_routing.clone(),
             rune::is_headless(),
         );
         settings.output_device = output_selection.device;

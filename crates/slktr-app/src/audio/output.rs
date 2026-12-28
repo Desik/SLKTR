@@ -1039,6 +1039,17 @@ impl OutputController {
         self.open_wanted(&shared);
     }
 
+    /// Opens the saved routing at launch: every device by its ID, with its pair, buffer and booth.
+    pub(crate) fn open_saved(&mut self, shared: Arc<Shared>, routing: AudioRoutingConfig) {
+        self.wanted = if routing.validate().is_ok() {
+            routing
+        } else {
+            AudioRoutingConfig::default()
+        };
+        self.automatic_fallback = false;
+        self.open_wanted(&shared);
+    }
+
     /// Switches only the phone route. The main stream is untouched.
     pub(crate) fn set_phones(&mut self, phones: PhonesOutput) {
         self.wanted.cue = cue_from_phones(phones);
@@ -2016,6 +2027,34 @@ mod tests {
         assert_eq!(output.wanted, wanted, "a lost device is not a user choice");
         assert_eq!(output.xrun_count(), 2, "closing a stream keeps its count");
         assert!(output.poll_failure().is_none());
+    }
+
+    /// Launching used to restore only device names, so pairs, buffer, booth and ASIO were lost.
+    #[test]
+    fn launch_restores_the_whole_saved_routing() {
+        let saved = AudioRoutingConfig {
+            master: OutputAssignment {
+                device: Some(DeviceRef::with_id("asionew:gone", "Studio ASIO")),
+                pair: ChannelPair::CH_3_4,
+            },
+            cue: Some(OutputAssignment {
+                device: None,
+                pair: ChannelPair::CH_1_2,
+            }),
+            buffer_frames: Some(256),
+            ..Default::default()
+        };
+        let mut output = controller();
+        output.headless = true;
+        output.open_saved(shared(), saved.clone());
+        assert_eq!(output.wanted(), &saved, "a missing device keeps the choice");
+        assert_eq!(output.selected(), None);
+        assert_ne!(output.hotplug(), HotplugState::Ready);
+
+        let mut clash = saved;
+        clash.cue = Some(clash.master.clone());
+        output.open_saved(shared(), clash);
+        assert_eq!(output.wanted(), &AudioRoutingConfig::default());
     }
 
     #[test]

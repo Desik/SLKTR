@@ -178,7 +178,7 @@ fn a_file_deck_opens_its_turntable_for_timecode_and_thru() {
 #[test]
 fn saved_dvs_modes_open_their_inputs_at_launch() {
     let (engine, _) =
-        Engine::new_with_output(Arc::new(ParamStore::new()), None, PhonesOutput::Off, true);
+        Engine::new_with_output(Arc::new(ParamStore::new()), Default::default(), true);
     let mut settings = AppSettings::default();
     settings.dvs[1].mode = DvsMode::Thru;
     settings.audio_routing.decks[1].pair = ChannelPair::CH_1_2;
