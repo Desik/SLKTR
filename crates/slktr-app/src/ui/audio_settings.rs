@@ -27,7 +27,18 @@ use slktr_ipc::protocol::{
 };
 
 const MODAL_WIDTH: f32 = 680.0;
-const MODAL_MAX_HEIGHT: f32 = 640.0;
+/// The overlay keeps 24 pt clear above and below the card; `modal_max_height` lowers this cap on
+/// shorter windows.
+const MODAL_MAX_HEIGHT: f32 = 672.0;
+const CARD_PAD_X: f32 = 20.0;
+const CARD_PAD_Y: f32 = 10.0;
+const CARD_GAP: f32 = 6.0;
+/// Space between the sections and dividers in the scrolling body.
+const BODY_GAP: f32 = 6.0;
+/// Space between a section's heading and its rows, and between the rows themselves.
+const SECTION_GAP: f32 = 4.0;
+/// Narrowest status text that still reads well beside the ASIO badge and buttons.
+const ASIO_STATUS_MIN_W: f32 = 220.0;
 /// Longer messages scroll, so they cannot crowd out the settings.
 const BANNER_MAX_H: f32 = 120.0;
 const BUTTON_H: f32 = 30.0;
@@ -272,6 +283,13 @@ impl AudioSettingsModal {
                 .asio_checks
                 .push((id.to_owned(), AsioCheck::Failed(error))),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_banners_for_test(&mut self) {
+        self.notice = Some("No device changes. Available: 25 out, 18 in.".to_owned());
+        self.clamped = vec![(Slot::DeckB, ChannelPair::CH_3_4, ChannelPair::CH_1_2)];
+        self.draft.decks[1].pair = ChannelPair::CH_1_2;
     }
 
     /// Moves every slot whose connected device lacks the chosen pair to one it has. A bus with no
@@ -1129,7 +1147,6 @@ fn section_title(p: &Palette, title: &str, hint: &str) -> El {
         .shrink_by(0.0)
         .items_center()
         .gap(8.0)
-        .pt(4.0)
         .child(label(title, TYPE_BUTTON_SMALL, 800.0, p.ink).shrink_by(0.0))
         .child(label(hint, TYPE_META, 550.0, p.dim).truncate().min_w(0.0))
 }
@@ -1323,7 +1340,7 @@ fn banner(p: &Palette, modal: &AudioSettingsModal, status: &AudioStatusResult) -
             .scroll(ScrollSpec::default())
             .gap(3.0)
             .px(8.0)
-            .py(6.0)
+            .py(4.0)
             .radius(HARDWARE_RADIUS)
             .fill(p.well)
             .border(1.0, lines[0].0)
@@ -1514,7 +1531,7 @@ fn engine_section(p: &Palette, modal: &AudioSettingsModal, state: &State) -> El 
     col()
         .w_full()
         .shrink_by(0.0)
-        .gap(5.0)
+        .gap(SECTION_GAP)
         .child(section_title(p, "OUTPUT DEVICE & ENGINE", ""))
         .child(output)
         .child(rates)
@@ -1525,7 +1542,7 @@ fn output_section(state: &State, p: &Palette, modal: &AudioSettingsModal) -> El 
     col()
         .w_full()
         .shrink_by(0.0)
-        .gap(5.0)
+        .gap(SECTION_GAP)
         .child(section_title(
             p,
             "OUTPUT CHANNELS",
@@ -1547,7 +1564,7 @@ fn input_section(
     col()
         .w_full()
         .shrink_by(0.0)
-        .gap(5.0)
+        .gap(SECTION_GAP)
         .child(section_title(
             p,
             "INPUT CHANNELS",
@@ -1639,86 +1656,121 @@ fn asio_section(p: &Palette, state: &State) -> El {
             ))
     };
 
-    let mut actions = row()
-        .w_full()
-        .shrink_by(0.0)
-        .items_center()
-        .gap(6.0)
-        .child(asio_chip(
+    let build_actions = |full_width: bool| {
+        let mut actions = row().shrink_by(0.0).items_center().gap(6.0);
+        if full_width {
+            actions = actions.w_full();
+        }
+        actions = actions.child(asio_chip(
             "audio-settings-asio-rescan",
             "RESCAN ASIO",
             !probing,
             TooltipId::AudioAsioRescan,
             |state: &mut State| state.trigger_asio_rescan(),
         ));
-    if show_install_links {
-        actions = actions
-            .child(asio_chip(
-                "audio-settings-asio-flexasio",
-                "FLEXASIO",
-                true,
-                TooltipId::AudioAsioFlexAsio,
-                |state: &mut State| state.open_external_url(FLEXASIO_URL),
-            ))
-            .child(asio_chip(
-                "audio-settings-asio-asio4all",
-                "ASIO4ALL",
-                true,
-                TooltipId::AudioAsioAsio4All,
-                |state: &mut State| state.open_external_url(ASIO4ALL_URL),
-            ));
-    }
-    actions = actions.child(asio_chip(
-        "audio-settings-asio-guide",
-        "ASIO GUIDE",
-        true,
-        TooltipId::AudioAsioGuide,
-        |state: &mut State| state.open_external_url(SLKTR_ASIO_GUIDE_URL),
-    ));
+        if show_install_links {
+            actions = actions
+                .child(asio_chip(
+                    "audio-settings-asio-flexasio",
+                    "FLEXASIO",
+                    true,
+                    TooltipId::AudioAsioFlexAsio,
+                    |state: &mut State| state.open_external_url(FLEXASIO_URL),
+                ))
+                .child(asio_chip(
+                    "audio-settings-asio-asio4all",
+                    "ASIO4ALL",
+                    true,
+                    TooltipId::AudioAsioAsio4All,
+                    |state: &mut State| state.open_external_url(ASIO4ALL_URL),
+                ));
+        }
+        actions.child(asio_chip(
+            "audio-settings-asio-guide",
+            "ASIO GUIDE",
+            true,
+            TooltipId::AudioAsioGuide,
+            |state: &mut State| state.open_external_url(SLKTR_ASIO_GUIDE_URL),
+        ))
+    };
 
-    col()
+    // Badge, status text and buttons share one row unless the two installer links leave the
+    // status text too narrow to read; then the buttons take a second row.
+    let chip_width = |caption: &str| 16.0 + caption.chars().count() as f32 * 6.8;
+    let mut fixed_width = 14.0
+        + status.chars().count() as f32 * 6.1
+        + 12.0
+        + chip_width("RESCAN ASIO")
+        + 6.0
+        + chip_width("ASIO GUIDE");
+    if show_install_links {
+        fixed_width += 6.0 + chip_width("FLEXASIO") + 6.0 + chip_width("ASIO4ALL");
+    }
+    let content_width = MODAL_WIDTH - 2.0 * CARD_PAD_X - 2.0;
+    let status_on_one_row = content_width - fixed_width >= ASIO_STATUS_MIN_W;
+
+    let status_badge = badge(p, status.to_owned(), status_ink).key("audio-settings-asio-status");
+    let status_text = label(&status_hint, TYPE_META, 550.0, p.dim)
+        .wrap()
+        .grow(1.0)
+        .min_w(0.0);
+
+    let mut section = col()
         .key("audio-settings-asio")
         .w_full()
         .shrink_by(0.0)
-        .gap(5.0)
+        .gap(SECTION_GAP)
         .child(section_title(
             p,
             "ASIO & GUIDED SETUP",
             "Optional low-latency driver for Windows (opens official pages; never auto-downloads).",
-        ))
-        .child(
+        ));
+    if status_on_one_row {
+        section = section.child(
             row()
                 .w_full()
                 .shrink_by(0.0)
                 .items_center()
                 .gap(6.0)
-                .child(badge(p, status.to_owned(), status_ink).key("audio-settings-asio-status"))
-                .child(
-                    label(&status_hint, TYPE_META, 550.0, p.dim)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        )
-        .child(actions)
-        .child(
-            col()
-                .key("audio-settings-asio-drivers")
-                .w_full()
-                .shrink_by(0.0)
-                .gap(3.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.well)
-                .border(1.0, p.line)
-                .child(label("DETECTED DRIVERS", TYPE_META, 750.0, p.muted))
-                .child(
-                    label(&drivers_text, TYPE_BUTTON_SMALL, 600.0, drivers_ink)
-                        .wrap()
-                        .w_full(),
-                ),
-        )
+                .child(status_badge)
+                .child(status_text)
+                .child(build_actions(false)),
+        );
+    } else {
+        section = section
+            .child(
+                row()
+                    .w_full()
+                    .shrink_by(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(status_badge)
+                    .child(status_text),
+            )
+            .child(build_actions(true));
+    }
+    section.child(
+        col()
+            .key("audio-settings-asio-drivers")
+            .w_full()
+            .shrink_by(0.0)
+            .gap(2.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, p.line)
+            .child(
+                label("DETECTED DRIVERS", TYPE_META, 750.0, p.muted)
+                    .key("audio-settings-asio-drivers-title"),
+            )
+            .child(
+                label(&drivers_text, TYPE_BUTTON_SMALL, 600.0, drivers_ink)
+                    .key("audio-settings-asio-drivers-list")
+                    .wrap()
+                    .w_full(),
+            ),
+    )
 }
 
 pub(crate) fn audio_settings_modal(
@@ -1769,7 +1821,7 @@ pub(crate) fn audio_settings_modal(
         .w_full()
         .min_h(0.0)
         .shrink_by(1.0)
-        .gap(8.0)
+        .gap(BODY_GAP)
         .scroll(ScrollSpec::default())
         .child(engine_section(p, modal, state))
         .child(divider(p).shrink_by(0.0))
@@ -1824,9 +1876,9 @@ pub(crate) fn audio_settings_modal(
         .w(MODAL_WIDTH)
         .min_w(MODAL_WIDTH)
         .max_h(MODAL_MAX_HEIGHT.min(super::modal_max_height(state)))
-        .px(20.0)
-        .py(14.0)
-        .gap(8.0)
+        .px(CARD_PAD_X)
+        .py(CARD_PAD_Y)
+        .gap(CARD_GAP)
         .items_start()
         .radius(HARDWARE_RADIUS)
         .fill(p.panel)

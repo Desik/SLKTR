@@ -1319,6 +1319,25 @@ impl State {
         changed
     }
 
+    #[cfg(test)]
+    pub(crate) fn stage_asio_probe_for_test(&mut self, names: &[&str]) {
+        use slktr_core::asio_detect::{AsioDriver, AsioProbeSnapshot, AudioBackend};
+        // Drop the real scan that opening the modal started.
+        (self.asio_probe_tx, self.asio_probe_rx) = std::sync::mpsc::channel();
+        self.asio_probing = false;
+        self.asio_probe = Some(AsioProbeSnapshot {
+            drivers: names
+                .iter()
+                .map(|name| AsioDriver {
+                    name: (*name).to_owned(),
+                    clsid: None,
+                })
+                .collect(),
+            backends: vec![AudioBackend::Wasapi, AudioBackend::AsioNew],
+            platform_supported: true,
+        });
+    }
+
     fn poll_asio_probe(&mut self) -> bool {
         let mut changed = false;
         while let Ok(snapshot) = self.asio_probe_rx.try_recv() {

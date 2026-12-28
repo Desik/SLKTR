@@ -702,4 +702,140 @@ mod tests {
             "selecting a dropdown row must update the draft selection"
         );
     }
+
+    /// Both banners show at once and the DETECTED DRIVERS box must not be sliced by the body's
+    /// scroll edge, even at 1360x720 or 1360x680.
+    #[test]
+    fn detected_drivers_stay_unclipped_with_both_banners() {
+        const DRIVERS: [&str; 8] = [
+            "Ableton Move",
+            "Ableton Push",
+            "Realtek ASIO",
+            "Voicemeeter AUX Virtual ASIO",
+            "Voicemeeter Insert Virtual ASIO",
+            "Voicemeeter Potato Insert Virtual ASIO",
+            "Voicemeeter VAIO3 Virtual ASIO",
+            "Voicemeeter Virtual ASIO",
+        ];
+
+        fn element(rt: &rune::Runtime<State>, key: &str) -> rune::ElementInfo {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} is not drawn"))
+        }
+
+        fn inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
+            inner[0] >= outer[0] - 0.5
+                && inner[1] >= outer[1] - 0.5
+                && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+                && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+        }
+
+        fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+            a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+        }
+
+        for (size, allow_scroll) in [((1360.0, 720.0), false), ((1360.0, 680.0), true)] {
+            let mut rt = app().headless_runtime(size, rune::Env::default());
+            rt.update(|state, _| {
+                state.stage_asio_probe_for_test(&DRIVERS);
+                state.open_audio_settings_modal();
+                state
+                    .audio_settings_editor_mut()
+                    .expect("audio settings modal")
+                    .stage_banners_for_test();
+            });
+            rt.frame(FRAME);
+            rt.frame(FRAME);
+
+            let banner = element(&rt, "audio-settings-banner");
+            let warning = element(&rt, "audio-settings-warning");
+            assert!(
+                banner.rect[2] > 0.0 && banner.rect[3] > 0.0 && banner.visible[3] > 0.0,
+                "the notice banner is not drawn at {size:?}: {:?}",
+                banner.rect
+            );
+            assert!(
+                warning.rect[2] > 0.0 && warning.rect[3] > 0.0 && warning.visible[3] > 0.0,
+                "the channel warning is not drawn at {size:?}: {:?}",
+                warning.rect
+            );
+
+            if !inside(
+                element(&rt, "audio-settings-asio-drivers").rect,
+                element(&rt, "audio-settings-body").rect,
+            ) {
+                assert!(allow_scroll, "the drivers box needs scrolling at {size:?}");
+                let [bx, by, bw, bh] = element(&rt, "audio-settings-body").rect;
+                let (x, y) = (bx + bw * 0.5, by + bh * 0.5);
+                rt.pointer_move(x, y);
+                for _ in 0..8 {
+                    rt.wheel_began();
+                    rt.wheel_event(rune::WheelEvent::new(0.0, -600.0).precise(true).at(x, y));
+                    for _ in 0..30 {
+                        rt.frame(FRAME);
+                    }
+                    if inside(
+                        element(&rt, "audio-settings-asio-drivers").rect,
+                        element(&rt, "audio-settings-body").rect,
+                    ) {
+                        break;
+                    }
+                }
+            }
+
+            let body = element(&rt, "audio-settings-body");
+            let drivers = element(&rt, "audio-settings-asio-drivers");
+            let heading = element(&rt, "audio-settings-asio-drivers-title");
+            let list = element(&rt, "audio-settings-asio-drivers-list");
+            let warning = element(&rt, "audio-settings-warning");
+            let apply = element(&rt, "audio-settings-apply");
+
+            assert!(
+                inside(drivers.rect, body.rect),
+                "the drivers box {:?} lies outside the body {:?} at {size:?}",
+                drivers.rect,
+                body.rect
+            );
+            for (name, part) in [("heading", &heading), ("list", &list)] {
+                let text_h = part.text_size.expect("the driver text has a measured size")[1];
+                assert!(text_h > 0.0, "{name} has no text height at {size:?}");
+                assert!(
+                    !part.text_cut,
+                    "{name} is truncated at {size:?}: {:?}",
+                    part.rect
+                );
+                assert!(
+                    part.rect[3] + 0.5 >= text_h,
+                    "{name} rect {:?} is shorter than its text ({text_h}) at {size:?}",
+                    part.rect
+                );
+                assert!(
+                    part.visible[2] > 0.0 && part.visible[3] + 0.5 >= text_h,
+                    "{name} is clipped at {size:?}: visible={:?} rect={:?}",
+                    part.visible,
+                    part.rect
+                );
+                assert!(
+                    inside(part.rect, drivers.rect),
+                    "{name} {:?} lies outside the drivers box {:?} at {size:?}",
+                    part.rect,
+                    drivers.rect
+                );
+            }
+            assert!(
+                !overlaps(drivers.rect, warning.rect),
+                "the drivers box {:?} overlaps the warning {:?} at {size:?}",
+                drivers.rect,
+                warning.rect
+            );
+            assert!(
+                !overlaps(drivers.rect, apply.rect),
+                "the drivers box {:?} overlaps APPLY {:?} at {size:?}",
+                drivers.rect,
+                apply.rect
+            );
+        }
+    }
 }
