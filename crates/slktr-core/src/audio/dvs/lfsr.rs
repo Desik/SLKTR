@@ -4,6 +4,7 @@
 //! audio is allocation-free, lock-free and does a bounded amount of work.
 
 use super::formats::{TimecodeFormat, lfsr_bit, step_forward};
+use crate::audio::track::ENGINE_RATE;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
@@ -173,13 +174,26 @@ pub struct BitstreamDecoder {
     last_forward: bool,
     relocks: u64,
     signal_quality: f32,
+    /// Quality multiplier applied per quiet carrier frame at this decoder's sample rate.
+    silence_decay: f32,
 
     carrier: CarrierTracker,
 }
 
 impl BitstreamDecoder {
     /// `table` must have been generated from `format`; otherwise the decoder never locks.
+    /// The decoder assumes the default engine rate for silence timing.
     pub fn new(format: TimecodeFormat, table: Arc<LfsrTable>) -> Self {
+        Self::with_sample_rate(format, table, ENGINE_RATE)
+    }
+
+    /// Like [`Self::new`], with silence timings derived from `sample_rate`.
+    pub fn with_sample_rate(
+        format: TimecodeFormat,
+        table: Arc<LfsrTable>,
+        sample_rate: u32,
+    ) -> Self {
+        let sample_rate = sample_rate.max(8_000);
         let usable = table.format() == format && !table.table.is_empty();
         Self {
             format,
@@ -200,7 +214,8 @@ impl BitstreamDecoder {
             last_forward: true,
             relocks: 0,
             signal_quality: 0.0,
-            carrier: CarrierTracker::new(),
+            silence_decay: silence_decay(sample_rate),
+            carrier: CarrierTracker::new(sample_rate),
         }
     }
 
@@ -231,7 +246,7 @@ impl BitstreamDecoder {
         match self.carrier.process(left, right, forward) {
             CarrierEvent::None => self.update(false, false),
             CarrierEvent::Silent => {
-                self.lower_quality(SILENCE_DECAY);
+                self.lower_quality(self.silence_decay);
                 self.update(false, false)
             }
             CarrierEvent::Lost => {
@@ -549,13 +564,35 @@ impl BitstreamDecoder {
 const DEFAULT_MIN_AMPLITUDE: f32 = 0.002;
 /// Inputs beyond this are clipped, so that squares stay finite.
 const MAX_INPUT: f32 = 16.0;
-/// Quiet frames after which a half-read cycle is abandoned.
+/// Reference rate the silence frame counts were tuned at.
+const SILENCE_REFERENCE_RATE: u32 = 48_000;
+/// Quiet frames after which a half-read cycle is abandoned (about 1.3 ms at 48 kHz).
 const SILENCE_GAP: u32 = 64;
-/// Quiet frames after which the position is given up (43 ms at 48 kHz). Shorter gaps are the
-/// turning points of a scratch, or a fader cut.
+/// Quiet frames after which the position is given up (about 43 ms at 48 kHz). Shorter gaps are
+/// the turning points of a scratch, or a fader cut.
 const SILENCE_LOST: u32 = 2_048;
-/// Quality decay per quiet frame.
+/// Quality decay per quiet frame at 48 kHz.
 const SILENCE_DECAY: f32 = 1.0 - 1.0 / 1_024.0;
+
+/// Keeps a frame count's duration when the sample rate changes from the 48 kHz reference.
+fn scaled_frame_count(frames: u32, sample_rate: u32) -> u32 {
+    if sample_rate == SILENCE_REFERENCE_RATE {
+        frames
+    } else {
+        ((u64::from(frames) * u64::from(sample_rate) + u64::from(SILENCE_REFERENCE_RATE) / 2)
+            / u64::from(SILENCE_REFERENCE_RATE))
+        .max(1) as u32
+    }
+}
+
+/// Per-frame quality decay matching the 48 kHz decay in time.
+fn silence_decay(sample_rate: u32) -> f32 {
+    if sample_rate == SILENCE_REFERENCE_RATE {
+        SILENCE_DECAY
+    } else {
+        SILENCE_DECAY.powf(SILENCE_REFERENCE_RATE as f32 / sample_rate as f32)
+    }
+}
 /// Largest phase step per frame that still shows a direction. A mono or inverted signal steps by
 /// a half turn and must not produce bits.
 const MAX_STEP: f32 = 2.6;
@@ -595,6 +632,8 @@ struct CarrierTracker {
     sum: f32,
     count: u32,
     silent_frames: u32,
+    silence_gap: u32,
+    silence_lost: u32,
 
     high: f32,
     low: f32,
@@ -605,7 +644,7 @@ struct CarrierTracker {
 }
 
 impl CarrierTracker {
-    fn new() -> Self {
+    fn new(sample_rate: u32) -> Self {
         Self {
             min_amplitude: DEFAULT_MIN_AMPLITUDE,
             phase: None,
@@ -615,6 +654,8 @@ impl CarrierTracker {
             sum: 0.0,
             count: 0,
             silent_frames: 0,
+            silence_gap: scaled_frame_count(SILENCE_GAP, sample_rate),
+            silence_lost: scaled_frame_count(SILENCE_LOST, sample_rate),
             high: 0.0,
             low: 0.0,
             contrast: false,
@@ -627,7 +668,9 @@ impl CarrierTracker {
             min_amplitude: self.min_amplitude,
             // Stay past the limit, so that one silence is reported only once.
             silent_frames: self.silent_frames,
-            ..Self::new()
+            silence_gap: self.silence_gap,
+            silence_lost: self.silence_lost,
+            ..Self::new(SILENCE_REFERENCE_RATE)
         };
     }
 
@@ -688,14 +731,14 @@ impl CarrierTracker {
 
     fn silence(&mut self) -> CarrierEvent {
         self.silent_frames = self.silent_frames.saturating_add(1);
-        if self.silent_frames == SILENCE_GAP {
+        if self.silent_frames == self.silence_gap {
             self.phase = None;
             self.entered_forward = None;
             self.outliers = 0;
         }
-        if self.silent_frames == SILENCE_LOST {
+        if self.silent_frames == self.silence_lost {
             CarrierEvent::Lost
-        } else if self.silent_frames >= SILENCE_GAP {
+        } else if self.silent_frames >= self.silence_gap {
             CarrierEvent::Silent
         } else {
             CarrierEvent::None

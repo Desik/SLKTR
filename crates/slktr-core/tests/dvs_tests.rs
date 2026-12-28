@@ -250,6 +250,57 @@ fn steady_playback_locks_and_tracks_every_format_in_both_directions() {
 }
 
 #[test]
+fn serato_locks_and_tracks_eight_percent_pitch_at_44_1_and_48_khz() {
+    let id = TimecodeId::SeratoVinylA;
+    let rec = record(id);
+    let block_frames = 256usize;
+    for capture_rate in [44_100u32, 48_000] {
+        let rate = f64::from(capture_rate);
+        let context = format!("Serato at {capture_rate} Hz capture");
+        let mut decoder =
+            DvsDecoder::with_config(capture_rate, &rec.format, Arc::clone(&rec.table), config());
+        let mut theta = (5.0 * f64::from(rec.format.carrier_hz)).floor() * TAU + 0.3 * TAU;
+        let blocks = capture_rate as usize / block_frames;
+        let mut velocity_sum = 0.0;
+        let mut velocity_count = 0usize;
+        let mut last = DvsBlock::default();
+        for index in 0..blocks {
+            let mut audio = Vec::with_capacity(block_frames * 2);
+            for _ in 0..block_frames {
+                let bit_index = (theta / TAU).floor() as usize;
+                let one = *rec
+                    .bits
+                    .get(bit_index)
+                    .expect("test ran off the synthesised record");
+                let envelope = AMPLITUDE * if one { 1.0 } else { 0.5 };
+                let (sin, cos) = theta.sin_cos();
+                audio.push((envelope * cos) as f32);
+                audio.push((envelope * sin) as f32);
+                theta += TAU * f64::from(rec.format.carrier_hz) * 1.08 / rate;
+            }
+            last = decoder.process_stereo_block(&audio);
+            assert_finite(&last, &context);
+            if index >= blocks * 3 / 4 {
+                velocity_sum += last.velocity;
+                velocity_count += 1;
+            }
+        }
+        assert_eq!(last.lock, LockState::Locked, "{context}: {last:?}");
+        assert_locked_at(
+            &last,
+            theta / TAU / f64::from(rec.format.carrier_hz),
+            0.05,
+            &context,
+        );
+        let mean = velocity_sum / velocity_count as f64;
+        assert!(
+            (mean - 1.08).abs() <= 1.08 * 0.002,
+            "{context}: mean velocity {mean}, expected +8%"
+        );
+    }
+}
+
+#[test]
 fn pitch_sweep_minus_50_to_plus_50_percent() {
     let id = TimecodeId::SeratoVinylA;
     let mut decoder = decoder(id, config());

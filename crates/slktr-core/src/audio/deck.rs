@@ -34,8 +34,6 @@ struct RampLengths {
     micro_fade_in: u32,
 }
 
-/// Seek ramp at 48 kHz, until timecode follows the engine rate.
-pub(crate) const SEEK_RAMP_SAMPLES: u32 = ENGINE_RATE / 200;
 /// Output frames in half of the anti-click seek crossfade.
 pub(crate) const fn seek_ramp_frames(sample_rate: u32) -> u32 {
     sample_rate / 200

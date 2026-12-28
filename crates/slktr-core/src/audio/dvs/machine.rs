@@ -11,7 +11,7 @@ use super::formats::TimecodeId;
 use super::lfsr::LockState;
 use super::riaa::PhonoEq;
 use super::sanitize_lead_in_offset_secs;
-use crate::audio::deck::{DeckDrive, SEEK_RAMP_SAMPLES};
+use crate::audio::deck::{DeckDrive, seek_ramp_frames};
 use crate::audio::track::ENGINE_RATE;
 
 /// Speed below which a record counts as standing still.
@@ -30,7 +30,7 @@ const KEEP_CONFIDENCE: f32 = 0.2;
 const CONFIDENCE_DROP: f32 = 0.8;
 const RECENT_CONFIDENCE_SECONDS: f64 = 0.050;
 /// Longest time to run on the last speed without a usable block.
-const MAX_DOUBT_FRAMES: u32 = ENGINE_RATE / 20;
+const MAX_DOUBT_SECONDS: f64 = 0.050;
 
 /// A sudden change this large from steady speed is treated as a crackle for one block.
 const JUMP_RATE: f64 = 0.6;
@@ -43,20 +43,19 @@ const STEADY_SECONDS: f64 = 0.006;
 const SCRATCH_SECONDS: f64 = 0.0015;
 
 /// Distance from the needle that needs a seek: 60 ms, plus 40 ms per unit of speed.
-const SEEK_FRAMES: f64 = ENGINE_RATE as f64 * 0.060;
-const SEEK_FRAMES_PER_RATE: f64 = ENGINE_RATE as f64 * 0.040;
+const SEEK_SECONDS: f64 = 0.060;
+/// Extra seek distance per unit of speed, in seconds.
+const SEEK_SECONDS_PER_RATE: f64 = 0.040;
 /// A large distance must last this long unless the decoder reports a needle drop.
-const SEEK_CONFIRM_FRAMES: u32 = ENGINE_RATE / 200;
+const SEEK_CONFIRM_SECONDS: f64 = 0.005;
 /// When ABS first locks, a playhead further than this from the needle seeks.
-const ALIGN_FRAMES: f64 = ENGINE_RATE as f64 * 0.010;
-/// Wait after a seek, which covers the deck's crossfade.
-const SEEK_SETTLE_FRAMES: u32 = SEEK_RAMP_SAMPLES * 4;
+const ALIGN_SECONDS: f64 = 0.010;
 /// Drift below this is measurement noise.
-const DRIFT_DEADBAND_FRAMES: f64 = ENGINE_RATE as f64 * 0.0015;
+const DRIFT_DEADBAND_SECONDS: f64 = 0.0015;
 const DRIFT_SECONDS: f64 = 0.25;
 const DRIFT_TRIM_LIMIT: f64 = 0.02;
 
-const FALLBACK_RAMP_FRAMES: u32 = ENGINE_RATE * 3 / 10;
+const FALLBACK_RAMP_SECONDS: f64 = 0.300;
 
 // ── Settings ────────────────────────────────────────────────────────────────────────────────
 
@@ -211,8 +210,10 @@ impl DvsDeckSettings {
         }
     }
 
-    fn hold_frames(&self) -> u32 {
-        u32::from(self.hold_ms.min(2_000)) * (ENGINE_RATE / 1_000)
+    /// Hold time in engine frames at `sample_rate`. Exact to the millisecond at any rate.
+    fn hold_frames(&self, sample_rate: u32) -> u32 {
+        let milliseconds = u64::from(self.hold_ms.min(2_000));
+        (milliseconds * u64::from(sample_rate) / 1_000) as u32
     }
 }
 
@@ -239,16 +240,19 @@ pub enum DvsMachineState {
 }
 
 /// What [`DvsMachine::step`] needs to know about one audio block.
+///
+/// Every frame count and position is in engine-rate frames for the machine's sample rate. The
+/// caller converts a deck's track-rate frames to engine frames before filling this in.
 #[derive(Clone, Copy, Debug)]
 pub struct DvsStepInput {
     /// Decoder output, or `None` when no new capture audio arrived for this block. A short gap
     /// keeps the last speed. A long one counts as a lost signal.
     pub block: Option<DvsBlock>,
-    /// Engine frames (48 kHz) this block will render.
+    /// Engine frames this block will render.
     pub frames: u32,
-    /// Deck playhead at the start of the block, in 48 kHz track frames.
+    /// Deck playhead at the start of the block, in engine-rate frames.
     pub playhead_frames: f64,
-    /// Track length, or `0` with no track loaded.
+    /// Track length in engine-rate frames, or `0` with no track loaded.
     pub track_frames: u64,
     /// Speed the deck would have without timecode: pitch fader or sync, plus nudge.
     pub internal_rate: f32,
@@ -262,7 +266,8 @@ pub struct DvsDriveAction {
     pub state: DvsMachineState,
     /// Pass to `Deck::set_drive`.
     pub drive: DeckDrive,
-    /// Pass to `Deck::seek_smoothed`. Set for one block per needle drop.
+    /// Seek target in engine-rate frames; convert to the track's frames before passing it to
+    /// `Deck::seek_smoothed`. Set for one block per needle drop.
     pub seek_to_frame: Option<u64>,
     /// Set on every block while `SignalLossPolicy::Stop` holds the deck.
     pub force_pause: bool,
@@ -295,8 +300,14 @@ enum Signal {
 }
 
 /// Timecode state machine for one deck.
+///
+/// The machine works in engine-rate frames at its own `sample_rate`: block lengths, playheads,
+/// track lengths and seek targets all use that rate. Callers convert track frames at another rate
+/// on the way in and out.
 #[derive(Clone, Copy, Debug)]
 pub struct DvsMachine {
+    /// Engine rate this instance works at.
+    sample_rate: u32,
     settings: DvsDeckSettings,
     effective_mode: DvsMode,
     phase: Phase,
@@ -325,9 +336,16 @@ impl Default for DvsMachine {
 }
 
 impl DvsMachine {
+    /// A machine at the default engine rate.
     pub fn new(settings: DvsDeckSettings) -> Self {
+        Self::with_sample_rate(settings, ENGINE_RATE)
+    }
+
+    /// A machine for an engine at `sample_rate`. Frame counts and positions use engine frames.
+    pub fn with_sample_rate(settings: DvsDeckSettings, sample_rate: u32) -> Self {
         let settings = settings.sanitized();
         Self {
+            sample_rate: normalize_rate(sample_rate),
             settings,
             effective_mode: settings.mode,
             phase: Phase::Armed,
@@ -344,6 +362,21 @@ impl DvsMachine {
             settle_frames: 0,
             relocks: 0,
         }
+    }
+
+    /// Moves the machine to another engine rate. Running frame counters are converted so every
+    /// pending duration (hold, settle, seek confirmation and drift) keeps its time in seconds.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sample_rate = normalize_rate(sample_rate);
+        if sample_rate == self.sample_rate {
+            return;
+        }
+        let from = self.sample_rate;
+        self.doubt_frames = scale_frames(self.doubt_frames, from, sample_rate);
+        self.phase_frames = scale_frames(self.phase_frames, from, sample_rate);
+        self.far_frames = scale_frames(self.far_frames, from, sample_rate);
+        self.settle_frames = scale_frames(self.settle_frames, from, sample_rate);
+        self.sample_rate = sample_rate;
     }
 
     /// Applies saved settings. Safe to call on every block: the mode changes only when the
@@ -370,9 +403,10 @@ impl DvsMachine {
         }
     }
 
-    /// Forgets the signal history, for example after the input device changes. Keeps settings.
+    /// Forgets the signal history, for example after the input device changes. Keeps settings
+    /// and the sample rate.
     pub fn reset(&mut self) {
-        *self = Self::new(self.settings);
+        *self = Self::with_sample_rate(self.settings, self.sample_rate);
     }
 
     /// Call on every cue, hot cue, beat jump or loop trigger. ABS switches to REL so the needle
@@ -432,8 +466,10 @@ impl DvsMachine {
                     Phase::Coasting => DeckDrive::Timecode { rate: self.rate },
                     Phase::Fallback => {
                         self.phase_frames = self.phase_frames.saturating_add(input.frames);
-                        let progress =
-                            f64::from(self.phase_frames) / f64::from(FALLBACK_RAMP_FRAMES);
+                        let ramp_frames = ((f64::from(self.sample_rate) * FALLBACK_RAMP_SECONDS)
+                            .round() as u32)
+                            .max(1);
+                        let progress = f64::from(self.phase_frames) / f64::from(ramp_frames);
                         let drive = if progress >= 1.0 {
                             self.rate = internal_rate;
                             DeckDrive::Internal
@@ -482,7 +518,8 @@ impl DvsMachine {
     /// Judges whether this block's speed can be used.
     fn read_signal(&mut self, input: &DvsStepInput) -> Signal {
         self.doubt_frames = self.doubt_frames.saturating_add(input.frames);
-        let expired = self.doubt_frames >= MAX_DOUBT_FRAMES;
+        let max_doubt_frames = (f64::from(self.sample_rate) * MAX_DOUBT_SECONDS).round() as u32;
+        let expired = self.doubt_frames >= max_doubt_frames;
         let Some(block) = input.block else {
             return if expired {
                 Signal::Lost
@@ -496,7 +533,7 @@ impl DvsMachine {
         } else {
             0.0
         };
-        let kept = 1.0 - blend(input.frames, RECENT_CONFIDENCE_SECONDS) as f32;
+        let kept = 1.0 - blend(input.frames, RECENT_CONFIDENCE_SECONDS, self.sample_rate) as f32;
         self.recent_confidence = confidence.max(self.recent_confidence * kept);
         let needed = if self.phase == Phase::Locked {
             KEEP_CONFIDENCE
@@ -544,7 +581,7 @@ impl DvsMachine {
         }
 
         if self.phase == Phase::Coasting {
-            if self.phase_frames >= self.settings.hold_frames() {
+            if self.phase_frames >= self.settings.hold_frames(self.sample_rate) {
                 self.enter(match self.settings.on_signal_loss {
                     SignalLossPolicy::FallbackInt => Phase::Fallback,
                     SignalLossPolicy::Hold => Phase::Held,
@@ -568,14 +605,14 @@ impl DvsMachine {
         } else {
             self.steady = delta.abs() < STEADY_DELTA;
         }
-        let slew = SLEW_PER_SECOND * f64::from(frames) / f64::from(ENGINE_RATE);
+        let slew = SLEW_PER_SECOND * f64::from(frames) / f64::from(self.sample_rate);
         let urgency = (delta.abs() / STEADY_DELTA).min(1.0);
         let seconds = STEADY_SECONDS + (SCRATCH_SECONDS - STEADY_SECONDS) * urgency;
-        self.rate += delta.clamp(-slew, slew) * blend(frames, seconds);
+        self.rate += delta.clamp(-slew, slew) * blend(frames, seconds, self.sample_rate);
         if target.abs() < 0.002 && self.rate.abs() < 0.002 {
             self.rate = 0.0;
         }
-        let kept = 1.0 - blend(frames, RECENT_SPEED_SECONDS);
+        let kept = 1.0 - blend(frames, RECENT_SPEED_SECONDS, self.sample_rate);
         self.recent_speed = self.rate.abs().max(self.recent_speed * kept);
     }
 
@@ -596,24 +633,28 @@ impl DvsMachine {
         }
 
         let end = input.track_frames as f64;
-        let needle = (seconds * f64::from(ENGINE_RATE)).clamp(0.0, end);
+        let rate_frames = f64::from(self.sample_rate);
+        let seek_ramp = seek_ramp_frames(self.sample_rate);
+        let needle = (seconds * rate_frames).clamp(0.0, end);
         let error = needle - finite(input.playhead_frames);
         let relocks = input.block.map_or(self.relocks, |block| block.relocks);
         let needle_dropped = relocks != self.relocks;
         self.relocks = relocks;
 
-        let far = error.abs() > SEEK_FRAMES + SEEK_FRAMES_PER_RATE * self.rate.abs();
+        let far = error.abs()
+            > rate_frames * SEEK_SECONDS + rate_frames * SEEK_SECONDS_PER_RATE * self.rate.abs();
         let seek = if self.align {
-            error.abs() > ALIGN_FRAMES
+            error.abs() > rate_frames * ALIGN_SECONDS
         } else {
-            far && (needle_dropped || self.far_frames >= SEEK_CONFIRM_FRAMES)
+            let confirm_frames = (rate_frames * SEEK_CONFIRM_SECONDS).round() as u32;
+            far && (needle_dropped || self.far_frames >= confirm_frames)
         };
         self.align = false;
         if seek {
             self.far_frames = 0;
-            self.settle_frames = SEEK_SETTLE_FRAMES.saturating_sub(input.frames);
+            self.settle_frames = seek_ramp.saturating_mul(4).saturating_sub(input.frames);
             // The deck jumps half way through its crossfade, so aim for where the needle will be.
-            let target = needle + rate * f64::from(SEEK_RAMP_SAMPLES);
+            let target = needle + rate * f64::from(seek_ramp);
             return (rate, Some(target.clamp(0.0, end).round() as u64));
         }
         if far {
@@ -623,9 +664,9 @@ impl DvsMachine {
         self.far_frames = 0;
 
         // Scaling the limit by speed keeps a stopped record perfectly still.
-        let excess = (error.abs() - DRIFT_DEADBAND_FRAMES).max(0.0);
+        let excess = (error.abs() - rate_frames * DRIFT_DEADBAND_SECONDS).max(0.0);
         let limit = DRIFT_TRIM_LIMIT * rate.abs().min(1.0);
-        let trim = (excess / (DRIFT_SECONDS * f64::from(ENGINE_RATE))).min(limit);
+        let trim = (excess / (DRIFT_SECONDS * rate_frames)).min(limit);
         (rate + trim.copysign(error), None)
     }
 
@@ -655,18 +696,35 @@ impl DvsMachine {
     }
 }
 
-/// Share of the way a one-pole filter moves in `frames`.
-fn blend(frames: u32, seconds: f64) -> f64 {
-    1.0 - (-f64::from(frames) / (seconds * f64::from(ENGINE_RATE))).exp()
+/// Share of the way a one-pole filter moves in `frames` at `sample_rate`.
+fn blend(frames: u32, seconds: f64, sample_rate: u32) -> f64 {
+    1.0 - (-f64::from(frames) / (seconds * f64::from(sample_rate))).exp()
 }
 
 fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+fn normalize_rate(sample_rate: u32) -> u32 {
+    if sample_rate == 0 {
+        ENGINE_RATE
+    } else {
+        sample_rate
+    }
+}
+
+/// Converts a frame count from one engine rate to another, keeping its duration in seconds.
+fn scale_frames(frames: u32, from: u32, to: u32) -> u32 {
+    if frames == 0 || from == 0 || from == to {
+        return frames;
+    }
+    (f64::from(frames) * f64::from(to) / f64::from(from)).round() as u32
+}
+
 // ── Calibration ─────────────────────────────────────────────────────────────────────────────
 
-const CALIBRATION_FRAMES: u32 = ENGINE_RATE * 2;
+/// Calibration runs for this many seconds at the calibrator's sample rate.
+const CALIBRATION_SECONDS: u32 = 2;
 /// Per-channel RMS level that calibration aims for.
 const CALIBRATION_LEVEL_DB: f32 = -12.0;
 /// Distance from the calibrated level down to the signal threshold.
@@ -701,16 +759,63 @@ pub enum DvsCalibrationState {
 }
 
 /// Measures a playing timecode record and recommends input gain and threshold.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// Like [`DvsMachine`], frame counts are engine-rate frames at this instance's `sample_rate`.
+#[derive(Clone, Copy, Debug)]
 pub struct DvsCalibrator {
+    sample_rate: u32,
     state: DvsCalibrationState,
     applied_gain_db: f32,
     confidence_sum: f64,
 }
 
+impl Default for DvsCalibrator {
+    fn default() -> Self {
+        Self::with_sample_rate(ENGINE_RATE)
+    }
+}
+
 impl DvsCalibrator {
+    /// A calibrator at the default engine rate.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A calibrator for an engine at `sample_rate`.
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: normalize_rate(sample_rate),
+            state: DvsCalibrationState::default(),
+            applied_gain_db: 0.0,
+            confidence_sum: 0.0,
+        }
+    }
+
+    /// Moves the calibrator to another engine rate, converting a running measurement's frame
+    /// counters so its two-second duration stays the same in seconds.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sample_rate = normalize_rate(sample_rate);
+        if sample_rate == self.sample_rate {
+            return;
+        }
+        if let DvsCalibrationState::Measuring {
+            elapsed_frames,
+            target_frames,
+            phase_err_sum,
+            samples,
+            ..
+        } = &mut self.state
+        {
+            let from = self.sample_rate;
+            let scale = f64::from(sample_rate) / f64::from(from);
+            *elapsed_frames = scale_frames(*elapsed_frames, from, sample_rate);
+            *target_frames = scale_frames(*target_frames, from, sample_rate);
+            *samples = scale_frames(*samples, from, sample_rate);
+            // These two are sums weighted by frames, so scaling them keeps the same averages.
+            *phase_err_sum *= scale;
+            self.confidence_sum *= scale;
+        }
+        self.sample_rate = sample_rate;
     }
 
     pub fn state(&self) -> DvsCalibrationState {
@@ -733,7 +838,7 @@ impl DvsCalibrator {
         self.confidence_sum = 0.0;
         self.state = DvsCalibrationState::Measuring {
             elapsed_frames: 0,
-            target_frames: CALIBRATION_FRAMES,
+            target_frames: self.sample_rate.saturating_mul(CALIBRATION_SECONDS),
             peak_l: f32::NEG_INFINITY,
             peak_r: f32::NEG_INFINITY,
             phase_err_sum: 0.0,
@@ -748,9 +853,9 @@ impl DvsCalibrator {
         }
     }
 
-    /// Clears any measurement or result.
+    /// Clears any measurement or result. Keeps the sample rate.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::with_sample_rate(self.sample_rate);
     }
 
     /// Adds one decoded block covering `frames`. Does nothing unless a measurement is running.
@@ -834,16 +939,22 @@ mod tests {
         deck: Deck,
         track: Track,
         internal_rate: f32,
+        rate: u32,
     }
 
     impl Rig {
         fn new(settings: DvsDeckSettings) -> Self {
-            let samples = vec![0.25; ENGINE_RATE as usize * 60];
+            Self::with_rate(settings, ENGINE_RATE)
+        }
+
+        fn with_rate(settings: DvsDeckSettings, rate: u32) -> Self {
+            let samples = vec![0.25; rate as usize * 60];
             Self {
-                machine: DvsMachine::new(settings),
-                deck: Deck::new(),
-                track: Track::from_pcm("dc", ENGINE_RATE, 2, &samples).unwrap(),
+                machine: DvsMachine::with_sample_rate(settings, rate),
+                deck: Deck::with_sample_rate(rate),
+                track: Track::from_pcm_at("dc", rate, rate, 2, &samples).unwrap(),
                 internal_rate: 1.0,
+                rate,
             }
         }
 
@@ -871,7 +982,7 @@ mod tests {
 
         fn run(&mut self, block: DvsBlock, seconds: f64) -> DvsDriveAction {
             let mut action = DvsDriveAction::default();
-            for _ in 0..(seconds * RATE / f64::from(FRAMES)).ceil() as usize {
+            for _ in 0..(seconds * f64::from(self.rate) / f64::from(FRAMES)).ceil() as usize {
                 action = self.step(Some(block));
             }
             action
@@ -1176,7 +1287,8 @@ mod tests {
         assert_eq!(config.threshold_db, -12.0);
         assert_eq!(config.lead_in_seconds, 120.0);
         assert_eq!(config.lead_in_offset_secs, 3_600.0);
-        assert_eq!(settings.hold_frames(), ENGINE_RATE * 2);
+        assert_eq!(settings.hold_frames(ENGINE_RATE), ENGINE_RATE * 2);
+        assert_eq!(settings.hold_frames(44_100), 88_200);
         assert_eq!(
             DvsDeckSettings::default().to_dvs_config(),
             DvsConfig::default()
@@ -1263,5 +1375,174 @@ mod tests {
             assert_eq!(action.seek_to_frame, None);
         }
         assert!((rate(action) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn timing_in_seconds_is_the_same_at_both_engine_rates() {
+        const BLOCK: u32 = 16;
+        let mut hold_times = Vec::new();
+        let mut seek_times = Vec::new();
+        let mut drift_trims = Vec::new();
+        for engine_rate in [44_100u32, 48_000] {
+            let rate_f64 = f64::from(engine_rate);
+
+            // Hold time after the signal is lost.
+            let mut rig = Rig::with_rate(
+                DvsDeckSettings {
+                    mode: DvsMode::Rel,
+                    on_signal_loss: SignalLossPolicy::Hold,
+                    ..DvsDeckSettings::default()
+                },
+                engine_rate,
+            );
+            for _ in 0..30 {
+                rig.step_frames(Some(block(0.9, None)), BLOCK);
+            }
+            let lost = DvsBlock::default();
+            let action = rig.step_frames(Some(lost), BLOCK);
+            assert_eq!(action.state, DvsMachineState::Coasting);
+            let mut coasted = 0u32;
+            loop {
+                let action = rig.step_frames(Some(lost), BLOCK);
+                if action.state != DvsMachineState::Coasting {
+                    assert_eq!(action.state, DvsMachineState::Stopped);
+                    break;
+                }
+                coasted += BLOCK;
+                assert!(coasted < engine_rate * 2);
+            }
+            hold_times.push(f64::from(coasted) / rate_f64);
+
+            // Time from a needle jump until the machine asks for a seek.
+            let mut rig = Rig::with_rate(settings(DvsMode::Abs), engine_rate);
+            let mut needle = 5.0;
+            for _ in 0..((0.1 * rate_f64) as u32 / BLOCK + 2) {
+                rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                needle += f64::from(BLOCK) / rate_f64;
+            }
+            needle += 9.0;
+            let mut waited = 0u32;
+            loop {
+                let action = rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                needle += f64::from(BLOCK) / rate_f64;
+                if action.seek_to_frame.is_some() {
+                    break;
+                }
+                waited += BLOCK;
+                assert!(
+                    waited < engine_rate / 10,
+                    "no seek after jump at {engine_rate}"
+                );
+            }
+            seek_times.push(f64::from(waited) / rate_f64);
+
+            // Drift trim for the same 3 ms lag in seconds.
+            let mut rig = Rig::with_rate(settings(DvsMode::Abs), engine_rate);
+            let mut needle = 5.0;
+            for _ in 0..((0.1 * rate_f64) as u32 / BLOCK + 2) {
+                rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                needle += f64::from(BLOCK) / rate_f64;
+            }
+            let behind = ((needle - 0.003) * rate_f64).round().max(0.0) as u64;
+            rig.deck.set_position(behind);
+            let action = rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+            drift_trims.push(rate(action) - 1.0);
+        }
+
+        for time in &hold_times {
+            assert!((time - 0.3).abs() < 0.001, "hold time {time}");
+        }
+        assert!(
+            (hold_times[0] - hold_times[1]).abs() < 0.001,
+            "{hold_times:?}"
+        );
+        for time in &seek_times {
+            assert!((time - 0.005).abs() < 0.001, "seek confirmation {time}");
+        }
+        assert!(
+            (seek_times[0] - seek_times[1]).abs() < 0.001,
+            "{seek_times:?}"
+        );
+        for trim in &drift_trims {
+            assert!((trim - 0.006).abs() < 0.0005, "drift trim {trim}");
+        }
+        assert!(
+            (drift_trims[0] - drift_trims[1]).abs() < 0.0005,
+            "{drift_trims:?}"
+        );
+    }
+
+    #[test]
+    fn set_sample_rate_converts_running_frame_counters() {
+        let mut machine = DvsMachine::with_sample_rate(
+            DvsDeckSettings {
+                mode: DvsMode::Rel,
+                on_signal_loss: SignalLossPolicy::Hold,
+                ..DvsDeckSettings::default()
+            },
+            48_000,
+        );
+        let good = DvsStepInput {
+            block: Some(block(0.9, None)),
+            frames: 64,
+            playhead_frames: 0.0,
+            track_frames: 0,
+            internal_rate: 1.0,
+        };
+        assert_eq!(machine.step(&good).state, DvsMachineState::Locked);
+        let lost = DvsStepInput {
+            block: Some(DvsBlock::default()),
+            ..good
+        };
+        assert_eq!(machine.step(&lost).state, DvsMachineState::Coasting);
+        // 113 blocks of 64 frames at 48 kHz: 150.67 ms into the 300 ms hold.
+        for _ in 0..112 {
+            assert_eq!(machine.step(&lost).state, DvsMachineState::Coasting);
+        }
+        let before = 113.0 * 64.0 / 48_000.0;
+        machine.set_sample_rate(44_100);
+        let mut coasted = 0u32;
+        loop {
+            let action = machine.step(&lost);
+            if action.state != DvsMachineState::Coasting {
+                assert_eq!(action.state, DvsMachineState::Stopped);
+                break;
+            }
+            coasted += 64;
+            assert!(coasted < 44_100);
+        }
+        let total = before + f64::from(coasted) / 44_100.0;
+        assert!(
+            (total - 0.3).abs() < 0.001,
+            "hold after rate change {total}"
+        );
+
+        // A running calibration keeps its two-second duration too.
+        let mut measured = block(1.0, None);
+        measured.level_db = [-30.0, -31.0];
+        measured.phase_error = 0.1;
+        let mut calibrator = DvsCalibrator::with_sample_rate(48_000);
+        calibrator.start();
+        for _ in 0..40 {
+            calibrator.feed(&measured, 480);
+        }
+        calibrator.set_sample_rate(44_100);
+        let DvsCalibrationState::Measuring {
+            elapsed_frames,
+            target_frames,
+            ..
+        } = calibrator.state()
+        else {
+            panic!("{:?}", calibrator.state());
+        };
+        assert_eq!(target_frames, 88_200);
+        assert_eq!(elapsed_frames, 17_640);
+        for _ in 0..147 {
+            calibrator.feed(&measured, 480);
+        }
+        assert!(matches!(
+            calibrator.state(),
+            DvsCalibrationState::Complete { .. }
+        ));
     }
 }

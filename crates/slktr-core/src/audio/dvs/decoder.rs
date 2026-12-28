@@ -12,7 +12,8 @@ use super::sanitize_lead_in_offset_secs;
 use super::telemetry::DvsTelemetryBus;
 
 /// Decimation factor for Lissajous scope points pushed from the audio path.
-/// At 48 kHz this emits 6,000 X/Y points/s (~6 points per 1 kHz carrier cycle).
+/// At 48 kHz this emits 6,000 X/Y points/s (~6 points per 1 kHz carrier cycle); at 44.1 kHz
+/// it is about 5,500 points/s.
 const SCOPE_DECIMATION: u32 = 8;
 
 /// Runtime configuration for [`DvsDecoder`].
@@ -87,6 +88,9 @@ pub struct DvsDecoder {
     pending_discontinuity: bool,
     scope_counter: u32,
     scope_peak: f64,
+    /// Per-frame envelope coefficients for the scope display, matched in time to 48 kHz.
+    scope_attack: f64,
+    scope_release: f64,
 }
 
 impl DvsDecoder {
@@ -103,6 +107,13 @@ impl DvsDecoder {
         config: DvsConfig,
     ) -> Self {
         let sample_rate = sample_rate.max(8_000);
+        let scope_coeff = |base: f64| {
+            if sample_rate == 48_000 {
+                base
+            } else {
+                1.0 - (1.0 - base).powf(48_000.0 / f64::from(sample_rate))
+            }
+        };
         let mut decoder = Self {
             sample_rate,
             format: *format,
@@ -111,10 +122,12 @@ impl DvsDecoder {
             dc: DcBlocker::new(sample_rate),
             riaa: RiaaEq::new(sample_rate),
             pll: QuadraturePll::new(sample_rate, format.carrier_hz),
-            bitstream: BitstreamDecoder::new(*format, table),
+            bitstream: BitstreamDecoder::with_sample_rate(*format, table, sample_rate),
             pending_discontinuity: false,
             scope_counter: 0,
             scope_peak: 0.0,
+            scope_attack: scope_coeff(0.02),
+            scope_release: scope_coeff(0.0005),
         };
         decoder.set_config(config);
         decoder
@@ -230,9 +243,9 @@ impl DvsDecoder {
             // Track a smooth outer-ring peak envelope for normalised Lissajous scope display.
             let radius = f64::from(left).hypot(f64::from(right));
             let coeff = if radius > self.scope_peak {
-                0.02
+                self.scope_attack
             } else {
-                0.0005
+                self.scope_release
             };
             self.scope_peak = flush(self.scope_peak + coeff * (radius - self.scope_peak));
 
