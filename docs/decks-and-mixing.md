@@ -12,17 +12,17 @@ This chapter covers the two decks and how to mix from one to the other. To find 
 
 | What you do | What happens |
 | --- | --- |
-| Double-click a track in the library | It loads and waits. SLKTR picks an empty deck first, then a paused one. |
-| Drag a track from the library or queue to a deck | It loads and waits. |
-| Click **A** or **B** beside a track | It loads on that deck and starts to play. |
-| Select a track and press `Enter` | It loads and starts to play, usually on Deck A. To choose the deck, click **A** or **B** instead. |
-| Drop a file from your computer onto a deck | It loads and starts to play. SLKTR also adds it to your library. |
+| Double-click a track in the library | It loads on an empty deck, or on a paused one if both hold a track. |
+| Drag a track from the library or queue to a deck | It loads on that deck. |
+| Click **A** or **B** beside a track | It loads on that deck. |
+| Select a track and press `Enter` | It loads on the deck shown in the **ENTER** heading of the library. Click the heading to change the deck. |
+| Drop a file from your computer onto a deck | It loads on that deck. SLKTR also adds it to your library. |
 
-If the deck is already playing, SLKTR asks before it replaces the track.
+The track always waits until you press **PLAY**. Only **PREV** and **NEXT** on a deck, and AutoDJ, start a track for you.
+
+If the deck is already playing, SLKTR asks before it replaces the track. If you confirm, the deck stops and the new track waits.
 
 You can play WAV, MP3, FLAC, M4A, AAC, Ogg, Opus and AIFF files. A track can be about 46 minutes long. Split longer recordings into parts.
-
-> **Tip:** To be safe during a set, double-click or drag. The new track waits until you press **PLAY**.
 
 ## Play and move around
 

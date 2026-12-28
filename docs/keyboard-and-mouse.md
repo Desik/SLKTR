@@ -18,13 +18,14 @@ Shortcuts do not work while you type in a box. Press `Esc` or click somewhere el
 | Go back or forward 5 seconds | `←` / `→` | `Shift` + `←` / `→` |
 | Jump back or forward by beats | `Ctrl` + `←` / `→` | `Ctrl` + `Shift` + `←` / `→` |
 | Nudge slower or faster (hold) | `[` / `]` | `-` / `=` |
+| Repeat a number of beats (auto loop) | `N` | `Shift` + `N` |
 | Repeat the whole track | `L` | `O` |
 | Turn your own loop on or off | `Shift` + `L` | `Shift` + `O` |
 | Backspin | `P` | `Shift` + `P` |
 | Copy the track to the other deck | `Alt` + `→` | `Alt` + `←` |
 | Mix to the next track at the next bar | `F3` | `F4` |
 
-`L` and `O` repeat the whole track. The middle loop button on a deck repeats the chosen number of beats.
+`N` does the same as the middle loop button on a deck. **1/2** and **2x** beside that button change the number of beats.
 
 ## Sound bands
 
@@ -35,7 +36,7 @@ The keys go from the deepest bass to the highest sounds.
 | Cut a band, or bring it back | `1` `2` `3` `4` | `5` `6` `7` `8` |
 | Cut a band while you hold the key | `Z` `X` `C` `V` | `Shift` + `Z` `X` `C` `V` |
 
-With one deck on screen, `Space`, `1` to `4`, `Z` `X` `C` `V` and `F3` control that deck.
+With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` control that deck.
 
 ## Effects and samples
 
@@ -55,7 +56,7 @@ With one deck on screen, `Space`, `1` to `4`, `Z` `X` `C` `V` and `F3` control t
 | Open or close the library | `Tab` |
 | Search | `Ctrl` + `F` |
 | Move through the tracks | `↑` / `↓` |
-| Load and play the selected track, usually on Deck A | `Enter` |
+| Load the selected track on the deck in the **ENTER** heading | `Enter` |
 | Add a folder | `F8` |
 | Import from another app | `F9` |
 | Analyze, or cancel | `F10` |

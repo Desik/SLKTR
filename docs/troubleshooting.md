@@ -75,8 +75,7 @@ If the sound is harsh and **CLIP** lights up, it is too loud. Turn down **GAIN**
 
 | What you see | What to do |
 | --- | --- |
-| **MISSING** | The file has moved. If the track came from **IMPORT**, click **RELINK**. If not, add its folder again. |
-| The deck says it is already loading | Wait a moment and try again. |
+| **MISSING** | The file has moved. Click **RELINK** and choose the folder where your music is now. |
 | SLKTR asks before loading | The deck is playing. Confirm, or choose the other deck. |
 | The track is too long | A track can be about 46 minutes. Split it into parts. |
 | The file does not appear in the library | Check the type: WAV, MP3, FLAC, M4A, AAC, Ogg, Opus or AIFF. Protected files from streaming services do not work. |

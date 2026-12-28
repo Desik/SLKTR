@@ -10,6 +10,17 @@
 - **Three isolator modes.** Choose **SYSTEM** (4 bands, up to +12 dB), **CLUB** (4 bands, up to +6 dB) or **STANDARD** (3 bands, up to +6 dB) in the menu, or with `slktr-cli settings set --isolator-mode`. **SYSTEM** has the same bands and range as before.
 - **0 dB is straight up.** The sound band knobs and **GAIN** are now normal at 12 o'clock.
 
+### Loading and library
+
+- **Tracks always wait for PLAY.** **A**, **B**, `Enter`, the right-click menu, the queue and files dropped from your computer used to start the deck. Now every track you load waits, as with a double-click. **PREV**, **NEXT** and AutoDJ still start the next track. If you pick another track while one is loading, the newest one wins.
+- **See where Enter loads.** With two decks on screen, the library heading shows **ENTER** and the deck. Click it to change the deck.
+- **RELINK works for all missing tracks.** Tracks from your own folders now show **MISSING** and can be found again, with their cues, tags, crates and place in the queue.
+- **Half and double BPM.** Right-click a track and choose **×0.5**, **×1** or **×2**.
+- **Key names.** Choose **STANDARD**, **CAMELOT** or **OPEN KEY** in the menu.
+- **Clear PLAYED.** The arrow beside **AUTO** opens a **CLEAR** button, so AutoDJ can play those tracks again. A track now counts as played when it plays, not when it loads.
+- **Auto loop key.** `N` starts or stops the auto loop on Deck A, and `Shift` + `N` on Deck B.
+- **Your User sound is protected.** **Save** asks before it replaces the sound you saved. **New** and **Export** no longer replace it.
+
 ### MIDI
 
 - **Older setups are updated when loaded.** Faders and knobs assigned to a deck's **GAIN** now move its volume. Endless knobs stay on **GAIN**. The generic 2-deck preset's band knobs are now 0 dB in the middle.
@@ -19,6 +30,7 @@
 
 - **No pause on PREV and NEXT.** With the library sorted by **TIME**, loading a track with a new length no longer stops the screen for a moment.
 - **ASIO dropouts are counted.** The dropout count stayed at 0 with ASIO.
+- **Cues survive a moved file.** Rescanning a folder deleted the cues, grid and tempo of tracks that were no longer there.
 - **Tone knobs show their real lowest value.** The microphone **LOW** and **HIGH** knobs showed `−∞ dB` at -12 dB.
 
 ## 0.2.1 - 2026-12-28

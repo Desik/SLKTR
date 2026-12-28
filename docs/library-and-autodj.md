@@ -26,7 +26,9 @@ You added new music to a folder? Right-click the folder in the list on the left 
 
 Your imported lists appear under **IMPORTED**.
 
-If a track shows **MISSING**, the file has moved. Click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it finds. This works for imported tracks. For other tracks, add the folder again.
+If a track shows **MISSING**, the file has moved. Click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it finds, from your folders and from other apps. Each track keeps its cues, tags, crates and place in the queue.
+
+SLKTR compares the size or length too, and skips a track when no file is a certain match. It also skips a file that is already in your library with its own cues, tags or crates. The bottom line shows how many tracks it fixed and skipped.
 
 ## Analyze your music
 
@@ -35,6 +37,8 @@ SLKTR needs to know the tempo and key of a track to sync, loop and find matches.
 1. Open the crate or folder you want to use, or **ALL TRACKS**.
 2. Click **ANALYZE**. The bottom line shows the progress.
 3. Click **CANCEL** if you want to stop. Finished tracks keep their results.
+
+If a tempo is shown at half or double speed, right-click the track and choose **×0.5** or **×2** beside **BPM**. **×1** goes back. This also works on several selected tracks.
 
 SLKTR skips tracks it has already analyzed. You can keep playing while it works.
 
@@ -46,7 +50,7 @@ For one track, right-click it and choose **Analyze Track**. SLKTR listens to the
 - **Sort:** click a column heading. Click it again to reverse the order.
 - **KEY MATCH:** show only tracks that sound good with the key of the **MASTER** deck.
 - **±6% BPM:** show only tracks close to the **MASTER** deck's tempo. This includes half and double time.
-- **By keyboard:** press `↑` and `↓` to move, and `Enter` to load and play.
+- **By keyboard:** press `↑` and `↓` to move, and `Enter` to load. With two decks on screen, the **ENTER** heading shows which deck gets the track. Click it to change the deck.
 
 If the list is empty, check that a filter or an old search is not still on.
 
@@ -55,7 +59,7 @@ If the list is empty, check that a filter or an old search is not still on.
 | Status | Meaning |
 | --- | --- |
 | **DECK A**, **DECK B**, **A + B** | The track is on that deck, or on both. |
-| **PLAYED** | You have already loaded it in this session. |
+| **PLAYED** | It has played in this session. |
 | **MISSING** | SLKTR cannot find the file. |
 
 ## Sort your music into crates
@@ -137,6 +141,8 @@ Click the arrow beside **AUTO**.
 2. **Trim silence.** Skips the silence at the start and end of tracks.
 3. **Next.** The track that plays next, or the reason AutoDJ is waiting.
 
+**PLAYED** shows how many tracks have played in this session. AutoDJ skips them. Click **CLEAR** to let it play them again.
+
 | Type | What it does |
 | --- | --- |
 | **SMART** | Uses your **MIX** style when the tempos match, and a clean blend when they do not. This is the usual choice. |
@@ -153,7 +159,7 @@ The style and length come from the [mix settings](decks-and-mixing.md#choose-how
 | **DECK PAUSED** | Start a deck. |
 | **LOOP ACTIVE** | Turn off the loop. |
 | **LIVE INPUT** | Switch both decks to **FILE**. |
-| **NO NEXT TRACK** | Add tracks to the queue, or open a crate with tracks you have not played. |
+| **NO NEXT TRACK** | Add tracks to the queue, open a crate with tracks you have not played, or [clear **PLAYED**](#choose-how-autodj-works). |
 
 ## Start again with an empty library
 

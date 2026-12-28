@@ -23,6 +23,7 @@ Version 0.2.1 renamed the **RASTA** skin to **REGGAE**. If you used it, SLKTR ke
 Open the menu (`☰`).
 
 - **TOOLTIPS:** **DETAILED** shows the name, an explanation and the shortcut. **SIMPLE** leaves out the explanation. **OFF** shows nothing.
+- **KEYS:** how the library and decks show musical keys. **STANDARD** shows names such as Am, **CAMELOT** shows numbers such as 8A, and **OPEN KEY** shows numbers such as 1m.
 - **LANGUAGE:** **EN** for English or **ES** for Spanish. This changes the tooltips only. The buttons stay in English.
 
 ## Sound presets
@@ -34,9 +35,9 @@ SLKTR has five: **Default**, **Heavy Dub**, **Siren / FX Ready**, **Sound System
 | Choice | What it does |
 | --- | --- |
 | **New** | Starts from the default sound and saves it as a file. |
-| **Save** | Keeps the current sound as **User**. This replaces the last one. |
+| **Save** | Keeps the current sound as **User**. If you saved one before, SLKTR asks before replacing it. |
 | **Load** | Brings back **User**. |
-| **Export** / **Import** | Saves the sound as a file to share or keep, or opens one. |
+| **Export** / **Import** | Saves the sound as a file to share or keep, or opens one. Your **User** sound does not change. |
 | **Reset** | Goes back to **Default**. |
 
 A preset changes the echo, reverb, filters, siren, glue, and the effect amounts for decks and pads. It also changes the microphone's sound, but never turns the microphone on.
