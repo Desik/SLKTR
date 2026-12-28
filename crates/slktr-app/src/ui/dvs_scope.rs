@@ -221,47 +221,8 @@ fn chip(
     accent: Color,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let lit = active == Some(true);
-    let face = chip_face(p, key, caption, accessible, active, accent)
-        .focusable(true)
-        .press_on_return()
-        .hover_fill(if lit { accent } else { p.control_hover })
-        .hover_border(if lit { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state));
-    match active {
-        Some(active) => face.checked(active),
-        None => face,
-    }
-}
-
-fn chip_face(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &str,
-    accessible: impl Into<String>,
-    active: Option<bool>,
-    accent: Color,
-) -> El {
-    let lit = active == Some(true);
-    let ink = match active {
-        Some(true) => p.bg,
-        Some(false) => p.muted,
-        None => p.ink,
-    };
-    let accessible = accessible.into();
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .h(CONTROL_H_SMALL)
-        .min_h(CONTROL_H_SMALL)
-        .px(8.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if lit { accent } else { p.panel_hi })
-        .border(1.0, if lit { accent } else { p.line })
-        .child(label(caption, TYPE_META, 750.0, ink))
+    slktr_ui::toggle::chip(p, key, caption, accessible, active, accent)
+        .on_press(move |state: &mut State| on_press(state))
 }
 
 /// A button that runs an action. While `enabled` is false it is dimmed and has no handler.
@@ -273,29 +234,12 @@ fn action_chip(
     enabled: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let face = slktr_ui::toggle::action_chip(p, key, caption, accessible, enabled);
     if enabled {
-        chip(p, key, caption, accessible, None, p.ink, on_press)
-            .disabled(false)
-            .opacity(1.0)
+        face.on_press(move |state: &mut State| on_press(state))
     } else {
-        chip_face(p, key, caption, accessible, None, p.ink)
-            .disabled(true)
-            .opacity(0.42)
+        face
     }
-}
-
-fn badge(caption: &str, accessible: String, color: Color) -> El {
-    el().role("status")
-        .label(accessible)
-        .h(20.0)
-        .min_h(20.0)
-        .px(7.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(color.alpha(0.14))
-        .border(1.0, color.alpha(0.7))
-        .child(label(caption, TYPE_META, 800.0, color))
 }
 
 fn caption(p: &Palette, text: &str) -> El {
@@ -900,7 +844,11 @@ fn calibration_box(
                 .items_center()
                 .justify_between()
                 .child(label("AUTO-CALIBRATE", TYPE_META, 750.0, p.muted))
-                .child(badge(name, format!("Calibration: {name}"), color)),
+                .child(slktr_ui::badge::status_tag(
+                    name,
+                    format!("Calibration: {name}"),
+                    color,
+                )),
         )
         .child(
             label(&detail, TYPE_META, 600.0, p.ink)
@@ -1140,12 +1088,12 @@ fn header(p: &Palette, deck: usize, lock: LockState, mode: DvsMode) -> El {
         ))
         .child(tabs)
         .child(spacer())
-        .child(badge(
+        .child(slktr_ui::badge::status_tag(
             lock_text,
             format!("Timecode lock: {lock_text}"),
             lock_color,
         ))
-        .child(badge(
+        .child(slktr_ui::badge::status_tag(
             mode_text,
             format!("Mode in effect: {mode_text}"),
             mode_color,

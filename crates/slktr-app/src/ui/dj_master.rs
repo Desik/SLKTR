@@ -13,6 +13,7 @@ use crate::preset::LayoutMode;
 use crate::{MasterSideMode, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::button::{TextButton, TextButtonColors, fx_hold_paddle_face, text_button};
 
 /// Fixed outer width of the unified master module, matched by the lower COLOR/GLUE bay.
 pub(super) const PANEL_WIDTH: f32 = 292.0;
@@ -53,78 +54,43 @@ fn micro_pill<F>(
 where
     F: Fn(&mut State) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .h(height)
-        .min_h(height)
-        .px(3.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            MICRO_PILL_FONT,
-            800.0,
-            if active { p.bg } else { p.muted },
-        ))
+    text_button(
+        TextButton {
+            height: Some(height),
+            min_height: Some(height),
+            pad_x: 3.0,
+            font: MICRO_PILL_FONT,
+            weight: 800.0,
+            checked: Some(active),
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors::solid(p, active, accent),
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 /// Classic hardware paddle-style momentary FX HOLD button with top LED lamp bar.
 fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
-    let held = state.fx_hold_active(deck);
-    let width = 27.0;
-    let height = 20.0;
-    let font = 6.5;
-    let travel = if held { 1.0 } else { 0.0 };
-    let lamp = el()
-        .absolute((width - 14.0) / 2.0, 2.5 + travel)
-        .size(14.0, 4.0)
-        .fill(if held { accent } else { p.dim.alpha(0.35) })
-        .border(1.0, p.well);
-    let caption = el()
-        .absolute(0.0, 9.5 + travel)
-        .size(width, font)
-        .center()
-        .child(
-            text("HOLD")
-                .font(TextStyle::new(font, 800.0).lh(font))
-                .color(if held { p.ink } else { p.muted }),
-        );
-
-    el().key(format!("dj-master-deck-{deck}-hold"))
-        .role("button")
-        .label(if deck == 0 {
+    fx_hold_paddle_face(
+        p,
+        format!("dj-master-deck-{deck}-hold"),
+        if deck == 0 {
             "Deck A FX HOLD (momentary)"
         } else {
             "Deck B FX HOLD (momentary)"
-        })
-        .tooltip(TooltipId::MixerChannelFxPunch)
-        .focusable(true)
-        .size(width, height)
-        .shrink_by(0.0)
-        .fill(if held { p.panel_hi } else { p.control_hover })
-        .border(1.0, p.control_hover_line)
-        .radius(HARDWARE_RADIUS)
-        .cursor(Cursor::Pointer)
-        .on_drag(
-            move |state: &mut State, drag: &mut Drag, _| match drag.phase {
-                Phase::Down => state.hold_with_pointer(HeldControl::FxHold(deck), true),
-                Phase::Up => state.hold_with_pointer(HeldControl::FxHold(deck), false),
-                Phase::Move => {}
-            },
-        )
-        .child(lamp)
-        .child(caption)
-        .learn_face(super::learn::selection(state, MidiAction::DeckFxHold(deck)))
+        },
+        state.fx_hold_active(deck),
+        accent,
+    )
+    .tooltip(TooltipId::MixerChannelFxPunch)
+    .on_drag(
+        move |state: &mut State, drag: &mut Drag, _| match drag.phase {
+            Phase::Down => state.hold_with_pointer(HeldControl::FxHold(deck), true),
+            Phase::Up => state.hold_with_pointer(HeldControl::FxHold(deck), false),
+            Phase::Move => {}
+        },
+    )
+    .learn_face(super::learn::selection(state, MidiAction::DeckFxHold(deck)))
 }
 
 /// Classic hardware `A [FX] ON` / `B [FX] ON` toggle with the paddle-style `HOLD` button
@@ -134,34 +100,21 @@ fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
     let fx_id = ParamId::DECK_FX_ENABLED[deck];
     let enabled = state.params.get_bool(fx_id);
 
-    let fx_badge = el()
-        .key(format!("dj-master-deck-{deck}-fx"))
-        .role("button")
-        .label(if deck == 0 { "Deck A FX" } else { "Deck B FX" })
-        .tooltip(TooltipId::MixerChannelFxSend)
-        .checked(enabled)
-        .focusable(true)
-        .size(22.0, 20.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if enabled { accent } else { p.panel_hi })
-        .border(1.0, if enabled { accent } else { p.line })
-        .hover_fill(if enabled { accent } else { p.control_hover })
-        .hover_border(if enabled {
-            accent
-        } else {
-            p.control_hover_line
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.toggle_param(fx_id))
-        .child(label(
-            "FX",
-            9.5,
-            800.0,
-            if enabled { p.bg } else { p.muted },
-        ))
-        .learn_press(state, fx_id);
+    let fx_badge = text_button(
+        TextButton {
+            label: if deck == 0 { "Deck A FX" } else { "Deck B FX" }.to_owned(),
+            width: Some(22.0),
+            height: Some(20.0),
+            font: 9.5,
+            weight: 800.0,
+            checked: Some(enabled),
+            ..TextButton::new(format!("dj-master-deck-{deck}-fx"), "FX")
+        },
+        TextButtonColors::solid(p, enabled, accent),
+    )
+    .tooltip(TooltipId::MixerChannelFxSend)
+    .on_press(move |state: &mut State| state.toggle_param(fx_id))
+    .learn_press(state, fx_id);
 
     let fx_row = row()
         .w_full()

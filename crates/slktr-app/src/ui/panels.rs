@@ -2,7 +2,7 @@
 
 use super::controls::{
     WheelControl, band_fader, compact_knob, crossfader_widget, fx_preset_step_pill,
-    module_chip_fill, module_header_label, momentary_button, power_button, segmented_horizontal,
+    module_header_label, momentary_button, power_button, segmented_horizontal,
     stacked_compact_knob, stacked_knob, tiny_button,
 };
 use super::learn::LearnControl;
@@ -18,6 +18,8 @@ use crate::params::{ParamId, channel_fader_from_db, channel_fader_to_db, format_
 use crate::preset::{LayoutMode, ModuleKind};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
+use slktr_ui::pill::favorite_number_button;
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
 const FILTER_MODE_LABELS: [&str; 3] = ["LP", "HP", "BP"];
@@ -81,31 +83,19 @@ fn stack_button<F>(
 where
     F: Fn(&mut State) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .w(width)
-        .min_w(width)
-        .h(height)
-        .min_h(height)
-        .shrink_by(0.0)
-        .px(0.0)
-        .py(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            font_size,
-            750.0,
-            if active { p.bg } else { p.muted },
-        ))
+    text_button(
+        TextButton {
+            width: Some(width),
+            min_width: Some(width),
+            height: Some(height),
+            min_height: Some(height),
+            font: font_size,
+            weight: 750.0,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors::solid(p, active, accent),
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 /// Height below a `stacked_knob` dial (2 pt dial-to-label gap, caption and value readout).
@@ -700,44 +690,20 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
         .filter_map(|(slot, preset_index)| {
             let preset_name = module.presets().get(preset_index)?.name;
             let active = active_index == Some(preset_index);
+            let label = format!("Favorite {}: {}", slot + 1, preset_name);
             Some(
-                el().key(format!("{}-fav-{}", module.key(), slot + 1))
-                    .role("button")
-                    .label(format!("Favorite {}: {}", slot + 1, preset_name))
-                    .focusable(true)
-                    .w(CARD_HEADER_CONTROL_H)
-                    .min_w(CARD_HEADER_CONTROL_H)
-                    .h(CARD_HEADER_CONTROL_H)
-                    .min_h(CARD_HEADER_CONTROL_H)
-                    .shrink_by(0.0)
-                    .px(0.0)
-                    .py(0.0)
-                    .center()
-                    .radius(HARDWARE_RADIUS)
-                    .fill(if active {
-                        accent.alpha(0.20)
-                    } else {
-                        module_chip_fill(p)
-                    })
-                    .hover_fill(if active {
-                        accent.alpha(0.28)
-                    } else {
-                        p.control_hover
-                    })
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |state: &mut State| {
-                        state.apply_module_preset(module, preset_index);
-                    })
-                    .dynamic_tooltip(
-                        format!("Favorite {}: {}", slot + 1, preset_name),
-                        Some("Recall this starred preset.".to_owned()),
-                    )
-                    .child(mono(
-                        FAVORITE_CAPTIONS[slot.min(FAVORITE_CAPTIONS.len() - 1)].to_owned(),
-                        TYPE_BUTTON_SMALL,
-                        if active { 750.0 } else { 700.0 },
-                        if active { p.ink } else { p.muted },
-                    )),
+                favorite_number_button(
+                    p,
+                    format!("{}-fav-{}", module.key(), slot + 1),
+                    label.clone(),
+                    FAVORITE_CAPTIONS[slot.min(FAVORITE_CAPTIONS.len() - 1)],
+                    active,
+                    accent,
+                )
+                .on_press(move |state: &mut State| {
+                    state.apply_module_preset(module, preset_index);
+                })
+                .dynamic_tooltip(label, Some("Recall this starred preset.".to_owned())),
             )
         })
         .collect();

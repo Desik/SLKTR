@@ -16,6 +16,7 @@ use crate::State;
 use crate::preset::LayoutMode;
 use rune::{Color, Cursor, El, TextStyle, el, row, text_input};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
 /// Fixed strip height, matching the toolbar slot beneath the Deck A / Master / Deck B row.
 pub(super) const TOOLBAR_H: f32 = 44.0;
@@ -55,30 +56,21 @@ fn filter_chip<F>(
 where
     F: Fn(&mut State) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .dynamic_tooltip(accessible, None)
-        .checked(active)
-        .focusable(true)
-        .h(CONTROL_H_SMALL)
-        .min_h(CONTROL_H_SMALL)
-        .px(6.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            TYPE_META,
-            750.0,
-            if active { p.bg } else { p.muted },
-        ))
+    text_button(
+        TextButton {
+            label: accessible.to_owned(),
+            height: Some(CONTROL_H_SMALL),
+            min_height: Some(CONTROL_H_SMALL),
+            pad_x: 6.0,
+            font: TYPE_META,
+            weight: 750.0,
+            checked: Some(active),
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors::solid(p, active, accent),
+    )
+    .dynamic_tooltip(accessible, None)
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn search_clear_button(p: &Palette) -> El {

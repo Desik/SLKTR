@@ -10,19 +10,15 @@ use super::theme::Palette;
 use rune::Color;
 use slktr_core::audio::dvs::{DvsMachineState, DvsMode};
 use slktr_core::tooltips::TooltipId;
-
-/// Dim level for deck controls that timecode hardware overrides in ABS, REL or THRU.
-pub(crate) const DVS_OVERRIDE_OPACITY: f32 = 0.45;
-
-/// Slowest and brightest points of the calm ~1 Hz PLAY pulse.
-pub(crate) const PLAY_PULSE_MIN_OPACITY: f32 = 0.42;
-pub(crate) const PLAY_PULSE_MAX_OPACITY: f32 = 1.0;
-/// Pulse frequency in cycles per second.
-pub(crate) const PLAY_PULSE_HZ: f32 = 1.0;
-/// Clean, static opacity used for pulsing controls in headless runs.
-pub(crate) const PLAY_PULSE_STATIC_OPACITY: f32 = 0.85;
-/// Opacity of the static platter ring when stopped, idle, or in LIVE/THRU.
-pub(crate) const PLATTER_RING_DIMMED_OPACITY: f32 = 0.38;
+#[cfg(test)]
+pub(crate) use slktr_ui::deck::play_pulse_opacity;
+pub(crate) use slktr_ui::deck::{
+    DVS_OVERRIDE_OPACITY, SIGNAL_METER_BAR_COUNT, play_pulse_opacity_for,
+};
+use slktr_ui::deck::{
+    PlatterRingLook, PlatterRingVisual, PlayButtonVisual, PlayLook,
+    resolve_platter_ring_visual as resolve_ring_look, resolve_play_visual as resolve_play_look,
+};
 
 /// What the PLAY button means for the deck right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,41 +109,6 @@ fn classify_play(input: DvsDeckInputs) -> PlayControlState {
     }
 }
 
-/// Calm ~1 Hz sine pulse opacity, smoothly moving between
-/// [`PLAY_PULSE_MIN_OPACITY`] and [`PLAY_PULSE_MAX_OPACITY`].
-///
-/// Non-finite times fall back to [`PLAY_PULSE_STATIC_OPACITY`]. The result is always finite and
-/// clamped to the documented range.
-pub(crate) fn play_pulse_opacity(elapsed_secs: f32) -> f32 {
-    if !elapsed_secs.is_finite() {
-        return PLAY_PULSE_STATIC_OPACITY;
-    }
-    let period = 1.0 / PLAY_PULSE_HZ;
-    let phase = elapsed_secs.rem_euclid(period) * std::f32::consts::TAU * PLAY_PULSE_HZ;
-    let mid = 0.5 * (PLAY_PULSE_MIN_OPACITY + PLAY_PULSE_MAX_OPACITY);
-    let amp = 0.5 * (PLAY_PULSE_MAX_OPACITY - PLAY_PULSE_MIN_OPACITY);
-    (mid + amp * phase.cos()).clamp(PLAY_PULSE_MIN_OPACITY, PLAY_PULSE_MAX_OPACITY)
-}
-
-/// [`play_pulse_opacity`] pinned to [`PLAY_PULSE_STATIC_OPACITY`] in headless runs so snapshots
-/// do not depend on wall-clock phase.
-pub(crate) fn play_pulse_opacity_for(elapsed_secs: f32, headless: bool) -> f32 {
-    if headless {
-        PLAY_PULSE_STATIC_OPACITY
-    } else {
-        play_pulse_opacity(elapsed_secs)
-    }
-}
-
-/// Opacity for the pulsing solid red platter ring during `SIGNAL LOST`.
-///
-/// Shares the calm ~1 Hz envelope and headless static pin with the paused `PLAY` pulse. Those
-/// two pulses never occur in the same state, so at most one element pulses at a time.
-#[cfg(test)]
-pub(crate) fn platter_pulse_opacity_for(elapsed_secs: f32, headless: bool) -> f32 {
-    play_pulse_opacity_for(elapsed_secs, headless)
-}
-
 /// The mode that is actually driving the deck for control-override purposes.
 ///
 /// The decoder keeps its ABS/REL setting through `FALLBACK INT` so it can relock, but SLKTR's
@@ -196,30 +157,21 @@ pub(crate) fn is_pitch_overridden(
     !is_live && hardware_owns(dvs_enabled, dvs_mode, effective_mode)
 }
 
-/// Resolved colors and behaviour for one PLAY button face.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PlayButtonVisual {
-    pub fill: Color,
-    pub border: Color,
-    pub hover_fill: Color,
-    pub hover_border: Color,
-    pub ink: Color,
-    /// Static opacity for the button. Pulsing states multiply this by the pulse opacity.
-    pub opacity: f32,
-    pub should_pulse: bool,
-    pub disabled: bool,
-    /// Color to pulse when `should_pulse` is true.
-    pub pulse_color: Option<Color>,
-}
+impl PlayControlState {
+    /// Shared PLAY look for this control state.
+    fn look(self) -> PlayLook {
+        match self {
+            Self::PlayingSolid | Self::FallbackIntPlaying => PlayLook::Solid,
+            Self::PausedPulse | Self::FallbackIntPaused => PlayLook::Waiting,
+            Self::Empty | Self::LiveOrThru | Self::HardwareOwned => PlayLook::Disabled,
+        }
+    }
 
-impl PlayButtonVisual {
-    /// Final button opacity at `elapsed_secs`, pinned in headless runs.
-    #[cfg(test)]
-    pub(crate) fn opacity_at(&self, elapsed_secs: f32, headless: bool) -> f32 {
-        if self.should_pulse {
-            self.opacity * play_pulse_opacity_for(elapsed_secs, headless)
-        } else {
-            self.opacity
+    /// Accent for the shared PLAY face: deck accent, or amber in FALLBACK INT.
+    fn accent(self, p: &Palette, accent: Color) -> Color {
+        match self {
+            Self::FallbackIntPlaying | Self::FallbackIntPaused => p.amber,
+            _ => accent,
         }
     }
 }
@@ -230,65 +182,7 @@ pub(crate) fn resolve_play_visual(
     accent: Color,
     state: PlayControlState,
 ) -> PlayButtonVisual {
-    match state {
-        PlayControlState::PlayingSolid => PlayButtonVisual {
-            fill: accent,
-            border: accent,
-            hover_fill: accent,
-            hover_border: accent,
-            ink: p.bg,
-            opacity: 1.0,
-            should_pulse: false,
-            disabled: false,
-            pulse_color: None,
-        },
-        PlayControlState::PausedPulse => PlayButtonVisual {
-            fill: accent.alpha(0.16),
-            border: accent.alpha(0.80),
-            hover_fill: accent.alpha(0.26),
-            hover_border: accent,
-            ink: accent,
-            opacity: 1.0,
-            should_pulse: true,
-            disabled: false,
-            pulse_color: Some(accent),
-        },
-        PlayControlState::FallbackIntPlaying => PlayButtonVisual {
-            fill: p.amber,
-            border: p.amber,
-            hover_fill: p.amber,
-            hover_border: p.amber,
-            ink: p.bg,
-            opacity: 1.0,
-            should_pulse: false,
-            disabled: false,
-            pulse_color: None,
-        },
-        PlayControlState::FallbackIntPaused => PlayButtonVisual {
-            fill: p.amber.alpha(0.16),
-            border: p.amber.alpha(0.80),
-            hover_fill: p.amber.alpha(0.26),
-            hover_border: p.amber,
-            ink: p.amber,
-            opacity: 1.0,
-            should_pulse: true,
-            disabled: false,
-            pulse_color: Some(p.amber),
-        },
-        PlayControlState::Empty
-        | PlayControlState::LiveOrThru
-        | PlayControlState::HardwareOwned => PlayButtonVisual {
-            fill: p.panel_hi,
-            border: p.line,
-            hover_fill: p.panel_hi,
-            hover_border: p.line,
-            ink: p.dim,
-            opacity: DVS_OVERRIDE_OPACITY,
-            should_pulse: false,
-            disabled: true,
-            pulse_color: None,
-        },
-    }
+    resolve_play_look(p, state.accent(p, accent), state.look())
 }
 
 // ── Non-redundant five-element DVS state model ──────────────────────────────────────────────
@@ -370,6 +264,18 @@ impl PlatterRingState {
     }
 }
 
+impl PlatterRingState {
+    /// Shared platter ring look for this state.
+    fn look(self) -> PlatterRingLook {
+        match self {
+            Self::SolidDeck => PlatterRingLook::Solid,
+            Self::DimmedDeck => PlatterRingLook::Dimmed,
+            Self::PulsingRed => PlatterRingLook::PulsingRed,
+            Self::StaticAmber => PlatterRingLook::StaticAmber,
+        }
+    }
+}
+
 /// Classifies one deck's solid platter ring.
 ///
 /// LIVE and THRU always show the dimmed deck ring. A timecode deck shows static amber while
@@ -402,15 +308,6 @@ pub(crate) fn classify_platter_ring(input: DvsDeckInputs) -> PlatterRingState {
     } else {
         PlatterRingState::DimmedDeck
     }
-}
-
-/// Resolved colours and base opacity for one platter ring.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PlatterRingVisual {
-    pub color: Color,
-    /// Base opacity. Pulsing states multiply this by [`platter_pulse_opacity_for`].
-    pub opacity: f32,
-    pub should_pulse: bool,
 }
 
 /// Face style drawn inside one deck's platter marker.
@@ -451,101 +348,13 @@ pub(crate) fn classify_platter_visual(input: DvsDeckInputs) -> PlatterVisualMode
     }
 }
 
-/// Radius (as a fraction of the platter's inner disc radius) where a sonar ripple appears.
-pub(crate) const SONAR_RIPPLE_MIN_FRACTION: f32 = 0.22;
-/// Widest radius (as a fraction of the platter's inner disc radius) a sonar ripple can reach.
-/// Stays strictly inside the inner disc so ripples never touch the outer ring.
-pub(crate) const SONAR_RIPPLE_MAX_FRACTION: f32 = 0.60;
-/// Number of staggered sonar ripple waves.
-pub(crate) const SONAR_RIPPLE_WAVES: usize = 2;
-/// Phase offset between consecutive sonar waves (half a cycle).
-#[cfg(test)]
-pub(crate) const SONAR_RIPPLE_STAGGER: f32 = 0.5;
-/// Peak opacity of a freshly emitted sonar ripple.
-pub(crate) const SONAR_RIPPLE_MAX_ALPHA: f32 = 0.85;
-/// Fade exponent: opacity falls from [`SONAR_RIPPLE_MAX_ALPHA`] to zero as phase reaches `1.0`.
-pub(crate) const SONAR_RIPPLE_FALLOFF: f32 = 1.3;
-/// Deterministic phases of the two ripples in the static headless snapshot.
-pub(crate) const SONAR_HEADLESS_PHASES: [f32; SONAR_RIPPLE_WAVES] = [0.32, 0.72];
-/// Base radius fraction (at full `live_pulse` scale) and opacity of the two live sonar rings.
-/// `live_pulse` scales both rings between `0.42x` and `1.0x`, so their drawn radii always stay
-/// within [`SONAR_RIPPLE_MAX_FRACTION`] of the inner disc radius.
-pub(crate) const SONAR_LIVE_RINGS: [(f32, f32); SONAR_RIPPLE_WAVES] = [(0.36, 0.55), (0.58, 0.28)];
-
-/// One sonar ripple wave at a point in its cycle.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SonarRipple {
-    /// Normalised cycle position in `0.0..1.0`.
-    pub phase: f32,
-    /// Ripple radius as a fraction of the platter's inner disc radius.
-    pub radius_fraction: f32,
-    /// Stroke opacity in `0.0..=1.0`; fades to zero at the widest radius.
-    pub alpha: f32,
-}
-
-fn normalize_sonar_phase(phase: f32) -> f32 {
-    if !phase.is_finite() {
-        return 0.0;
-    }
-    phase.rem_euclid(1.0)
-}
-
-/// Evaluates one sonar ripple wave at `phase`. Non-finite phases read as `0.0`.
-pub(crate) fn sonar_ripple_at(phase: f32) -> SonarRipple {
-    let phase = normalize_sonar_phase(phase);
-    let radius_fraction =
-        SONAR_RIPPLE_MIN_FRACTION + (SONAR_RIPPLE_MAX_FRACTION - SONAR_RIPPLE_MIN_FRACTION) * phase;
-    let alpha = SONAR_RIPPLE_MAX_ALPHA * (1.0 - phase).powf(SONAR_RIPPLE_FALLOFF);
-    SonarRipple {
-        phase,
-        radius_fraction,
-        alpha,
-    }
-}
-
-/// Evaluates the two staggered sonar waves for a continuous `phase` in cycles.
-#[cfg(test)]
-pub(crate) fn sonar_ripples(phase: f32) -> [SonarRipple; SONAR_RIPPLE_WAVES] {
-    let phase = normalize_sonar_phase(phase);
-    std::array::from_fn(|index| sonar_ripple_at(phase + index as f32 * SONAR_RIPPLE_STAGGER))
-}
-
-/// Deterministic static two-ripple snapshot for headless renders.
-pub(crate) fn sonar_headless_ripples() -> [SonarRipple; SONAR_RIPPLE_WAVES] {
-    SONAR_HEADLESS_PHASES.map(sonar_ripple_at)
-}
-
 /// Resolves the solid ring's colour, base opacity and pulse flag.
-///
-/// `SolidDeck` and `PulsingRed` sit at full opacity; `DimmedDeck` uses
-/// [`PLATTER_RING_DIMMED_OPACITY`]; `StaticAmber` is always solid amber and never pulses.
 pub(crate) fn resolve_platter_ring_visual(
     p: &Palette,
     accent: Color,
     state: PlatterRingState,
 ) -> PlatterRingVisual {
-    match state {
-        PlatterRingState::SolidDeck => PlatterRingVisual {
-            color: accent,
-            opacity: 1.0,
-            should_pulse: false,
-        },
-        PlatterRingState::DimmedDeck => PlatterRingVisual {
-            color: accent,
-            opacity: PLATTER_RING_DIMMED_OPACITY,
-            should_pulse: false,
-        },
-        PlatterRingState::PulsingRed => PlatterRingVisual {
-            color: p.red,
-            opacity: 1.0,
-            should_pulse: true,
-        },
-        PlatterRingState::StaticAmber => PlatterRingVisual {
-            color: p.amber,
-            opacity: 1.0,
-            should_pulse: false,
-        },
-    }
+    resolve_ring_look(p, accent, state.look())
 }
 
 /// Visual state of the clickable Row 2 DVS signal slot.
@@ -597,9 +406,6 @@ impl SignalSlotState {
         }
     }
 }
-
-/// Number of ascending bars in the Row 2 DVS signal quality meter.
-pub(crate) const SIGNAL_METER_BAR_COUNT: usize = 5;
 
 /// Maps the Row 2 signal slot state and live timecode quality to the number of lit bars
 /// (`0..=SIGNAL_METER_BAR_COUNT`) in the five-bar DVS signal meter.
@@ -887,6 +693,10 @@ pub(crate) fn count_pulsing_elements(input: DvsDeckInputs) -> usize {
 mod tests {
     use super::*;
     use slktr_core::preset::Theme;
+    use slktr_ui::deck::{
+        PLATTER_RING_DIMMED_OPACITY, PLAY_PULSE_MAX_OPACITY, PLAY_PULSE_MIN_OPACITY,
+        PLAY_PULSE_STATIC_OPACITY, platter_pulse_opacity_for,
+    };
 
     fn accent() -> Color {
         palette(Theme::Matte).deck_a
@@ -1056,53 +866,6 @@ mod tests {
                 classify(true, false, is_playing, false, Rel, Rel, FallbackInt),
                 expected
             );
-        }
-    }
-
-    #[test]
-    fn play_pulse_opacity_is_smooth_finite_and_clamped() {
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
-        let mut previous = play_pulse_opacity(-2.0);
-        let mut t = -2.0_f32;
-        while t <= 2.0 {
-            let value = play_pulse_opacity(t);
-            assert!(value.is_finite(), "t={t}");
-            assert!(
-                (PLAY_PULSE_MIN_OPACITY..=PLAY_PULSE_MAX_OPACITY).contains(&value),
-                "t={t} value={value}"
-            );
-            assert!(
-                (value - previous).abs() < 0.05,
-                "pulse jumped at t={t}: {previous} -> {value}"
-            );
-            min = min.min(value);
-            max = max.max(value);
-            previous = value;
-            t += 0.01;
-        }
-        assert!((min - PLAY_PULSE_MIN_OPACITY).abs() < 0.01, "min={min}");
-        assert!((max - PLAY_PULSE_MAX_OPACITY).abs() < 0.01, "max={max}");
-
-        // One full cycle per second.
-        for t in [0.0, 0.17, 0.5, 0.93] {
-            assert!(
-                (play_pulse_opacity(t) - play_pulse_opacity(t + 1.0)).abs() < 1e-5,
-                "t={t}"
-            );
-        }
-
-        // Non-finite input is safe and static.
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let value = play_pulse_opacity(bad);
-            assert_eq!(value, PLAY_PULSE_STATIC_OPACITY);
-            assert!(value.is_finite());
-        }
-
-        // Headless runs pin a clean static opacity; normal runs keep the pulse.
-        for t in [0.0, 0.25, 0.5, 1.3] {
-            assert_eq!(play_pulse_opacity_for(t, true), PLAY_PULSE_STATIC_OPACITY);
-            assert_eq!(play_pulse_opacity_for(t, false), play_pulse_opacity(t));
         }
     }
 
@@ -2419,96 +2182,5 @@ mod tests {
             false,
         );
         assert_eq!(classify_platter_visual(dvs_off_thru), ClassicAccent);
-    }
-
-    #[test]
-    fn sonar_ripples_are_staggered_bounded_and_deterministic() {
-        let bound = 0.65_f32;
-        let floor = 0.55_f32;
-        let min_fraction = SONAR_RIPPLE_MIN_FRACTION;
-        let max_fraction = SONAR_RIPPLE_MAX_FRACTION;
-        let stagger = SONAR_RIPPLE_STAGGER;
-        assert!(max_fraction <= bound);
-        assert!(max_fraction >= floor);
-        assert!(min_fraction < max_fraction);
-        assert_eq!(SONAR_RIPPLE_WAVES, 2);
-        assert!(stagger > 0.0 && stagger < 1.0);
-
-        // Every phase is finite, bounded strictly inside 65% of the inner disc radius, and
-        // fades monotonically from peak opacity toward zero.
-        let mut previous_alpha = SONAR_RIPPLE_MAX_ALPHA + 1.0;
-        let mut previous_radius = 0.0_f32;
-        let steps = 200;
-        for step in 0..steps {
-            let phase = step as f32 / steps as f32;
-            let wave = sonar_ripple_at(phase);
-            assert!(wave.phase.is_finite() && (0.0..1.0).contains(&wave.phase));
-            assert!(wave.radius_fraction.is_finite());
-            assert!(
-                wave.radius_fraction >= SONAR_RIPPLE_MIN_FRACTION && wave.radius_fraction <= bound
-            );
-            assert!(wave.radius_fraction > previous_radius);
-            assert!(wave.alpha.is_finite() && (0.0..=SONAR_RIPPLE_MAX_ALPHA).contains(&wave.alpha));
-            assert!(
-                wave.alpha < previous_alpha,
-                "alpha must fade monotonically at phase {phase}"
-            );
-            previous_radius = wave.radius_fraction;
-            previous_alpha = wave.alpha;
-        }
-        assert!(sonar_ripple_at(0.999).alpha < 0.005);
-        assert!((sonar_ripple_at(0.0).radius_fraction - SONAR_RIPPLE_MIN_FRACTION).abs() < 1e-6);
-        assert!((sonar_ripple_at(0.0).alpha - SONAR_RIPPLE_MAX_ALPHA).abs() < 1e-6);
-
-        // Non-finite phases read as a fresh wave and stay finite.
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let wave = sonar_ripple_at(bad);
-            assert_eq!(wave.phase, 0.0);
-            assert_eq!(wave.radius_fraction, SONAR_RIPPLE_MIN_FRACTION);
-            assert_eq!(wave.alpha, SONAR_RIPPLE_MAX_ALPHA);
-        }
-
-        // Exactly two staggered waves half a cycle apart.
-        for step in 0..50 {
-            let phase = step as f32 / 50.0;
-            let waves = sonar_ripples(phase);
-            assert_eq!(waves.len(), 2);
-            let delta = (waves[1].phase - waves[0].phase).rem_euclid(1.0);
-            assert!(
-                (delta - SONAR_RIPPLE_STAGGER).abs() < 1e-5,
-                "phase {phase} stagger {delta}"
-            );
-            assert!((waves[0].phase - phase).abs() < 1e-5, "phase {phase}");
-            assert_ne!(waves[0].radius_fraction, waves[1].radius_fraction);
-            assert_ne!(waves[0].alpha, waves[1].alpha);
-            for wave in waves {
-                assert!(wave.radius_fraction <= bound);
-                assert!(wave.alpha >= 0.0 && wave.alpha <= SONAR_RIPPLE_MAX_ALPHA);
-            }
-        }
-
-        // Headless snapshot: deterministic phases 0.32 and 0.72, outer ripple wider and fainter.
-        let snapshot = sonar_headless_ripples();
-        assert_eq!(snapshot.map(|ripple| ripple.phase), SONAR_HEADLESS_PHASES);
-        assert_eq!(SONAR_HEADLESS_PHASES, [0.32, 0.72]);
-        let inner = snapshot[0];
-        let outer = snapshot[1];
-        assert!(inner.radius_fraction < outer.radius_fraction);
-        assert!(inner.alpha > outer.alpha && outer.alpha > 0.0);
-        assert!(outer.radius_fraction <= bound);
-        for ripple in snapshot {
-            assert_eq!(ripple, sonar_ripple_at(ripple.phase));
-        }
-        for _ in 0..4 {
-            assert_eq!(sonar_headless_ripples(), snapshot);
-        }
-
-        // Live rings also stay inside the 65% bound at full pulse scale (scale <= 1.0).
-        for (radius_fraction, alpha) in SONAR_LIVE_RINGS {
-            assert!(radius_fraction > 0.0 && radius_fraction <= bound);
-            assert!(alpha > 0.0 && alpha <= 1.0);
-        }
-        assert!(SONAR_LIVE_RINGS[0].0 < SONAR_LIVE_RINGS[1].0);
-        assert!(SONAR_LIVE_RINGS[0].1 > SONAR_LIVE_RINGS[1].1);
     }
 }

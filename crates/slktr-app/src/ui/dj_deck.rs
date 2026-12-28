@@ -10,8 +10,8 @@ use super::deck::{self, DvsSignal, ResolvedGrid};
 use super::dvs_transport::{SIGNAL_METER_BAR_COUNT, SignalSlotState, signal_meter_lit_bars};
 use super::learn::LearnControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META,
-    TYPE_PANEL_TITLE, TYPE_TRACK, label, mono, palette, panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
+    TYPE_TRACK, label, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
@@ -60,8 +60,8 @@ const HEADER_BUTTON_NARROW_W: f32 = 42.0;
 /// Compact signal readout beside the Row 2 beat pulse and BPM.
 const DVS_SIGNAL_W: f32 = 42.0;
 const DVS_TEXT: f32 = 8.5;
-/// Recessed 5-bar DVS signal quality meter geometry and palette: dark well `#090B0C`, muted
-/// full-perimeter `#22282C` border and `#1C2226` unlit bars.
+/// Recessed DVS signal quality meter palette: dark well `#090B0C`, muted full-perimeter
+/// `#22282C` border and hover surface.
 const DVS_METER_WELL: Color = Color {
     r: 0.002_732,
     g: 0.003_347,
@@ -80,21 +80,6 @@ const DVS_METER_HOVER: Color = Color {
     b: 0.008_023,
     a: 1.0,
 };
-const DVS_METER_UNLIT: Color = Color {
-    r: 0.011_612,
-    g: 0.015_996,
-    b: 0.019_382,
-    a: 1.0,
-};
-const DVS_METER_BAR_W: f32 = 3.0;
-const DVS_METER_BAR_GAP: f32 = 2.0;
-const DVS_METER_BAR_HEIGHTS: [f32; SIGNAL_METER_BAR_COUNT] = [4.0, 6.0, 8.0, 10.0, 12.0];
-const DVS_METER_BAR_HEIGHT_MAX: f32 = 12.0;
-const DVS_METER_W: f32 = DVS_METER_BAR_W * SIGNAL_METER_BAR_COUNT as f32
-    + DVS_METER_BAR_GAP * (SIGNAL_METER_BAR_COUNT - 1) as f32;
-/// Live-lit bar overlay span; the 3 px bar slot clips it so the bound quality crosses each
-/// bar's threshold in the same left-to-right order as `signal_meter_lit_bars`.
-const DVS_METER_LIVE_SPAN: f32 = 1000.0;
 /// Fixed width for the Row 2 musical key slot so 1-char (`C`), 2-char (`Am`) and 3-char
 /// (`F#m`, `12A`, `12m`) keys never shift the BPM or beat pulse beside them.
 const KEY_READOUT_W: f32 = 28.0;
@@ -115,8 +100,6 @@ const RIGHT_KNOB_SLOT_W: f32 = 56.0;
 /// smaller secondary dial.
 const GAIN_DIAL_SIZE: f32 = 21.0;
 const ZOOM_DIAL_SIZE: f32 = 18.0;
-/// Slim beat-phase micro-meter track width.
-const PULSE_TRACK_W: f32 = 24.0;
 const DECK_GAP: f32 = 4.0;
 /// Playing-deck drop confirmation modal card and action button dimensions.
 const DECK_DROP_MODAL_WIDTH: f32 = 430.0;
@@ -568,19 +551,18 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
         }))
         .child(title_clip)
         .children(state.deck_loading(deck).then(|| {
-            deck::badge("LOADING", p.panel_hi, p.amber).key(format!("dj-deck-{deck}-loading"))
+            slktr_ui::badge::deck_tag("LOADING", p.panel_hi, p.amber)
+                .key(format!("dj-deck-{deck}-loading"))
         }))
         .children(up_next.then(|| {
-            deck::badge("UP NEXT", p.green.alpha(0.18), p.green)
+            slktr_ui::badge::deck_tag("UP NEXT", p.green.alpha(0.18), p.green)
                 .key(format!("dj-deck-{deck}-up-next"))
                 .border(1.0, p.green.alpha(0.65))
                 .shrink_by(0.0)
         }))
-        .children(
-            handoff
-                .countdown_beat
-                .map(|active_beat| deck_countdown_pill(p, deck, active_beat)),
-        )
+        .children(handoff.countdown_beat.map(|active_beat| {
+            slktr_ui::deck::countdown_pill(p, format!("dj-deck-{deck}-countdown"), active_beat)
+        }))
         .children(single_mix.map(|mix| single_deck_mix_badge(p, deck, mix)))
         .child(dj_header_controls(state, p, deck, accent))
 }
@@ -617,78 +599,16 @@ fn dj_title_marquee(
         .child(title_label("b"))
 }
 
-/// Compact per-deck `4 · 3 · 2 · 1` final-bar countdown pill beside the handoff control.
-fn deck_countdown_pill(p: &Palette, deck: usize, active_beat: u8) -> El {
-    let mut pill = row()
-        .key(format!("dj-deck-{deck}-countdown"))
-        .role("img")
-        .label(format!("Handoff countdown: {active_beat}"))
-        .h(HEADER_BUTTON_H)
-        .min_h(HEADER_BUTTON_H)
-        .items_center()
-        .justify_center()
-        .gap(1.5)
-        .px(3.0)
-        .shrink_by(0.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, p.green.alpha(0.65));
-    for (index, beat) in [4u8, 3, 2, 1].into_iter().enumerate() {
-        if index > 0 {
-            pill = pill.child(mono("·".to_owned(), 8.0, 800.0, p.dim).shrink_by(0.0));
-        }
-        let active = beat == active_beat;
-        pill = pill.child(
-            mono(
-                beat.to_string(),
-                if active { 8.5 } else { 8.0 },
-                if active { 800.0 } else { 600.0 },
-                if active { p.green } else { p.dim },
-            )
-            .shrink_by(0.0),
-        );
-    }
-    pill
-}
-
 /// Compact no-flip shadow-deck transition badge shown in the 1-Deck header beside the handoff
 /// controls: `Mixing to <Next Track>` plus a slim horizontal progress track.
 fn single_deck_mix_badge(p: &Palette, deck: usize, mix: &SingleDeckMixState) -> El {
     let title = mix.incoming_title.as_deref().unwrap_or("Next Track");
-    let progress = if mix.progress.is_finite() {
-        mix.progress.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    row()
-        .key(format!("dj-deck-{deck}-single-mix-badge"))
-        .role("status")
-        .label(format!("Mixing to {title}"))
-        .h(HEADER_BUTTON_H)
-        .min_h(HEADER_BUTTON_H)
-        .items_center()
-        .gap(5.0)
-        .px(6.0)
-        .shrink_by(0.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.amber.alpha(0.14))
-        .border(1.0, p.amber.alpha(0.65))
-        .child(
-            mono(format!("Mixing to {title}"), 8.5, 750.0, p.amber)
-                .truncate()
-                .max_w(136.0),
-        )
-        .child(
-            el().w(44.0)
-                .min_w(44.0)
-                .h(5.0)
-                .shrink_by(0.0)
-                .radius(1.5)
-                .fill(p.well)
-                .border(1.0, p.amber.alpha(0.25))
-                .clip_x()
-                .child(el().h_full().w_frac(progress).fill(p.amber)),
-        )
+    slktr_ui::deck::mix_badge(
+        p,
+        format!("dj-deck-{deck}-single-mix-badge"),
+        title,
+        mix.progress,
+    )
 }
 
 /// Segmented FILE / LIVE source switch, then after a spacer gap the action cluster: Instant
@@ -746,36 +666,36 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
             .child(rune::icon(&super::icons::ALBUM_DISC, 13.0).color(icon_color))
             .child(rune::icon(&super::icons::ARROW_LEFT_BOLD, 11.0).color(icon_color)),
     };
-    let mut next_button = el()
-        .key(format!("dj-deck-{deck}-next"))
-        .role("button")
-        .label(tooltip.clone())
-        .checked(engaged)
-        .focusable(interactive)
-        .size(HEADER_HANDOFF_W, HEADER_BUTTON_H)
-        .px(0.0)
-        .py(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(face_fill)
-        .border(1.0, border_color)
-        .hover_fill(handoff_colors.hover_fill)
-        .hover_border(handoff_colors.hover_border)
-        .tooltip_with_note(TooltipId::DeckHandoff, tooltip)
-        .disabled(!interactive);
-    if mixing && handoff.pulsing {
-        next_button = next_button.live_opacity(&state.live_autodj_pulse);
-    } else {
-        next_button = next_button.opacity(if dimmed { 0.45 } else { 1.0 });
-    }
+    let mut next_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
+        key: format!("dj-deck-{deck}-next"),
+        accessible: tooltip.clone(),
+        checked: Some(engaged),
+        focusable: interactive,
+        width: HEADER_HANDOFF_W,
+        height: HEADER_BUTTON_H,
+        fill: face_fill,
+        border: border_color,
+        hover_fill: handoff_colors.hover_fill,
+        hover_border: handoff_colors.hover_border,
+        disabled: !interactive,
+        opacity: if mixing && handoff.pulsing {
+            None
+        } else {
+            Some(if dimmed { 0.45 } else { 1.0 })
+        },
+        pulse: if mixing && handoff.pulsing {
+            Some(&state.live_autodj_pulse)
+        } else {
+            None
+        },
+    })
+    .tooltip_with_note(TooltipId::DeckHandoff, tooltip);
     if interactive {
-        next_button = next_button
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| {
-                if handoff.enabled && !s.autodj.is_busy() {
-                    s.handoff_press(deck);
-                }
-            });
+        next_button = next_button.on_press(move |s: &mut State| {
+            if handoff.enabled && !s.autodj.is_busy() {
+                s.handoff_press(deck);
+            }
+        });
     }
     if let Some(pulse_color) = armed_pulse_color {
         next_button = next_button.child(
@@ -796,39 +716,36 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
     } else {
         "Swap standby track for next candidate".to_owned()
     };
-    let mut swap_button = el()
-        .key(format!("dj-deck-{deck}-swap"))
-        .role("button")
-        .label(swap_tooltip.clone())
-        .focusable(true)
-        .size(HEADER_SWAP_W, HEADER_BUTTON_H)
-        .px(0.0)
-        .py(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(if swap_disabled {
+    let mut swap_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
+        key: format!("dj-deck-{deck}-swap"),
+        accessible: swap_tooltip.clone(),
+        checked: None,
+        focusable: true,
+        width: HEADER_SWAP_W,
+        height: HEADER_BUTTON_H,
+        fill: p.panel_hi,
+        border: p.line,
+        hover_fill: if swap_disabled {
             p.panel_hi
         } else {
             p.control_hover
-        })
-        .hover_border(if swap_disabled {
+        },
+        hover_border: if swap_disabled {
             p.line
         } else {
             p.control_hover_line
-        })
-        .tooltip_with_note(TooltipId::DeckSwap, swap_tooltip)
-        .disabled(swap_disabled)
-        .opacity(if swap_disabled { 0.45 } else { 1.0 });
+        },
+        disabled: swap_disabled,
+        opacity: Some(if swap_disabled { 0.45 } else { 1.0 }),
+        pulse: None,
+    })
+    .tooltip_with_note(TooltipId::DeckSwap, swap_tooltip);
     if !swap_disabled {
-        swap_button = swap_button
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| {
-                if handoff.can_swap_standby {
-                    s.swap_standby_press(deck);
-                }
-            });
+        swap_button = swap_button.on_press(move |s: &mut State| {
+            if handoff.can_swap_standby {
+                s.swap_standby_press(deck);
+            }
+        });
     }
     swap_button = swap_button.child(
         rune::icon(&super::icons::SWAP_DISC, 15.0).color(if swap_disabled {
@@ -848,32 +765,30 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         "Instant Double -> Deck A (Alt+Left)".to_owned()
     };
     let double_colors = deck_button_colors(p, target_accent, double_active, !can_double);
-    let mut double_button = el()
-        .key(format!("dj-deck-{deck}-double"))
-        .role("button")
-        .label(double_tooltip.clone())
-        .checked(double_active)
-        .focusable(true)
-        .size(HEADER_DOUBLE_W, HEADER_BUTTON_H)
-        .px(0.0)
-        .py(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(double_colors.fill)
-        .border(1.0, double_colors.border)
-        .hover_fill(double_colors.hover_fill)
-        .hover_border(double_colors.hover_border)
-        .tooltip_with_note(TooltipId::DeckInstantDoubles, double_tooltip)
-        .disabled(!can_double);
-    if double_active {
-        double_button = double_button.live_opacity(&state.live_autodj_pulse);
-    }
+    let mut double_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
+        key: format!("dj-deck-{deck}-double"),
+        accessible: double_tooltip.clone(),
+        checked: Some(double_active),
+        focusable: true,
+        width: HEADER_DOUBLE_W,
+        height: HEADER_BUTTON_H,
+        fill: double_colors.fill,
+        border: double_colors.border,
+        hover_fill: double_colors.hover_fill,
+        hover_border: double_colors.hover_border,
+        disabled: !can_double,
+        opacity: None,
+        pulse: if double_active {
+            Some(&state.live_autodj_pulse)
+        } else {
+            None
+        },
+    })
+    .tooltip_with_note(TooltipId::DeckInstantDoubles, double_tooltip);
     if can_double {
-        double_button = double_button
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| {
-                s.instant_double(deck);
-            });
+        double_button = double_button.on_press(move |s: &mut State| {
+            s.instant_double(deck);
+        });
     }
     double_button =
         double_button.child(rune::icon(&super::icons::DOUBLE_DISCS, 20.0).color(double_colors.ink));
@@ -1080,37 +995,12 @@ fn dvs_mode_dropdown(
 /// inside the recessed DVS signal well. Unlit bars stay `#1C2226`; in `QualityBar` each bar has a
 /// live deck-accent overlay bound to the live timecode quality so bars light left to right.
 fn dvs_signal_meter(state: &State, deck: usize, slot_state: SignalSlotState, accent: Color) -> El {
-    let mut meter = row()
-        .key(format!("dj-deck-{deck}-dvs-meter"))
-        .w(DVS_METER_W)
-        .h(DVS_METER_BAR_HEIGHT_MAX)
-        .shrink_by(0.0)
-        .items_end()
-        .gap(DVS_METER_BAR_GAP);
-    for (index, height) in DVS_METER_BAR_HEIGHTS.iter().copied().enumerate() {
-        let mut bar = el()
-            .key(format!("dj-deck-{deck}-dvs-bar-{index}"))
-            .w(DVS_METER_BAR_W)
-            .h(height)
-            .shrink_by(0.0)
-            .fill(DVS_METER_UNLIT)
-            .clip_x();
-        if slot_state == SignalSlotState::QualityBar {
-            let threshold = index as f32 / SIGNAL_METER_BAR_COUNT as f32;
-            bar = bar.child(
-                el().key(format!("dj-deck-{deck}-dvs-meter-lit-{index}"))
-                    .absolute(-threshold * DVS_METER_LIVE_SPAN, 0.0)
-                    .w(DVS_METER_LIVE_SPAN)
-                    .h(height)
-                    .shrink_by(0.0)
-                    .fill(accent)
-                    .origin(0.0, 0.5)
-                    .live_w_frac(&state.live_dvs_quality[deck]),
-            );
-        }
-        meter = meter.child(bar);
-    }
-    meter
+    slktr_ui::deck::signal_meter(
+        &format!("dj-deck-{deck}"),
+        slot_state == SignalSlotState::QualityBar,
+        &state.live_dvs_quality[deck],
+        accent,
+    )
 }
 
 /// Compact clickable Row 2 signal meter. Meter-only: shows a live five-bar quality meter when
@@ -1396,30 +1286,17 @@ fn dj_row2_toggle(
     disabled: bool,
     pad: f32,
 ) -> El {
-    let colors = deck_button_colors(p, accent, active, disabled);
-    let mut button = el()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .h(20.0)
-        .min_h(20.0)
-        .px(pad)
-        .py(0.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(colors.fill)
-        .border(1.0, colors.border)
-        .hover_fill(colors.hover_fill)
-        .hover_border(colors.hover_border)
-        .disabled(disabled)
-        .child(label(caption, TYPE_BUTTON_SMALL, 750.0, colors.ink));
-    if !disabled {
-        button = button.cursor(Cursor::Pointer);
-    }
-    button
+    slktr_ui::toggle::toggle_face(
+        p,
+        slktr_ui::toggle::ToggleSpec {
+            key,
+            caption,
+            active,
+            accent,
+            disabled,
+            pad,
+        },
+    )
 }
 
 /// Three individual Row 2 toggles (`Q`, `SYNC`, `MASTER`) with accent borders. `KEY` lives in the
@@ -1540,50 +1417,19 @@ fn dj_beat_pulse_indicator(
     } else {
         "Beat phase"
     };
-    Some(
-        row()
-            .key(format!("dj-deck-{deck}-beat-pulse"))
-            .role("img")
-            .label(description)
-            .h(20.0)
-            .min_h(20.0)
-            .shrink_by(0.0)
-            .px(2.0)
-            .gap(2.0)
-            .items_center()
-            .radius(HARDWARE_RADIUS)
-            .fill(p.well)
-            .border(1.0, if locked { p.green.alpha(0.7) } else { p.line })
-            .child(
-                el().size(3.5, 3.5)
-                    .shrink_by(0.0)
-                    .radius(1.75)
-                    .fill(dot_color)
-                    .live_opacity(&state.live_deck_downbeat_pulse[deck]),
-            )
-            .child(
-                el().w(PULSE_TRACK_W)
-                    .h(4.0)
-                    .shrink_by(0.0)
-                    .radius(1.0)
-                    .fill(p.line.alpha(0.6))
-                    .child(
-                        el().w_full()
-                            .h_full()
-                            .radius(1.0)
-                            .fill(bar_color)
-                            .origin(0.0, 0.5)
-                            .live_w_frac(&state.live_deck_beat_phase[deck]),
-                    ),
-            )
-            .child(
-                el().w(2.5)
-                    .h(8.0)
-                    .shrink_by(0.0)
-                    .radius(1.25)
-                    .fill(lamp_color),
-            ),
-    )
+    Some(slktr_ui::deck::beat_pulse_indicator(
+        p,
+        slktr_ui::deck::BeatPulseSpec {
+            key: format!("dj-deck-{deck}-beat-pulse"),
+            accessible: description.to_owned(),
+            border: if locked { p.green.alpha(0.7) } else { p.line },
+            dot_color,
+            bar_color,
+            lamp_color,
+            pulse: &state.live_deck_downbeat_pulse[deck],
+            phase: &state.live_deck_beat_phase[deck],
+        },
+    ))
 }
 
 fn dj_header_block(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
@@ -2477,8 +2323,6 @@ fn knob_mode_button(
 ) -> El {
     let active = state.settings.deck_knob_mode[deck] == mode;
     let warning = mode == DeckKnobMode::Vol && state.hidden_fader_low(deck);
-    let accent = if warning { p.amber } else { accent };
-    let lit = active || warning;
     let letter = if deck == 0 { "A" } else { "B" };
     let (key, caption, accessible, tip) = match mode {
         DeckKnobMode::Gain => (
@@ -2494,31 +2338,31 @@ fn knob_mode_button(
             TooltipId::DeckKnobVol,
         ),
     };
-    let button = el()
-        .key(key)
-        .role("button")
-        .label(accessible)
-        .checked(active)
-        .focusable(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(20.0)
-        .min_h(20.0)
-        .px(0.0)
-        .py(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if lit { accent } else { p.panel_hi })
-        .border(1.0, if lit { accent } else { p.line })
-        .hover_fill(if lit { accent } else { p.control_hover })
-        .hover_border(if lit { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| state.set_deck_knob_mode(deck, mode))
-        .child(
-            label(caption, 8.5, 800.0, if lit { p.bg } else { p.muted })
-                .nowrap()
-                .shrink_by(0.0),
-        );
+    let tone = if warning {
+        slktr_ui::toggle::SegmentTone::Warning
+    } else if active {
+        slktr_ui::toggle::SegmentTone::Active
+    } else {
+        slktr_ui::toggle::SegmentTone::Idle
+    };
+    let pulse = if warning && hidden_fader_pulses(state, deck) {
+        Some(&state.live_pulse)
+    } else {
+        None
+    };
+    let button = slktr_ui::toggle::segment_face(
+        p,
+        slktr_ui::toggle::SegmentSpec {
+            key,
+            caption,
+            accessible,
+            tone,
+            accent,
+            checked: active,
+            pulse,
+        },
+    )
+    .on_press(move |state: &mut State| state.set_deck_knob_mode(deck, mode));
     let button = if mode == DeckKnobMode::Vol {
         button.on_double_press(move |state: &mut State| {
             state.set_param(ParamId::DECK_FADERS[deck], 0.0);
@@ -2529,13 +2373,7 @@ fn knob_mode_button(
     if !warning {
         return button.tooltip(tip);
     }
-    let button =
-        button.tooltip_with_note(TooltipId::DeckHiddenFader, hidden_fader_note(state, deck));
-    if hidden_fader_pulses(state, deck) {
-        button.live_opacity(&state.live_pulse)
-    } else {
-        button
-    }
+    button.tooltip_with_note(TooltipId::DeckHiddenFader, hidden_fader_note(state, deck))
 }
 
 /// The level of a hidden channel fader and how to bring it back.
@@ -2577,28 +2415,22 @@ fn compact_fader_level(db: f32) -> String {
 /// Pressing it closes the library to show the fader.
 fn hidden_fader_pill(state: &State, p: &Palette, deck: usize) -> El {
     let note = hidden_fader_note(state, deck);
-    let pill = el()
-        .key(format!("dj-deck-{deck}-hidden-fader-pill"))
-        .role("button")
-        .label(note.clone())
-        .focusable(true)
-        .h(11.0)
-        .px(3.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.amber)
-        .border(1.0, p.amber)
-        .hover_border(p.ink)
-        .cursor(Cursor::Pointer)
-        .on_press(|state: &mut State| state.library_visible = false)
-        .tooltip_with_note(TooltipId::DeckHiddenFader, note)
-        .child(label(if deck == 0 { "A VOL" } else { "B VOL" }, 7.0, 800.0, p.bg).nowrap());
-    if hidden_fader_pulses(state, deck) {
-        pill.live_opacity(&state.live_pulse)
+    let pulse = if hidden_fader_pulses(state, deck) {
+        Some(&state.live_pulse)
     } else {
-        pill
-    }
+        None
+    };
+    slktr_ui::toggle::warning_pill(
+        p,
+        slktr_ui::toggle::WarningPillSpec {
+            key: format!("dj-deck-{deck}-hidden-fader-pill"),
+            caption: if deck == 0 { "A VOL" } else { "B VOL" },
+            accessible: note.clone(),
+            pulse,
+        },
+    )
+    .on_press(|state: &mut State| state.library_visible = false)
+    .tooltip_with_note(TooltipId::DeckHiddenFader, note)
 }
 
 fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El, El, El) {

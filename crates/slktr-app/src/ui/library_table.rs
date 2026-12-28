@@ -18,6 +18,8 @@ use crate::track_meta::{
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::badge::{Badge, badge};
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::borrow::Cow;
 
 /// Fixed header and row height so the header stays pixel-aligned with every virtual row.
@@ -303,29 +305,18 @@ fn table_header(state: &State, p: &Palette) -> El {
 }
 
 fn status_badge(p: &Palette, status: LibraryTrackStatus) -> El {
-    let solid = |caption: &'static str, fill: Color| {
-        el().px(5.0)
-            .py(1.0)
-            .radius(HARDWARE_RADIUS)
-            .fill(fill)
-            .shrink_by(0.0)
-            .center()
-            .child(label(caption, TYPE_META, 800.0, p.bg))
-    };
     match status {
-        LibraryTrackStatus::DeckA => solid("DECK A", p.deck_a),
-        LibraryTrackStatus::DeckB => solid("DECK B", p.deck_b),
-        LibraryTrackStatus::BothDecks => solid("A + B", p.amber),
-        LibraryTrackStatus::Missing => solid("MISSING", p.red),
-        LibraryTrackStatus::Played => el()
-            .px(5.0)
-            .py(1.0)
-            .radius(HARDWARE_RADIUS)
-            .fill(p.green.alpha(0.18))
-            .border(1.0, p.green.alpha(0.5))
-            .shrink_by(0.0)
-            .center()
-            .child(label("PLAYED", TYPE_META, 800.0, p.green)),
+        LibraryTrackStatus::DeckA => badge(p, Badge::solid("DECK A", p.deck_a)),
+        LibraryTrackStatus::DeckB => badge(p, Badge::solid("DECK B", p.deck_b)),
+        LibraryTrackStatus::BothDecks => badge(p, Badge::solid("A + B", p.amber)),
+        LibraryTrackStatus::Missing => badge(p, Badge::solid("MISSING", p.red)),
+        LibraryTrackStatus::Played => badge(
+            p,
+            Badge {
+                centered: true,
+                ..Badge::tinted("PLAYED", p.green, 0.18, 0.5)
+            },
+        ),
         LibraryTrackStatus::None => el().size(0.0, 0.0),
     }
 }
@@ -347,51 +338,52 @@ fn row_action_button(
     active: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .focusable(true)
-        .h(ACTION_H)
-        .min_h(ACTION_H)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            9.0,
-            800.0,
-            if active { p.bg } else { accent },
-        ))
+    text_button(
+        TextButton {
+            label: accessible.to_owned(),
+            height: Some(ACTION_H),
+            min_height: Some(ACTION_H),
+            font: 9.0,
+            weight: 800.0,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: if active { accent } else { p.panel_hi },
+            border: Some(if active { accent } else { p.line }),
+            ink: if active { p.bg } else { accent },
+            hover_fill: Some(if active { accent } else { p.control_hover }),
+            hover_border: Some(if active { accent } else { p.control_hover_line }),
+            press_fill: None,
+        },
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn relink_button(p: &Palette, index: usize, width: f32) -> El {
-    el().key(format!("library-row-{index}-relink"))
-        .role("button")
-        .label("Relink missing tracks")
-        .tooltip(TooltipId::LibraryRelink)
-        .focusable(true)
-        .w(width)
-        .min_w(width)
-        .h(ACTION_H)
-        .min_h(ACTION_H)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.red.alpha(0.12))
-        .border(1.0, p.red)
-        .hover_fill(p.red.alpha(0.22))
-        .hover_border(p.red)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State, tx: &mut Tx| {
-            state.library_relink_row(index, tx);
-        })
-        .child(label("RELINK", 9.0, 800.0, p.red))
+    text_button(
+        TextButton {
+            label: "Relink missing tracks".to_owned(),
+            width: Some(width),
+            min_width: Some(width),
+            height: Some(ACTION_H),
+            min_height: Some(ACTION_H),
+            font: 9.0,
+            weight: 800.0,
+            ..TextButton::new(format!("library-row-{index}-relink"), "RELINK")
+        },
+        TextButtonColors {
+            fill: p.red.alpha(0.12),
+            border: Some(p.red),
+            ink: p.red,
+            hover_fill: Some(p.red.alpha(0.22)),
+            hover_border: Some(p.red),
+            press_fill: None,
+        },
+    )
+    .tooltip(TooltipId::LibraryRelink)
+    .on_press(move |state: &mut State, tx: &mut Tx| {
+        state.library_relink_row(index, tx);
+    })
 }
 
 fn render_row(state: &State, index: usize) -> El {

@@ -6,8 +6,10 @@ use super::theme::{
 };
 use super::tooltip::TooltipExt;
 use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
-use rune::{Color, Cursor, El, col, el, row};
+use rune::{Color, El, col, el, row};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::badge::{Badge, badge};
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
 const EXIT_MODAL_WIDTH: f32 = 430.0;
 const EXIT_BUTTON_W: f32 = 96.0;
@@ -32,32 +34,30 @@ impl ConfirmKind {
 }
 
 fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: bool) -> El {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .press_on_return()
-        .h(EXIT_BUTTON_H)
-        .min_h(EXIT_BUTTON_H)
-        .w(EXIT_BUTTON_W)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if danger { p.red } else { p.panel_hi })
-        .border(1.0, if danger { p.red } else { p.line })
-        .hover_fill(if danger {
-            p.red.alpha(0.86)
-        } else {
-            p.control_hover
-        })
-        .hover_border(if danger { p.red } else { p.muted })
-        .press_fill(if danger { p.red.alpha(0.82) } else { p.well })
-        .cursor(Cursor::Pointer)
-        .child(label(
-            caption,
-            TYPE_BUTTON,
-            800.0,
-            if danger { p.bg } else { p.ink },
-        ))
+    text_button(
+        TextButton {
+            width: Some(EXIT_BUTTON_W),
+            height: Some(EXIT_BUTTON_H),
+            min_height: Some(EXIT_BUTTON_H),
+            font: TYPE_BUTTON,
+            weight: 800.0,
+            shrink: false,
+            press_on_return: true,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: if danger { p.red } else { p.panel_hi },
+            border: Some(if danger { p.red } else { p.line }),
+            ink: if danger { p.bg } else { p.ink },
+            hover_fill: Some(if danger {
+                p.red.alpha(0.86)
+            } else {
+                p.control_hover
+            }),
+            hover_border: Some(if danger { p.red } else { p.muted }),
+            press_fill: Some(if danger { p.red.alpha(0.82) } else { p.well }),
+        },
+    )
 }
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
@@ -109,14 +109,16 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink)),
         );
     if warning {
-        header = header.child(
-            el().px(5.0)
-                .py(2.0)
-                .radius(HARDWARE_RADIUS)
-                .fill(p.amber.alpha(0.12))
-                .border(1.0, p.amber.alpha(0.65))
-                .child(label("AUDIO ACTIVE", 8.5, 800.0, p.amber)),
-        );
+        header = header.child(badge(
+            p,
+            Badge {
+                font: 8.5,
+                pad_x: 5.0,
+                pad_y: 2.0,
+                shrink: false,
+                ..Badge::tinted("AUDIO ACTIVE", p.amber, 0.12, 0.65)
+            },
+        ));
     }
 
     let mut body = col()

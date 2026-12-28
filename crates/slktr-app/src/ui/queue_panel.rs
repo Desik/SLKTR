@@ -13,6 +13,8 @@ use crate::autodj::QueuePreloadBadge;
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::badge::{Badge, badge};
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
 pub(super) fn splitter(state: &State) -> El {
     use rune::{Drag, Phase};
@@ -54,40 +56,19 @@ fn header_button(
     emphasized: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .focusable(true)
-        .h(20.0)
-        .min_h(20.0)
-        .px(6.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if emphasized {
-            accent.alpha(0.18)
-        } else {
-            p.panel_hi
-        })
-        .border(1.0, if emphasized { accent } else { p.line })
-        .hover_fill(if emphasized {
-            accent.alpha(0.28)
-        } else {
-            p.control_hover
-        })
-        .hover_border(if emphasized {
-            accent
-        } else {
-            p.control_hover_line
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            TYPE_META,
-            800.0,
-            if emphasized { accent } else { p.muted },
-        ))
+    text_button(
+        TextButton {
+            label: accessible.to_owned(),
+            height: Some(20.0),
+            min_height: Some(20.0),
+            pad_x: 6.0,
+            font: TYPE_META,
+            weight: 800.0,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors::tinted(p, emphasized, accent),
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn row_action_button(
@@ -98,65 +79,82 @@ fn row_action_button(
     accent: Color,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .focusable(true)
-        .size(16.0, 18.0)
-        .min_w(16.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .child(label(caption, TYPE_META, 800.0, accent))
-        .hover_fill(p.control_hover)
-        .hover_border(accent)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
+    text_button(
+        TextButton {
+            label: accessible,
+            width: Some(16.0),
+            height: Some(18.0),
+            min_width: Some(16.0),
+            font: TYPE_META,
+            weight: 800.0,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: p.panel_hi,
+            border: Some(p.line),
+            ink: accent,
+            hover_fill: Some(p.control_hover),
+            hover_border: Some(accent),
+            press_fill: None,
+        },
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 /// Inline top-row AutoDJ preload status pill (`NEXT` → `LOADING` → `READY [A/B]`). Full-perimeter
 /// 1 px border and subtle fill; `Loading` pulses via the live opacity binding without a rebuild.
-fn queue_badge_pill(p: &Palette, badge: QueuePreloadBadge, pulse: &Live<f32>) -> El {
-    let (text, fg, fill, border, weight, pulsing) = match badge {
-        QueuePreloadBadge::Next => ("NEXT", p.muted, p.panel_hi, p.line, 800.0, false),
+fn queue_badge_pill(p: &Palette, preload: QueuePreloadBadge, pulse: &Live<f32>) -> El {
+    let (spec, pulsing) = match preload {
+        QueuePreloadBadge::Next => (
+            Badge {
+                height: Some(16.0),
+                pad_x: 4.0,
+                pad_y: 0.0,
+                font: 8.0,
+                weight: 800.0,
+                centered: true,
+                ..Badge::outline("NEXT", p.muted)
+            },
+            false,
+        ),
         QueuePreloadBadge::Loading => (
-            "LOADING",
-            p.amber,
-            p.amber.alpha(0.16),
-            p.amber,
-            800.0,
+            Badge {
+                height: Some(16.0),
+                pad_x: 4.0,
+                pad_y: 0.0,
+                font: 8.0,
+                weight: 800.0,
+                centered: true,
+                ..Badge::tinted("LOADING", p.amber, 0.16, 1.0)
+            },
             true,
         ),
         QueuePreloadBadge::Ready(0) => (
-            "READY [A]",
-            p.deck_a,
-            p.deck_a.alpha(0.18),
-            p.deck_a.alpha(0.75),
-            750.0,
+            Badge {
+                height: Some(16.0),
+                pad_x: 4.0,
+                pad_y: 0.0,
+                font: 8.0,
+                weight: 750.0,
+                centered: true,
+                ..Badge::tinted("READY [A]", p.deck_a, 0.18, 0.75)
+            },
             false,
         ),
         QueuePreloadBadge::Ready(_) => (
-            "READY [B]",
-            p.deck_b,
-            p.deck_b.alpha(0.18),
-            p.deck_b.alpha(0.75),
-            750.0,
+            Badge {
+                height: Some(16.0),
+                pad_x: 4.0,
+                pad_y: 0.0,
+                font: 8.0,
+                weight: 750.0,
+                centered: true,
+                ..Badge::tinted("READY [B]", p.deck_b, 0.18, 0.75)
+            },
             false,
         ),
     };
-    let pill = el()
-        .key("queue-row-0-badge")
-        .h(16.0)
-        .min_h(16.0)
-        .px(4.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(fill)
-        .border(1.0, border)
-        .child(label(text, 8.0, weight, fg));
+    let pill = badge(p, spec).key("queue-row-0-badge");
     if pulsing {
         pill.live_opacity(pulse)
     } else {

@@ -6,15 +6,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::icons::CHEVRON_DOWN;
 use super::theme::{
-    HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE,
-    divider, label, mono, palette,
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, divider,
+    label, palette,
 };
 use super::tooltip::TooltipExt;
 use crate::ipc_host::AudioEngineState;
 use crate::{DropdownId, State};
-use rune::{Anim, Color, Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, icon, row};
+use rune::{Anim, Color, Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, row};
 use slktr_core::asio_detect::{
     ASIO4ALL_URL, AudioBackend, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL, asio_status_copy,
 };
@@ -24,6 +23,11 @@ use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{
     AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
     HotplugState,
+};
+use slktr_ui::badge::{Badge, badge};
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
+use slktr_ui::pill::{
+    CycleButton, DeviceButton, cycle_button as cycle_face, device_button as device_face,
 };
 
 const MODAL_WIDTH: f32 = 680.0;
@@ -1070,43 +1074,40 @@ fn button(
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
     let accent = p.deck_a;
-    let button = el()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .h(BUTTON_H)
-        .min_h(BUTTON_H)
-        .px(14.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if primary { accent } else { p.panel_hi })
-        .border(1.0, if primary { accent } else { p.line })
-        .child(label(
-            caption,
-            TYPE_BUTTON,
-            800.0,
-            if primary { p.bg } else { p.ink },
-        ));
-    if !enabled {
-        return button.opacity(0.4).disabled(true);
+    let face = text_button(
+        TextButton {
+            height: Some(BUTTON_H),
+            min_height: Some(BUTTON_H),
+            pad_x: 14.0,
+            font: TYPE_BUTTON,
+            weight: 800.0,
+            press_on_return: true,
+            disabled: !enabled,
+            disabled_opacity: 0.4,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: if primary { accent } else { p.panel_hi },
+            border: Some(if primary { accent } else { p.line }),
+            ink: if primary { p.bg } else { p.ink },
+            hover_fill: Some(if primary {
+                accent.alpha(0.86)
+            } else {
+                p.control_hover
+            }),
+            hover_border: Some(if primary {
+                accent
+            } else {
+                p.control_hover_line
+            }),
+            press_fill: Some(if primary { accent.alpha(0.82) } else { p.well }),
+        },
+    );
+    if enabled {
+        face.on_press(move |state: &mut State| on_press(state))
+    } else {
+        face
     }
-    button
-        .focusable(true)
-        .press_on_return()
-        .hover_fill(if primary {
-            accent.alpha(0.86)
-        } else {
-            p.control_hover
-        })
-        .hover_border(if primary {
-            accent
-        } else {
-            p.control_hover_line
-        })
-        .press_fill(if primary { accent.alpha(0.82) } else { p.well })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
 }
 
 /// One choice in a row of alternatives. `blocked` says why it cannot be chosen.
@@ -1121,41 +1122,38 @@ fn chip(
     tip: TooltipId,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let chip = el()
-        .key(key)
-        .role("button")
-        .label(accessible)
-        .checked(active)
-        .h(FIELD_H)
-        .min_h(FIELD_H)
-        .px(8.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { p.deck_a } else { p.panel_hi })
-        .border(1.0, if active { p.deck_a } else { p.line })
-        .child(mono(
-            caption.to_owned(),
-            TYPE_META,
-            750.0,
-            if active { p.bg } else { p.muted },
-        ));
+    let face = text_button(
+        TextButton {
+            label: accessible,
+            height: Some(FIELD_H),
+            min_height: Some(FIELD_H),
+            pad_x: 8.0,
+            font: TYPE_META,
+            weight: 750.0,
+            mono: true,
+            checked: Some(active),
+            press_on_return: true,
+            disabled: blocked.is_some(),
+            disabled_opacity: 0.4,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: if active { p.deck_a } else { p.panel_hi },
+            border: Some(if active { p.deck_a } else { p.line }),
+            ink: if active { p.bg } else { p.muted },
+            hover_fill: Some(if active { p.deck_a } else { p.control_hover }),
+            hover_border: Some(if active {
+                p.deck_a
+            } else {
+                p.control_hover_line
+            }),
+            press_fill: None,
+        },
+    );
     if let Some(reason) = blocked {
-        return chip
-            .opacity(0.4)
-            .disabled(true)
-            .tooltip_with_note(tip, reason);
+        return face.tooltip_with_note(tip, reason);
     }
-    chip.focusable(true)
-        .press_on_return()
-        .hover_fill(if active { p.deck_a } else { p.control_hover })
-        .hover_border(if active {
-            p.deck_a
-        } else {
-            p.control_hover_line
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
+    face.on_press(move |state: &mut State| on_press(state))
         .tooltip(tip)
 }
 
@@ -1170,53 +1168,24 @@ fn cycle_button(
     cycle: impl Fn(&mut AudioSettingsModal, bool) + Clone + 'static,
 ) -> El {
     let back = cycle.clone();
-    row()
-        .key(key)
-        .role("button")
-        .label(accessible)
-        .tooltip_with_note(
-            tip,
-            format!("{caption}\nClick: next · right-click: previous"),
-        )
-        .focusable(true)
-        .press_on_return()
-        .h(FIELD_H)
-        .min_h(FIELD_H)
-        .items_center()
-        .justify_between()
-        .gap(4.0)
-        .px(8.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
-        .press_fill(p.well)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| {
-            state.edit_audio_settings(|modal| cycle(modal, false));
-        })
-        .on_secondary_press(move |state: &mut State, _: PointerPress, _: &mut Tx| {
-            state.edit_audio_settings(|modal| back(modal, true));
-        })
-        .child(
-            label(caption, TYPE_BUTTON_SMALL, 650.0, ink)
-                .truncate()
-                .min_w(0.0),
-        )
-        .child(icon(&CHEVRON_DOWN, ICON_SM).color(p.dim).shrink_by(0.0))
-}
-
-fn badge(p: &Palette, caption: String, ink: Color) -> El {
-    el().h(18.0)
-        .min_h(18.0)
-        .px(6.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .child(mono(caption, TYPE_META, 700.0, ink))
+    cycle_face(
+        p,
+        CycleButton {
+            label: accessible,
+            height: FIELD_H,
+            ..CycleButton::new(key, caption, ink)
+        },
+    )
+    .tooltip_with_note(
+        tip,
+        format!("{caption}\nClick: next · right-click: previous"),
+    )
+    .on_press(move |state: &mut State| {
+        state.edit_audio_settings(|modal| cycle(modal, false));
+    })
+    .on_secondary_press(move |state: &mut State, _: PointerPress, _: &mut Tx| {
+        state.edit_audio_settings(|modal| back(modal, true));
+    })
 }
 
 fn setting_row(p: &Palette, caption: &str) -> El {
@@ -1249,43 +1218,24 @@ fn device_button(state: &State, p: &Palette, modal: &AudioSettingsModal, slot: S
     let open = state.dropdown_is_open(id);
     let caption = modal.device_caption(slot);
     let off = AudioSettingsModal::route(&modal.draft, slot).is_none();
-    let ink = if off { p.dim } else { p.ink };
-    row()
-        .key(format!("audio-settings-{}-device", slot.id()))
-        .role("button")
-        .label(format!("{} device: {caption}", slot.caption()))
-        .tooltip_with_note(TooltipId::AudioSettingsDevice, caption.clone())
-        .focusable(true)
-        .press_on_return()
-        .h(FIELD_H)
-        .min_h(FIELD_H)
-        .items_center()
-        .justify_between()
-        .gap(4.0)
-        .px(8.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, if open { p.deck_a } else { p.line })
-        .hover_fill(p.control_hover)
-        .hover_border(if open { p.deck_a } else { p.control_hover_line })
-        .press_fill(p.well)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| {
-            state.toggle_dropdown(id);
-        })
-        .on_layout(move |state: &mut State, rect: [f32; 4]| {
-            state.set_dropdown_anchor(id, rect);
-        })
-        .child(
-            label(&caption, TYPE_BUTTON_SMALL, 650.0, ink)
-                .truncate()
-                .min_w(0.0),
-        )
-        .child(
-            icon(&CHEVRON_DOWN, ICON_SM)
-                .color(if open { p.deck_a } else { p.dim })
-                .shrink_by(0.0),
-        )
+    device_face(
+        p,
+        DeviceButton {
+            key: format!("audio-settings-{}-device", slot.id()),
+            label: format!("{} device: {caption}", slot.caption()),
+            value: caption.clone(),
+            open,
+            off,
+            accent: p.deck_a,
+        },
+    )
+    .tooltip_with_note(TooltipId::AudioSettingsDevice, caption)
+    .on_press(move |state: &mut State| {
+        state.toggle_dropdown(id);
+    })
+    .on_layout(move |state: &mut State, rect: [f32; 4]| {
+        state.set_dropdown_anchor(id, rect);
+    })
 }
 
 fn pair_selector(p: &Palette, modal: &AudioSettingsModal, slot: Slot) -> El {
@@ -1342,8 +1292,11 @@ fn input_badge(p: &Palette, status: &AudioStatusResult, slot: Slot) -> Option<El
     let route = status.inputs.iter().find(|route| route.slot == slot.id())?;
     let mode = route.mode.to_uppercase();
     Some(match route.sample_rate {
-        Some(rate) if route.active => badge(p, format!("{mode} · {}", rate_label(rate)), p.green),
-        _ => badge(p, format!("{mode} · IDLE"), p.dim),
+        Some(rate) if route.active => badge(
+            p,
+            Badge::well(format!("{mode} · {}", rate_label(rate)), p.green),
+        ),
+        _ => badge(p, Badge::well(format!("{mode} · IDLE"), p.dim)),
     })
 }
 
@@ -1371,23 +1324,28 @@ fn status_badges(p: &Palette, engine: AudioEngineState, status: &AudioStatusResu
         .shrink_by(0.0)
         .items_center()
         .gap(5.0)
-        .child(badge(p, running.to_owned(), running_ink).key("audio-settings-engine"))
+        .child(badge(p, Badge::well(running, running_ink)).key("audio-settings-engine"))
         .child(badge(
             p,
-            format!(
-                "ENGINE {} · DEVICE {}",
-                rate_label(status.engine_sample_rate),
-                rate_label(status.device_sample_rate)
+            Badge::well(
+                format!(
+                    "ENGINE {} · DEVICE {}",
+                    rate_label(status.engine_sample_rate),
+                    rate_label(status.device_sample_rate)
+                ),
+                p.muted,
             ),
-            p.muted,
         ))
-        .child(badge(p, buffer, p.muted))
+        .child(badge(p, Badge::well(buffer, p.muted)))
         .child(if status.full_duplex {
-            badge(p, "FULL-DUPLEX".to_owned(), p.green)
+            badge(p, Badge::well("FULL-DUPLEX", p.green))
         } else {
-            badge(p, "OUTPUT ONLY".to_owned(), p.dim)
+            badge(p, Badge::well("OUTPUT ONLY", p.dim))
         })
-        .child(badge(p, format!("HOT-PLUG {hotplug}"), hotplug_ink))
+        .child(badge(
+            p,
+            Badge::well(format!("HOT-PLUG {hotplug}"), hotplug_ink),
+        ))
 }
 
 fn banner(
@@ -1469,40 +1427,38 @@ fn backend_segment(
     locked: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let segment = el()
-        .key(key)
-        .role("button")
-        .label(accessible)
-        .checked(active)
-        .h(20.0)
-        .min_h(20.0)
-        .px(7.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { p.deck_a } else { p.panel_hi })
-        .border(1.0, if active { p.deck_a } else { p.line })
-        .child(mono(
-            caption.to_owned(),
-            TYPE_META,
-            750.0,
-            if active { p.bg } else { p.muted },
-        ));
+    let face = text_button(
+        TextButton {
+            label: accessible.to_owned(),
+            height: Some(20.0),
+            min_height: Some(20.0),
+            pad_x: 7.0,
+            font: TYPE_META,
+            weight: 750.0,
+            mono: true,
+            checked: Some(active),
+            press_on_return: true,
+            disabled: locked,
+            disabled_opacity: 0.45,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: if active { p.deck_a } else { p.panel_hi },
+            border: Some(if active { p.deck_a } else { p.line }),
+            ink: if active { p.bg } else { p.muted },
+            hover_fill: Some(if active { p.deck_a } else { p.control_hover }),
+            hover_border: Some(if active {
+                p.deck_a
+            } else {
+                p.control_hover_line
+            }),
+            press_fill: Some(if active { p.deck_a.alpha(0.82) } else { p.well }),
+        },
+    );
     if locked {
-        return segment.opacity(0.45).disabled(true).tooltip(tooltip);
+        return face.tooltip(tooltip);
     }
-    segment
-        .focusable(true)
-        .press_on_return()
-        .hover_fill(if active { p.deck_a } else { p.control_hover })
-        .hover_border(if active {
-            p.deck_a
-        } else {
-            p.control_hover_line
-        })
-        .press_fill(if active { p.deck_a.alpha(0.82) } else { p.well })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
+    face.on_press(move |state: &mut State| on_press(state))
         .tooltip(tooltip)
 }
 
@@ -1797,7 +1753,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
     let content_width = MODAL_WIDTH - 2.0 * CARD_PAD_X - 2.0;
     let status_on_one_row = content_width - fixed_width >= ASIO_STATUS_MIN_W;
 
-    let status_badge = badge(p, status.to_owned(), status_ink).key("audio-settings-asio-status");
+    let status_badge = badge(p, Badge::well(status, status_ink)).key("audio-settings-asio-status");
     let status_text = label(&status_hint, TYPE_META, 550.0, p.dim)
         .wrap()
         .grow(1.0)
@@ -1879,24 +1835,27 @@ pub(crate) fn audio_settings_modal(
         .unwrap_or(ENGINE_RATE);
     let title = "AUDIO I/O & CHANNEL MATRIX";
 
-    let close = el()
-        .key("audio-settings-close")
-        .role("button")
-        .label("Close audio settings")
-        .tooltip(TooltipId::AudioSettingsCancel)
-        .focusable(true)
-        .press_on_return()
-        .size(FIELD_H, FIELD_H)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
-        .cursor(Cursor::Pointer)
-        .on_press(|state: &mut State| state.close_editor())
-        .child(label("×", 15.0, 800.0, p.ink));
+    let close = text_button(
+        TextButton {
+            label: "Close audio settings".to_owned(),
+            width: Some(FIELD_H),
+            height: Some(FIELD_H),
+            font: 15.0,
+            weight: 800.0,
+            press_on_return: true,
+            ..TextButton::new("audio-settings-close", "×")
+        },
+        TextButtonColors {
+            fill: p.panel_hi,
+            border: Some(p.line),
+            ink: p.ink,
+            hover_fill: Some(p.control_hover),
+            hover_border: Some(p.control_hover_line),
+            press_fill: None,
+        },
+    )
+    .tooltip(TooltipId::AudioSettingsCancel)
+    .on_press(|state: &mut State| state.close_editor());
     let header = row()
         .w_full()
         .shrink_by(0.0)

@@ -6,11 +6,11 @@
 
 use super::controls::{dropdown_trigger, tiny_button};
 use super::icons;
-use super::icons::{CLOSE, MENU, RECORD, STOP, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
+use super::icons::{CLOSE, MENU, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
 use super::learn::LearnControl;
 use super::theme::{
-    HARDWARE_RADIUS, HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND,
-    TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette, panel_col,
+    HARDWARE_RADIUS, HEADER_H, ICON_MD, Palette, TYPE_BRAND, TYPE_BUTTON, TYPE_BUTTON_SMALL,
+    TYPE_META, label, mono, palette, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::overlays::HamburgerPane;
@@ -20,6 +20,9 @@ use crate::track_meta::KeyNotation;
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
 use slktr_core::tooltips::{Locale, TooltipId};
+use slktr_ui::badge::{Badge, badge};
+pub(super) use slktr_ui::button::keycap;
+use slktr_ui::button::{accent_keycap, popover_trigger_face, workspace_toggle};
 
 static SLKTR_MARK: Icon = Icon::svg(
     "slktr-mark",
@@ -53,12 +56,15 @@ pub(super) fn header_selector(
 }
 
 fn version_badge(p: &Palette) -> El {
-    el().px(4.0)
-        .py(2.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .child(label(env!("CARGO_PKG_VERSION"), TYPE_META, 800.0, p.amber))
+    badge(
+        p,
+        Badge {
+            pad_x: 4.0,
+            pad_y: 2.0,
+            shrink: false,
+            ..Badge::outline(env!("CARGO_PKG_VERSION"), p.amber)
+        },
+    )
 }
 
 /// Flat dark hamburger menu button `[ ☰ ]` placed before the layout/mode toggles.
@@ -91,127 +97,6 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
         .child(icon(&MENU, ICON_MD).color(p.ink))
 }
 
-pub(super) fn keycap(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: Option<&'static Icon>,
-    active: bool,
-    accent: Color,
-    width: f32,
-) -> El {
-    let color = if active { p.bg } else { p.ink };
-    let mut button = row()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .size(width, 22.)
-        .shrink_by(0.)
-        .center()
-        .px(4.)
-        .gap(3.)
-        .radius(HARDWARE_RADIUS)
-        .cursor(Cursor::Pointer)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1., if active { accent } else { p.line })
-        .hover_border(accent);
-    if let Some(g) = glyph {
-        let size = if std::ptr::eq(g, &RECORD) || std::ptr::eq(g, &STOP) {
-            ICON_SM
-        } else {
-            ICON_LG
-        };
-        button = button.child(icon(g, size).color(color));
-    }
-    if glyph.is_none() || width > 30. {
-        button = button.child(label(caption, 9., 750., color));
-    }
-    button
-}
-
-/// Consistent hardware toggle keycap for layout, mode, and workspace controls.
-/// Active keys render a bright solid `accent` fill with dark `p.bg` text/icon;
-/// inactive keys stay recessed on `p.panel` with `p.muted` text and the glyph
-/// tinted in `accent` so each control's identity remains legible when OFF.
-fn accent_keycap(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: Option<&'static Icon>,
-    active: bool,
-    accent: Color,
-    width: f32,
-) -> El {
-    let text_color = if active { p.bg } else { p.muted };
-    let icon_color = if active { p.bg } else { accent };
-    let mut button = row()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .size(width, HEADER_CONTROL_H)
-        .min_h(HEADER_CONTROL_H)
-        .shrink_by(0.0)
-        .center()
-        .px(4.0)
-        .gap(3.0)
-        .radius(HARDWARE_RADIUS)
-        .cursor(Cursor::Pointer)
-        .fill(if active { accent } else { p.panel })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.panel_hi })
-        .hover_border(if active { accent } else { accent.alpha(0.75) });
-    if let Some(g) = glyph {
-        button = button.child(icon(g, ICON_LG).color(icon_color));
-    }
-    if glyph.is_none() || width > 30.0 {
-        button = button.child(label(caption, 9.0, 750.0, text_color));
-    }
-    button
-}
-
-/// Shared hardware toggle for the top-right workspace row (`LIBRARY`, `CONSOLE`, `MIC`, `SAMPLER`).
-/// Every toggle uses the same `22 px` box, radius, padding and layout: inactive sits in a dark
-/// `p.well` recess with a full-perimeter `1 px` accent border plus accent icon and label; active
-/// fills solid `accent` with dark `p.bg` icon and label for high contrast.
-fn workspace_toggle(
-    p: &Palette,
-    key: impl Into<String>,
-    caption: &'static str,
-    glyph: &'static Icon,
-    active: bool,
-    accent: Color,
-    width: f32,
-) -> El {
-    let ink = if active { p.bg } else { accent };
-    let mut button = row()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .checked(active)
-        .focusable(true)
-        .size(width, HEADER_CONTROL_H)
-        .min_h(HEADER_CONTROL_H)
-        .shrink_by(0.0)
-        .center()
-        .px(4.0)
-        .gap(3.0)
-        .radius(HARDWARE_RADIUS)
-        .cursor(Cursor::Pointer)
-        .fill(if active { accent } else { p.well })
-        .border(1.0, if active { accent } else { accent.alpha(0.62) })
-        .hover_fill(if active { accent } else { p.panel_hi })
-        .hover_border(accent);
-    button = button.child(icon(glyph, ICON_LG).color(ink));
-    if width > 30.0 {
-        button = button.child(label(caption, 9.0, 750.0, ink));
-    }
-    button
-}
-
 fn auto_split_control(state: &State, p: &Palette) -> El {
     let open = state.is_header_popover_open(HeaderPopover::Auto);
     let auto = keycap(
@@ -225,28 +110,10 @@ fn auto_split_control(state: &State, p: &Palette) -> El {
     )
     .tooltip(TooltipId::AutoDjToggle)
     .on_press(State::toggle_auto_dj);
-    let trigger = el()
-        .key("auto-settings-trigger")
-        .role("button")
-        .label("AutoDJ settings")
-        .tooltip(TooltipId::AutoDjSettings)
-        .checked(open)
-        .focusable(true)
-        .size(18.0, HEADER_CONTROL_H)
-        .min_h(HEADER_CONTROL_H)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if open { p.control_hover } else { p.panel_hi })
-        .border(1.0, if open { p.green } else { p.line })
-        .hover_fill(p.control_hover)
-        .hover_border(if open { p.green } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Auto))
-        .child(super::controls::down_chevron(
-            ICON_XS,
-            if open { p.green } else { p.dim },
-        ));
+    let trigger =
+        popover_trigger_face(p, "auto-settings-trigger", "AutoDJ settings", open, p.green)
+            .tooltip(TooltipId::AutoDjSettings)
+            .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Auto));
     row()
         .key("auto-control")
         .items_center()
@@ -287,28 +154,9 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .on_secondary_press(
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
         );
-    let trigger = el()
-        .key("autodj-trigger")
-        .role("button")
-        .label("Mix settings")
+    let trigger = popover_trigger_face(p, "autodj-trigger", "Mix settings", open, p.amber)
         .tooltip(TooltipId::MixSettings)
-        .checked(open)
-        .focusable(true)
-        .size(18.0, HEADER_CONTROL_H)
-        .min_h(HEADER_CONTROL_H)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if open { p.control_hover } else { p.panel_hi })
-        .border(1.0, if open { p.amber } else { p.line })
-        .hover_fill(p.control_hover)
-        .hover_border(if open { p.amber } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Mix))
-        .child(super::controls::down_chevron(
-            ICON_XS,
-            if open { p.amber } else { p.dim },
-        ));
+        .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Mix));
     row()
         .key("mix-control")
         .items_center()
@@ -800,16 +648,6 @@ const MENU_W: f32 = 336.0;
 const MENU_ROUTING_LABEL_W: f32 = 124.0;
 const MENU_ROUTING_DROPDOWN_W: f32 = 176.0;
 
-fn menu_badge(tag: &str, color: Color) -> El {
-    el().px(5.0)
-        .py(1.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(color.alpha(0.16))
-        .border(1.0, color.alpha(0.6))
-        .shrink_by(0.0)
-        .child(label(tag, 8.0, 800.0, color))
-}
-
 fn menu_routing_row(
     state: &State,
     p: &Palette,
@@ -868,7 +706,13 @@ where
                 .min_w(0.0),
         );
     if let Some((tag, color)) = badge {
-        r = r.child(menu_badge(tag, color));
+        r = r.child(slktr_ui::badge::badge(
+            p,
+            Badge {
+                font: 8.0,
+                ..Badge::tinted(tag, color, 0.16, 0.6)
+            },
+        ));
     }
     r
 }
@@ -1296,15 +1140,13 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
                 },
             )
             .tooltip(TooltipId::HelpManual)
-            .child(
-                el().px(5.0)
-                    .py(1.0)
-                    .shrink_by(0.0)
-                    .radius(HARDWARE_RADIUS)
-                    .fill(p.panel_hi)
-                    .border(1.0, p.line)
-                    .child(label("OPEN", 8.0, 800.0, p.muted)),
-            ),
+            .child(badge(
+                p,
+                Badge {
+                    font: 8.0,
+                    ..Badge::outline("OPEN", p.muted)
+                },
+            )),
         );
 
     let library_section = col()

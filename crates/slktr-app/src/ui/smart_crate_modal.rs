@@ -1,15 +1,17 @@
 //! Smart Crate Rule Builder and minimal Track Tag Editor modals.
 
-use super::icons::{CHEVRON_DOWN, SMART_CRATE};
+use super::icons::SMART_CRATE;
 use super::theme::{
-    HARDWARE_RADIUS, ICON_MD, ICON_SM, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META,
-    TYPE_PANEL_TITLE, label, mono, palette,
+    HARDWARE_RADIUS, ICON_MD, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE,
+    label, mono, palette,
 };
 use super::tooltip::TooltipExt;
 use crate::smart_crate::{MatchMode, TextMatchOp, evaluate_smart_crate};
 use crate::{SmartCrateRuleDraft, SmartCrateRuleField, State};
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, text_input};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
+use slktr_ui::pill::{CycleButton, cycle_button as cycle_face};
 
 pub(crate) const SMART_CRATE_NAME_KEY: &str = "smart-crate-name-input";
 pub(crate) const TRACK_TAG_GENRE_KEY: &str = "track-tag-genre-input";
@@ -55,25 +57,26 @@ fn modal_button(
             p.bg,
         ),
     };
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .press_on_return()
-        .h(MODAL_BUTTON_H)
-        .min_h(MODAL_BUTTON_H)
-        .px(14.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(hover_fill)
-        .hover_border(hover_border)
-        .press_fill(press_fill)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(caption, TYPE_BUTTON, 800.0, ink))
+    text_button(
+        TextButton {
+            height: Some(MODAL_BUTTON_H),
+            min_height: Some(MODAL_BUTTON_H),
+            pad_x: 14.0,
+            font: TYPE_BUTTON,
+            weight: 800.0,
+            press_on_return: true,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill,
+            border: Some(border),
+            ink,
+            hover_fill: Some(hover_fill),
+            hover_border: Some(hover_border),
+            press_fill: Some(press_fill),
+        },
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn toggle_chip(
@@ -85,30 +88,21 @@ fn toggle_chip(
     accent: Color,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(accessible)
-        .checked(active)
-        .focusable(true)
-        .press_on_return()
-        .h(FIELD_H)
-        .min_h(FIELD_H)
-        .px(8.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active { accent } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            TYPE_META,
-            750.0,
-            if active { p.bg } else { p.muted },
-        ))
+    text_button(
+        TextButton {
+            label: accessible,
+            height: Some(FIELD_H),
+            min_height: Some(FIELD_H),
+            pad_x: 8.0,
+            font: TYPE_META,
+            weight: 750.0,
+            checked: Some(active),
+            press_on_return: true,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors::solid(p, active, accent),
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn cycle_button(
@@ -120,35 +114,23 @@ fn cycle_button(
     accent: Color,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(accessible)
-        .focusable(true)
-        .press_on_return()
-        .h(26.0)
-        .min_h(26.0)
-        .w(width)
-        .min_w(width)
-        .shrink_by(0.0)
-        .items_center()
-        .justify_center()
-        .gap(3.0)
-        .px(6.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
-        .press_fill(p.well)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(
-            label(caption, TYPE_META, 750.0, accent)
-                .truncate()
-                .min_w(0.0),
-        )
-        .child(icon(&CHEVRON_DOWN, ICON_SM).color(p.dim).shrink_by(0.0))
+    cycle_face(
+        p,
+        CycleButton {
+            label: accessible,
+            width: Some(width),
+            min_width: Some(width),
+            height: 26.0,
+            shrink: true,
+            centered: true,
+            pad_x: 6.0,
+            gap: 3.0,
+            font: TYPE_META,
+            weight: 750.0,
+            ..CycleButton::new(key, caption, accent)
+        },
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn text_field(
@@ -607,32 +589,33 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         .scroll(ScrollSpec::default())
         .child(rules_list);
 
-    let add_rule = row()
-        .key("smart-crate-add-rule")
-        .tooltip(TooltipId::SmartCrateAddRule)
-        .role("button")
-        .label("Add rule")
-        .focusable(true)
-        .press_on_return()
-        .h(26.0)
-        .min_h(26.0)
-        .px(10.0)
-        .shrink_by(0.0)
-        .items_center()
-        .justify_center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.panel_hi)
-        .border(1.0, p.line)
-        .hover_fill(p.control_hover)
-        .hover_border(p.control_hover_line)
-        .cursor(Cursor::Pointer)
-        .on_press(|state: &mut State| {
-            if let Some(modal) = state.smart_crate_editor_mut() {
-                modal.rules.push(SmartCrateRuleDraft::default());
-                modal.error = None;
-            }
-        })
-        .child(label("+ Add Rule", TYPE_BUTTON_SMALL, 750.0, p.deck_a));
+    let add_rule = text_button(
+        TextButton {
+            label: "Add rule".to_owned(),
+            height: Some(26.0),
+            min_height: Some(26.0),
+            pad_x: 10.0,
+            font: TYPE_BUTTON_SMALL,
+            weight: 750.0,
+            press_on_return: true,
+            ..TextButton::new("smart-crate-add-rule", "+ Add Rule")
+        },
+        TextButtonColors {
+            fill: p.panel_hi,
+            border: Some(p.line),
+            ink: p.deck_a,
+            hover_fill: Some(p.control_hover),
+            hover_border: Some(p.control_hover_line),
+            press_fill: None,
+        },
+    )
+    .tooltip(TooltipId::SmartCrateAddRule)
+    .on_press(|state: &mut State| {
+        if let Some(modal) = state.smart_crate_editor_mut() {
+            modal.rules.push(SmartCrateRuleDraft::default());
+            modal.error = None;
+        }
+    });
 
     let preview = row()
         .key("smart-crate-match-preview")

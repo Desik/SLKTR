@@ -6,7 +6,7 @@
 //! binding, AutoDJ ownership state, side buttons, tooltip and live-control registry.
 
 use crate::theme::{HARDWARE_RADIUS, Palette};
-use rune::{Color, El, Live, el};
+use rune::{Color, Cursor, El, Live, TextStyle, el, text};
 
 /// Height of the crossfader toolbar row.
 pub const CROSSFADER_WIDGET_H: f32 = 38.0;
@@ -184,6 +184,65 @@ pub fn crossfader_track_children<S: 'static>(
             .child(el().size(2.0, 12.0).fill(p.ink)),
     );
     children
+}
+
+/// Small static amber dot on a crossfader end button while that deck's hidden channel fader is
+/// below 0 dB. It sits on top of the button face and never takes pointer events.
+pub fn hidden_fader_mark(p: &Palette) -> El {
+    el().pin(None, Some(1.0), Some(1.0), None)
+        .size(7.0, 7.0)
+        .radius(3.5)
+        .fill(p.amber)
+        .border(1.0, p.bg)
+        .inert()
+}
+
+/// Crossfader end button face (`A` / `B` Auto-crossfade toggle). `hidden_fader` adds the amber
+/// perimeter and marker dot shown while that deck's channel fader is off screen and below 0 dB.
+/// The caller adds the tooltip note and press handler.
+pub fn crossfader_side_button_face(
+    p: &Palette,
+    key: impl Into<String>,
+    letter: &'static str,
+    label: &'static str,
+    active: bool,
+    accent: Color,
+    hidden_fader: bool,
+) -> El {
+    let border = if hidden_fader {
+        p.amber
+    } else if active {
+        accent
+    } else {
+        p.line
+    };
+    let button = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w(CROSSFADER_BUTTON_SIZE)
+        .h(CROSSFADER_BUTTON_SIZE)
+        .min_w(CROSSFADER_BUTTON_SIZE)
+        .min_h(CROSSFADER_BUTTON_SIZE)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if active { accent } else { p.panel_hi })
+        .border(1.0, border)
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(if active { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .child(
+            text(letter)
+                .font(TextStyle::new(12.0, 800.0))
+                .color(if active { p.bg } else { accent }),
+        );
+    if hidden_fader {
+        button.child(hidden_fader_mark(p))
+    } else {
+        button
+    }
 }
 
 #[cfg(test)]

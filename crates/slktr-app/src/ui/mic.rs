@@ -21,6 +21,7 @@ use crate::params::ParamId;
 use crate::{DropdownId, State};
 use rune::{Color, El, TextStyle, col, el, row, text};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::badge::{Badge, badge};
 
 /// Fixed strip height for the horizontal Mic Channel preamp bar.
 pub(crate) const MIC_STRIP_H: f32 = 68.0;
@@ -50,14 +51,15 @@ fn section_tag(caption: &'static str, color: Color) -> El {
         .center()
 }
 
-fn status_badge(tag: &'static str, color: Color) -> El {
-    el().px(4.0)
-        .py(1.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(color.alpha(0.16))
-        .border(1.0, color.alpha(0.65))
-        .shrink_by(0.0)
-        .child(label(tag, 8.0, 800.0, color))
+fn status_badge(p: &Palette, tag: &'static str, color: Color) -> El {
+    badge(
+        p,
+        Badge {
+            font: 8.0,
+            pad_x: 4.0,
+            ..Badge::tinted(tag, color, 0.16, 0.65)
+        },
+    )
 }
 
 /// Horizontal Mic Channel strip rendered above the FX rack when toggled open.
@@ -103,7 +105,7 @@ pub(crate) fn mic_strip(state: &State) -> El {
                             p.ink,
                         )),
                 )
-                .child(status_badge(badge_text, badge_color).key("mic-capture-badge")),
+                .child(status_badge(p, badge_text, badge_color).key("mic-capture-badge")),
         )
         .child(
             dropdown_trigger(state, p, DropdownId::MicInput, p.violet, 166.0)

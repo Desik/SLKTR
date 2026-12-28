@@ -16,6 +16,7 @@ use crate::params::{ParamId, format_gain_db};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Live, col, el, row};
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::path::PathBuf;
 
 /// One panel height with no extra window height: a 24 pt header and a 116 pt body row.
@@ -62,48 +63,38 @@ fn bay_button_face(
     accent: Color,
     tinted: bool,
 ) -> El {
-    let fill = if active {
-        accent
+    let colors = if active {
+        TextButtonColors {
+            fill: accent,
+            border: Some(accent),
+            ink: p.bg,
+            hover_fill: Some(accent),
+            hover_border: Some(accent),
+            press_fill: None,
+        }
     } else if tinted {
-        accent.alpha(0.12)
+        TextButtonColors {
+            fill: accent.alpha(0.12),
+            border: Some(accent.alpha(0.48)),
+            ink: accent,
+            hover_fill: Some(p.control_hover),
+            hover_border: Some(accent),
+            press_fill: None,
+        }
     } else {
-        p.panel_hi
+        TextButtonColors::solid(p, false, accent)
     };
-    let border = if active {
-        accent
-    } else if tinted {
-        accent.alpha(0.48)
-    } else {
-        p.line
-    };
-    let text_color = if active {
-        p.bg
-    } else if tinted {
-        accent
-    } else {
-        p.muted
-    };
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .h(ACTION_H)
-        .min_h(ACTION_H)
-        .px(6.0)
-        .py(0.0)
-        .center()
-        .shrink_by(0.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(if active { accent } else { p.control_hover })
-        .hover_border(if active || tinted {
-            accent
-        } else {
-            p.control_hover_line
-        })
-        .cursor(Cursor::Pointer)
-        .child(label(caption, 9.5, 750.0, text_color))
+    text_button(
+        TextButton {
+            height: Some(ACTION_H),
+            min_height: Some(ACTION_H),
+            pad_x: 6.0,
+            font: 9.5,
+            weight: 750.0,
+            ..TextButton::new(key, caption)
+        },
+        colors,
+    )
 }
 
 fn bay_button<F>(
@@ -149,27 +140,25 @@ fn seg_button<F>(
 where
     F: Fn(&mut State) + 'static,
 {
-    el().key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .h(20.0)
-        .min_h(20.0)
-        .px(6.0)
-        .py(0.0)
-        .center()
-        .shrink_by(0.0)
-        .radius(HARDWARE_RADIUS)
-        .fill(if active { accent } else { Color::TRANSPARENT })
-        .hover_fill(if active { accent } else { p.control_hover })
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut State| on_press(state))
-        .child(label(
-            caption,
-            9.5,
-            750.0,
-            if active { p.bg } else { p.muted },
-        ))
+    text_button(
+        TextButton {
+            height: Some(20.0),
+            min_height: Some(20.0),
+            pad_x: 6.0,
+            font: 9.5,
+            weight: 750.0,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill: if active { accent } else { Color::TRANSPARENT },
+            border: None,
+            ink: if active { p.bg } else { p.muted },
+            hover_fill: Some(if active { accent } else { p.control_hover }),
+            hover_border: None,
+            press_fill: None,
+        },
+    )
+    .on_press(move |state: &mut State| on_press(state))
 }
 
 fn sample_pad(state: &State, index: usize) -> El {

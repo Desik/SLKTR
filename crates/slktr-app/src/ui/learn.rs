@@ -10,6 +10,7 @@ use crate::midi::mapping::{
 use rune::{Color, Cursor, El, el, row};
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::MidiSetParams;
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
@@ -367,23 +368,27 @@ fn toggle_pill(
         (true, false) => (color.alpha(0.14), color, color),
         (false, _) => (p.panel_hi, p.line, p.dim),
     };
-    el().key(key)
-        .role("switch")
-        .label(help.clone())
-        .checked(on)
-        .focusable(true)
-        .h(PILL_H)
-        .px(6.)
-        .shrink_by(0.)
-        .center()
-        .radius(HARDWARE_RADIUS)
-        .fill(fill)
-        .border(1., border)
-        .hover_fill(if on { fill } else { p.control_hover })
-        .hover_border(if on { border } else { p.control_hover_line })
-        .cursor(Cursor::Pointer)
-        .tooltip_with_note(tip, help)
-        .child(label(caption, TYPE_BUTTON_SMALL, 750., ink))
+    text_button(
+        TextButton {
+            label: help.clone(),
+            role: "switch",
+            checked: Some(on),
+            height: Some(PILL_H),
+            pad_x: 6.0,
+            font: TYPE_BUTTON_SMALL,
+            weight: 750.0,
+            ..TextButton::new(key, caption)
+        },
+        TextButtonColors {
+            fill,
+            border: Some(border),
+            ink,
+            hover_fill: Some(if on { fill } else { p.control_hover }),
+            hover_border: Some(if on { border } else { p.control_hover_line }),
+            press_fill: None,
+        },
+    )
+    .tooltip_with_note(tip, help)
 }
 
 fn takeover_pill(state: &State, p: &Palette) -> El {
