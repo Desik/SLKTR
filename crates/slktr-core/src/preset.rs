@@ -3032,7 +3032,7 @@ mod tests {
                     pair: ChannelPair::CH_5_6,
                 }),
                 booth_gain_tenth_db: -35,
-                sample_rate: Some(96_000),
+                sample_rate: Some(44_100),
                 buffer_frames: Some(256),
                 decks: [input(0, InputMode::Thru), input(2, InputMode::Dvs)],
                 mic: input(4, InputMode::Live),
@@ -3041,6 +3041,18 @@ mod tests {
         };
         save_settings_file(&path, &settings).unwrap();
         assert_eq!(load_settings_file(&path).unwrap().as_ref(), Some(&settings));
+        assert_eq!(
+            load_settings_file(&path)
+                .unwrap()
+                .unwrap()
+                .audio_routing
+                .sample_rate,
+            Some(44_100)
+        );
+        // Old files without the field keep the 48 kHz default (None).
+        let old: AudioRoutingConfig =
+            serde_json::from_value(json!({ "master": { "pair": "1/2" } })).unwrap();
+        assert_eq!(old.sample_rate, None);
 
         settings.mirror_routing_to_legacy_fields();
         assert_eq!(settings.output_device.as_deref(), Some("Interface"));

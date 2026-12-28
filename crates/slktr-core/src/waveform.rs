@@ -515,6 +515,35 @@ mod tests {
     }
 
     #[test]
+    fn length_and_playhead_use_the_given_sample_rate() {
+        for sample_rate in [44_100u32, 48_000] {
+            let pcm = stereo_sine(440.0, 0.5, 1.0, sample_rate);
+            let cache = WaveformCache::from_stereo_pcm(&pcm, sample_rate);
+            assert_eq!(cache.sample_rate(), sample_rate);
+            assert!(
+                (cache.duration_seconds() - 1.0).abs() < 1e-9,
+                "{}: {} s",
+                sample_rate,
+                cache.duration_seconds()
+            );
+            assert!(
+                (cache.column_seconds() - WAVEFORM_STRIDE_FRAMES as f64 / f64::from(sample_rate))
+                    .abs()
+                    < 1e-12,
+                "{sample_rate}"
+            );
+            let mut playhead = VisualPlayhead::new(0.0);
+            let samples = (1.5 * f64::from(sample_rate)) as u64;
+            let position =
+                playhead.update(0.0, transport(samples, 1.0, 1, true), sample_rate, 10.0);
+            assert!(
+                (position - 1.5).abs() < 1e-9,
+                "{sample_rate}: playhead {position}"
+            );
+        }
+    }
+
+    #[test]
     fn fixed_grid_window_columns_do_not_boil_between_subpixel_centers() {
         let sample_rate = 48_000;
         let stride = WAVEFORM_STRIDE_FRAMES;
