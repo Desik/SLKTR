@@ -12,17 +12,18 @@ use slktr_core::track_meta::{
     BpmMultiplier, FileFingerprint, MusicalKey, TrackAnalysis, path_cache_key,
 };
 use slktr_ipc::protocol::{
-    APP_TIMEOUT, AppSettingsResult, BeatJumpParams, Command as AppCommand, DeckId, DeckLoadParams,
-    DeckParams, DeckStatusResult, EchoDivision, EchoStatus, FxReturnStatus, FxSendPair,
-    FxSendsStatus, FxSetParams, FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, IsolatorMode,
-    Locale, MicCaptureKind, MicSetParams, MicStatusResult, MidiLearnBindParams,
-    MidiLearnStartParams, MidiLearnStatusResult, MidiPortsParams, MidiPortsResult,
-    MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult,
-    MidiSetParams, MidiStatusResult, NoParams, PingResult, REJECTED, ReloadResult, Reply,
+    APP_TIMEOUT, AppSettingsResult, AppStatusResult, AudioDevicesResult, BeatJumpParams,
+    Command as AppCommand, DeckId, DeckLoadParams, DeckParams, DeckStatusResult, EchoDivision,
+    EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult,
+    INTERNAL_ERROR, InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind, MicSetParams,
+    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
+    MidiMonitorEvent, MidiMonitorResult, MidiPortsParams, MidiPortsResult, MidiPresetListResult,
+    MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult, MidiSetParams,
+    MidiStatusResult, MidiTargetsResult, NoParams, PingResult, REJECTED, ReloadResult, Reply,
     ReverbKind, ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,6 +127,25 @@ impl Sandbox {
         let mut command = self.command(args);
         command.envs(env.iter().copied());
         finish(command)
+    }
+
+    /// Runs with lines on stdin, as a terminal or a pipe would send them.
+    fn run_stdin(&self, args: &[&str], input: &str) -> Run {
+        let mut command = self.command(args);
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let stdout = drain(child.stdout.take().unwrap());
+        let stderr = drain(child.stderr.take().unwrap());
+        let status = wait(&mut child);
+        Run {
+            code: status.code().expect("exit code"),
+            stdout: stdout.join().unwrap(),
+            stderr: stderr.join().unwrap(),
+        }
     }
 }
 
@@ -370,6 +390,12 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
             Reply::MicStatus(Box::new(mic_status()))
         }
         AppCommand::FxStatus(_) | AppCommand::FxSet(_) => Reply::FxStatus(Box::new(fx_status())),
+        AppCommand::AudioDevices(_) => Reply::AudioDevices(AudioDevicesResult {
+            generation: 1,
+            devices: vec![],
+        }),
+        AppCommand::MidiTargets(_) => Reply::MidiTargets(MidiTargetsResult { targets: vec![] }),
+        AppCommand::MidiMonitor(params) => Reply::MidiMonitor(monitor_result(params.after)),
         AppCommand::MidiPorts(_) => Reply::MidiPorts(MidiPortsResult {
             inputs: vec!["Mixer".into()],
             outputs: vec!["Lights".into()],
@@ -394,6 +420,34 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
         }),
         _ => Reply::ACK,
     })
+}
+
+fn monitor_result(after: Option<u64>) -> MidiMonitorResult {
+    match after {
+        None => MidiMonitorResult {
+            latest: 0,
+            missed: 0,
+            events: vec![],
+        },
+        Some(0) => MidiMonitorResult {
+            latest: 1,
+            missed: 0,
+            events: vec![MidiMonitorEvent {
+                number: 1,
+                source: "ch1:cc19".into(),
+                value: 42,
+                target: Some("param:deck_a_fader".into()),
+                before: Some(0.0),
+                after: Some(-6.5),
+                waiting: true,
+            }],
+        },
+        Some(_) => MidiMonitorResult {
+            latest: 1,
+            missed: 0,
+            events: vec![],
+        },
+    }
 }
 
 type Answer = fn(&AppCommand) -> Result<Reply, RpcError>;
@@ -1389,4 +1443,147 @@ fn a_closed_stdout_pipe_is_not_an_error() {
         let stderr = stderr.join().unwrap();
         assert_eq!((status.code(), stderr.as_str()), (Some(0), ""), "{args:?}");
     }
+}
+
+// ── Equipment tests and MIDI monitor ──────────────────────────────────────────────────────
+
+const NOT_OPEN: &str =
+    "SLKTR is not open. Start SLKTR, wait until you see the decks, then run this again.";
+const TOO_OLD: &str = "This test needs SLKTR 0.2.2 or newer. Update SLKTR, then run this again.";
+
+fn old_app_status() -> AppStatusResult {
+    serde_json::from_value(json!({
+        "version": "0.2.1",
+        "pid": 7,
+        "mode": {"console": "dj", "layout": "dual_deck"},
+        "audio_running": false,
+        "master_deck": null,
+        "crossfader": 0.0,
+        "deck_a": serde_json::to_value(deck_status(DeckId::A)).unwrap(),
+        "deck_b": serde_json::to_value(deck_status(DeckId::B)).unwrap()
+    }))
+    .unwrap()
+}
+
+#[test]
+fn piped_guided_test_with_slktr_closed_prints_friendly_message_and_exits_3() {
+    let sandbox = Sandbox::new();
+    let run = sandbox.run_stdin(&["test"], "y\nq\n");
+    assert_eq!(run.code, 3, "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(run.stdout, format!("{NOT_OPEN}\n"), "{run:?}");
+}
+
+#[test]
+fn guided_test_refuses_json_and_names_test_start() {
+    let sandbox = Sandbox::new();
+    let error = sandbox.run(&["test", "--json"]).json_error(2);
+    assert_eq!(error["kind"], "usage", "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("test start"),
+        "{error}"
+    );
+    let error = sandbox.run(&["test", "run", "all", "--json"]).json_error(2);
+    assert!(
+        error["message"].as_str().unwrap().contains("test start"),
+        "{error}"
+    );
+    // The scripted start command does support --json.
+    let closed = sandbox
+        .run(&["test", "start", "all", "--json"])
+        .json_error(3);
+    assert_eq!(closed["kind"], "not_running", "{closed}");
+}
+
+#[test]
+fn guided_test_with_older_slktr_says_it_needs_0_2_2() {
+    let sandbox = Sandbox::new();
+    let (_server, name, _) = serve(|command| match command {
+        AppCommand::AppStatus(_) => Ok(Reply::AppStatus(Box::new(old_app_status()))),
+        other => answer(other),
+    });
+    let run = sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], &["test"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(run.stdout, format!("{TOO_OLD}\n"), "{run:?}");
+}
+
+#[test]
+fn test_list_markdown_prints_the_catalog_and_nothing_else() {
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(&["test", "list", "--markdown"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let expected = slktr_hwtest::catalog::markdown()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    assert_eq!(run.stdout, expected);
+    assert!(!run.stdout.contains('\r'), "{:?}", run.stdout);
+    let error = sandbox
+        .run(&["test", "list", "--markdown", "--json"])
+        .json_error(2);
+    assert_eq!(error["kind"], "usage");
+}
+
+#[test]
+fn midi_monitor_prints_one_line_per_message_in_text_and_json() {
+    let sandbox = Sandbox::new();
+    let (_server, name, _) = serve(answer);
+    let run = |args: &[&str]| sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], args);
+
+    let human = run(&["midi", "monitor", "--seconds", "1"]).ok();
+    assert_eq!(human.stderr, "", "{human:?}");
+    assert_eq!(human.stdout.lines().count(), 1, "{:?}", human.stdout);
+    let line = human.stdout.trim_end();
+    assert!(line.contains("ch1:cc19"), "{line}");
+    assert!(line.contains("42"), "{line}");
+    assert!(line.contains("Deck A volume"), "{line}");
+    assert!(line.contains("-6.5 dB"), "{line}");
+    assert!(line.contains("waiting for pickup"), "{line}");
+
+    let json_run = run(&["midi", "monitor", "--seconds", "1", "--json"]).ok();
+    assert_eq!(json_run.stderr, "", "{json_run:?}");
+    let events: Vec<Value> = json_run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{:?}", json_run.stdout);
+    assert_eq!(events[0]["source"], "ch1:cc19");
+    assert_eq!(events[0]["value"], 42);
+    assert_eq!(events[0]["target"], "param:deck_a_fader");
+    assert_eq!(events[0]["after"], -6.5);
+    assert_eq!(events[0]["waiting"], true);
+}
+
+#[test]
+fn json_view_and_answer_move_one_scripted_step() {
+    let sandbox = Sandbox::new();
+    let (_server, name, seen) = serve(answer);
+    let run = |args: &[&str]| sandbox.run_env(&[("SLKTR_IPC_ENDPOINT", &name)], args);
+
+    let started = run(&["test", "start", "m5", "--json"]).json();
+    assert_eq!(started["test_id"], "M5", "{started}");
+    assert_eq!(started["phase"], "do", "{started}");
+    assert_eq!(started["step"], 1, "{started}");
+    assert!(started["choices"].is_array(), "{started}");
+    take(&seen);
+
+    let viewed = run(&["test", "view", "--json"]).json();
+    assert_eq!(viewed, started, "view returns the same document");
+
+    let answered = run(&["test", "answer", "next", "--json", "--from", "assistant"]).json();
+    assert_eq!(answered["test_id"], "M5", "{answered}");
+    assert_eq!(answered["phase"], "do", "{answered}");
+    assert_eq!(answered["step"], 2, "{answered}");
+    assert_ne!(answered["text"], started["text"]);
+
+    // A missing session is an error, not an empty document.
+    let empty_dir = Sandbox::new();
+    let error = empty_dir
+        .run_env(
+            &[("SLKTR_IPC_ENDPOINT", &name)],
+            &["test", "view", "--json"],
+        )
+        .json_error(1);
+    assert_eq!(error["kind"], "failed", "{error}");
 }

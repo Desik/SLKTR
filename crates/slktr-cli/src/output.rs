@@ -146,6 +146,11 @@ pub fn diagnostic(text: &str) {
     write_stderr(printable(&redact(text)).trim_end());
 }
 
+/// A plain message from the guided test, printed as it is.
+pub fn friendly(message: &str) -> io::Result<()> {
+    write_stdout(printable(&redact(message)).as_bytes()).map(drop)
+}
+
 /// False when the reader has closed the pipe.
 fn write_stdout(bytes: &[u8]) -> io::Result<bool> {
     let mut stdout = io::stdout().lock();
@@ -741,6 +746,53 @@ fn deck_fields(deck: &DeckStatusResult) -> Vec<(&'static str, String)> {
         let mode = dvs_mode(dvs.mode, dvs.effective_mode);
         fields.push(("dvs", format!("{mode}, {}", dvs_lock_label(dvs.lock))));
     }
+    if let Some(mixer) = &deck.mixer {
+        fields.push(("gain", format!("{:+.1} dB", mixer.gain_db)));
+        let volume = if mixer.volume_db <= -59.95 {
+            format!("{:.1} dB (silent)", mixer.volume_db)
+        } else {
+            format!("{:+.1} dB", mixer.volume_db)
+        };
+        fields.push(("volume", volume));
+        if !mixer.bands.is_empty() {
+            let bands: Vec<String> = mixer
+                .bands
+                .iter()
+                .map(|band| {
+                    let name = clean(&band.name);
+                    let mut text = if band.killed {
+                        format!("{name} killed")
+                    } else {
+                        format!("{name} {:+.1} dB", band.playing_db)
+                    };
+                    if band.killed || (band.stored_db - band.playing_db).abs() > 0.05 {
+                        let _ = write!(text, " (stored {:+.1} dB)", band.stored_db);
+                    }
+                    text
+                })
+                .collect();
+            fields.push(("bands", bands.join(", ")));
+        }
+        fields.push(("headphone cue", on_off(mixer.headphone_cue)));
+        if deck.source == DeckSource::Live {
+            let live = &mixer.live;
+            let hpf = if live.hpf_hz < 20.0 {
+                "off".into()
+            } else {
+                format!("{:.0} Hz", live.hpf_hz)
+            };
+            fields.push((
+                "live",
+                format!(
+                    "RIAA {}, HPF {}, width {:.0}%, buffer {:.0} ms",
+                    on_off(live.riaa),
+                    hpf,
+                    live.width_percent,
+                    live.buffer_ms
+                ),
+            ));
+        }
+    }
     fields
 }
 
@@ -840,23 +892,32 @@ impl Render for AppStatusResult {
             let side = if fader < 0.0 { "A" } else { "B" };
             format!("{}% toward {side}", fader.abs())
         };
-        record(
-            out,
-            "",
-            &[
-                ("version", self.version.clone()),
-                ("pid", self.pid.to_string()),
-                ("mode", format!("{console}, {layout}")),
-                ("tooltip mode", tooltip_mode_label(self.tooltip_mode).into()),
-                ("language", locale_label(self.locale).into()),
-                ("audio", audio.into()),
-                (
-                    "master deck",
-                    self.master_deck.map_or("-", deck_name).into(),
-                ),
-                ("crossfader", crossfader),
-            ],
-        )?;
+        let mut fields = vec![
+            ("version", self.version.clone()),
+            ("pid", self.pid.to_string()),
+            ("mode", format!("{console}, {layout}")),
+            ("tooltip mode", tooltip_mode_label(self.tooltip_mode).into()),
+            ("language", locale_label(self.locale).into()),
+            ("audio", audio.into()),
+            (
+                "master deck",
+                self.master_deck.map_or("-", deck_name).into(),
+            ),
+            ("crossfader", crossfader),
+        ];
+        if let Some(recording) = self.recording {
+            fields.push(("recording", on_off(recording)));
+        }
+        if let Some(auto_dj) = self.auto_dj {
+            fields.push(("auto dj", on_off(auto_dj)));
+        }
+        if let Some(enter_deck) = self.enter_deck {
+            fields.push(("enter deck", deck_name(enter_deck).into()));
+        }
+        if let Some(cue_split) = self.cue_split {
+            fields.push(("cue split", on_off(cue_split)));
+        }
+        record(out, "", &fields)?;
         for deck in [&self.deck_a, &self.deck_b] {
             writeln!(out)?;
             deck.render(out)?;
@@ -1540,5 +1601,94 @@ mod tests {
             "a\u{fffd}[2J\u{fffd}\u{fffd}  b"
         );
         assert_eq!(escape_c1("\"\u{9b}é\""), r#""\u009bé""#);
+    }
+
+    fn deck_json(source: &str, with_mixer: bool) -> serde_json::Value {
+        let mut deck = serde_json::json!({
+            "deck": "a", "source": source, "loading": false, "is_playing": false,
+            "playhead_samples": 0, "playhead_seconds": 0.0, "sample_rate": 48000,
+            "duration_seconds": 0.0, "playback_rate": 1.0, "bpm": null, "key": null,
+            "title": null, "artist": null, "path_key": null, "loop_active": false,
+            "loop_beats": null, "sync": false, "master": false, "quantize": false
+        });
+        if with_mixer {
+            deck["mixer"] = serde_json::json!({
+                "gain_db": 3.5,
+                "volume_db": -60.0,
+                "bands": [
+                    {"name": "SUB", "stored_db": 2.0, "playing_db": -1.5, "killed": false},
+                    {"name": "TOPS", "stored_db": 4.0, "playing_db": -60.0, "killed": true}
+                ],
+                "headphone_cue": true,
+                "live": {"riaa": true, "hpf_hz": 90.0, "width_percent": 80.0, "buffer_ms": 12.0}
+            });
+        }
+        deck
+    }
+
+    #[test]
+    fn deck_status_shows_mixer_values_only_when_sent_and_live_only_when_live() {
+        let old: DeckStatusResult = serde_json::from_value(deck_json("file", false)).unwrap();
+        let mut out = Vec::new();
+        old.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for label in ["gain", "volume", "bands", "headphone cue", "live"] {
+            assert!(!text.contains(label), "{label} in {text}");
+        }
+
+        let live: DeckStatusResult = serde_json::from_value(deck_json("live", true)).unwrap();
+        let mut out = Vec::new();
+        live.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("+3.5 dB"), "{text}");
+        assert!(text.contains("silent"), "{text}");
+        assert!(text.contains("SUB -1.5 dB (stored +2.0 dB)"), "{text}");
+        assert!(text.contains("TOPS killed (stored +4.0 dB)"), "{text}");
+        assert!(text.contains("headphone cue"), "{text}");
+        assert!(text.contains("RIAA on"), "{text}");
+        assert!(text.contains("HPF 90 Hz"), "{text}");
+
+        let file: DeckStatusResult = serde_json::from_value(deck_json("file", true)).unwrap();
+        let mut out = Vec::new();
+        file.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("headphone cue"), "{text}");
+        assert!(!text.contains("RIAA"), "{text}");
+    }
+
+    fn app_status_json(with_new_fields: bool) -> serde_json::Value {
+        let mut status = serde_json::json!({
+            "version": "9.9.9", "pid": 4242,
+            "mode": {"console": "dj", "layout": "dual_deck"},
+            "audio_running": true, "master_deck": "a", "crossfader": 0.0,
+            "deck_a": deck_json("file", false), "deck_b": deck_json("file", false)
+        });
+        if with_new_fields {
+            status["recording"] = serde_json::json!(true);
+            status["auto_dj"] = serde_json::json!(true);
+            status["enter_deck"] = serde_json::json!("b");
+            status["cue_split"] = serde_json::json!(false);
+        }
+        status
+    }
+
+    #[test]
+    fn status_shows_recording_autodj_and_enter_deck_only_when_sent() {
+        let old: AppStatusResult = serde_json::from_value(app_status_json(false)).unwrap();
+        let mut out = Vec::new();
+        old.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for label in ["recording", "auto dj", "enter deck", "cue split"] {
+            assert!(!text.contains(label), "{label} in {text}");
+        }
+
+        let new: AppStatusResult = serde_json::from_value(app_status_json(true)).unwrap();
+        let mut out = Vec::new();
+        new.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("recording"), "{text}");
+        assert!(text.contains("auto dj"), "{text}");
+        assert!(text.contains("enter deck"), "{text}");
+        assert!(text.contains("cue split"), "{text}");
     }
 }

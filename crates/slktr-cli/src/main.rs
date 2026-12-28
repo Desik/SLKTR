@@ -2,7 +2,12 @@
 //!
 //! Output contract:
 //! - Success: the result on stdout, exit code 0. With `--json` it is exactly one JSON document.
-//!   Only `dvs telemetry --watch` prints more: one document per line, until it is stopped or fails.
+//!   Only `dvs telemetry --watch` and `midi monitor` print more: one document per line, until
+//!   they are stopped or fail.
+//! - The guided `test` and `test run` are interactive terminal programs. They print only plain
+//!   ASCII text of at most 78 columns on stdout and do not accept `--json`: that is a usage error
+//!   that names `test start`. If SLKTR is not open, `test` prints one friendly line on stdout and
+//!   exits with code 3. `test list --markdown` prints only the Markdown catalog, with LF endings.
 //! - Failure: nothing on stdout, a message on stderr, and an exit code from [`error`]. With
 //!   `--json` stderr is exactly one JSON object: `{"error":{"kind","message","exit_code"}}` plus
 //!   `rpc_code` when the app answered with one. This includes usage errors.
@@ -20,7 +25,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use cli::{Cli, Command};
-use commands::{Context, audio, dvs, library, live, midi, settings};
+use commands::{Context, audio, dvs, library, live, midi, settings, test};
 use error::{CliError, CliResult, EXIT_ERROR, EXIT_USAGE};
 use output::Output;
 use slktr_ipc::{ENDPOINT_ENV, Redactor, TCP_ENV, TOKEN_ENV, TargetError, TargetSettings};
@@ -42,7 +47,11 @@ fn main() -> ExitCode {
     match run(cli, &matches, out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            out.error(&error);
+            if error.friendly() {
+                let _ = output::friendly(&format!("{}\n", error.message()));
+            } else {
+                out.error(&error);
+            }
             ExitCode::from(error.exit_code())
         }
     }
@@ -64,6 +73,8 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
             | Command::Dvs(_)
             | Command::Midi(_)
     );
+    // `test list`, `test report` and `test view` work without the app, and `test list --markdown`
+    // must work even when the IPC environment is broken.
     let flag = |name: &str, value: &Option<String>| {
         value
             .clone()
@@ -99,6 +110,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
         Command::Audio(command) => audio::audio(&ctx, command),
         Command::Dvs(command) => dvs::dvs(&ctx, command),
         Command::Midi(command) => midi::midi(&ctx, command),
+        Command::Test(args) => test::test(&ctx, args),
         Command::Library(command) => library::library(&ctx, command),
         Command::Crates(command) => library::crates(&ctx, command),
         Command::SmartCrates(command) => library::smart_crates(&ctx, command),

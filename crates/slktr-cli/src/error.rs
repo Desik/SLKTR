@@ -19,6 +19,9 @@ pub enum CliError {
     /// (-32001 or no answer), had no free connection (-32002) or rejected the token (-32003);
     /// 2 for an invalid endpoint; otherwise 1.
     Ipc(IpcError),
+    /// A guided test stopped before it began, with a message fit for the DJ. Printed on stdout
+    /// without an `error:` prefix, never with `--json`.
+    Friendly { message: String, exit_code: u8 },
 }
 
 pub type CliResult<T = ()> = Result<T, CliError>;
@@ -47,11 +50,14 @@ impl From<OpError> for CliError {
 
 impl CliError {
     pub fn exit_code(&self) -> u8 {
-        match self.kind() {
-            "usage" => EXIT_USAGE,
-            "not_running" => EXIT_NOT_RUNNING,
-            "refused" | "timeout" | "busy" | "unauthorized" => EXIT_REFUSED,
-            _ => EXIT_ERROR,
+        match self {
+            Self::Friendly { exit_code, .. } => *exit_code,
+            _ => match self.kind() {
+                "usage" => EXIT_USAGE,
+                "not_running" => EXIT_NOT_RUNNING,
+                "refused" | "timeout" | "busy" | "unauthorized" => EXIT_REFUSED,
+                _ => EXIT_ERROR,
+            },
         }
     }
 
@@ -61,6 +67,8 @@ impl CliError {
         match self {
             Self::Usage(_) | Self::Ipc(IpcError::InvalidEndpoint(_)) => "usage",
             Self::Failed(_) => "failed",
+            Self::Friendly { exit_code, .. } if *exit_code == EXIT_NOT_RUNNING => "not_running",
+            Self::Friendly { .. } => "failed",
             Self::Ipc(error) => error.kind(),
         }
     }
@@ -68,6 +76,7 @@ impl CliError {
     /// What went wrong, without an `error:` prefix.
     pub fn message(&self) -> String {
         match self {
+            Self::Friendly { message, .. } => message.clone(),
             Self::Usage(message) | Self::Failed(message) => message.clone(),
             // The app's text stays on one line so it cannot pose as further output.
             Self::Ipc(IpcError::Rpc(error)) => {
@@ -88,6 +97,11 @@ impl CliError {
             Self::Ipc(IpcError::Rpc(error)) => Some(error.code),
             _ => None,
         }
+    }
+
+    /// True when `main` should print [`Self::message`] to stdout without the `error:` prefix.
+    pub fn friendly(&self) -> bool {
+        matches!(self, Self::Friendly { .. })
     }
 }
 

@@ -105,6 +105,8 @@ pub enum Command {
     /// Read or change MIDI ports, mappings and presets of the running app
     #[command(subcommand)]
     Midi(MidiCommand),
+    /// Check SLKTR with your own equipment, guided one step at a time
+    Test(TestArgs),
     /// Scan, analyze, search and tag the library; works without the app
     #[command(subcommand)]
     Library(LibraryCommand),
@@ -750,6 +752,12 @@ pub enum MidiCommand {
     /// List, load and save mapping presets
     #[command(subcommand)]
     Preset(MidiPresetCommand),
+    /// Show incoming MIDI messages, what they move and whether pickup is waiting
+    Monitor {
+        /// Stop after this many seconds
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        seconds: Option<u64>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -866,6 +874,95 @@ pub enum MidiPresetCommand {
         #[arg(long)]
         overwrite: bool,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct TestArgs {
+    #[command(subcommand)]
+    pub command: Option<TestCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TestCommand {
+    /// Start the guided test with a choice of tests, without the menu
+    Run(TestSelectArgs),
+    /// Show every test for this computer, its last result and what is missing
+    List {
+        /// Print the tests and steps as Markdown
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Print the report of the latest results
+    Report {
+        /// Also write the report to this file
+        #[arg(long, value_name = "FILE")]
+        save: Option<PathBuf>,
+    },
+    /// Put back changes from an earlier test that are still pending
+    Restore,
+    /// Start a test session for scripts and assistants; prints one view
+    Start(TestSelectArgs),
+    /// Show the current step of the test session; prints one view
+    View,
+    /// Answer the current step; prints one view
+    Answer(TestAnswerArgs),
+    /// Wait until a measurement finishes or the time is up; prints one view
+    Wait {
+        /// Longest time to wait in seconds (1..=20)
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 20,
+            value_parser = clap::value_parser!(u64).range(1..=20)
+        )]
+        seconds: u64,
+    },
+}
+
+#[derive(Args, Debug, Default, Clone)]
+pub struct TestSelectArgs {
+    /// Test IDs (`v2`), group names (`audio`, `midi`, `vinyl`, `library`) or `all`
+    #[arg(value_name = "WHAT")]
+    pub what: Vec<String>,
+    /// Only tests whose last result is failed
+    #[arg(long)]
+    pub failed: bool,
+    /// Only tests that have no result yet
+    #[arg(long)]
+    pub untested: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum TestAnswerArg {
+    Next,
+    Yes,
+    No,
+    NotSure,
+    Again,
+    Back,
+    Skip,
+    StopWaiting,
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum TestFromArg {
+    Person,
+    Assistant,
+}
+
+#[derive(Args, Debug)]
+pub struct TestAnswerArgs {
+    #[arg(value_enum)]
+    pub input: TestAnswerArg,
+    /// Note text for `note`
+    #[arg(long, value_name = "TEXT")]
+    pub text: Option<String>,
+    /// Who gave the answer; only `--from person` counts for an ear or eye question
+    #[arg(long, value_enum)]
+    pub from: Option<TestFromArg>,
 }
 
 #[derive(Debug, Subcommand)]

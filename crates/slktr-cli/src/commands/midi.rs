@@ -4,14 +4,20 @@ use super::Context;
 use crate::cli::{MidiBindArgs, MidiCommand, MidiLearnCommand, MidiPresetCommand, MidiSetArgs};
 use crate::error::CliResult;
 use crate::output::Render;
+use serde::Serialize;
+use slktr_core::audio::dvs::DvsMode;
+use slktr_core::midi::mapping::{LearnTarget, MidiAction};
+use slktr_core::params::ParamId;
 use slktr_ipc::protocol::{
     MidiLearnBind, MidiLearnBindParams, MidiLearnCancel, MidiLearnStart, MidiLearnStartParams,
-    MidiLearnStatus, MidiLearnStatusResult, MidiPorts, MidiPortsParams, MidiPortsResult,
-    MidiPresetList, MidiPresetListResult, MidiPresetLoad, MidiPresetLoadParams, MidiPresetSave,
-    MidiPresetSaveParams, MidiPresetSaveResult, MidiSet, MidiSetParams, MidiStatus,
-    MidiStatusResult, NoParams,
+    MidiLearnStatus, MidiLearnStatusResult, MidiMonitor, MidiMonitorEvent, MidiMonitorParams,
+    MidiPorts, MidiPortsParams, MidiPortsResult, MidiPresetList, MidiPresetListResult,
+    MidiPresetLoad, MidiPresetLoadParams, MidiPresetSave, MidiPresetSaveParams,
+    MidiPresetSaveResult, MidiSet, MidiSetParams, MidiStatus, MidiStatusResult, NoParams,
 };
 use std::io::{self, Write};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub fn midi(ctx: &Context, command: &MidiCommand) -> CliResult {
     match command {
@@ -23,6 +29,136 @@ pub fn midi(ctx: &Context, command: &MidiCommand) -> CliResult {
         MidiCommand::Set(args) => ctx.out.emit(&ctx.call::<MidiSet>(&set_params(args))?),
         MidiCommand::Learn(command) => learn(ctx, command),
         MidiCommand::Preset(command) => preset(ctx, command),
+        MidiCommand::Monitor { seconds } => monitor(ctx, *seconds),
+    }
+}
+
+/// Time between two polls of the MIDI monitor.
+const MONITOR_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Prints one line per incoming message until the time is up, Ctrl+C, a closed pipe or an error.
+fn monitor(ctx: &Context, seconds: Option<u64>) -> CliResult {
+    let mut client = ctx.connect()?;
+    let deadline = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    let mut after = None;
+    loop {
+        let started = Instant::now();
+        let result = client.call::<MidiMonitor>(&MidiMonitorParams { after })?;
+        after = Some(result.latest);
+        for event in &result.events {
+            if !ctx.out.stream(&MonitorLine(event))? {
+                return Ok(());
+            }
+        }
+        let now = Instant::now();
+        let wait = if let Some(deadline) = deadline {
+            if now >= deadline {
+                break;
+            }
+            MONITOR_INTERVAL
+                .saturating_sub(started.elapsed())
+                .min(deadline.saturating_duration_since(now))
+        } else {
+            MONITOR_INTERVAL.saturating_sub(started.elapsed())
+        };
+        thread::sleep(wait);
+    }
+    Ok(())
+}
+
+/// One MIDI message as `midi monitor` prints it; with `--json`, the same event object.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct MonitorLine<'a>(pub &'a MidiMonitorEvent);
+
+impl Render for MonitorLine<'_> {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let event = self.0;
+        let plain = target_words(event.target.as_deref());
+        let new_value = match (&event.target, event.after) {
+            (Some(target), Some(after)) => format!("new {}", format_target_value(target, after)),
+            (Some(_), None) | (None, _) => "new -".into(),
+        };
+        let waiting = if event.waiting {
+            "  waiting for pickup"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "{}  value {}  {}  {}{}",
+            clean(&event.source),
+            event.value,
+            plain,
+            new_value,
+            waiting
+        )
+    }
+}
+
+fn target_words(target: Option<&str>) -> String {
+    let Some(target) = target.map(str::trim).filter(|target| !target.is_empty()) else {
+        return "not mapped".into();
+    };
+    match LearnTarget::parse_canonical(target) {
+        Ok(LearnTarget::Param(id)) => param_words(id),
+        Ok(LearnTarget::Action(action)) => action_words(action),
+        Err(_) => clean(target),
+    }
+}
+
+fn param_words(id: ParamId) -> String {
+    let deck = |deck: usize| if deck == 0 { "Deck A" } else { "Deck B" };
+    if id == ParamId::DECK_A_FADER {
+        return "Deck A volume".into();
+    }
+    if id == ParamId::DECK_B_FADER {
+        return "Deck B volume".into();
+    }
+    if let Some((deck_index, band)) = id.band_gain_slot() {
+        let band_name = ["sub", "bass", "mids", "tops"].get(band).unwrap_or(&"band");
+        return format!("{} {band_name}", deck(deck_index));
+    }
+    id.name().to_lowercase()
+}
+
+fn action_words(action: MidiAction) -> String {
+    let deck = |deck: usize| if deck == 0 { "Deck A" } else { "Deck B" };
+    match action {
+        MidiAction::PlayPause => "play and pause".into(),
+        MidiAction::DeckPlayPause(d) => format!("{} play and pause", deck(d)),
+        MidiAction::DeckCue(d) => format!("{} cue", deck(d)),
+        MidiAction::DeckARewind => "Deck A rewind".into(),
+        MidiAction::DeckBRewind => "Deck B rewind".into(),
+        MidiAction::ToggleRecord => "recording".into(),
+        MidiAction::TapTempo => "tap tempo".into(),
+        MidiAction::TriggerPad(pad) => format!("pad {} trigger", pad + 1),
+        MidiAction::CycleFilterMode => "filter mode".into(),
+        MidiAction::CratePrev => "previous crate".into(),
+        MidiAction::CrateNext => "next crate".into(),
+        MidiAction::CrateLoadSelected => "load the selected track".into(),
+        MidiAction::CrateToggle => "show or hide crates".into(),
+        MidiAction::GlobalStop => "stop everything".into(),
+        MidiAction::DeckFxHold(d) => format!("{} FX hold", deck(d)),
+        MidiAction::MicPtt => "mic push to talk".into(),
+        MidiAction::HotCue { deck: d, slot } => format!("{} hot cue {}", deck(d), slot + 1),
+        MidiAction::DeckDvsMode { deck: d, mode } => {
+            let mode = match mode {
+                DvsMode::Int => "INT",
+                DvsMode::Abs => "ABS",
+                DvsMode::Rel => "REL",
+                DvsMode::Thru => "THRU",
+            };
+            format!("{} {mode}", deck(d))
+        }
+    }
+}
+
+fn format_target_value(target: &str, value: f32) -> String {
+    if let Ok(LearnTarget::Param(id)) = LearnTarget::parse_canonical(target) {
+        id.spec().format(value)
+    } else {
+        format!("{value:.2}")
     }
 }
 
@@ -325,5 +461,83 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "Inputs\n  A\u{fffd}[2J\u{fffd}B C\nOutputs\n  none\n"
         );
+    }
+
+    fn monitor_event() -> MidiMonitorEvent {
+        MidiMonitorEvent {
+            number: 7,
+            source: "ch1:cc19".into(),
+            value: 42,
+            target: Some("param:deck_a_fader".into()),
+            before: Some(0.0),
+            after: Some(-6.5),
+            waiting: true,
+        }
+    }
+
+    #[test]
+    fn monitor_line_shows_control_value_plain_target_new_value_and_pickup() {
+        let event = monitor_event();
+        let mut out = Vec::new();
+        MonitorLine(&event).render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("ch1:cc19"), "{text}");
+        assert!(text.contains("42"), "{text}");
+        assert!(text.contains("Deck A volume"), "{text}");
+        assert!(text.contains("-6.5 dB"), "{text}");
+        assert!(text.contains("waiting for pickup"), "{text}");
+
+        // JSON is one document per line, the same event as the IPC result.
+        let json = serde_json::to_string(&MonitorLine(&event)).unwrap();
+        assert_eq!(json, serde_json::to_string(&event).unwrap());
+        assert!(!json.contains('\n'));
+    }
+
+    #[test]
+    fn monitor_line_handles_actions_and_unmapped_controls() {
+        let action = MidiMonitorEvent {
+            number: 8,
+            source: "ch1:note25".into(),
+            value: 127,
+            target: Some("action:deck_play_pause:a".into()),
+            before: None,
+            after: None,
+            waiting: false,
+        };
+        let mut out = Vec::new();
+        MonitorLine(&action).render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Deck A play and pause"), "{text}");
+        assert!(!text.contains("waiting for pickup"), "{text}");
+
+        let unmapped = MidiMonitorEvent {
+            number: 9,
+            source: "ch2:cc7".into(),
+            value: 0,
+            target: None,
+            before: None,
+            after: None,
+            waiting: false,
+        };
+        let mut out = Vec::new();
+        MonitorLine(&unmapped).render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("not mapped"), "{text}");
+        assert!(!text.contains("not mapped  not mapped"), "{text}");
+        assert!(text.contains("new -"), "{text}");
+    }
+
+    #[test]
+    fn monitor_grammar_takes_optional_positive_seconds() {
+        assert!(matches!(
+            parse("monitor").unwrap(),
+            MidiCommand::Monitor { seconds: None }
+        ));
+        assert!(matches!(
+            parse("monitor --seconds 5").unwrap(),
+            MidiCommand::Monitor { seconds: Some(5) }
+        ));
+        assert!(parse("monitor --seconds 0").is_err());
     }
 }

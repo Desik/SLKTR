@@ -4411,6 +4411,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slktr-core",
+ "slktr-hwtest",
  "slktr-ipc",
 ]
 

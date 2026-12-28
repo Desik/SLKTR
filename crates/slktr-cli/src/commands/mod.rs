@@ -4,6 +4,7 @@ pub mod library;
 pub mod live;
 pub mod midi;
 pub mod settings;
+pub mod test;
 
 use crate::cli::Global;
 use crate::error::{CliError, CliResult};
