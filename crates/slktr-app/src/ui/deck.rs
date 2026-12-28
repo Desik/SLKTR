@@ -2470,6 +2470,9 @@ enum LiveKnobKind {
 }
 
 const LIVE_KNOB_TEXT_SIZE: f32 = 8.0;
+/// Compact RIAA switch in the LIVE knob column.
+const LIVE_RIAA_W: f32 = 40.0;
+const LIVE_RIAA_H: f32 = 16.0;
 
 fn live_gain_fraction(db: f32) -> f32 {
     let db = if db.is_finite() { db } else { 0.0 };
@@ -2749,20 +2752,65 @@ fn live_dials(state: &State, deck: usize, accent: Color, dial: f32, label_width:
     ]
 }
 
+/// Small switch in the gap between HPF and WIDTH for a turntable wired straight into a line input.
+fn live_riaa_toggle(state: &State, deck: usize) -> El {
+    let p = palette(state.settings.theme);
+    let on = state.live_riaa[deck];
+    let tag = if deck == 0 { "A" } else { "B" };
+    tiny_button(
+        p,
+        format!("deck-{deck}-live-riaa"),
+        "RIAA",
+        on,
+        p.amber,
+        move |state: &mut State| {
+            let next = !state.live_riaa[deck];
+            state.set_live_riaa(deck, next);
+        },
+    )
+    .role("switch")
+    .label(format!("Deck {tag} phono correction (RIAA)"))
+    .checked(on)
+    .focusable(true)
+    .tooltip(TooltipId::DeckLiveRiaa)
+    .size(LIVE_RIAA_W, LIVE_RIAA_H)
+    .px(0.0)
+    .py(0.0)
+    .shrink_by(0.0)
+    .center()
+}
+
 pub(super) fn live_knob_column(state: &State, deck: usize, accent: Color, width: f32) -> El {
+    let [gain, hpf, width_knob, buf] = live_dials(state, deck, accent, 28., width);
+    let gap = || el().w_full().grow(1.0).min_h(0.0);
+    // Three equal flex gaps take the place of `justify_between`, so the four knobs stay exactly
+    // where they were while the middle gap holds the RIAA switch.
     col()
         .w(width)
         .h_full()
         .shrink_by(0.)
         .items_center()
-        .justify_between()
-        .children(live_dials(state, deck, accent, 28., width).map(|dial| dial.grow(0.).w_full()))
+        .child(gain.grow(0.).w_full())
+        .child(gap())
+        .child(hpf.grow(0.).w_full())
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_center()
+                .child(live_riaa_toggle(state, deck)),
+        )
+        .child(width_knob.grow(0.).w_full())
+        .child(gap())
+        .child(buf.grow(0.).w_full())
 }
 
 /// One quick Live Input Preset pad matching the FILE hot-cue pad anatomy: the square slot
 /// number badge is vertically centered on the left, with the preset title and compact
-/// `BUF · HPF · WIDTH` readout stacked to its right. Inactive pads stay dark neutral with a
-/// hollow slot-colored number outline; the active pad carries a subtle tinted fill, a
+/// `BUF · HPF · WIDTH · RIAA` readout stacked to its right. Inactive pads stay dark neutral
+/// with a hollow slot-colored number outline; the active pad carries a subtle tinted fill, a
 /// full-perimeter slot-colored border and a solid filled number badge.
 fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
     let p = palette(state.settings.theme);
@@ -2776,7 +2824,8 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
     };
     let active = state.live_preset_active[deck] == Some(slot);
     let save_armed = state.live_preset_save_armed[deck];
-    let subline = crate::live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct);
+    let subline =
+        crate::live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct, preset.riaa);
     let badge_fill = if active { color } else { p.panel_hi };
     let badge_ink = if active { p.well } else { color };
     let deck_tag = if deck == 0 { "A" } else { "B" };
@@ -2811,7 +2860,7 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
         .dynamic_tooltip(
             format!("Live preset {}: {}", slot + 1, preset.label),
             Some(if save_armed {
-                "Overwrite it with the current BUF/HPF/WIDTH.".to_owned()
+                "Overwrite it with the current BUF/HPF/WIDTH/RIAA.".to_owned()
             } else {
                 format!("Recall it ({subline}).")
             }),
@@ -2910,9 +2959,9 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
         "Save live preset",
         Some(
             if save_armed {
-                "Click a pad to overwrite it with the current BUF/HPF/WIDTH. Click SAVE again to cancel."
+                "Click a pad to overwrite it with the current BUF/HPF/WIDTH/RIAA. Click SAVE again to cancel."
             } else {
-                "The next pad click stores the current BUF/HPF/WIDTH in that slot."
+                "The next pad click stores the current BUF/HPF/WIDTH/RIAA in that slot."
             }
             .to_owned(),
         ),
@@ -2940,7 +2989,7 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
         "Reset live knobs",
         Some(
             if can_reset {
-                "GAIN +0.0 dB, HPF OFF, WIDTH 100%, BUF 25 ms, and no active preset."
+                "GAIN +0.0 dB, HPF OFF, RIAA off, WIDTH 100%, BUF 25 ms, and no active preset."
             } else {
                 "Available when a knob is changed or a preset is selected."
             }

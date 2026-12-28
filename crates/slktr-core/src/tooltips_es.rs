@@ -267,6 +267,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Fader de canal oculto por debajo de 0 dB",
             "El volumen de este plato está bajado y su fader no está en pantalla. En los auriculares lo sigues oyendo a su nivel normal.",
         )),
+        Id::DeckLiveRiaa => Some(tip(
+            "Corrección fonográfica",
+            "Actívala solo si el tocadiscos va conectado directamente a una entrada de línea. Déjala desactivada con una entrada de fono o un preamplificador, o los graves sonarán demasiado fuertes.",
+        )),
 
         // Mixer
         Id::MixerIsoHigh => Some(key(

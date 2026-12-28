@@ -21,6 +21,7 @@ use super::cpal_input::{
     CaptureCommand, CaptureControl, CaptureRequest, CaptureSink, DvsCapture, OpenCapture,
     RetiredCaptureResource, dvs_ring, pair_available,
 };
+use super::live_riaa::LiveRiaa;
 use super::track::ENGINE_RATE;
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -448,6 +449,8 @@ pub struct InputBus {
     hpf_hz: f32,
     hpf_active: bool,
     hpf_wet: f32,
+    /// Phono correction for a turntable without a preamp. First in the chain, before the HPF.
+    riaa: LiveRiaa,
     /// Stereo width as a 0..=1 side-gain fraction (1.0 = 100% stereo, 0.0 = mono).
     width: f32,
     /// InputStats session generation this bus has fully reset/drained for.
@@ -484,6 +487,7 @@ impl InputBus {
             hpf_hz: 0.0,
             hpf_active: false,
             hpf_wet: 0.0,
+            riaa: LiveRiaa::new(ENGINE_RATE),
             width: 1.0,
             session_generation,
             drain_pending: false,
@@ -529,6 +533,7 @@ impl InputBus {
             return;
         }
         self.sample_rate = rate;
+        self.riaa.set_sample_rate(rate);
         self.target_frames = target_frames_for_ms_at(self.target_ms, rate);
         self.muted = self.stats.is_muted();
         self.clear_state();
@@ -576,6 +581,11 @@ impl InputBus {
                 .set_highpass(self.sample_rate as f32, hz, HPF_Q);
             self.hpf_hz = hz;
         }
+    }
+
+    /// Switches the software phono correction. The change fades, so it never clicks.
+    pub fn set_riaa(&mut self, enabled: bool) {
+        self.riaa.set_enabled(enabled);
     }
 
     /// Sets stereo width: 0% = mono sum, 100% = unchanged stereo. Values clamp to 0..=100;
@@ -663,6 +673,7 @@ impl InputBus {
         self.fade = FadeState::Silent;
         self.last_out = [0.0, 0.0];
         self.muted_gain = if self.muted { 0.0 } else { 1.0 };
+        self.riaa.reset();
         self.reset_hpf_state();
     }
 
@@ -867,22 +878,24 @@ impl InputBus {
                 waveform_frames = 0;
             }
 
+            let corrected = self.riaa.process(raw);
+
             // 12 dB/oct Butterworth high-pass before fade/width/mute. OFF bypasses bit-exactly.
             let filtered = if self.hpf_active {
-                let wet_left = sanitize_sample(self.hpf_left.process(raw[0]));
-                let wet_right = sanitize_sample(self.hpf_right.process(raw[1]));
+                let wet_left = sanitize_sample(self.hpf_left.process(corrected[0]));
+                let wet_right = sanitize_sample(self.hpf_right.process(corrected[1]));
                 if self.hpf_wet >= 1.0 {
                     [wet_left, wet_right]
                 } else {
                     self.hpf_wet = (self.hpf_wet + hpf_fade_step).min(1.0);
                     let blend = self.hpf_wet;
                     [
-                        raw[0] + (wet_left - raw[0]) * blend,
-                        raw[1] + (wet_right - raw[1]) * blend,
+                        corrected[0] + (wet_left - corrected[0]) * blend,
+                        corrected[1] + (wet_right - corrected[1]) * blend,
                     ]
                 }
             } else {
-                raw
+                corrected
             };
 
             let shaped = match self.fade {

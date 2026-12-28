@@ -83,7 +83,7 @@ tooltip_ids! {
     DeckAutoLoop, DeckLoopHalve, DeckLoopDouble, DeckHotCue, DeckInstantDoubles, DeckSourceFile,
     DeckSourceLive, DeckDvsMode, DeckDvsInt, DeckDvsAbs, DeckDvsRel, DeckDvsThru, DeckDvsCalibrate,
     DeckDvsSignal, DeckDvsRelock, DeckSwap, DeckHandoff, DeckLoadTrack, DeckQuantize,
-    DeckTrimGain, DeckKnobGain, DeckKnobVol, DeckHiddenFader,
+    DeckTrimGain, DeckKnobGain, DeckKnobVol, DeckHiddenFader, DeckLiveRiaa,
     // Mixer
     MixerIsoHigh, MixerIsoMid, MixerIsoMidLow, MixerIsoLow, MixerIsoBand, MixerIsoKill,
     MixerChannelGain, MixerChannelFader, MixerChannelCue, MixerChannelFxPunch, MixerChannelFxSend, MixerMasterGain,
@@ -366,6 +366,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::DeckHiddenFader => tip(
             "Hidden channel fader is down",
             "This deck's volume is turned down and its fader is not on screen. You still hear the deck at full level in your headphones.",
+        ),
+        Id::DeckLiveRiaa => tip(
+            "Phono correction",
+            "Turn it on only if the turntable goes straight into a line input. Leave it off with a phono input or preamp, or the bass is far too loud.",
         ),
 
         Id::MixerIsoHigh => key(

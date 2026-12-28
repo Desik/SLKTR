@@ -681,6 +681,8 @@ pub struct Shared {
     live_buf_ms: [AtomicU32; DECK_COUNT],
     live_hpf_hz: [AtomicU32; DECK_COUNT],
     live_width_pct: [AtomicU32; DECK_COUNT],
+    /// Runtime-only software phono correction per LIVE deck.
+    live_riaa: [AtomicBool; DECK_COUNT],
     /// Incremented by Global Stop so the render callback flushes echo/reverb tails.
     fx_tail_clear: AtomicU64,
     recording: Mutex<Recording>,
@@ -717,6 +719,7 @@ impl Shared {
             live_width_pct: std::array::from_fn(|_| {
                 AtomicU32::new(DEFAULT_LIVE_WIDTH_PCT.to_bits())
             }),
+            live_riaa: Default::default(),
             fx_tail_clear: AtomicU64::new(0),
             recording: Mutex::new(Recording::new()),
             rendered_frames: AtomicU64::new(0),
@@ -2841,6 +2844,13 @@ impl Engine {
             })
     }
 
+    /// Switches a LIVE deck's software phono correction. Runtime-only, off at launch.
+    pub fn set_deck_live_riaa(&self, deck: usize, enabled: bool) {
+        if let Some(slot) = self.shared.live_riaa.get(deck) {
+            slot.store(enabled, ORDER);
+        }
+    }
+
     /// Copies the deck's rolling live-input waveform history into `out`: chronological
     /// oldest-to-newest peaks with the newest at the end. Returns the number of bins written
     /// (up to `min(out.len(), INPUT_WAVEFORM_BINS)`); an invalid deck writes zeros and returns 0.
@@ -3998,6 +4008,7 @@ impl Dsp {
             bus.set_buffer_target_ms(f32::from_bits(shared.live_buf_ms[deck].load(ORDER)));
             bus.set_hpf_hz(f32::from_bits(shared.live_hpf_hz[deck].load(ORDER)));
             bus.set_width_pct(f32::from_bits(shared.live_width_pct[deck].load(ORDER)));
+            bus.set_riaa(shared.live_riaa[deck].load(ORDER));
             bus.read_block(frames, live);
         }
         let mic_enabled = params.get_bool(ParamId::MIC_ENABLED);
@@ -6732,6 +6743,27 @@ mod tests {
         rig.render(128, 0.0);
         assert!(rig.dsp.dvs_thru_fade[0].current() > 1.0e-5);
         assert!(peak(&rig, 32) < 0.05, "stale audio: {}", peak(&rig, 32));
+    }
+
+    /// THRU has its own phono correction. The switch for LIVE must never add a second one.
+    #[test]
+    fn the_live_riaa_switch_leaves_thru_alone() {
+        let level = |live_riaa: bool| {
+            let mut rig = DvsRig::new(DvsMode::Thru);
+            rig.shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
+            rig.shared.live_riaa[0].store(live_riaa, ORDER);
+            for _ in 0..200 {
+                rig.render(128, 0.1);
+            }
+            rig.shared.meters.take();
+            for _ in 0..20 {
+                rig.render(128, 0.1);
+            }
+            rig.shared.meters.take().peak_l
+        };
+        let plain = level(false);
+        assert!(plain > 0.01, "THRU is silent: {plain}");
+        assert_eq!(level(true), plain);
     }
 
     /// A deck parked at the end of its track by a turning record skipped its own seek ramp, so a

@@ -19,6 +19,7 @@ pub mod engine;
 #[cfg(test)]
 pub(crate) mod harness;
 pub mod input;
+mod live_riaa;
 pub mod output;
 
 pub use engine::Engine;

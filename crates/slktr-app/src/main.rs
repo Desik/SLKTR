@@ -783,6 +783,7 @@ pub struct LiveInputPreset {
     pub buf_ms: f32,
     pub hpf_hz: f32,
     pub width_pct: f32,
+    pub riaa: bool,
 }
 
 /// Locked quick Live Input Preset defaults, identical for Deck A and Deck B.
@@ -793,24 +794,28 @@ pub const LIVE_INPUT_PRESETS: [[LiveInputPreset; 4]; 2] = [
             buf_ms: 45.0,
             hpf_hz: 0.0,
             width_pct: 100.0,
+            riaa: false,
         },
         LiveInputPreset {
             label: "VINYL / DECK",
             buf_ms: 20.0,
             hpf_hz: 35.0,
             width_pct: 100.0,
+            riaa: false,
         },
         LiveInputPreset {
             label: "MIC / MC",
             buf_ms: 15.0,
             hpf_hz: 100.0,
             width_pct: 0.0,
+            riaa: false,
         },
         LiveInputPreset {
             label: "RAW / LINE",
             buf_ms: 25.0,
             hpf_hz: 0.0,
             width_pct: 100.0,
+            riaa: false,
         },
     ],
     [
@@ -819,24 +824,28 @@ pub const LIVE_INPUT_PRESETS: [[LiveInputPreset; 4]; 2] = [
             buf_ms: 45.0,
             hpf_hz: 0.0,
             width_pct: 100.0,
+            riaa: false,
         },
         LiveInputPreset {
             label: "VINYL / DECK",
             buf_ms: 20.0,
             hpf_hz: 35.0,
             width_pct: 100.0,
+            riaa: false,
         },
         LiveInputPreset {
             label: "MIC / MC",
             buf_ms: 15.0,
             hpf_hz: 100.0,
             width_pct: 0.0,
+            riaa: false,
         },
         LiveInputPreset {
             label: "RAW / LINE",
             buf_ms: 25.0,
             hpf_hz: 0.0,
             width_pct: 100.0,
+            riaa: false,
         },
     ],
 ];
@@ -1033,6 +1042,8 @@ pub struct State {
     pub live_hpf_hz: [f32; 2],
     /// Runtime LIVE stereo width per deck (0 = mono .. 100 = stereo).
     pub live_width_pct: [f32; 2],
+    /// Runtime LIVE software phono correction per deck.
+    pub live_riaa: [bool; 2],
     /// Per-deck quick Live Input Preset slots.
     pub live_presets: [[LiveInputPreset; 4]; 2],
     /// Slot index whose stored values match the current live BUF/HPF/WIDTH settings.
@@ -1705,6 +1716,7 @@ impl State {
             live_buf_ms,
             live_hpf_hz,
             live_width_pct,
+            live_riaa: [false; 2],
             live_presets: LIVE_INPUT_PRESETS,
             live_preset_active: [Some(3); 2],
             live_preset_save_armed: [false; 2],
@@ -5104,6 +5116,14 @@ impl State {
         self.refresh_live_input_info(deck);
     }
 
+    /// Switches a LIVE deck's software phono correction, for a turntable without a preamp.
+    pub fn set_live_riaa(&mut self, deck: usize, enabled: bool) {
+        let deck = deck.min(1);
+        self.live_riaa[deck] = enabled;
+        self.engine.set_deck_live_riaa(deck, enabled);
+        self.refresh_live_preset_match(deck);
+    }
+
     /// Recomputes which quick preset slot (if any) matches the current live settings.
     pub fn refresh_live_preset_match(&mut self, deck: usize) {
         let deck = deck.min(1);
@@ -5112,6 +5132,7 @@ impl State {
             self.live_buf_ms[deck],
             self.live_hpf_hz[deck],
             self.live_width_pct[deck],
+            self.live_riaa[deck],
         );
     }
 
@@ -5143,6 +5164,7 @@ impl State {
             self.live_buf_ms[deck],
             self.live_hpf_hz[deck],
             self.live_width_pct[deck],
+            self.live_riaa[deck],
         );
         let Some(action) = press_live_preset_state(
             &mut self.live_presets[deck],
@@ -5161,6 +5183,7 @@ impl State {
             self.set_live_buf_ms(deck, preset.buf_ms);
             self.set_live_hpf_hz(deck, preset.hpf_hz);
             self.set_live_width_pct(deck, preset.width_pct);
+            self.set_live_riaa(deck, preset.riaa);
             self.live_preset_active[deck] = Some(slot);
         }
         let verb = if recalled { "recalled" } else { "saved" };
@@ -5169,7 +5192,7 @@ impl State {
             deck_label(deck),
             slot + 1,
             preset.label,
-            live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct)
+            live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct, preset.riaa)
         );
     }
 
@@ -5182,21 +5205,23 @@ impl State {
             self.live_buf_ms[deck],
             self.live_hpf_hz[deck],
             self.live_width_pct[deck],
+            self.live_riaa[deck],
             self.live_preset_active[deck],
         )
     }
 
-    /// Resets this deck's live knobs to flat defaults (GAIN +0.0 dB, HPF OFF, WIDTH 100%,
-    /// BUF 25 ms) and clears the active preset selection. Stored preset slots are untouched.
+    /// Resets this deck's live knobs to flat defaults (GAIN +0.0 dB, HPF OFF, RIAA off,
+    /// WIDTH 100%, BUF 25 ms) and clears the active preset selection. Stored preset slots are untouched.
     /// The active selection is not auto-matched again after RESET; all badges stay inactive
     /// until the user clicks a preset pad.
     pub fn reset_live_knobs(&mut self, deck: usize) {
         let deck = deck.min(1);
-        let Some((gain, buf_ms, hpf_hz, width_pct, active)) = reset_live_controls_state(
+        let Some((gain, buf_ms, hpf_hz, width_pct, riaa, active)) = reset_live_controls_state(
             self.param(ParamId::DECK_GAINS[deck]),
             self.live_buf_ms[deck],
             self.live_hpf_hz[deck],
             self.live_width_pct[deck],
+            self.live_riaa[deck],
             self.live_preset_active[deck],
         ) else {
             return;
@@ -5209,6 +5234,8 @@ impl State {
         self.engine.set_deck_live_buffer_ms(deck, buf_ms);
         self.engine.set_deck_live_hpf_hz(deck, hpf_hz);
         self.engine.set_deck_live_width_pct(deck, width_pct);
+        self.live_riaa[deck] = riaa;
+        self.engine.set_deck_live_riaa(deck, riaa);
         self.live_preset_active[deck] = active;
         self.refresh_live_input_info(deck);
         self.status = format!("{} live controls reset to flat defaults.", deck_label(deck));
@@ -9448,12 +9475,18 @@ pub(crate) fn live_hpf_text(hz: f32) -> String {
 }
 
 /// Compact value summary shared by preset sublines and status messages.
-pub(crate) fn live_preset_values_text(buf_ms: f32, hpf_hz: f32, width_pct: f32) -> String {
+pub(crate) fn live_preset_values_text(
+    buf_ms: f32,
+    hpf_hz: f32,
+    width_pct: f32,
+    riaa: bool,
+) -> String {
     format!(
-        "{:.0} ms · {} · {:.0}%",
+        "{:.0} ms · {} · {:.0}%{}",
         sanitize_live_buf_ms(buf_ms),
         live_hpf_text(hpf_hz),
-        sanitize_live_width_pct(width_pct)
+        sanitize_live_width_pct(width_pct),
+        if riaa { " · RIAA" } else { "" }
     )
 }
 
@@ -9463,11 +9496,13 @@ fn live_preset_match(
     buf_ms: f32,
     hpf_hz: f32,
     width_pct: f32,
+    riaa: bool,
 ) -> Option<usize> {
     presets.iter().position(|preset| {
         (buf_ms - preset.buf_ms).abs() <= LIVE_PRESET_MATCH_EPSILON
             && (hpf_hz - preset.hpf_hz).abs() <= LIVE_PRESET_MATCH_EPSILON
             && (width_pct - preset.width_pct).abs() <= LIVE_PRESET_MATCH_EPSILON
+            && riaa == preset.riaa
     })
 }
 
@@ -9485,14 +9520,15 @@ fn press_live_preset_state(
     active: &mut Option<usize>,
     save_armed: &mut bool,
     slot: usize,
-    current: (f32, f32, f32),
+    current: (f32, f32, f32, bool),
 ) -> Option<LivePresetPress> {
     let preset = presets.get_mut(slot)?;
     if *save_armed {
-        let (buf_ms, hpf_hz, width_pct) = current;
+        let (buf_ms, hpf_hz, width_pct, riaa) = current;
         preset.buf_ms = sanitize_live_buf_ms(buf_ms);
         preset.hpf_hz = sanitize_live_hpf_hz(hpf_hz);
         preset.width_pct = sanitize_live_width_pct(width_pct);
+        preset.riaa = riaa;
         *save_armed = false;
         *active = Some(slot);
         Some(LivePresetPress::Stored(*preset))
@@ -9516,9 +9552,10 @@ fn live_reset_available_state(
     buf_ms: f32,
     hpf_hz: f32,
     width_pct: f32,
+    riaa: bool,
     active: Option<usize>,
 ) -> bool {
-    active.is_some() || !live_knobs_are_flat(gain_db, buf_ms, hpf_hz, width_pct)
+    active.is_some() || riaa || !live_knobs_are_flat(gain_db, buf_ms, hpf_hz, width_pct)
 }
 
 /// Pure RESET transition: restores flat knob defaults and clears the active preset selection.
@@ -9529,13 +9566,15 @@ fn reset_live_controls_state(
     buf_ms: f32,
     hpf_hz: f32,
     width_pct: f32,
+    riaa: bool,
     active: Option<usize>,
-) -> Option<(f32, f32, f32, f32, Option<usize>)> {
-    live_reset_available_state(gain_db, buf_ms, hpf_hz, width_pct, active).then_some((
+) -> Option<(f32, f32, f32, f32, bool, Option<usize>)> {
+    live_reset_available_state(gain_db, buf_ms, hpf_hz, width_pct, riaa, active).then_some((
         LIVE_FLAT_GAIN_DB,
         LIVE_FLAT_BUF_MS,
         LIVE_FLAT_HPF_HZ,
         LIVE_FLAT_WIDTH_PCT,
+        false,
         None,
     ))
 }
@@ -11137,37 +11176,48 @@ mod tests {
             let presets = *deck_presets;
             for (slot, preset) in presets.iter().enumerate() {
                 assert_eq!(
-                    live_preset_match(&presets, preset.buf_ms, preset.hpf_hz, preset.width_pct),
+                    live_preset_match(
+                        &presets,
+                        preset.buf_ms,
+                        preset.hpf_hz,
+                        preset.width_pct,
+                        preset.riaa
+                    ),
                     Some(slot)
                 );
             }
             assert_eq!(
-                live_preset_match(&presets, 25.0, 0.0, 100.0),
+                live_preset_match(&presets, 25.0, 0.0, 100.0, false),
                 Some(3),
                 "the default settings activate RAW / LINE"
             );
-            assert_eq!(live_preset_match(&presets, 45.0, 35.0, 100.0), None);
-            assert_eq!(live_preset_match(&presets, 45.0, 0.0, 0.0), None);
+            assert_eq!(live_preset_match(&presets, 45.0, 35.0, 100.0, false), None);
+            assert_eq!(live_preset_match(&presets, 45.0, 0.0, 0.0, false), None);
         }
         assert_eq!(
-            live_preset_values_text(45.0, 0.0, 100.0),
+            live_preset_values_text(45.0, 0.0, 100.0, false),
             "45 ms · OFF · 100%"
         );
         assert_eq!(
-            live_preset_values_text(20.0, 35.0, 100.0),
+            live_preset_values_text(20.0, 35.0, 100.0, false),
             "20 ms · 35 Hz · 100%"
         );
         assert_eq!(
-            live_preset_values_text(15.0, 100.0, 0.0),
+            live_preset_values_text(15.0, 100.0, 0.0, false),
             "15 ms · 100 Hz · 0%"
         );
 
         let mut presets = LIVE_INPUT_PRESETS[0];
         let mut active = Some(3);
         let mut armed = false;
-        let recalled =
-            press_live_preset_state(&mut presets, &mut active, &mut armed, 1, (25.0, 0.0, 100.0))
-                .unwrap();
+        let recalled = press_live_preset_state(
+            &mut presets,
+            &mut active,
+            &mut armed,
+            1,
+            (25.0, 0.0, 100.0, false),
+        )
+        .unwrap();
         assert_eq!(
             recalled,
             LivePresetPress::Recalled(LiveInputPreset {
@@ -11175,6 +11225,7 @@ mod tests {
                 buf_ms: 20.0,
                 hpf_hz: 35.0,
                 width_pct: 100.0,
+                riaa: false,
             })
         );
         assert_eq!(active, Some(1));
@@ -11182,9 +11233,14 @@ mod tests {
 
         assert!(toggle_live_save_armed(&mut armed, true));
         assert!(armed);
-        let stored =
-            press_live_preset_state(&mut presets, &mut active, &mut armed, 0, (70.0, 120.0, 0.0))
-                .unwrap();
+        let stored = press_live_preset_state(
+            &mut presets,
+            &mut active,
+            &mut armed,
+            0,
+            (70.0, 120.0, 0.0, false),
+        )
+        .unwrap();
         assert_eq!(
             stored,
             LivePresetPress::Stored(LiveInputPreset {
@@ -11192,17 +11248,26 @@ mod tests {
                 buf_ms: 70.0,
                 hpf_hz: 120.0,
                 width_pct: 0.0,
+                riaa: false,
             })
         );
         assert_eq!(presets[0].label, "STREAM / CABLE");
         assert_eq!(active, Some(0));
         assert!(!armed, "saving disarms overwrite mode");
-        assert_eq!(live_preset_match(&presets, 70.0, 120.0, 0.0), Some(0));
+        assert_eq!(
+            live_preset_match(&presets, 70.0, 120.0, 0.0, false),
+            Some(0)
+        );
 
         assert!(toggle_live_save_armed(&mut armed, true));
-        let sanitized =
-            press_live_preset_state(&mut presets, &mut active, &mut armed, 2, (5.0, 5.0, 999.0))
-                .unwrap();
+        let sanitized = press_live_preset_state(
+            &mut presets,
+            &mut active,
+            &mut armed,
+            2,
+            (5.0, 5.0, 999.0, false),
+        )
+        .unwrap();
         assert_eq!(
             sanitized,
             LivePresetPress::Stored(LiveInputPreset {
@@ -11210,10 +11275,17 @@ mod tests {
                 buf_ms: 15.0,
                 hpf_hz: 20.0,
                 width_pct: 100.0,
+                riaa: false,
             })
         );
         assert_eq!(
-            press_live_preset_state(&mut presets, &mut active, &mut armed, 4, (25.0, 0.0, 100.0)),
+            press_live_preset_state(
+                &mut presets,
+                &mut active,
+                &mut armed,
+                4,
+                (25.0, 0.0, 100.0, false)
+            ),
             None
         );
         assert!(toggle_live_save_armed(&mut armed, true));
@@ -11227,20 +11299,21 @@ mod tests {
                 &LIVE_INPUT_PRESETS[0],
                 LIVE_FLAT_BUF_MS,
                 LIVE_FLAT_HPF_HZ,
-                LIVE_FLAT_WIDTH_PCT
+                LIVE_FLAT_WIDTH_PCT,
+                false
             ),
             Some(3)
         );
-        let resolved = reset_live_controls_state(0.0, 25.0, 0.0, 100.0, Some(3)).unwrap();
-        assert_eq!(resolved, (0.0, 25.0, 0.0, 100.0, None));
+        let resolved = reset_live_controls_state(0.0, 25.0, 0.0, 100.0, false, Some(3)).unwrap();
+        assert_eq!(resolved, (0.0, 25.0, 0.0, 100.0, false, None));
         assert_eq!(
-            resolved.4, None,
+            resolved.5, None,
             "RESET must not auto-reselect the matching RAW / LINE preset"
         );
 
         // Any non-flat knob also resets back to flat defaults and clears selection.
-        let custom = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, Some(0)).unwrap();
-        assert_eq!(custom, (0.0, 25.0, 0.0, 100.0, None));
+        let custom = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, false, Some(0)).unwrap();
+        assert_eq!(custom, (0.0, 25.0, 0.0, 100.0, false, None));
 
         // RESET never mutates stored preset slots.
         let mut presets = LIVE_INPUT_PRESETS[0];
@@ -11249,14 +11322,17 @@ mod tests {
             buf_ms: 33.0,
             hpf_hz: 50.0,
             width_pct: 65.0,
+            riaa: false,
         };
         let before = presets;
-        let _ = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, Some(1)).unwrap();
+        let _ = reset_live_controls_state(6.0, 45.0, 35.0, 40.0, false, Some(1)).unwrap();
         assert_eq!(presets, before);
 
-        assert!(!live_reset_available_state(0.0, 25.0, 0.0, 100.0, None));
+        assert!(!live_reset_available_state(
+            0.0, 25.0, 0.0, 100.0, false, None
+        ));
         assert!(
-            live_reset_available_state(0.0, 25.0, 0.0, 100.0, Some(3)),
+            live_reset_available_state(0.0, 25.0, 0.0, 100.0, false, Some(3)),
             "a selected preset enables RESET even at flat knob values"
         );
         for (gain, buf, hpf, width) in [
@@ -11265,16 +11341,21 @@ mod tests {
             (0.0, 25.0, 35.0, 100.0),
             (0.0, 25.0, 0.0, 50.0),
         ] {
-            assert!(live_reset_available_state(gain, buf, hpf, width, None));
+            assert!(live_reset_available_state(
+                gain, buf, hpf, width, false, None
+            ));
             assert_eq!(
-                reset_live_controls_state(gain, buf, hpf, width, None),
-                Some((0.0, 25.0, 0.0, 100.0, None))
+                reset_live_controls_state(gain, buf, hpf, width, false, None),
+                Some((0.0, 25.0, 0.0, 100.0, false, None))
             );
         }
-        assert_eq!(reset_live_controls_state(0.0, 25.0, 0.0, 100.0, None), None);
         assert_eq!(
-            reset_live_controls_state(0.0, 25.0, 0.0, 100.0, Some(3)),
-            Some((0.0, 25.0, 0.0, 100.0, None))
+            reset_live_controls_state(0.0, 25.0, 0.0, 100.0, false, None),
+            None
+        );
+        assert_eq!(
+            reset_live_controls_state(0.0, 25.0, 0.0, 100.0, false, Some(3)),
+            Some((0.0, 25.0, 0.0, 100.0, false, None))
         );
     }
 

@@ -1179,6 +1179,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             state.live_buf_ms[deck],
             state.live_hpf_hz[deck],
             state.live_width_pct[deck],
+            state.live_riaa[deck],
         );
         let summary = format!("{name} · {values}");
         let live_on = state.deck_live_is_on(deck);
