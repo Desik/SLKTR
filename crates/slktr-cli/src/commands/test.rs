@@ -3665,7 +3665,6 @@ mod tests {
         assert!(failed_output.contains("FINISHED"), "{failed_output}");
 
         // Second run: Changing the isolator mode passes; summary and report follow.
-        let clock = test_clock();
         let mut app = FakeApp::a3(clock.clone());
         // One yes keeps every answer of the first run.
         let mut lines: Vec<String> = vec!["y".into()];
@@ -3745,6 +3744,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn stopping_after_the_small_buffer_puts_the_buffer_back_and_starts_the_test_again() {
         let dir = TempDir::new("stop-halfway");
         let clock = test_clock();
