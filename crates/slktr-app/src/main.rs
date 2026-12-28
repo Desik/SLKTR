@@ -80,10 +80,10 @@ use midi::mapping::Dispatch;
 use midi::mapping::{LearnSession, LearnTarget, MappingTable, MidiAction};
 use midi::{MidiEvent, MidiHub};
 use overlays::{Editor, Modal, Popover};
-use params::{NUDGE_PERCENT, ParamId, ParamStore};
+use params::{IsolatorMode, NUDGE_PERCENT, ParamId, ParamStore};
 use preset::{
-    AppSettings, ConsoleMode, LayoutMode, ModuleKind, PhonesOutput, SoundPreset, Theme,
-    factory_presets,
+    AppSettings, ConsoleMode, DeckKnobMode, LayoutMode, ModuleKind, PhonesOutput, SoundPreset,
+    Theme, factory_presets,
 };
 use rune::{
     AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveRev, LiveText,
@@ -882,6 +882,8 @@ pub struct State {
     pub library: library::LibraryState,
     pub library_search_edit: TextEdit,
     library_search_pending: bool,
+    /// Last drawn step of a VOL knob that AutoDJ is fading.
+    fading_knob_step: Option<u8>,
     library_focus_pending: bool,
     library_view_revision: u64,
     pub library_view_cache: crate::track_meta::LibraryViewCache,
@@ -1374,6 +1376,7 @@ impl State {
             ParamId::SINGLE_DECK_MODE,
             settings.layout == LayoutMode::SingleDeck,
         );
+        params.apply_isolator_mode(settings.isolator_mode);
         let waveform_mode = match settings.waveform_view {
             preset::WaveformView::Mono => slktr_ui::waveform::WaveformMode::Mono,
             preset::WaveformView::ThreeBand => slktr_ui::waveform::WaveformMode::Freq3Band,
@@ -1576,6 +1579,7 @@ impl State {
             library,
             library_search_edit: TextEdit::default(),
             library_search_pending: false,
+            fading_knob_step: None,
             library_focus_pending: false,
             library_view_revision: 0,
             library_view_cache: crate::track_meta::LibraryViewCache::default(),
@@ -2159,7 +2163,71 @@ impl State {
         if self.arm_learn(id) {
             return;
         }
-        self.params.set_bool(id, !self.params.get_bool(id));
+        self.params.toggle_band_kill(deck, index);
+    }
+
+    /// Saves a mixer choice. Tests share one settings folder and run side by side, so they keep it
+    /// in memory.
+    fn save_mixer_choice(&self) -> Result<(), String> {
+        if cfg!(test) {
+            Ok(())
+        } else {
+            preset::save_settings(&self.settings)
+        }
+    }
+
+    /// Changes the isolator mode of both decks and saves it. Stored band values are kept.
+    pub fn set_isolator_mode(&mut self, mode: IsolatorMode) {
+        self.params.apply_isolator_mode(mode);
+        // The same gain can now sit at another knob position, so controllers must pick up again.
+        for id in ParamId::BAND_GAINS.into_iter().flatten() {
+            self.midi_host.soft_takeover.reset_param(id);
+        }
+        self.settings.isolator_mode = mode;
+        self.status = match self.save_mixer_choice() {
+            Ok(()) => format!("Isolator: {}.", mode.label()),
+            Err(error) => format!(
+                "Isolator: {}; could not save settings: {error}",
+                mode.label()
+            ),
+        };
+    }
+
+    /// Chooses whether a deck's top-right knob is its trim or its channel fader.
+    pub fn set_deck_knob_mode(&mut self, deck: usize, mode: DeckKnobMode) {
+        self.settings.deck_knob_mode[deck] = mode;
+        if let Err(error) = self.save_mixer_choice() {
+            self.status = format!("Could not save settings: {error}");
+        }
+    }
+
+    fn deck_knob_shows_volume(&self, deck: usize) -> bool {
+        self.settings.deck_knob_mode[deck] == DeckKnobMode::Vol
+    }
+
+    /// Redraws while AutoDJ fades a deck whose knob shows VOL, once per visible step.
+    fn follow_fading_volume_knob(&mut self) -> bool {
+        let deck = self
+            .autodj
+            .fading_deck()
+            .filter(|&deck| self.deck_knob_shows_volume(deck));
+        let step = deck.map(|deck| {
+            let position = params::channel_fader_from_db(self.param(ParamId::DECK_FADERS[deck]));
+            (position * 100.0).round() as u8
+        });
+        std::mem::replace(&mut self.fading_knob_step, step) != step
+    }
+
+    /// Whether this deck's channel fader is below 0 dB while no control on screen shows it. A
+    /// fader that AutoDJ is fading out does not count, because AutoDJ puts it back.
+    pub fn hidden_fader_low(&self, deck: usize) -> bool {
+        let deck_visible =
+            self.settings.layout == LayoutMode::DualDeck || self.visible_single_deck == deck;
+        deck_visible
+            && self.library_visible
+            && (self.deck_source_live(deck) || !self.deck_knob_shows_volume(deck))
+            && self.autodj.fading_deck() != Some(deck)
+            && self.param(ParamId::DECK_FADERS[deck]) < -0.05
     }
 
     /// Synchronizes single-deck audio lock (`SINGLE_DECK_MODE` + `single_deck_side`) and hidden
@@ -4146,6 +4214,7 @@ impl State {
         id == ParamId::CROSSFADER
             || id == ParamId::CROSSFADER_CURVE
             || ParamId::DECK_GAINS.contains(&id)
+            || ParamId::DECK_FADERS.contains(&id)
             || ParamId::DECK_ECHO_SENDS.contains(&id)
             || ParamId::DECK_PITCHES.contains(&id)
             || ParamId::DECK_NUDGES.contains(&id)
@@ -4193,7 +4262,8 @@ impl State {
             if let Some(reason) = self.autodj.block_reason(self) {
                 self.status = reason.to_owned();
             } else {
-                self.status = "AutoDJ: ON.".into();
+                let warning = self.autodj.incoming_fader_warning(&self.params);
+                self.status = warning.unwrap_or_else(|| "AutoDJ: ON.".into());
             }
         }
     }
@@ -8759,7 +8829,12 @@ impl State {
             }
         }
 
-        let block = self.staged_meters.unwrap_or_else(|| self.engine.meters());
+        let mut block = self.staged_meters.unwrap_or_else(|| self.engine.meters());
+        if self.params.isolator_mode() == IsolatorMode::Standard {
+            // LOW is one band on screen, so its meter shows bands 0 and 1 together.
+            block.bands[1] = block.low[0];
+            block.bands_b[1] = block.low[1];
+        }
         for (index, value) in block.bands.into_iter().enumerate() {
             self.meter_hold[index] = decay_meter(self.meter_hold[index], value, 0.82);
             self.live_meters[index].set(self.meter_hold[index] * 200.0);
@@ -8991,6 +9066,7 @@ impl State {
         // Keep continuous control visuals (crossfader, isolators) live even when AutoDJ only
         // moves parameters and the structural view rebuild flag stays false.
         self.publish_live_controls();
+        changed |= self.follow_fading_volume_knob();
         changed |= self.poll_title_marquees(elapsed);
         if changed {
             return true;

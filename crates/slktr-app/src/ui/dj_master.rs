@@ -8,7 +8,7 @@ use super::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label, palette, panel_co
 use super::tooltip::TooltipExt;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
-use crate::params::ParamId;
+use crate::params::{IsolatorMode, ParamId};
 use crate::preset::LayoutMode;
 use crate::{MasterSideMode, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
@@ -37,13 +37,9 @@ const MICRO_PILL_FONT: f32 = 7.5;
 /// Dim factor applied to the Deck B side column in single-deck mode.
 const INACTIVE_DECK_OPACITY: f32 = 0.45;
 
-/// Isolator rows top-to-bottom: HIGH, MID, LOW, SUB map to band indices 3..=0.
-const ISOLATOR_BANDS: [(&str, &str, usize); 4] = [
-    ("HIGH", "high", 3),
-    ("MID", "mid", 2),
-    ("LOW", "low", 1),
-    ("SUB", "sub", 0),
-];
+/// Element keys and band indices for the ISO column, lowest band first. Keys stay tied to the
+/// band, so a band keeps its key when the isolator mode renames it.
+const ISOLATOR_KEYS: [&str; 4] = ["sub", "low", "mid", "high"];
 
 fn micro_pill<F>(
     p: &Palette,
@@ -238,23 +234,42 @@ fn side_column(state: &State, p: &Palette, deck: usize) -> El {
                 SIDE_DIAL_SIZE,
                 SIDE_COLUMN_WIDTH,
             )),
-        MasterSideMode::Iso => col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .justify_between()
-            .children(ISOLATOR_BANDS.into_iter().map(|(caption, slug, index)| {
-                stacked_compact_knob(
+        MasterSideMode::Iso => {
+            let mode = state.params.isolator_mode();
+            let mut column = col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_between();
+            // Highest band first: HIGH/TOPS, then the middle bands, then LOW/SUB.
+            for index in [3, 2, 1, 0] {
+                if !mode.control_bands().contains(&index) {
+                    continue;
+                }
+                column = column.child(stacked_compact_knob(
                     state,
-                    format!("dj-master-deck-{deck_key}-{slug}"),
-                    caption,
+                    format!("dj-master-deck-{deck_key}-{}", ISOLATOR_KEYS[index]),
+                    mode.band_label(index),
                     ParamId::BAND_GAINS[deck][index],
                     p.band_colors[index],
                     SIDE_DIAL_SIZE,
                     SIDE_COLUMN_WIDTH,
-                )
-            })),
+                ));
+            }
+            if mode == IsolatorMode::Standard {
+                column = column.child(stacked_compact_knob(
+                    state,
+                    format!("dj-master-deck-{deck_key}-filter"),
+                    "FILTER",
+                    ParamId::DECK_FILTERS[deck],
+                    p.amber,
+                    SIDE_DIAL_SIZE,
+                    SIDE_COLUMN_WIDTH,
+                ));
+            }
+            column
+        }
     };
 
     col()
@@ -452,7 +467,7 @@ fn center_column(state: &State, p: &Palette) -> El {
 /// Unified center master module shared by Selector and DJ Mode: compact five-slice strip with no
 /// internal header, no crossfader and no column dividers. Each side column switches independently
 /// via the header `FX | ISO` toggle between `FX` (ECHO / VERB / FILTER / RES) and `ISO`
-/// (HIGH / MID / LOW / SUB).
+/// (the current mode's isolator bands, plus FILTER in the fourth slot in Standard mode).
 pub(crate) fn dj_master_panel(state: &State) -> El {
     let p = palette(state.settings.theme);
     let single_deck = state.settings.layout == LayoutMode::SingleDeck;

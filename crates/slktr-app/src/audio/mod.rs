@@ -21,6 +21,6 @@ pub(crate) mod harness;
 pub mod input;
 pub mod output;
 
-pub use engine::{Band, Engine};
+pub use engine::Engine;
 pub use input::InputDeviceInfo;
 pub use output::OutputDevice;

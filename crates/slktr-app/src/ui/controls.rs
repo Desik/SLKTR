@@ -13,11 +13,11 @@ use super::theme::{
 };
 use super::tooltip::TooltipExt;
 use crate::State;
-use crate::audio::Band;
 use crate::autodj::CrossfadeDirection;
 use crate::midi::mapping::MidiAction;
 use crate::params::{
-    GAIN_UNITY_FADER, ParamId, ParamStore, format_gain_db, gain_db_from_fader, gain_db_to_fader,
+    GAIN_UNITY_FADER, IsolatorMode, ParamId, ParamStore, band_fader_from_db, band_fader_to_db,
+    band_knob_from_db, band_knob_to_db, channel_fader_from_db, channel_fader_to_db, format_gain_db,
 };
 use crate::preset::{ModuleKind, Theme};
 use crate::{DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS, SoundPresetChoice};
@@ -26,7 +26,7 @@ use rune::{
     icon, row, text,
 };
 use slktr_core::audio::dvs::DvsMode;
-use slktr_core::tooltips::{TooltipId, tooltip_for};
+use slktr_core::tooltips::{Locale, TooltipId, tooltip_for};
 pub(crate) use slktr_ui::button::ChevronDirection;
 use slktr_ui::button::{button_face, chevron};
 pub(super) use slktr_ui::button::{
@@ -309,21 +309,11 @@ fn named_tooltip(element: El, state: &State, title: String, id: TooltipId) -> El
 /// through here, so callers of those helpers must not attach a second tooltip.
 fn param_tooltip(element: El, id: ParamId) -> El {
     use TooltipId as Tip;
-    // Bands run from sub (0) to high (3).
-    const BANDS: [TooltipId; 4] = [
-        TooltipId::MixerIsoLow,
-        TooltipId::MixerIsoMidLow,
-        TooltipId::MixerIsoMid,
-        TooltipId::MixerIsoHigh,
-    ];
-    let band = ParamId::BAND_GAINS
-        .iter()
-        .find_map(|bands| bands.iter().position(|band| *band == id));
-    if let Some(index) = band {
-        return element.tooltip(BANDS[index]);
-    }
     if ParamId::DECK_GAINS.contains(&id) {
         return element.tooltip(Tip::DeckTrimGain);
+    }
+    if ParamId::DECK_FADERS.contains(&id) {
+        return element.tooltip(Tip::MixerChannelFader);
     }
     if ParamId::SAMPLE_GAIN.contains(&id) {
         return element.tooltip(Tip::SamplerGain);
@@ -362,6 +352,81 @@ fn param_tooltip(element: El, id: ParamId) -> El {
         _ => return element.dynamic_tooltip(id.name(), None),
     };
     element.tooltip(tip)
+}
+
+/// Tooltip for a knob or fader that can show a band gain. Sound System keeps the four dedicated
+/// band tooltips; Club and Standard name the band with the current mode's own label so a
+/// control never names the wrong band.
+fn param_tooltip_in(element: El, state: &State, id: ParamId) -> El {
+    use TooltipId as Tip;
+    if let Some((_, band)) = id.band_gain_slot() {
+        const BANDS: [TooltipId; 4] = [
+            TooltipId::MixerIsoLow,
+            TooltipId::MixerIsoMidLow,
+            TooltipId::MixerIsoMid,
+            TooltipId::MixerIsoHigh,
+        ];
+        let mode = state.params.isolator_mode();
+        if mode == IsolatorMode::SoundSystem {
+            return element.tooltip(BANDS[band.min(3)]);
+        }
+        let note = match state.settings.locale {
+            Locale::En => format!("Band: {}", mode.band_label(band)),
+            Locale::Es => format!("Banda: {}", mode.band_label(band)),
+        };
+        return element.tooltip_with_note(Tip::MixerIsoBand, note);
+    }
+    param_tooltip(element, id)
+}
+
+/// Whether a knob steps around a 0 dB detent at 12 o'clock (band gains and deck trim).
+fn is_centred_knob(id: ParamId) -> bool {
+    id.band_gain_slot().is_some() || ParamId::DECK_GAINS.contains(&id)
+}
+
+/// Keeps a step that crosses 12 o'clock on a centred knob at exactly 0 dB.
+fn stop_at_unity(position: f32, next: f32) -> f32 {
+    if (position < 0.5 && next > 0.5) || (position > 0.5 && next < 0.5) {
+        0.5
+    } else {
+        next
+    }
+}
+
+/// Where a knob bound to `id` sits on its 0..1 travel. Band gains use the 12 o'clock isolator
+/// curve, capped by the current mode and showing the gain that really plays. Channel faders use
+/// the channel-fader curve. Every other parameter keeps its own spec curve.
+fn knob_position(state: &State, id: ParamId) -> f32 {
+    if let Some((deck, band)) = id.band_gain_slot() {
+        let mode = state.params.isolator_mode();
+        return band_knob_from_db(state.params.effective_band_db(deck, band), mode.cap_db());
+    }
+    if ParamId::DECK_FADERS.contains(&id) {
+        return channel_fader_from_db(state.param(id));
+    }
+    id.spec().normalize(state.param(id))
+}
+
+/// The value to store for a knob bound to `id` at `position`. Inverse of [`knob_position`].
+fn knob_value_at(state: &State, id: ParamId, position: f32) -> f32 {
+    let position = position.clamp(0.0, 1.0);
+    if id.band_gain_slot().is_some() {
+        let cap = state.params.isolator_mode().cap_db();
+        return band_knob_to_db(position, cap);
+    }
+    if ParamId::DECK_FADERS.contains(&id) {
+        return channel_fader_to_db(position);
+    }
+    id.spec().denormalize(position)
+}
+
+/// The value a knob reads out: the capped gain a band really plays at, or the stored value.
+fn knob_shown_value(state: &State, id: ParamId) -> f32 {
+    if let Some((deck, band)) = id.band_gain_slot() {
+        state.params.effective_band_db(deck, band)
+    } else {
+        state.param(id)
+    }
 }
 
 /// Mouse-wheel editing for knobs and faders.
@@ -415,18 +480,21 @@ pub(super) trait WheelControl: Sized {
                 changed
             });
         }
-        self.wheel_position(
-            move |state| id.spec().normalize(state.param(id)),
-            move |state, position| state.set_param(id, id.spec().denormalize(position)),
-        )
-    }
-
-    /// Steps a gain along the fader law used by the volume and isolator faders.
-    fn wheel_gain(self, id: ParamId) -> El {
-        self.wheel_position(
-            move |state| gain_db_to_fader(state.param(id)),
-            move |state, position| state.set_param(id, gain_db_from_fader(position)),
-        )
+        let centred = is_centred_knob(id);
+        self.wheel_edit(move |state, notches| {
+            let position = knob_position(state, id);
+            let next = wheel_moved(position, notches * WHEEL_STEP, 0.0, 1.0);
+            let next = if centred {
+                stop_at_unity(position, next)
+            } else {
+                next
+            };
+            let changed = next != position;
+            if changed {
+                state.set_param(id, knob_value_at(state, id, next));
+            }
+            changed
+        })
     }
 }
 
@@ -475,11 +543,13 @@ pub(super) fn knob(
 
 /// Returns `(KnobArc, center_detent)` for a parameter dial.
 ///
-/// Centered controls (trim gain, cue mix, bipolar LP/HP filters, tone, mic EQ, pitch) use a
-/// bipolar arc with a 12 o'clock center detent. All other continuous dials use a unipolar arc
-/// starting from 7:30 so live values read at a glance on the colored ring.
+/// Centered controls (trim gain, band isolators, cue mix, bipolar LP/HP filters, tone, mic EQ,
+/// pitch) use a bipolar arc with a 12 o'clock center detent. Channel faders and all other
+/// continuous dials use a unipolar arc starting from 7:30 so live values read at a glance on the
+/// colored ring.
 pub(crate) fn knob_arc_for_param(id: ParamId) -> (KnobArc, bool) {
     if ParamId::DECK_GAINS.contains(&id)
+        || id.band_gain_slot().is_some()
         || matches!(
             id,
             ParamId::CUE_MIX
@@ -495,6 +565,40 @@ pub(crate) fn knob_arc_for_param(id: ParamId) -> (KnobArc, bool) {
     } else {
         (KnobArc::Unipolar, false)
     }
+}
+
+/// Attaches drag, wheel, double-press reset, MIDI Learn highlight and tooltip to a param knob.
+fn bind_param_knob(
+    control: El,
+    state: &State,
+    key: impl Into<String>,
+    caption: impl Into<String>,
+    id: ParamId,
+) -> El {
+    let spec = id.spec();
+    let control = control
+        .learn_area(super::learn::selection(state, id))
+        .key(key)
+        .role("slider")
+        .label(caption)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
+            if drag.phase == Phase::Down {
+                drag.data = knob_position(state, id);
+            }
+            let next = (drag.data - drag.dy / 150.0).clamp(0.0, 1.0);
+            let mut denorm = knob_value_at(state, id, next);
+            if id == ParamId::MIC_HPF_HZ && denorm < 20.0 {
+                denorm = 0.0;
+            }
+            state.set_param(id, denorm);
+        })
+        .wheel_param(id)
+        .on_double_press(move |state: &mut State| {
+            state.set_param(id, spec.default);
+        });
+    param_tooltip_in(control, state, id)
 }
 
 /// A knob whose readout is formatted by the caller instead of the parameter's own unit. The
@@ -515,9 +619,8 @@ where
     F: Fn(f32) -> String + 'static,
 {
     let p = super::theme::palette(state.settings.theme);
-    let spec = id.spec();
-    let value = state.param(id);
-    let fraction = spec.normalize(value);
+    let value = knob_shown_value(state, id);
+    let fraction = knob_position(state, id);
     let (arc, center_detent) = knob_arc_for_param(id);
     let dial = knob_dial::<State>(
         p,
@@ -575,30 +678,37 @@ where
             row().w_full().items_center().gap(3.0).children(content)
         }
     };
+    bind_param_knob(control, state, key, caption, id)
+}
 
-    let control = control
-        .learn_area(super::learn::selection(state, id))
-        .key(key)
-        .role("slider")
-        .label(caption)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .on_drag(move |state: &mut State, drag: &mut Drag, _| {
-            if drag.phase == Phase::Down {
-                drag.data = fraction;
-            }
-            let next = (drag.data - drag.dy / 150.0).clamp(0.0, 1.0);
-            let mut denorm = spec.denormalize(next);
-            if id == ParamId::MIC_HPF_HZ && denorm < 20.0 {
-                denorm = 0.0;
-            }
-            state.set_param(id, denorm);
-        })
-        .wheel_param(id)
-        .on_double_press(move |state: &mut State| {
-            state.set_param(id, spec.default);
-        });
-    param_tooltip(control, id)
+/// Compact knob without a caption, for the deck knob named by its GAIN | VOL switch.
+pub(super) fn bare_knob(
+    state: &State,
+    key: impl Into<String>,
+    accessible_label: &str,
+    id: ParamId,
+    accent: Color,
+    size: f32,
+    width: f32,
+) -> El {
+    let p = super::theme::palette(state.settings.theme);
+    let (arc, center_detent) = knob_arc_for_param(id);
+    let dial = knob_dial::<State>(
+        p,
+        KnobSpec {
+            arc,
+            center_detent,
+            ..KnobSpec::new(knob_position(state, id), accent, size)
+        },
+    );
+    let value = id.spec().format(knob_shown_value(state, id));
+    let control = col()
+        .w(width)
+        .shrink_by(0.0)
+        .items_center()
+        .child(dial)
+        .child(super::theme::mono(value, 8.5, 600.0, p.muted));
+    bind_param_knob(control, state, key, accessible_label, id)
 }
 
 pub(super) fn compact_knob_width(size: f32) -> f32 {
@@ -729,6 +839,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let live = state.live_controls();
     live.publish_band(&state.params, deck, index);
     let id = ParamId::BAND_GAINS[deck][index];
+    let mode = state.params.isolator_mode();
     let learning = state.learn.is_selected(id);
     let accent = if learning {
         p.learn
@@ -748,7 +859,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .label(format!(
             "Deck {} {} gain",
             if deck == 0 { "A" } else { "B" },
-            Band::ALL[index].label()
+            mode.band_label(index)
         ))
         .focusable(true)
         .w(64.0)
@@ -765,7 +876,9 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         )
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
-                drag.data = gain_db_to_fader(state.param(id));
+                let mode = state.params.isolator_mode();
+                drag.data =
+                    band_fader_from_db(state.params.effective_band_db(deck, index), mode.cap_db());
             }
             let travel = if drag.h > 1.0 {
                 drag.h
@@ -773,9 +886,19 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
                 BAND_FADER_TRAVEL
             };
             let next_position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
-            state.set_param(id, gain_db_from_fader(next_position));
+            let cap = state.params.isolator_mode().cap_db();
+            state.set_param(id, band_fader_to_db(next_position, cap));
         })
-        .wheel_gain(id)
+        .wheel_position(
+            move |state| {
+                let mode = state.params.isolator_mode();
+                band_fader_from_db(state.params.effective_band_db(deck, index), mode.cap_db())
+            },
+            move |state, position| {
+                let cap = state.params.isolator_mode().cap_db();
+                state.set_param(id, band_fader_to_db(position, cap));
+            },
+        )
         .on_double_press(move |state: &mut State| {
             state.set_param(id, 0.0);
         })
@@ -785,7 +908,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
         .child(unity_mark)
         .child(unity_label)
         .child(meter.absolute(54.0, 0.0));
-    param_tooltip(fader, id)
+    param_tooltip_in(fader, state, id)
 }
 
 /// One master channel strip: clickable `CLIP` latch, vertical segmented LED ladder and `L`/`R`
@@ -858,6 +981,28 @@ fn band_thumb_rect(height: f32, fraction: f32) -> [f32; 4] {
     fader_thumb_rect(height, fraction)
 }
 
+/// Height of the center-bay channel fader cap. Matches `CAP_H` in `panels.rs`.
+const CHANNEL_FADER_CAP_H: f32 = 14.0;
+/// Center-bay channel fader height used until its first layout pass reports the real height.
+const CHANNEL_FADER_MIN_H: f32 = CHANNEL_FADER_CAP_H + 8.0;
+
+/// Geometry `[x, y, w, h]` of the center-bay channel fader cap inside its `height`-point slider.
+/// `fraction` is the channel-fader position (0 at the mute, 1 at 0 dB).
+fn channel_fader_thumb_rect(height: f32, fraction: f32) -> [f32; 4] {
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        CHANNEL_FADER_MIN_H
+    };
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0).max(BAND_FILL_FLOOR)
+    } else {
+        BAND_FILL_FLOOR
+    };
+    let travel = (height - CHANNEL_FADER_CAP_H).max(0.0);
+    [8.0, travel * (1.0 - fraction), 24.0, CHANNEL_FADER_CAP_H]
+}
+
 /// Latest-wins presentation handles for the continuous controls AutoDJ moves. The handles live
 /// per `ParamStore` in a small registry so the toolbar and isolator views share them across
 /// rebuilds; [`State::publish_live_controls`] runs on the 30 Hz poll next to the meter updates,
@@ -869,11 +1014,17 @@ pub(super) struct LiveControls {
     pub(super) band_thumb: [[Live<[f32; 4]>; 4]; 2],
     pub(super) band_height: [[Live<f32>; 4]; 2],
     pub(super) band_text: [[LiveText; 4]; 2],
+    /// Per-deck channel faders (`A VOL` / `B VOL`): fill, cap, laid-out height and dB readout.
+    pub(super) fader_fill: [Live<f32>; 2],
+    pub(super) fader_thumb: [Live<[f32; 4]>; 2],
+    pub(super) fader_height: [Live<f32>; 2],
+    pub(super) fader_text: [LiveText; 2],
 }
 
 impl Default for LiveControls {
     fn default() -> Self {
-        let rest_fraction = gain_db_to_fader(0.0);
+        let rest_fraction = GAIN_UNITY_FADER;
+        let unity_fraction = channel_fader_from_db(0.0);
         Self {
             crossfader_thumb: Live::new(crossfader_thumb_rect(0.5)),
             band_fill: std::array::from_fn(|_| {
@@ -888,6 +1039,15 @@ impl Default for LiveControls {
             band_text: std::array::from_fn(|_| {
                 std::array::from_fn(|_| LiveText::new(format_gain_db(0.0)))
             }),
+            fader_fill: std::array::from_fn(|_| Live::new(unity_fraction.max(BAND_FILL_FLOOR))),
+            fader_thumb: std::array::from_fn(|_| {
+                Live::new(channel_fader_thumb_rect(
+                    CHANNEL_FADER_MIN_H,
+                    unity_fraction,
+                ))
+            }),
+            fader_height: std::array::from_fn(|_| Live::new(CHANNEL_FADER_MIN_H)),
+            fader_text: std::array::from_fn(|_| LiveText::new(format_gain_db(0.0))),
         }
     }
 }
@@ -897,6 +1057,7 @@ impl LiveControls {
     pub(crate) fn publish(&self, params: &ParamStore) {
         self.publish_crossfader(params);
         for deck in 0..2 {
+            self.publish_deck_fader(params, deck);
             for index in 0..4 {
                 self.publish_band(params, deck, index);
             }
@@ -909,17 +1070,27 @@ impl LiveControls {
             .set(crossfader_thumb_rect((value + 1.0) * 0.5));
     }
 
+    pub(super) fn publish_deck_fader(&self, params: &ParamStore, deck: usize) {
+        let value = params.get(ParamId::DECK_FADERS[deck]);
+        let fraction = channel_fader_from_db(value);
+        self.fader_fill[deck].set(fraction.max(BAND_FILL_FLOOR));
+        let height = self.fader_height[deck].get();
+        self.fader_thumb[deck].set(channel_fader_thumb_rect(height, fraction));
+        self.fader_text[deck].set(format_gain_db(value));
+    }
+
     pub(super) fn publish_band(&self, params: &ParamStore, deck: usize, index: usize) {
-        let value = params.get(ParamId::BAND_GAINS[deck][index]);
-        let fraction = gain_db_to_fader(value);
+        let mode = params.isolator_mode();
+        let value = params.effective_band_db(deck, index);
+        let fraction = band_fader_from_db(value, mode.cap_db());
         self.band_fill[deck][index].set(fraction.max(BAND_FILL_FLOOR));
         let height = self.band_height[deck][index].get();
         self.band_thumb[deck][index].set(band_thumb_rect(height, fraction));
         self.band_text[deck][index].set(format_gain_db(value));
     }
 
-    /// Records the laid-out fader height from `on_layout_tx` and keeps the thumb aligned with
-    /// the current gain without triggering a view rebuild.
+    /// Records the laid-out band fader height from `on_layout_tx` and keeps the thumb aligned
+    /// with the current gain without triggering a view rebuild.
     pub(super) fn set_band_height(
         &self,
         params: &ParamStore,
@@ -934,6 +1105,18 @@ impl LiveControls {
         };
         self.band_height[deck][index].set(height);
         self.publish_band(params, deck, index);
+    }
+
+    /// Records the laid-out center-bay fader slider height and keeps its cap aligned with the
+    /// current level without triggering a view rebuild.
+    pub(super) fn set_fader_height(&self, params: &ParamStore, deck: usize, height: f32) {
+        let height = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            CHANNEL_FADER_MIN_H
+        };
+        self.fader_height[deck].set(height);
+        self.publish_deck_fader(params, deck);
     }
 }
 
@@ -976,19 +1159,53 @@ impl State {
     }
 }
 
+/// Small static amber dot on a crossfader end button while that deck's hidden channel fader
+/// is below 0 dB. It sits on top of the button face and never takes pointer events.
+fn hidden_fader_mark(p: &Palette) -> El {
+    el().pin(None, Some(1.0), Some(1.0), None)
+        .size(7.0, 7.0)
+        .radius(3.5)
+        .fill(p.amber)
+        .border(1.0, p.bg)
+        .inert()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn crossfader_side_button(
     p: &Palette,
+    locale: Locale,
     key: &'static str,
     letter: &'static str,
     label: &'static str,
     active: bool,
     accent: Color,
+    hidden_fader: Option<f32>,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
+    let note = match (hidden_fader, locale) {
+        (None, Locale::En) => label.to_owned(),
+        (None, Locale::Es) => format!("Auto-crossfade al plato {letter}"),
+        (Some(db), Locale::En) => format!(
+            "{label}. {letter} VOL is at {}. That fader is not on screen now.",
+            format_gain_db(db)
+        ),
+        (Some(db), Locale::Es) => format!(
+            "Auto-crossfade al plato {letter}. {letter} VOL está a {}. Ese fader no está ahora en pantalla.",
+            format_gain_db(db)
+        ),
+    };
+    let border = if hidden_fader.is_some() {
+        p.amber
+    } else if active {
+        accent
+    } else {
+        p.line
+    };
+    let button = el()
+        .key(key)
         .role("button")
         .label(label)
-        .tooltip_with_note(TooltipId::MixerCrossfader, label)
+        .tooltip_with_note(TooltipId::MixerCrossfader, note)
         .focusable(true)
         .w(CROSSFADER_BUTTON_SIZE)
         .h(CROSSFADER_BUTTON_SIZE)
@@ -998,7 +1215,7 @@ fn crossfader_side_button(
         .center()
         .radius(HARDWARE_RADIUS)
         .fill(if active { accent } else { p.panel_hi })
-        .border(1.0, if active { accent } else { p.line })
+        .border(1.0, border)
         .hover_fill(if active { accent } else { p.control_hover })
         .hover_border(if active { accent } else { p.control_hover_line })
         .cursor(Cursor::Pointer)
@@ -1007,7 +1224,12 @@ fn crossfader_side_button(
             text(letter)
                 .font(TextStyle::new(12.0, 800.0))
                 .color(if active { p.bg } else { accent }),
-        )
+        );
+    if hidden_fader.is_some() {
+        button.child(hidden_fader_mark(p))
+    } else {
+        button
+    }
 }
 
 pub(super) fn crossfader_widget(state: &State) -> El {
@@ -1026,6 +1248,13 @@ pub(super) fn crossfader_widget(state: &State) -> El {
 
     let a_active = state.crossfader_button_active(-1.0);
     let b_active = state.crossfader_button_active(1.0);
+    let a_hidden = state
+        .hidden_fader_low(0)
+        .then(|| state.param(ParamId::DECK_FADERS[0]));
+    let b_hidden = state
+        .hidden_fader_low(1)
+        .then(|| state.param(ParamId::DECK_FADERS[1]));
+    let locale = state.settings.locale;
     let total_width = CROSSFADER_TOTAL_W;
     let travel = crossfader_travel();
     let slider_h = CROSSFADER_SLIDER_H;
@@ -1093,21 +1322,25 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .gap(CROSSFADER_GAP)
         .child(crossfader_side_button(
             p,
+            locale,
             "crossfader-a",
             "A",
             "Auto-crossfade to Deck A",
             a_active,
             p.deck_a,
+            a_hidden,
             |state| state.start_auto_crossfade(-1.0),
         ))
         .child(center)
         .child(crossfader_side_button(
             p,
+            locale,
             "crossfader-b",
             "B",
             "Auto-crossfade to Deck B",
             b_active,
             p.deck_b,
+            b_hidden,
             |state| state.start_auto_crossfade(1.0),
         ))
 }
@@ -1830,7 +2063,7 @@ mod tests {
         for _ in 0..7 {
             position = wheel_moved(position, -WHEEL_STEP, 0.0, 1.0);
         }
-        assert_eq!(gain_db_from_fader(position), 0.0);
+        assert_eq!(band_fader_to_db(position, 12.0), 0.0);
         assert!(wheel_moved(0.1, -0.1, -8.0, 8.0).is_sign_positive());
     }
 
@@ -1877,7 +2110,8 @@ mod tests {
     fn wheel_moves_each_kind_of_control_through_its_own_law() {
         type Read = fn(&State) -> f32;
         type Law = fn(f32) -> f32;
-        let fader: Law = gain_db_to_fader;
+        let band_fader: Law = |db| band_fader_from_db(db, 12.0);
+        let channel_fader: Law = channel_fader_from_db;
         let same: Law = |value| value;
         // key, stored value, value to control position, position moved by one notch
         let controls: [(&str, Read, Law, f32); 6] = [
@@ -1890,13 +2124,13 @@ mod tests {
             (
                 "fader-0-1",
                 |s| s.param(ParamId::BAND_GAINS[0][1]),
-                fader,
+                band_fader,
                 WHEEL_STEP,
             ),
             (
                 "center-bay-deck-1-volume",
-                |s| s.param(ParamId::DECK_GAINS[1]),
-                fader,
+                |s| s.param(ParamId::DECK_FADERS[1]),
+                channel_fader,
                 WHEEL_STEP,
             ),
             (
@@ -1920,6 +2154,8 @@ mod tests {
         ];
         let mut rig = Rig::new((1600.0, 960.0), |state| {
             state.library_visible = false;
+            // Start the channel fader below 0 dB so the wheel has room to move up from it.
+            state.params.set(ParamId::DECK_FADERS[1], -12.0);
         });
         for (key, read, position, step) in controls {
             let at = |rig: &Rig| position(read(&rig.0.state));
@@ -2044,6 +2280,153 @@ mod tests {
             rig.0.update(|state, _| close(state));
             assert!(!rig.0.state.wheel_edits_blocked(), "{block} closed");
         }
+    }
+
+    #[test]
+    fn wheel_stops_at_zero_db_on_trim_and_band_knobs() {
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.library_visible = false;
+            state.settings.console_mode = crate::preset::ConsoleMode::Dj;
+            state.master_side_mode = [crate::MasterSideMode::Iso; 2];
+            state.params.set(ParamId::DECK_GAINS[0], 0.3);
+            state.params.set(ParamId::BAND_GAINS[0][3], 0.2);
+        });
+        let trim = ParamId::DECK_GAINS[0];
+        let trim_key = "dj-deck-0-gain";
+        assert!(rig.0.state.param(trim) > 0.0);
+        rig.wheel(trim_key, [notch(-1.0, false)]);
+        assert_eq!(
+            rig.0.state.param(trim),
+            0.0,
+            "trim stops at 0 dB from above"
+        );
+        rig.wheel(trim_key, [notch(-1.0, false)]);
+        assert!(
+            rig.0.state.param(trim) < -0.1,
+            "a second step moves below 0 dB"
+        );
+        rig.wheel(trim_key, [notch(1.0, false)]);
+        assert_eq!(
+            rig.0.state.param(trim),
+            0.0,
+            "trim stops at 0 dB from below"
+        );
+
+        let band = ParamId::BAND_GAINS[0][3];
+        let band_key = "dj-master-deck-a-high";
+        assert!(rig.0.state.param(band) > 0.0);
+        rig.wheel(band_key, [notch(-1.0, false)]);
+        assert_eq!(
+            rig.0.state.param(band),
+            0.0,
+            "band knob stops at 0 dB from above"
+        );
+        rig.wheel(band_key, [notch(-1.0, false)]);
+        assert!(
+            rig.0.state.param(band) < -0.1,
+            "a second step moves below 0 dB"
+        );
+        rig.wheel(band_key, [notch(1.0, false)]);
+        assert_eq!(
+            rig.0.state.param(band),
+            0.0,
+            "band knob stops at 0 dB from below"
+        );
+    }
+
+    #[test]
+    fn vol_knob_and_bay_fader_share_one_channel_fader() {
+        let mut rig = Rig::new((1600.0, 960.0), |state| {
+            state.library_visible = false;
+            state.settings.deck_knob_mode[0] = crate::preset::DeckKnobMode::Vol;
+            state.params.set(ParamId::DECK_FADERS[0], 0.0);
+        });
+        let fader = ParamId::DECK_FADERS[0];
+        rig.wheel("dj-deck-0-vol", [notch(-1.0, false)]);
+        let from_knob = rig.0.state.param(fader);
+        assert!(
+            (from_knob - channel_fader_to_db(1.0 - WHEEL_STEP)).abs() < 1.0e-4,
+            "VOL knob uses the channel fader curve: {from_knob}"
+        );
+        assert!(from_knob < 0.0);
+
+        rig.0.update(|state, _| state.params.set(fader, 0.0));
+        rig.0.frame(FRAME);
+        rig.wheel("center-bay-deck-0-volume", [notch(-1.0, false)]);
+        assert_eq!(
+            rig.0.state.param(fader),
+            from_knob,
+            "VOL and A VOL move the same stored channel fader"
+        );
+
+        rig.0.update(|state, _| {
+            state.params.set(fader, 0.0);
+            state.settings.deck_knob_mode[0] = crate::preset::DeckKnobMode::Gain;
+        });
+        rig.0.frame(FRAME);
+        rig.wheel("dj-deck-0-gain", [notch(1.0, false)]);
+        assert!(rig.0.state.param(ParamId::DECK_GAINS[0]) > 0.0);
+        assert_eq!(rig.0.state.param(fader), 0.0, "trim never moves the fader");
+    }
+
+    #[test]
+    fn hidden_low_volume_warns_and_a_double_tap_on_vol_restores_it() {
+        let fader = ParamId::DECK_FADERS[0];
+        let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+            state.library_visible = true;
+            state.params.set(ParamId::DECK_FADERS[0], -60.0);
+        });
+        assert!(rig.0.state.hidden_fader_low(0) && !rig.0.state.hidden_fader_low(1));
+        let [x, y, w, h] = rig.rect("dj-deck-0-knob-mode-vol");
+        let (x, y) = (x + w * 0.5, y + h * 0.5);
+        for (tap, level) in [(1, -60.0), (2, 0.0)] {
+            rig.0.pointer_move(x, y);
+            rig.0.pointer_down(x, y);
+            rig.0.pointer_up(x, y);
+            rig.0.frame(FRAME);
+            assert_eq!(rig.0.state.param(fader), level, "tap {tap}");
+            // The first tap puts the fader on the knob, so there is nothing left to warn about.
+            assert!(!rig.0.state.hidden_fader_low(0), "tap {tap}");
+        }
+    }
+
+    #[test]
+    fn standard_isolator_shows_three_wider_strips_without_sub() {
+        let setup = |state: &mut State, mode: IsolatorMode| {
+            state.library_visible = false;
+            state.settings.console_mode = crate::preset::ConsoleMode::Dj;
+            state.master_side_mode = [crate::MasterSideMode::Iso; 2];
+            state.params.apply_isolator_mode(mode);
+        };
+        let standard = Rig::new((1600.0, 960.0), |state| {
+            setup(state, IsolatorMode::Standard)
+        });
+        let rects = standard.rects();
+        for deck in 0..2 {
+            assert!(rects.contains_key(&format!("band-{deck}-1")), "LOW strip");
+            assert!(rects.contains_key(&format!("band-{deck}-2")), "MID strip");
+            assert!(rects.contains_key(&format!("band-{deck}-3")), "HIGH strip");
+            assert!(
+                !rects.contains_key(&format!("band-{deck}-0")),
+                "no SUB strip"
+            );
+        }
+        assert!(!rects.contains_key("dj-master-deck-a-sub"));
+        assert!(rects.contains_key("dj-master-deck-a-low"));
+        assert!(rects.contains_key("dj-master-deck-a-mid"));
+        assert!(rects.contains_key("dj-master-deck-a-high"));
+        assert!(
+            rects.contains_key("dj-master-deck-a-filter"),
+            "Standard fills the fourth ISO slot with FILTER"
+        );
+
+        let sound = Rig::new((1600.0, 960.0), |state| {
+            setup(state, IsolatorMode::SoundSystem)
+        });
+        assert!(
+            standard.rect("band-0-2")[2] > sound.rect("band-0-2")[2] + 1.0,
+            "three strips share the bay width wider than four"
+        );
     }
 
     #[test]

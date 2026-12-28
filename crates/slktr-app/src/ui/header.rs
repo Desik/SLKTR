@@ -14,7 +14,7 @@ use super::theme::{
 };
 use super::tooltip::TooltipExt;
 use crate::overlays::HamburgerPane;
-use crate::params::ParamId;
+use crate::params::{IsolatorMode, ParamId};
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
@@ -965,6 +965,46 @@ fn language_row(state: &State, p: &Palette) -> El {
         .children(pills)
 }
 
+/// `ISOLATOR  SYSTEM | CLUB | STANDARD`, for the General section of the main menu.
+fn isolator_row(state: &State, p: &Palette) -> El {
+    let pills = [
+        (
+            IsolatorMode::SoundSystem,
+            "SYSTEM",
+            "hamburger-isolator-system",
+        ),
+        (IsolatorMode::Club, "CLUB", "hamburger-isolator-club"),
+        (
+            IsolatorMode::Standard,
+            "STANDARD",
+            "hamburger-isolator-standard",
+        ),
+    ]
+    .map(|(mode, caption, key)| {
+        super::controls::popover_segmented_button(
+            p,
+            key,
+            caption,
+            state.settings.isolator_mode == mode,
+            p.green,
+            move |state: &mut State| state.set_isolator_mode(mode),
+        )
+        .label(mode.label())
+        .tooltip(TooltipId::IsolatorMode)
+    });
+    row()
+        .key("hamburger-isolator-row")
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .child(
+            label("ISOLATOR", TYPE_BUTTON_SMALL, 700.0, p.ink)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(pills)
+}
+
 /// Compact one-row waveform color mode (`MONO` / `3-BAND`) and drawing style (`CONT` / `BARS`)
 /// selector inside the hamburger menu's GENERAL section.
 fn waveform_row(state: &State, p: &Palette) -> El {
@@ -1121,6 +1161,7 @@ pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Opt
         .gap(6.0)
         .child(super::controls::popover_section_header(p, "GENERAL"))
         .child(super::autodj_popover::curve_controls(state))
+        .child(isolator_row(state, p))
         .child(super::tooltip::tooltip_mode_row(state, p))
         .child(language_row(state, p))
         .child(waveform_row(state, p))

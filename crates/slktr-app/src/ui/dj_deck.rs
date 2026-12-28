@@ -3,8 +3,8 @@
 //! columns on both decks.
 
 use super::controls::{
-    WheelControl, custom_stacked_compact_knob, deck_button_colors, deck_state_button,
-    stacked_compact_knob, tiny_button, wheel_moved,
+    WheelControl, bare_knob, custom_stacked_compact_knob, deck_button_colors, deck_state_button,
+    tiny_button, wheel_moved,
 };
 use super::deck::{self, DvsSignal, ResolvedGrid};
 use super::dvs_transport::{SIGNAL_METER_BAR_COUNT, SignalSlotState, signal_meter_lit_bars};
@@ -17,15 +17,15 @@ use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
 use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
+use crate::params::{IsolatorMode, ParamId};
+use crate::preset::DeckKnobMode;
 use crate::{DropdownId, LayoutMode, State};
-use slktr_core::tooltips::TooltipId;
-
-use crate::params::ParamId;
 use rune::{
     Align, Color, Cursor, Drag, El, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col,
     el, row, text,
 };
 use slktr_core::audio::dvs::DvsMode;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_core::waveform::{WaveformCache, WaveformPeakCol};
 use slktr_ui::waveform::{
     WaveformColumn, WaveformMode, WaveformSpec, WaveformStyle, draw_waveform,
@@ -113,7 +113,7 @@ const RIGHT_COLUMN_W: f32 = 60.0;
 const RIGHT_KNOB_SLOT_W: f32 = 56.0;
 /// Fixed right-column dial sizes: GAIN matches the mixer channel knobs and ZOOM stays a visibly
 /// smaller secondary dial.
-const GAIN_DIAL_SIZE: f32 = 28.0;
+const GAIN_DIAL_SIZE: f32 = 21.0;
 const ZOOM_DIAL_SIZE: f32 = 18.0;
 /// Slim beat-phase micro-meter track width.
 const PULSE_TRACK_W: f32 = 24.0;
@@ -389,6 +389,17 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
             state.set_drag_hover(DropTarget::Deck(deck), over);
         })
         .child(if state.deck_source_live(deck) {
+            let mut live_knobs = deck::live_knob_column(state, deck, accent, RIGHT_COLUMN_W);
+            if state.hidden_fader_low(deck) {
+                // In the free space between the GAIN and HPF knobs.
+                live_knobs = live_knobs.child(
+                    row()
+                        .absolute(0.0, LIVE_PILL_Y)
+                        .w(RIGHT_COLUMN_W)
+                        .justify_center()
+                        .child(hidden_fader_pill(state, p, deck)),
+                );
+            }
             row()
                 .w_full()
                 .h_full()
@@ -402,7 +413,7 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                         .child(dj_header_block(state, p, deck, accent, compact))
                         .child(dj_live_column(state, deck, accent)),
                 )
-                .child(deck::live_knob_column(state, deck, accent, RIGHT_COLUMN_W))
+                .child(live_knobs)
         } else {
             dj_aligned_deck_body(state, p, deck, accent, compact)
         });
@@ -1791,22 +1802,37 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     };
     let mode = state.waveform_mode;
     let (band_gains, band_muted) = if mode == WaveformMode::Freq3Band {
-        let kill = |band: usize| {
-            state.params.get_bool(ParamId::BAND_KILLS[deck][band])
-                || state
-                    .params
-                    .get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band])
-        };
-        let sub_kill = kill(0);
-        let bass_kill = kill(1);
-        let mids_kill = kill(2);
-        let tops_kill = kill(3);
-        let low_muted = sub_kill && bass_kill;
-        let low_gain = if sub_kill ^ bass_kill { 0.45 } else { 1.0 };
-        (
-            [low_gain, 1.0, 1.0, 1.0],
-            [low_muted, mids_kill, tops_kill, false],
-        )
+        // Waveform layers are Low, Mid and High. Each isolator mode maps its bands to them.
+        let kill = |band: usize| state.params.effective_band_killed(deck, band);
+        match state.params.isolator_mode() {
+            IsolatorMode::SoundSystem => {
+                // Four bands into three layers: one of SUB/BASS killed dims the low layer to
+                // 45%; both mute it.
+                let sub_kill = kill(0);
+                let bass_kill = kill(1);
+                let low_muted = sub_kill && bass_kill;
+                let low_gain = if sub_kill ^ bass_kill { 0.45 } else { 1.0 };
+                (
+                    [low_gain, 1.0, 1.0, 1.0],
+                    [low_muted, kill(2), kill(3), false],
+                )
+            }
+            IsolatorMode::Standard => {
+                // LOW is already the shared low band; a LOW kill mutes the low layer.
+                ([1.0; 4], [kill(1), kill(2), kill(3), false])
+            }
+            IsolatorMode::Club => {
+                // LOW is the low layer, LO-MID and HI-MID share the mid layer, HIGH is the top.
+                let lo_mid = kill(1);
+                let hi_mid = kill(2);
+                let mids_muted = lo_mid && hi_mid;
+                let mids_gain = if lo_mid ^ hi_mid { 0.45 } else { 1.0 };
+                (
+                    [1.0, mids_gain, 1.0, 1.0],
+                    [kill(0), mids_muted, kill(3), false],
+                )
+            }
+        }
     } else {
         ([1.0; 4], [false; 4])
     };
@@ -2439,6 +2465,141 @@ fn dj_live_column(state: &State, deck: usize, accent: Color) -> El {
         .child(deck::live_bottom_row(state, deck, if single { 155. } else { 59. }).shrink_by(0.))
 }
 
+/// One half of the deck knob's `GAIN | VOL` switch: the deck colour when active, grey when not.
+/// VOL turns yellow while its fader is down and out of sight. A double-tap sets it to 0 dB.
+fn knob_mode_button(
+    state: &State,
+    p: &Palette,
+    deck: usize,
+    mode: DeckKnobMode,
+    accent: Color,
+) -> El {
+    let active = state.settings.deck_knob_mode[deck] == mode;
+    let warning = mode == DeckKnobMode::Vol && state.hidden_fader_low(deck);
+    let accent = if warning { p.amber } else { accent };
+    let lit = active || warning;
+    let letter = if deck == 0 { "A" } else { "B" };
+    let (key, caption, accessible, tip) = match mode {
+        DeckKnobMode::Gain => (
+            format!("dj-deck-{deck}-knob-mode-gain"),
+            "GAIN",
+            format!("Deck {letter} knob: gain (trim)"),
+            TooltipId::DeckKnobGain,
+        ),
+        DeckKnobMode::Vol => (
+            format!("dj-deck-{deck}-knob-mode-vol"),
+            "VOL",
+            format!("Deck {letter} knob: volume (channel fader)"),
+            TooltipId::DeckKnobVol,
+        ),
+    };
+    let button = el()
+        .key(key)
+        .role("button")
+        .label(accessible)
+        .checked(active)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(20.0)
+        .min_h(20.0)
+        .px(0.0)
+        .py(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(if lit { accent } else { p.panel_hi })
+        .border(1.0, if lit { accent } else { p.line })
+        .hover_fill(if lit { accent } else { p.control_hover })
+        .hover_border(if lit { accent } else { p.control_hover_line })
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| state.set_deck_knob_mode(deck, mode))
+        .child(
+            label(caption, 8.5, 800.0, if lit { p.bg } else { p.muted })
+                .nowrap()
+                .shrink_by(0.0),
+        );
+    let button = if mode == DeckKnobMode::Vol {
+        button.on_double_press(move |state: &mut State| {
+            state.set_param(ParamId::DECK_FADERS[deck], 0.0);
+        })
+    } else {
+        button
+    };
+    if !warning {
+        return button.tooltip(tip);
+    }
+    let button =
+        button.tooltip_with_note(TooltipId::DeckHiddenFader, hidden_fader_note(state, deck));
+    if hidden_fader_pulses(state, deck) {
+        button.live_opacity(&state.live_pulse)
+    } else {
+        button
+    }
+}
+
+/// The level of a hidden channel fader and how to bring it back.
+fn hidden_fader_note(state: &State, deck: usize) -> String {
+    let level = compact_fader_level(state.param(ParamId::DECK_FADERS[deck]));
+    let letter = if deck == 0 { "A" } else { "B" };
+    match state.settings.locale {
+        Locale::En => format!("{letter} VOL {level}. Click to show it."),
+        Locale::Es => format!("{letter} VOL {level}. Haz clic para mostrarlo."),
+    }
+}
+
+/// The warning pulses while the deck plays. On a paused deck or during a mix, another control
+/// already pulses.
+fn hidden_fader_pulses(state: &State, deck: usize) -> bool {
+    let sounding = if state.deck_source_live(deck) {
+        state.deck_live_is_on(deck)
+    } else {
+        state.deck_playing[deck]
+    };
+    sounding && !state.autodj.is_busy()
+}
+
+/// Top of the hidden-fader pill in a LIVE deck's knob column, just below the GAIN readout.
+const LIVE_PILL_Y: f32 = 54.0;
+
+/// Short level for the hidden-fader pill: whole dB, one decimal just below 0 dB, or MUTE.
+fn compact_fader_level(db: f32) -> String {
+    if db <= -59.5 {
+        "MUTE".to_owned()
+    } else if db > -1.0 {
+        format!("{db:.1}")
+    } else {
+        format!("{db:.0}")
+    }
+}
+
+/// The hidden-fader warning of a LIVE deck, which has no GAIN | VOL switch: a yellow `A VOL`.
+/// Pressing it closes the library to show the fader.
+fn hidden_fader_pill(state: &State, p: &Palette, deck: usize) -> El {
+    let note = hidden_fader_note(state, deck);
+    let pill = el()
+        .key(format!("dj-deck-{deck}-hidden-fader-pill"))
+        .role("button")
+        .label(note.clone())
+        .focusable(true)
+        .h(11.0)
+        .px(3.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.amber)
+        .border(1.0, p.amber)
+        .hover_border(p.ink)
+        .cursor(Cursor::Pointer)
+        .on_press(|state: &mut State| state.library_visible = false)
+        .tooltip_with_note(TooltipId::DeckHiddenFader, note)
+        .child(label(if deck == 0 { "A VOL" } else { "B VOL" }, 7.0, 800.0, p.bg).nowrap());
+    if hidden_fader_pulses(state, deck) {
+        pill.live_opacity(&state.live_pulse)
+    } else {
+        pill
+    }
+}
+
 fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El, El, El) {
     let id = ParamId::DECK_PITCHES[deck];
     let pitch = state.param(id);
@@ -2547,6 +2708,52 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
     )
     .shrink_by(0.0);
     let gain_container_h = HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP;
+    let knob_mode = state.settings.deck_knob_mode[deck];
+    let (knob_id, knob_key, knob_accent, knob_label) = match knob_mode {
+        DeckKnobMode::Gain => (
+            ParamId::DECK_GAINS[deck],
+            // Kept for the GAIN knob because existing tests and screenshots locate it by this key.
+            format!("dj-deck-{deck}-gain"),
+            accent,
+            format!("Deck {} gain (trim)", if deck == 0 { "A" } else { "B" }),
+        ),
+        DeckKnobMode::Vol => (
+            ParamId::DECK_FADERS[deck],
+            format!("dj-deck-{deck}-vol"),
+            accent,
+            format!("Deck {} volume", if deck == 0 { "A" } else { "B" }),
+        ),
+    };
+    let mode_switch = row()
+        .w(RIGHT_COLUMN_W)
+        .h(20.0)
+        .min_h(20.0)
+        .shrink_by(0.0)
+        .gap(2.0)
+        .items_center()
+        .children(
+            [DeckKnobMode::Gain, DeckKnobMode::Vol]
+                .map(|mode| knob_mode_button(state, p, deck, mode, accent)),
+        );
+    // The dial and value fill the title row; the switch lines up with SYNC and MASTER.
+    let knob_container = el()
+        .w(RIGHT_COLUMN_W)
+        .h(gain_container_h)
+        .min_h(gain_container_h)
+        .shrink_by(0.)
+        .child(
+            bare_knob(
+                state,
+                knob_key,
+                &knob_label,
+                knob_id,
+                knob_accent,
+                GAIN_DIAL_SIZE,
+                RIGHT_COLUMN_W,
+            )
+            .absolute(0.0, -1.0),
+        )
+        .child(mode_switch.absolute(0.0, HEADER_ROW_H + HEADER_STACK_GAP + 3.0));
     let top = col()
         .w(RIGHT_COLUMN_W)
         .shrink_by(0.)
@@ -2554,22 +2761,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         .min_h(0.0)
         .items_center()
         .gap(DECK_GAP)
-        .child(
-            col()
-                .h(gain_container_h)
-                .min_h(gain_container_h)
-                .shrink_by(0.)
-                .items_center()
-                .child(stacked_compact_knob(
-                    state,
-                    format!("dj-deck-{deck}-gain"),
-                    "GAIN",
-                    ParamId::DECK_GAINS[deck],
-                    accent,
-                    GAIN_DIAL_SIZE,
-                    RIGHT_KNOB_SLOT_W,
-                )),
-        )
+        .child(knob_container)
         .child(
             // Fits the three 26 pt nudge / reset keys with their 6 pt gaps without shrinking.
             row()

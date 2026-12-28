@@ -12,12 +12,9 @@ use super::theme::{
 };
 use super::tooltip::TooltipExt;
 use crate::State;
-use crate::audio::Band;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
-use crate::params::{
-    GAIN_UNITY_FADER, ParamId, format_gain_db, gain_db_from_fader, gain_db_to_fader,
-};
+use crate::params::{ParamId, channel_fader_from_db, channel_fader_to_db, format_gain_db};
 use crate::preset::{LayoutMode, ModuleKind};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 use slktr_core::tooltips::TooltipId;
@@ -179,13 +176,19 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
     let p = palette(state.settings.theme);
     let live = state.live_controls();
     live.publish_band(&state.params, deck, index);
-    let band = Band::ALL[index];
+    let mode = state.params.isolator_mode();
+    let band_label = mode.band_label(index);
+    let linked = mode.linked_bands(index);
     let accent = p.band_colors[index];
-    let kill = state.params.get_bool(ParamId::BAND_KILLS[deck][index]);
-    let hold = state
-        .params
-        .get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][index]);
-    let gain_text = format_gain_db(state.param(ParamId::BAND_GAINS[deck][index]));
+    let kill = linked
+        .iter()
+        .any(|&band| state.params.get_bool(ParamId::BAND_KILLS[deck][band]));
+    let hold = linked.iter().any(|&band| {
+        state
+            .params
+            .get_bool(ParamId::BAND_KILL_MOMENTARIES[deck][band])
+    });
+    let gain_text = format_gain_db(state.params.effective_band_db(deck, index));
     let learned = super::learn::selection(state, ParamId::BAND_GAINS[deck][index]);
     let accent = learned.unwrap_or(accent);
     let single = state.settings.layout == LayoutMode::SingleDeck;
@@ -203,7 +206,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
         .items_center()
         .gap(1.0)
         .child(label(
-            band.label(),
+            band_label,
             if single {
                 TYPE_SECTION_TITLE - 1.0
             } else {
@@ -249,11 +252,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .center()
                     .tooltip_with_note(
                         TooltipId::MixerIsoKill,
-                        format!(
-                            "Deck {} {}",
-                            if deck == 0 { "A" } else { "B" },
-                            band.label()
-                        ),
+                        format!("Deck {} {}", if deck == 0 { "A" } else { "B" }, band_label),
                     )
                     .learn_press(state, ParamId::BAND_KILLS[deck][index]),
                 )
@@ -289,16 +288,23 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let deck_caption = if deck == 0 { "DECK A" } else { "DECK B" };
+    let mode = state.params.isolator_mode();
+    let bands = mode.control_bands();
     let title = if single {
-        "FOUR-WAY ISOLATOR".to_owned()
+        if bands.len() == 3 {
+            "THREE-WAY ISOLATOR".to_owned()
+        } else {
+            "FOUR-WAY ISOLATOR".to_owned()
+        }
     } else {
         format!("{deck_caption} ISOLATOR")
     };
-    let strips = row().w_full().grow(1.0).min_h(0.0).py(3.0).children(
-        Band::ALL
-            .into_iter()
-            .map(|band| band_strip(state, deck, band.index())),
-    );
+    let strips = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .py(3.0)
+        .children(bands.iter().map(|&band| band_strip(state, deck, band)));
 
     let title_group = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(
         module_header_label(&title, TYPE_SECTION_TITLE - 2.0, 800.0, p.ink)
@@ -345,13 +351,16 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     )
 }
 
-/// Vertical deck volume fader matching the classic console gain law and MIDI learn behavior.
+/// Vertical deck channel fader (`A VOL` / `B VOL`). It is the same `DECK_FADERS` control as the
+/// deck knob in VOL mode: 0 dB at the top, muted at the bottom, and live handles so AutoDJ fades
+/// move it without a rebuild.
 fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
     const W: f32 = 40.0;
     const CAP_H: f32 = 14.0;
-    let id = ParamId::DECK_GAINS[deck];
+    let id = ParamId::DECK_FADERS[deck];
     let value = state.param(id);
-    let fraction = gain_db_to_fader(value);
+    let live = state.live_controls();
+    live.publish_deck_fader(&state.params, deck);
     let accent = if state.learn.is_selected(id) {
         p.learn
     } else if deck == 0 {
@@ -373,18 +382,26 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
         .grow(1.0)
         .min_h(CAP_H + 8.0)
         .cursor(Cursor::Pointer)
+        .on_layout_tx(
+            move |state: &mut State, rect: [f32; 4], tx: &mut rune::Tx| {
+                state
+                    .live_controls()
+                    .set_fader_height(&state.params, deck, rect[3]);
+                tx.live_only();
+            },
+        )
         .on_drag(move |state: &mut State, drag: &mut Drag, _| {
             if drag.phase == Phase::Down {
-                drag.data = gain_db_to_fader(state.param(id));
+                drag.data = channel_fader_from_db(state.param(id));
             }
             let travel = (drag.h - CAP_H).max(1.0);
             let position = (drag.data - drag.dy / travel).clamp(0.0, 1.0);
-            state.set_param(id, gain_db_from_fader(position));
+            state.set_param(id, channel_fader_to_db(position));
         })
-        .wheel_gain(id)
+        .wheel_param(id)
         .tooltip(TooltipId::MixerChannelFader)
         .on_double_press(move |state: &mut State| {
-            state.set_param(id, id.spec().default);
+            state.set_param(id, 0.0);
         })
         .child(
             el().pin(Some(15.0), None, None, Some(0.0))
@@ -394,18 +411,20 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
                 .fill(p.well)
                 .border(1.0, p.line),
         )
-        .children([0.2, 0.4, 0.6, GAIN_UNITY_FADER, 0.9].map(|tick| {
+        // 0 dB is the top stop on the channel-fader curve, so its brighter tick sits at the top.
+        .children([0.25, 0.5, 0.75, 1.0].map(|tick| {
             col()
                 .pin(Some(tick_x), Some(CAP_H / 2.0), None, Some(CAP_H / 2.0))
                 .w(4.0)
                 .justify_end()
-                .child(el().h_frac(tick).child(el().w_full().h(1.0).fill(
-                    if tick == GAIN_UNITY_FADER {
-                        p.muted
-                    } else {
-                        p.dim
-                    },
-                )))
+                .child(
+                    el().h_frac(tick)
+                        .child(el().w_full().h(1.0).fill(if tick >= 1.0 {
+                            p.muted
+                        } else {
+                            p.dim
+                        })),
+                )
         }))
         .child(
             col()
@@ -414,18 +433,21 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
                 .justify_end()
                 .child(
                     el().w_full()
-                        .h_frac(fraction.max(0.001))
-                        .fill(accent)
-                        .child(
-                            el().absolute(-11.0, -CAP_H / 2.0)
-                                .size(24.0, CAP_H)
-                                .center()
-                                .radius(HARDWARE_RADIUS)
-                                .fill(p.panel_hi)
-                                .border(1.0, p.muted)
-                                .child(el().size(14.0, 2.0).fill(accent)),
-                        ),
+                        .h_full()
+                        .origin(0.5, 1.0)
+                        .live_h_frac(&live.fader_fill[deck])
+                        .fill(accent),
                 ),
+        )
+        .child(
+            el().absolute(8.0, 0.0)
+                .size(24.0, CAP_H)
+                .center()
+                .radius(HARDWARE_RADIUS)
+                .fill(p.panel_hi)
+                .border(1.0, p.muted)
+                .live_rect(&live.fader_thumb[deck])
+                .child(el().size(14.0, 2.0).fill(accent)),
         );
     col()
         .learn_area(super::learn::selection(state, id))
@@ -438,7 +460,7 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
         .items_center()
         .child(label(title, TYPE_META, 800.0, accent))
         .child(slider)
-        .child(mono(id.spec().format(value), 8.5, 600.0, p.muted))
+        .child(mono(format_gain_db(value), 8.5, 600.0, p.muted).live_text(&live.fader_text[deck]))
 }
 
 /// Center 292 px `A VOL` | `COLOR` / `GLUE` | `B VOL` + persistent Crossfader bay placed directly

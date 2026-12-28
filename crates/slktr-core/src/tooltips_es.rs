@@ -253,7 +253,19 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckTrimGain => Some(tip(
             "Ajuste de nivel del plato",
-            "Ajusta cuán fuerte suena esta pista antes del mezclador.",
+            "Ajusta cuán fuerte suena esta pista antes del aislador y los auriculares.",
+        )),
+        Id::DeckKnobGain => Some(tip(
+            "La perilla muestra el ajuste",
+            "Usa esta perilla para el nivel antes del aislador y los auriculares.",
+        )),
+        Id::DeckKnobVol => Some(tip(
+            "La perilla muestra el volumen",
+            "Usa esta perilla como volumen del plato, igual que A VOL o B VOL.",
+        )),
+        Id::DeckHiddenFader => Some(tip(
+            "Fader de canal oculto por debajo de 0 dB",
+            "El volumen de este plato está bajado y su fader no está en pantalla. En los auriculares lo sigues oyendo a su nivel normal.",
         )),
 
         // Mixer
@@ -277,6 +289,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Sube o baja los subgraves más profundos.",
             "Z (A), Shift+Z (B); hold to cut",
         )),
+        Id::MixerIsoBand => Some(tip(
+            "Banda del aislador",
+            "Sube o baja esta parte del sonido.",
+        )),
         Id::MixerIsoKill => Some(key(
             "Cortar banda",
             "Silencia esta parte del sonido o vuelve a activarla.",
@@ -284,11 +300,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::MixerChannelGain => Some(tip(
             "Ganancia de canal",
-            "Establece cuán fuerte suena este canal antes de su fader.",
+            "Establece cuán fuerte suena este canal antes del aislador y los auriculares.",
         )),
         Id::MixerChannelFader => Some(tip(
             "Fader de canal",
-            "Establece cuánto de este canal va a los altavoces.",
+            "Establece cuánto de este canal va a los altavoces. Funciona después del CUE en auriculares y 0 dB está arriba.",
         )),
         Id::MixerChannelCue => Some(tip(
             "CUE en auriculares",
@@ -674,6 +690,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         Id::WaveformColorPreset => Some(tip(
             "Preajuste de color de onda",
             "Elige la paleta de colores de 3 bandas y stems usada en las ondas de los decks.",
+        )),
+        Id::IsolatorMode => Some(tip(
+            "Modo del aislador",
+            "Elige las bandas de sonido de los dos platos. System tiene cuatro bandas y el mayor realce, Club tiene cuatro bandas y Standard tiene tres bandas y un filtro.",
         )),
     }
 }

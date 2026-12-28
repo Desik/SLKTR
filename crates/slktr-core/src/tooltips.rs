@@ -76,16 +76,17 @@ tooltip_ids! {
     FullscreenToggle, WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
     PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle, WaveformColorPreset,
+    IsolatorMode,
     // Decks
     DeckPlay, DeckCue, DeckSync, DeckKeyLock, DeckPitchFader, DeckPitchReset, DeckPitchRange,
     DeckNudgeBack, DeckNudgeForward, DeckBeatJumpBack, DeckBeatJumpForward, DeckBeatJumpSize,
     DeckAutoLoop, DeckLoopHalve, DeckLoopDouble, DeckHotCue, DeckInstantDoubles, DeckSourceFile,
     DeckSourceLive, DeckDvsMode, DeckDvsInt, DeckDvsAbs, DeckDvsRel, DeckDvsThru, DeckDvsCalibrate,
     DeckDvsSignal, DeckDvsRelock, DeckSwap, DeckHandoff, DeckLoadTrack, DeckQuantize,
-    DeckTrimGain,
+    DeckTrimGain, DeckKnobGain, DeckKnobVol, DeckHiddenFader,
     // Mixer
-    MixerIsoHigh, MixerIsoMid, MixerIsoMidLow, MixerIsoLow, MixerIsoKill, MixerChannelGain,
-    MixerChannelFader, MixerChannelCue, MixerChannelFxPunch, MixerChannelFxSend, MixerMasterGain,
+    MixerIsoHigh, MixerIsoMid, MixerIsoMidLow, MixerIsoLow, MixerIsoBand, MixerIsoKill,
+    MixerChannelGain, MixerChannelFader, MixerChannelCue, MixerChannelFxPunch, MixerChannelFxSend, MixerMasterGain,
     MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
     MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
@@ -351,7 +352,19 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::DeckQuantize => tip("Quantize", "Move cues and loops onto the nearest beat."),
         Id::DeckTrimGain => tip(
             "Deck trim",
-            "Adjust how loud this track is before the mixer.",
+            "Adjust how loud this track is before the isolator and headphones.",
+        ),
+        Id::DeckKnobGain => tip(
+            "Knob shows trim",
+            "Use this knob for the level before the isolator and headphones.",
+        ),
+        Id::DeckKnobVol => tip(
+            "Knob shows volume",
+            "Use this knob as the deck's volume, the same as A VOL or B VOL.",
+        ),
+        Id::DeckHiddenFader => tip(
+            "Hidden channel fader is down",
+            "This deck's volume is turned down and its fader is not on screen. You still hear the deck at full level in your headphones.",
         ),
 
         Id::MixerIsoHigh => key(
@@ -374,6 +387,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Turn the deepest bass up or down.",
             "Z (A), Shift+Z (B); hold to cut",
         ),
+        Id::MixerIsoBand => tip("Isolator band", "Turn this part of the sound up or down."),
         Id::MixerIsoKill => key(
             "Cut band",
             "Silence this part of the sound, or bring it back.",
@@ -381,11 +395,11 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         ),
         Id::MixerChannelGain => tip(
             "Channel gain",
-            "Set how loud this channel is before its fader.",
+            "Set how loud this channel is before the isolator and headphones.",
         ),
         Id::MixerChannelFader => tip(
             "Channel fader",
-            "Set how much of this channel goes to the speakers.",
+            "Set how much of this channel goes to the speakers. It works after the headphone cue, and 0 dB is at the top.",
         ),
         Id::MixerChannelCue => tip(
             "Headphone cue",
@@ -667,6 +681,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::WaveformColorPreset => tip(
             "Waveform color preset",
             "Choose the 3-band and stem color palette used on deck waveforms.",
+        ),
+        Id::IsolatorMode => tip(
+            "Isolator mode",
+            "Choose the sound bands of both decks. System has four bands and the most boost, Club has four bands, and Standard has three bands and a filter.",
         ),
     }
 }

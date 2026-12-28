@@ -1486,12 +1486,21 @@ mod tests {
             quantize[0] + quantize[2] <= sync[0] + 0.01 && sync[0] + sync[2] <= master[0] + 0.01
         );
 
-        // KEY moved out of Row 2 into the right pitch column, below range and above ZOOM,
-        // and GAIN (28 px dial) stays visibly larger than ZOOM (20 px dial).
+        // The GAIN | VOL switch lines up with SYNC, below the knob it belongs to.
+        for half in ["dj-deck-0-knob-mode-gain", "dj-deck-0-knob-mode-vol"] {
+            let half = rect(half);
+            assert!(
+                (half[1] - sync[1]).abs() < 0.6 && (half[3] - sync[3]).abs() < 0.6,
+                "switch {half:?} is out of line with SYNC {sync:?}"
+            );
+            assert!(gain[1] + gain[3] <= half[1] + 1.0, "{gain:?} {half:?}");
+        }
+        // KEY sits in the right pitch column, below range and above ZOOM, and the GAIN knob with
+        // its switch stays larger than ZOOM.
         let range = rect("pitch-range-0");
         let zoom = rect("dj-deck-0-zoom");
         assert!(
-            gain[3] > zoom[3],
+            sync[1] + sync[3] - gain[1] > zoom[3],
             "GAIN stack ({gain:?}) stays taller than secondary ZOOM ({zoom:?})"
         );
         assert!(

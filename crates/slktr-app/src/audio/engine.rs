@@ -226,31 +226,6 @@ pub(crate) const CUE_ROUTE_MAIN_CH34: u8 = 1;
 pub(crate) const CUE_ROUTE_SEPARATE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Band {
-    Sub = 0,
-    Bass = 1,
-    Mids = 2,
-    Tops = 3,
-}
-
-impl Band {
-    pub const ALL: [Band; BAND_COUNT] = [Band::Sub, Band::Bass, Band::Mids, Band::Tops];
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Band::Sub => "SUB",
-            Band::Bass => "BASS",
-            Band::Mids => "MIDS",
-            Band::Tops => "TOPS",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossfaderCurve {
     Blend,
     Cut,
@@ -5320,9 +5295,9 @@ mod tests {
         let track = demo::make().unwrap();
         shared.set_track(track);
         shared.set_playing(true);
-        for band in Band::ALL {
-            shared.params.set(ParamId::BAND_GAIN[band.index()], 1.5);
-            shared.params.set(ParamId::BAND_GAIN_B[band.index()], 1.5);
+        for band in 0..BAND_COUNT {
+            shared.params.set(ParamId::BAND_GAIN[band], 1.5);
+            shared.params.set(ParamId::BAND_GAIN_B[band], 1.5);
         }
         for deck in 0..DECK_COUNT {
             shared.params.set(ParamId::DECK_ECHO_SENDS[deck], 1.0);
