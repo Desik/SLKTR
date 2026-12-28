@@ -261,6 +261,29 @@ mod tests {
     }
 
     #[test]
+    fn cue_targets_are_times_from_the_given_source_rate() {
+        for source_rate in [44_100u32, 48_000] {
+            let (_producer, consumer) = cue_ring();
+            let receiver = CueReceiver::new(consumer, source_rate, 48_000);
+            let expected = (source_rate as f32 * CUE_TARGET_SECONDS) as usize;
+            assert_eq!(receiver.target_frames, expected.max(2), "{source_rate}");
+            assert!(
+                (receiver.target_frames as f64 / f64::from(source_rate)
+                    - f64::from(CUE_TARGET_SECONDS))
+                .abs()
+                    < 1.0 / f64::from(source_rate) + 1e-6,
+                "{source_rate}"
+            );
+            assert!(
+                (receiver.step - source_rate as f32 / 48_000.0).abs() < 1e-6,
+                "{source_rate}"
+            );
+        }
+        // The ring keeps the 48 kHz size, which still holds more than a second at 44.1 kHz.
+        const { assert!(CUE_RING_SAMPLES / 2 >= 44_100) };
+    }
+
+    #[test]
     fn a_full_ring_resyncs_to_the_target_instead_of_growing_latency() {
         let (mut producer, consumer) = cue_ring();
         fill(&mut producer, ENGINE_RATE as usize);

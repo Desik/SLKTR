@@ -11,6 +11,7 @@
 
 use super::biquad::Smoothed;
 use super::routing::{ChannelPair, OutputPlan};
+use super::track::ENGINE_RATE;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -181,6 +182,7 @@ pub struct OutputMatrix {
     commands: Consumer<MatrixCommand>,
     retired: Producer<Producer<f32>>,
     booth_target: Arc<AtomicU32>,
+    sample_rate: f32,
     booth_gain: Smoothed,
     split: Smoothed,
     peaks: OutputPeaks,
@@ -206,14 +208,24 @@ pub fn output_matrix(plan: OutputPlan, booth_gain: f32) -> (MatrixControl, Outpu
             commands: command_rx,
             retired: retired_tx,
             booth_target,
-            booth_gain: Smoothed::new(booth_gain),
-            split: Smoothed::with_coeff(0.0, 0.004),
+            sample_rate: ENGINE_RATE as f32,
+            booth_gain: Smoothed::at_rate(booth_gain, 0.002, ENGINE_RATE as f32),
+            split: Smoothed::at_rate(0.0, 0.004, ENGINE_RATE as f32),
             peaks: OutputPeaks::default(),
         },
     )
 }
 
 impl OutputMatrix {
+    /// Updates the smoothing rate after the audio stream has stopped, keeping current values.
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        self.sample_rate = rate as f32;
+        let booth_gain = self.booth_gain.current();
+        self.booth_gain = Smoothed::at_rate(booth_gain, 0.002, self.sample_rate);
+        let split = self.split.current();
+        self.split = Smoothed::at_rate(split, 0.004, self.sample_rate);
+    }
+
     /// Starts a block: applies queued changes, fits the plan to `channels` and aims the
     /// smoothers. `split` is the user's CUE SPLIT switch.
     pub fn begin_block(&mut self, channels: usize, split: bool) {
@@ -412,6 +424,33 @@ mod tests {
         assert!(!consumer.is_abandoned());
         control.collect_retired();
         assert!(consumer.is_abandoned());
+    }
+
+    #[test]
+    fn set_sample_rate_keeps_current_smoother_values() {
+        let (control, mut matrix) = output_matrix(plan(2, true, true, false), 0.5);
+        control.set_booth_gain(0.0);
+        matrix.begin_block(2, true);
+        let bus = [0.4, 0.2, 0.7, 0.5].repeat(8);
+        let mut out = vec![0.0; 16];
+        matrix.write_block(&bus, &mut out, 2);
+        let booth_before = matrix.booth_gain.current();
+        let split_before = matrix.split.current();
+        assert!(booth_before < 0.5 && split_before > 0.0);
+        matrix.set_sample_rate(44_100);
+        assert_eq!(
+            matrix.booth_gain.current().to_bits(),
+            booth_before.to_bits(),
+            "booth gain must keep its current value across a rate change"
+        );
+        assert_eq!(
+            matrix.split.current().to_bits(),
+            split_before.to_bits(),
+            "split must keep its current value across a rate change"
+        );
+        matrix.begin_block(2, true);
+        matrix.write_block(&bus, &mut out, 2);
+        assert!(out.iter().all(|sample| sample.is_finite()));
     }
 
     #[test]
