@@ -23,7 +23,9 @@ If SLKTR says your device does not support 44.1 or 48 kHz, set the device to 441
 
 ## SLKTR closes when it starts an ASIO driver
 
-Open SLKTR again. It skips the driver once and uses your computer's default output. In the audio window, click **WASAPI** and press **APPLY**, or choose another driver. If you change nothing, SLKTR tries the same driver again at the next start. See [If a driver closes SLKTR](audio-setup.md#if-a-driver-closes-slktr).
+Open SLKTR again. It skips the driver and uses your computer's default output. It keeps doing this every time you open it, until you press **APPLY** in the audio window.
+
+To stop using the driver, click **WASAPI** or choose another driver, then press **APPLY**. To try the same driver again, just press **APPLY**. See [If a driver closes SLKTR](audio-setup.md#if-a-driver-closes-slktr).
 
 ## No sound in the headphones
 

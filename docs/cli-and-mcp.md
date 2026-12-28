@@ -153,7 +153,7 @@ slktr-cli audio set --deck-a-in-device "My Interface" --deck-a-in 1/2
 slktr-cli audio set --cue off
 ```
 
-`audio set` needs at least one setting besides `--force`. A device is an ID or a name from `audio devices`. Use the ID if two devices share a name. A pair is `1/2`, `3/4`, `5/6` and so on. The device list comes from a background scan, so `audio devices` returns without waiting for the hardware; `--refresh` asks for a new scan and you can call `audio devices` again to get the updated list. Applying a routing change fades active outputs out over 8 ms and new streams in over 8 ms to prevent clicks. Changing the sample rate restarts the audio for a moment and is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.
+`audio set` needs at least one setting besides `--force`. A device is an ID or a name from `audio devices`. Use the ID if two devices share a name. A pair is `1/2`, `3/4`, `5/6` and so on. The device list comes from a background scan, so `audio devices` returns without waiting for the hardware; `--refresh` asks for a new scan and you can call `audio devices` again to get the updated list. Applying a routing change fades active outputs out over 8 ms and new streams in over 8 ms to prevent clicks. Changing the sample rate restarts the audio for a moment and is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice. If SLKTR skipped an ASIO driver that closed it at launch, any `audio set` except `--booth-gain-db` alone lets the driver load again.
 
 | Flag | Values |
 | --- | --- |

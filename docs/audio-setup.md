@@ -110,7 +110,10 @@ ASIO is a type of audio driver that can give a shorter delay than normal Windows
 
 A faulty ASIO driver can close SLKTR while it starts. The next time you open SLKTR, it skips that driver, uses your computer's default output and tells you so. Your ASIO choice is kept.
 
-To try the driver again, open the audio window and press **APPLY**. If SLKTR closes again, update the driver, choose another one or click **WASAPI**.
+SLKTR keeps skipping the driver every time you open it, until you choose what to do:
+
+- **Try the driver again.** Update it first if you can. Then open the audio window and press **APPLY**. If SLKTR closes again, the driver stays skipped.
+- **Use something else.** Choose another driver, or click **WASAPI**. Then press **APPLY**.
 
 ## Connect a turntable or a player
 
