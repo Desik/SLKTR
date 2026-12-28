@@ -712,13 +712,27 @@ fn rune_render_spec(
     (spec, retire)
 }
 
+/// Lets an `#[ignore]` hardware test use the real default output.
+#[cfg(test)]
+pub(crate) static REAL_TEST_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Opens the system default output. Tests get a silent clock instead: many engines at once on the
+/// real device play out loud, and their real-time threads can freeze the desktop.
+fn open_default_sink(spec: AudioOutputSpec) -> Result<AudioOutput, rune::AudioOutputError> {
+    #[cfg(test)]
+    if !REAL_TEST_OUTPUT.load(ORDER) {
+        return AudioOutput::open_silent(spec);
+    }
+    AudioOutput::open(spec)
+}
+
 fn open_rune_default(
     shared: Arc<Shared>,
     core: Box<RenderCore>,
     ramp: Arc<RampControl>,
 ) -> RuneOpened {
     let (spec, retire) = rune_render_spec(shared.clone(), core, Arc::clone(&ramp));
-    let error = match AudioOutput::open(spec) {
+    let error = match open_default_sink(spec) {
         Ok(output) => {
             output.play();
             return RuneOpened {

@@ -5615,6 +5615,7 @@ mod tests {
     #[test]
     #[ignore = "requires a real audio output device"]
     fn real_output_opens_and_advances_transport() {
+        super::super::output::REAL_TEST_OUTPUT.store(true, ORDER);
         if let Some(device) = super::super::output::output_devices().into_iter().next() {
             let engine = Engine::new(Arc::new(ParamStore::new()));
             let selection = engine.switch_output_device(Some(device.name.clone()));
