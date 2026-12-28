@@ -223,6 +223,8 @@ Click **LIVE** on a deck to play sound from an input on your audio interface. Th
 8. **WIDTH.** Makes the sound narrower or wider. **0%** is mono.
 9. **BUF.** Turn it down for less delay, or up to stop crackles.
 
+The **RIAA** button between **HPF** and **WIDTH** corrects the sound of a turntable on a line input. Leave it off with a phono input or preamp. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
+
 To control your digital tracks with special records, see [Timecode Vinyl](timecode-vinyl.md).
 
 ## Use one deck

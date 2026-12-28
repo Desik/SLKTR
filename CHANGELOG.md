@@ -21,6 +21,11 @@
 - **Auto loop key.** `N` starts or stops the auto loop on Deck A, and `Shift` + `N` on Deck B.
 - **Your User sound is protected.** **Save** asks before it replaces the sound you saved. **New** and **Export** no longer replace it.
 
+### Turntables
+
+- **RIAA on LIVE decks.** Play a normal record from a turntable on a line input without **ENABLE DVS**. The new **RIAA** button is between **HPF** and **WIDTH**. It is off at every start, and **RESET** turns it off. Leave it off with a phono input or preamp. The interface must supply the gain.
+- **Turntables come back.** If your interface is unplugged while a deck is on **ABS**, **REL** or **THRU**, SLKTR finds it again within a few seconds. Before, you had to change the mode and back. SLKTR never uses another device in its place. Tested with simulated devices only.
+
 ### MIDI
 
 - **Older setups are updated when loaded.** Faders and knobs assigned to a deck's **GAIN** now move its volume. Endless knobs stay on **GAIN**. The generic 2-deck preset's band knobs are now 0 dB in the middle.

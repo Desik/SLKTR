@@ -132,7 +132,9 @@ A turntable is much quieter than other equipment, and its sound needs correcting
 | How you connect it | What to choose |
 | --- | --- |
 | Into a **PHONO** input, or through a phono preamp | Nothing more to do. |
-| Straight into a **LINE** input | Turn on **ENABLE DVS**, use the deck in **THRU**, and choose **RIAA**. See [Timecode Vinyl](timecode-vinyl.md#play-a-normal-record). |
+| Straight into a **LINE** input | Turn up the gain on your interface. Then turn on **RIAA** on the **LIVE** deck, between **HPF** and **WIDTH**. |
+
+**RIAA** corrects the sound but does not make it much louder, so the interface must supply the gain. If the sound stays too quiet, use a phono preamp, or play the record in **THRU**, which has more input gain. See [Timecode Vinyl](timecode-vinyl.md#play-a-normal-record).
 
 Never use both a phono preamp and **RIAA**. The bass would be far too loud.
 
@@ -145,7 +147,7 @@ If you hear a hum, connect the turntable's ground wire.
 | Main output | Pauses the music and uses your computer's default output. | Plug it in again. SLKTR goes back to it. Then press **PLAY**. |
 | Headphones or booth | The main mix keeps playing. | Plug it in again. SLKTR goes back to it. |
 | A **LIVE** deck's input | Changes the deck to **FILE**. | Plug it in, then click **LIVE**. |
-| A timecode turntable | Tells you the input is lost. | Plug it in. Set the deck to **INT**, then back to **ABS**, **REL** or **THRU**. |
+| A turntable on **ABS**, **REL** or **THRU** | Tells you the input is lost, and does what you chose in **SIGNAL LOSS**. | Plug it in again. SLKTR finds it within a few seconds. Use the same USB port if you can. |
 | Microphone | Turns the microphone off. The decks keep playing. | Plug it in and turn the microphone on again. |
 
 SLKTR remembers your choices. A badge in the audio window shows the state:

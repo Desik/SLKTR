@@ -102,6 +102,8 @@ Choose **THRU**. The record goes through the deck's sound bands, effects and cro
 
 Remember to choose **LINE** or **RIAA** in the calibration window.
 
+You can also play normal records without **ENABLE DVS**, on a **LIVE** deck. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
+
 ### Match a sticker on your record
 
 Sticker Lock puts the start of the track where you want it on the record, for example at your sticker. It works in **ABS** only.
@@ -122,6 +124,8 @@ A dirty needle, a scratch or a loose cable can stop the signal. The deck carries
 | **HOLD** | The track waits until the signal comes back. |
 | **STOP** | The track pauses. |
 
+The same happens if your interface is unplugged. Plug it in again, into the same USB port if you can, and SLKTR finds it within a few seconds. SLKTR never uses a different device in its place.
+
 When the signal comes back, the record takes control again.
 
 The ring on the platter shows what is going on:
@@ -137,5 +141,5 @@ The ring on the platter shows what is going on:
 
 - **Sticker Lock is not tested on a real turntable yet.** We tested it with simulated sound only.
 - **ABS does not work with Traktor MK2 records.** Use **REL**.
-- **An unplugged turntable does not come back by itself.** Set the deck to **INT**, then choose your mode again.
+- **Unplugging is not tested on a real interface yet.** We tested it with simulated devices only. If a turntable does not come back, set the deck to **INT**, then choose your mode again.
 - **Some settings have no button yet:** the lead-in, the hold time and automatic re-lock. Set them from the [command line](cli-and-mcp.md#dvs-timecode-requires-slktr-open).
