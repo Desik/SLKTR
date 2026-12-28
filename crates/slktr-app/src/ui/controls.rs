@@ -601,25 +601,6 @@ where
     param_tooltip(control, id)
 }
 
-pub(crate) fn param_knob(
-    state: &State,
-    key: impl Into<String>,
-    caption: &'static str,
-    id: ParamId,
-    accent: Color,
-    size: f32,
-) -> El {
-    knob(
-        state,
-        key,
-        caption,
-        id,
-        accent,
-        size,
-        KnobLayout::Stacked((size + 30.0).max(74.0)),
-    )
-}
-
 pub(super) fn compact_knob_width(size: f32) -> f32 {
     (size + 26.0).max(58.0)
 }

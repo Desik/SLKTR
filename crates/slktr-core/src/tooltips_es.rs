@@ -483,10 +483,6 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Sonido de la sirena",
             "Elige la forma del sonido de la sirena.",
         )),
-        Id::FxDeckAssign => Some(tip(
-            "Plato de efectos",
-            "Elige qué plato pasa por los efectos.",
-        )),
         Id::FxPresetStepPill => Some(tip(
             "Preajuste de efectos",
             "Haz clic para elegir un preajuste. Usa el clic derecho o la rueda del ratón para cambiar de preajuste; Mayús+clic derecho vuelve al anterior.",

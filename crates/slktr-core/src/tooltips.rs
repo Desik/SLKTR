@@ -96,7 +96,7 @@ tooltip_ids! {
     FxTapeEchoToggle, FxTapeEchoTime, FxTapeEchoFeedback, FxTapeEchoMix, FxTapeEchoFilter,
     FxReverbToggle, FxReverbDecay, FxReverbDamp, FxReverbMix, FxDubFilterToggle, FxDubFilterFreq,
     FxDubFilterRes, FxDubFilterMode, FxAuxPunch, FxDubSirenTrigger, FxDubSirenFreq,
-    FxDubSirenRate, FxDubSirenDepth, FxDubSirenMode, FxDeckAssign, FxPresetStepPill,
+    FxDubSirenRate, FxDubSirenDepth, FxDubSirenMode, FxPresetStepPill,
     // Footer and updates
     FooterRecordToggle, FooterRecordSave, FooterRecordDiscard, FooterStopAll, FooterUpdateBadge,
     // Modals
@@ -511,10 +511,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::FxDubSirenRate => tip("Siren speed", "Set how fast the siren wobbles."),
         Id::FxDubSirenDepth => tip("Siren depth", "Set how far the siren's pitch wobbles."),
         Id::FxDubSirenMode => tip("Siren sound", "Choose the shape of the siren sound."),
-        Id::FxDeckAssign => tip(
-            "Effects deck",
-            "Choose which deck goes through the effects.",
-        ),
         Id::FxPresetStepPill => tip(
             "FX preset",
             "Click to choose a preset. Right-click or use the scroll wheel to cycle presets; Shift+Right-click goes back.",

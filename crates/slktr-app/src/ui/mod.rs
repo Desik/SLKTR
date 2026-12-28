@@ -17,7 +17,6 @@ mod icons;
 pub(crate) mod learn;
 mod library_sidebar;
 pub(crate) mod library_table;
-mod master;
 mod mic;
 mod panels;
 mod presets;
