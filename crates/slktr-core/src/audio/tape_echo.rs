@@ -97,13 +97,13 @@ impl TapeEcho {
             damp_right: OnePole::new(sample_rate, 6_000.0),
             highpass_left: OnePole::new(sample_rate, 80.0),
             highpass_right: OnePole::new(sample_rate, 80.0),
-            time: Smoothed::with_coeff(0.32, 0.0004),
-            feedback: Smoothed::with_coeff(0.55, 0.002),
-            tone: Smoothed::with_coeff(0.6, 0.002),
+            time: Smoothed::at_rate(0.32, 0.0004, sample_rate),
+            feedback: Smoothed::at_rate(0.55, 0.002, sample_rate),
+            tone: Smoothed::at_rate(0.6, 0.002, sample_rate),
             cached_tone: -1.0,
-            modulation: Smoothed::with_coeff(0.15, 0.002),
-            saturation: Smoothed::with_coeff(0.25, 0.002),
-            ping_pong: Smoothed::with_coeff(0.0, 0.002),
+            modulation: Smoothed::at_rate(0.15, 0.002, sample_rate),
+            saturation: Smoothed::at_rate(0.25, 0.002, sample_rate),
+            ping_pong: Smoothed::at_rate(0.0, 0.002, sample_rate),
             phase: 0.0,
             sample_rate,
         }
@@ -225,6 +225,41 @@ mod tests {
         }
         for delay in [1.0, 10.0, 10.5, 500.0, 500.5] {
             assert_eq!(line.read(delay), 1_000.0 - delay, "delay {delay}");
+        }
+    }
+
+    #[test]
+    fn first_repeat_lands_at_the_set_time_at_both_rates() {
+        for rate in [44_100.0f32, 48_000.0] {
+            let mut echo = TapeEcho::new(rate);
+            echo.set_time(0.321);
+            echo.set_feedback(0.0);
+            echo.set_tone(0.5);
+            echo.set_modulation(0.0);
+            echo.set_saturation(0.0);
+            echo.set_ping_pong(false);
+            let settle = (rate as usize) * 2;
+            for _ in 0..settle {
+                let _ = echo.process([0.0, 0.0]);
+            }
+            let impulse = 100usize;
+            let total = impulse + (rate * 0.4) as usize;
+            let mut peak = 0.0f32;
+            let mut peak_at = 0usize;
+            for index in 0..total {
+                let x = if index == impulse { 0.5 } else { 0.0 };
+                let out = echo.process([x, x]);
+                if index > impulse && out[0].abs() > peak {
+                    peak = out[0].abs();
+                    peak_at = index;
+                }
+            }
+            assert!(peak > 0.1, "rate={rate}: no first repeat found ({peak})");
+            let seconds = (peak_at - impulse) as f64 / f64::from(rate);
+            assert!(
+                (seconds - 0.321).abs() < 0.001,
+                "rate={rate}: first repeat at {seconds:.6} s instead of 0.321 s"
+            );
         }
     }
 

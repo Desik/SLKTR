@@ -126,9 +126,9 @@ impl SpringReverb {
                     0.035 + index as f32 * 0.05,
                 )
             }),
-            decay: Smoothed::with_coeff(0.7, 0.001),
-            damping: Smoothed::with_coeff(0.42, 0.001),
-            tone: Smoothed::with_coeff(0.5, 0.001),
+            decay: Smoothed::at_rate(0.7, 0.001, sample_rate),
+            damping: Smoothed::at_rate(0.42, 0.001, sample_rate),
+            tone: Smoothed::at_rate(0.5, 0.001, sample_rate),
             cached_tone: -1.0,
             cached_damping: -1.0,
             dc_left: OnePole::new(sample_rate, 55.0),
@@ -224,6 +224,66 @@ mod tests {
             }
         }
         assert!(energy > 0.001, "spring reverb should ring out");
+    }
+
+    fn decay_seconds_to_minus_40_db(sample_rate: f32) -> f64 {
+        let mut reverb = SpringReverb::new(sample_rate);
+        let window = ((sample_rate * 0.02) as usize).max(1);
+        let frames = (sample_rate * 5.0) as usize;
+        let mut windows = Vec::new();
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for index in 0..frames {
+            let input = if index == 0 { 1.0 } else { 0.0 };
+            let out = reverb.process([input, input]);
+            assert!(
+                out[0].is_finite() && out[1].is_finite(),
+                "rate={sample_rate}: non-finite spring output"
+            );
+            sum += f64::from(out[0]) * f64::from(out[0]) + f64::from(out[1]) * f64::from(out[1]);
+            count += 1;
+            if count == window {
+                windows.push((sum / (2 * count) as f64).sqrt());
+                sum = 0.0;
+                count = 0;
+            }
+        }
+        let peak_index = windows
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(index, _)| index)
+            .unwrap();
+        let peak = windows[peak_index];
+        let dt = window as f64 / f64::from(sample_rate);
+        let (mut n, mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
+        for (index, &rms) in windows.iter().enumerate().skip(peak_index + 1) {
+            if rms <= peak * 0.3 && rms >= peak * 0.002 {
+                let x = index as f64 * dt;
+                let y = rms.ln();
+                n += 1.0;
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                sxy += x * y;
+            }
+        }
+        assert!(n > 5.0, "rate={sample_rate}: too few decay points");
+        let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        assert!(slope < 0.0, "rate={sample_rate}: reverb is not decaying");
+        -(100.0f64).ln() / slope
+    }
+
+    #[test]
+    fn decay_time_to_minus_40_db_agrees_between_rates() {
+        let cd = decay_seconds_to_minus_40_db(44_100.0);
+        let full = decay_seconds_to_minus_40_db(48_000.0);
+        let difference = (cd - full).abs() / full;
+        assert!(
+            difference < 0.05,
+            "-40 dB decay differed by {:.2}%: 44.1k={cd:.4}s, 48k={full:.4}s",
+            difference * 100.0
+        );
     }
 
     #[test]

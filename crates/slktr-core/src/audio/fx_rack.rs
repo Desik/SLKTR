@@ -98,27 +98,34 @@ impl SoundSystemFxRack {
             room,
             pre_delay_left: DelayLine::new(MAX_PRE_DELAY_SECONDS, sample_rate),
             pre_delay_right: DelayLine::new(MAX_PRE_DELAY_SECONDS, sample_rate),
-            pre_delay_samples: Smoothed::with_coeff(default_pre_delay_samples, 0.002),
-            echo_gate: Smoothed::with_coeff(1.0, GATE_SMOOTH_COEFF),
-            echo_return: Smoothed::with_coeff(
+            pre_delay_samples: Smoothed::at_rate(default_pre_delay_samples, 0.002, sample_rate),
+            echo_gate: Smoothed::at_rate(1.0, GATE_SMOOTH_COEFF, sample_rate),
+            echo_return: Smoothed::at_rate(
                 ParamId::ECHO_RETURN.spec().default,
                 GATE_SMOOTH_COEFF,
+                sample_rate,
             ),
-            reverb_gate: Smoothed::with_coeff(1.0, GATE_SMOOTH_COEFF),
-            reverb_return: Smoothed::with_coeff(
+            reverb_gate: Smoothed::at_rate(1.0, GATE_SMOOTH_COEFF, sample_rate),
+            reverb_return: Smoothed::at_rate(
                 ParamId::REVERB_RETURN.spec().default,
                 GATE_SMOOTH_COEFF,
+                sample_rate,
             ),
-            reverb_type: Smoothed::with_coeff(0.0, 0.001),
-            echo_to_reverb: Smoothed::with_coeff(
+            reverb_type: Smoothed::at_rate(0.0, 0.001, sample_rate),
+            echo_to_reverb: Smoothed::at_rate(
                 ParamId::ECHO_TO_REVERB_SEND.spec().default,
                 0.002,
+                sample_rate,
             ),
-            fx_return_level: Smoothed::with_coeff(ParamId::FX_RETURN_LEVEL.spec().default, 0.002),
-            fx_return_kill_gate: Smoothed::with_coeff(1.0, GATE_SMOOTH_COEFF),
+            fx_return_level: Smoothed::at_rate(
+                ParamId::FX_RETURN_LEVEL.spec().default,
+                0.002,
+                sample_rate,
+            ),
+            fx_return_kill_gate: Smoothed::at_rate(1.0, GATE_SMOOTH_COEFF, sample_rate),
             return_hpf_left: Biquad::highpass(sample_rate, default_hpf_hz, FRAC_1_SQRT_2),
             return_hpf_right: Biquad::highpass(sample_rate, default_hpf_hz, FRAC_1_SQRT_2),
-            return_hpf_hz: Smoothed::with_coeff(default_hpf_hz, 0.002),
+            return_hpf_hz: Smoothed::at_rate(default_hpf_hz, 0.002, sample_rate),
             cached_return_hpf_hz: default_hpf_hz,
         }
     }

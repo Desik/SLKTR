@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-use super::biquad::OnePole;
+use super::biquad::{OnePole, coeff_at_rate};
 use std::f32::consts::TAU;
 
 const GATE_COEFF: f32 = 0.02; // ~4 ms to 99% at 48 kHz
@@ -97,6 +97,9 @@ pub struct Siren {
     last_pitch_hz: f32,
     lowpass: OnePole,
     sample_rate: f32,
+    gate_coeff: f32,
+    pitch_slew_coeff: f32,
+    chop_slew_coeff: f32,
 }
 
 impl Siren {
@@ -113,6 +116,9 @@ impl Siren {
             last_pitch_hz: 0.0,
             lowpass: OnePole::new(sample_rate, 9_000.0),
             sample_rate,
+            gate_coeff: coeff_at_rate(GATE_COEFF, sample_rate),
+            pitch_slew_coeff: coeff_at_rate(PITCH_SLEW_COEFF, sample_rate),
+            chop_slew_coeff: coeff_at_rate(CHOP_SLEW_COEFF, sample_rate),
         }
     }
 
@@ -144,15 +150,15 @@ impl Siren {
         }
 
         let target = if on { 1.0 } else { 0.0 };
-        self.gate += (target - self.gate) * GATE_COEFF;
+        self.gate += (target - self.gate) * self.gate_coeff;
         if self.gate < 0.00001 && !on {
             return 0.0;
         }
 
         let depth = depth.clamp(0.0, 1.0);
         let (bend, level) = self.lfo_shape.targets(self.lfo_phase);
-        self.lfo_slew += (bend - self.lfo_slew) * PITCH_SLEW_COEFF;
-        self.chop_slew += (level - self.chop_slew) * CHOP_SLEW_COEFF;
+        self.lfo_slew += (bend - self.lfo_slew) * self.pitch_slew_coeff;
+        self.chop_slew += (level - self.chop_slew) * self.chop_slew_coeff;
 
         // One-pole slews make the exponential exponent continuous even across square/ramp wraps.
         let pitch_hz = (pitch * 2.0f32.powf(self.lfo_slew * depth * DEPTH_OCTAVES))
@@ -352,6 +358,73 @@ mod tests {
             siren.last_pitch_hz() / before > 2.0,
             "glide never arrived at the square target: {}",
             siren.last_pitch_hz()
+        );
+    }
+
+    #[test]
+    fn pitch_and_lfo_rate_agree_between_rates() {
+        let mut pitch_hz = [0.0f64; 2];
+        let mut lfo_hz = [0.0f64; 2];
+        for (slot, sample_rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
+            let mut siren = Siren::new(sample_rate);
+            siren.set_waveform(SirenWaveform::Sine);
+            siren.set_lfo_shape(SirenLfoShape::Sine);
+            let warmup = (sample_rate * 0.1) as usize;
+            for _ in 0..warmup {
+                let _ = siren.process(true, 440.0, 2.0, 0.0);
+            }
+            let frames = sample_rate as usize;
+            let start_phase = siren.phase;
+            let mut wraps = 0usize;
+            let mut previous = start_phase;
+            for _ in 0..frames {
+                let _ = siren.process(true, 440.0, 2.0, 0.0);
+                if siren.phase < previous {
+                    wraps += 1;
+                }
+                previous = siren.phase;
+            }
+            let cycles = wraps as f64 + f64::from(siren.phase) - f64::from(start_phase);
+            pitch_hz[slot] = cycles;
+
+            let start_lfo = siren.lfo_phase;
+            let mut lfo_wraps = 0usize;
+            let mut previous_lfo = start_lfo;
+            for _ in 0..frames {
+                let _ = siren.process(true, 440.0, 2.0, 1.0);
+                if siren.lfo_phase < previous_lfo {
+                    lfo_wraps += 1;
+                }
+                previous_lfo = siren.lfo_phase;
+            }
+            let lfo_cycles = lfo_wraps as f64 + f64::from(siren.lfo_phase) - f64::from(start_lfo);
+            lfo_hz[slot] = lfo_cycles;
+        }
+        let pitch_diff = (pitch_hz[0] - pitch_hz[1]).abs() / pitch_hz[1];
+        assert!(
+            pitch_diff < 0.005,
+            "pitch differed by {:.2}%: 44.1k={} Hz, 48k={} Hz",
+            pitch_diff * 100.0,
+            pitch_hz[0],
+            pitch_hz[1]
+        );
+        assert!(
+            (pitch_hz[1] - 440.0).abs() / 440.0 < 0.005,
+            "pitch at 48 kHz was {} Hz",
+            pitch_hz[1]
+        );
+        let lfo_diff = (lfo_hz[0] - lfo_hz[1]).abs() / lfo_hz[1];
+        assert!(
+            lfo_diff < 0.005,
+            "LFO rate differed by {:.2}%: 44.1k={} Hz, 48k={} Hz",
+            lfo_diff * 100.0,
+            lfo_hz[0],
+            lfo_hz[1]
+        );
+        assert!(
+            (lfo_hz[1] - 2.0).abs() / 2.0 < 0.005,
+            "LFO rate at 48 kHz was {} Hz",
+            lfo_hz[1]
         );
     }
 
