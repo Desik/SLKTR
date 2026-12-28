@@ -18,10 +18,10 @@ try {
         exit 1
     }
 
-    # Many app tests run a real audio engine on high-priority threads. One per core starves the
-    # desktop for about 20 seconds and makes other sound crackle, so run fewer at once.
+    # Many app tests run a full audio engine. One per core can starve the desktop, so run fewer at
+    # once. A plain `cargo test` has no limit, so always test through this script on a desktop.
     if (-not $env:RUST_TEST_THREADS) {
-        $env:RUST_TEST_THREADS = [Math]::Min(6, [Environment]::ProcessorCount)
+        $env:RUST_TEST_THREADS = [Math]::Min(8, [Environment]::ProcessorCount)
     }
     & cargo test --workspace --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
