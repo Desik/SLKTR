@@ -25,6 +25,7 @@ use crate::preset::PhonesOutput;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rune::{AudioOutput, AudioOutputSpec, AudioOutputState};
+use slktr_core::asio_detect::AudioBackend;
 use slktr_core::audio::output_matrix::{BUS_CHANNELS, MatrixControl, OutputMatrix, output_matrix};
 use slktr_core::audio::routing::{
     AudioRoutingConfig, ChannelPair, DeviceCapabilities, DeviceRef, HotplugState, OutputAssignment,
@@ -613,6 +614,135 @@ fn wait_for_ramp_out(controls: &[Option<&RampControl>], timeout: Duration) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Dropouts on hosts that never set CallbackInfo::xrun
+
+/// Length of one comparison window, in nanoseconds of rendered audio.
+const DROPOUT_WINDOW_NS: f64 = 500_000_000.0;
+/// Smallest lasting shift that counts. Clock drift of 1000 ppm moves half of this in one window.
+const DROPOUT_FLOOR_NS: f64 = 1_000_000.0;
+/// Lost audio is always whole buffers, so a shift must also be close to one.
+const DROPOUT_BLOCK_FRACTION: f64 = 0.75;
+/// A silence this long is a computer waking up or a stalled driver: one dropout, then start over.
+const STALL_NS: u64 = 1_000_000_000;
+
+/// Finds lost buffers from callback times, for a host that never reports them.
+///
+/// `cpal`'s built-in ASIO host always passes `xrun = false` and ignores the driver's OVERLOAD
+/// message. Its callback time is the driver's system clock, not a sample counter. The offset
+/// between that clock and the audio rendered so far shows what happened: a late callback raises
+/// it for a moment, until the driver catches up, while a lost buffer raises it for good. So this
+/// compares the lowest offset of each window with the one before. Lateness, bursts and coarse
+/// timer ticks leave the lowest offset alone, and drift is too slow to matter in one window.
+///
+/// Losses in the same window count as one dropout, reported up to two windows later. The first
+/// window is skipped, because drivers fill their buffers unevenly at the start.
+#[derive(Debug, Default)]
+struct DropoutDetector {
+    /// Buffer length and rate the current windows were measured with.
+    format: (u32, u32),
+    last_ns: Option<u64>,
+    offset_ns: f64,
+    window_ns: f64,
+    lowest_ns: f64,
+    /// Windows finished so far, up to 2: the first is skipped and the second is the reference.
+    windows: u8,
+}
+
+impl DropoutDetector {
+    fn start(&mut self, timestamp_ns: u64, format: (u32, u32)) {
+        *self = Self {
+            format,
+            last_ns: Some(timestamp_ns),
+            ..Self::default()
+        };
+    }
+
+    /// Takes one callback's time and buffer. Returns true when a dropout is found.
+    fn observe(&mut self, timestamp_ns: u64, block_frames: u32, sample_rate: u32) -> bool {
+        let format = (block_frames, sample_rate);
+        if block_frames == 0 || sample_rate == 0 {
+            return false;
+        }
+        // A new format starts over, and so does a clock that was reset or wrapped.
+        let Some(gap_ns) = self
+            .last_ns
+            .filter(|_| self.format == format)
+            .and_then(|last| timestamp_ns.checked_sub(last))
+        else {
+            self.start(timestamp_ns, format);
+            return false;
+        };
+        if gap_ns >= STALL_NS {
+            self.start(timestamp_ns, format);
+            return true;
+        }
+        self.last_ns = Some(timestamp_ns);
+        let block_ns = f64::from(block_frames) * 1.0e9 / f64::from(sample_rate);
+        self.offset_ns += gap_ns as f64 - block_ns;
+        self.lowest_ns = self.lowest_ns.min(self.offset_ns);
+        self.window_ns += block_ns;
+        if self.window_ns < DROPOUT_WINDOW_NS {
+            return false;
+        }
+
+        let lowest = self.lowest_ns;
+        // Measure the next window from here, so the offset stays small for hours of playback.
+        self.offset_ns -= lowest;
+        self.lowest_ns = f64::INFINITY;
+        self.window_ns = 0.0;
+        if self.windows < 2 {
+            self.windows += 1;
+            return false;
+        }
+        // `lowest` is relative to the window before, whose own lowest offset became 0.
+        lowest > DROPOUT_FLOOR_NS.max(block_ns * DROPOUT_BLOCK_FRACTION)
+    }
+}
+
+/// Counts dropouts for one stream. `cpal`'s own flag wins; the detector only fills in for a host
+/// that never sets it, and retires if that host ever does, so no dropout counts twice.
+struct CallbackXruns {
+    health: Arc<StreamHealth>,
+    generation: u64,
+    detector: Option<DropoutDetector>,
+}
+
+impl CallbackXruns {
+    fn new(health: Arc<StreamHealth>, generation: u64, detect_gaps: bool) -> Self {
+        Self {
+            health,
+            generation,
+            detector: detect_gaps.then(DropoutDetector::default),
+        }
+    }
+
+    /// Runs in the audio callback: atomics and plain local state only.
+    fn on_callback(&mut self, info: &cpal::CallbackInfo, frames: u32, sample_rate: u32) {
+        let lost = if info.xrun() {
+            self.detector = None;
+            true
+        } else {
+            self.detector.as_mut().is_some_and(|detector| {
+                let nanos = info.timestamp().callback.as_nanos();
+                detector.observe(u64::try_from(nanos).unwrap_or(0), frames, sample_rate)
+            })
+        };
+        if lost {
+            self.health.record(self.generation, StreamErrorKind::Xrun);
+        }
+    }
+}
+
+/// `cpal`'s asio-new host always passes `xrun = false` and ignores OVERLOAD, so only it needs
+/// timestamp gap detection. Legacy `asio` already fills `CallbackInfo::xrun`, and all other
+/// hosts keep using the flag directly.
+fn uses_gap_dropout_detection(endpoint: &cpal::Device) -> bool {
+    endpoint
+        .id()
+        .is_ok_and(|id| AudioBackend::from_device_id(&id.to_string()) == AudioBackend::AsioNew)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Opening streams
 
 enum Backend {
@@ -632,9 +762,16 @@ fn start_stream(
     ramp: Arc<RampControl>,
     mut mix: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<cpal::Stream, String> {
-    let block_health = health.clone();
-    let on_xrun = move || block_health.record(generation, StreamErrorKind::Xrun);
+    let sample_rate = config.sample_rate;
+    let mut xruns = CallbackXruns::new(
+        health.clone(),
+        generation,
+        uses_gap_dropout_detection(endpoint),
+    );
     let on_error = move |error: cpal::Error| health.record(generation, classify(error.kind()));
+    let mut on_callback = move |info: &cpal::CallbackInfo, frames: u32| {
+        xruns.on_callback(info, frames, sample_rate);
+    };
     let channels = usize::from(config.channels).max(1);
     let output_ramp = OutputRamp::new(config.sample_rate);
     let mut render = move |output: &mut [f32]| {
@@ -649,20 +786,25 @@ fn start_stream(
         SampleFormat::F32 => endpoint.build_output_stream::<f32, _, _>(
             config,
             move |output: &mut [f32], info: &cpal::CallbackInfo| {
-                if info.xrun() {
-                    on_xrun();
-                }
+                let frames = u32::try_from(output.len() / channels).unwrap_or(u32::MAX);
+                on_callback(info, frames);
                 render(output);
             },
             on_error,
             None,
         ),
-        SampleFormat::I32 => converting_stream::<i32>(endpoint, config, on_xrun, on_error, render),
-        SampleFormat::I24 => {
-            converting_stream::<cpal::I24>(endpoint, config, on_xrun, on_error, render)
+        SampleFormat::I32 => {
+            converting_stream::<i32>(endpoint, config, on_callback, on_error, render)
         }
-        SampleFormat::I16 => converting_stream::<i16>(endpoint, config, on_xrun, on_error, render),
-        SampleFormat::F64 => converting_stream::<f64>(endpoint, config, on_xrun, on_error, render),
+        SampleFormat::I24 => {
+            converting_stream::<cpal::I24>(endpoint, config, on_callback, on_error, render)
+        }
+        SampleFormat::I16 => {
+            converting_stream::<i16>(endpoint, config, on_callback, on_error, render)
+        }
+        SampleFormat::F64 => {
+            converting_stream::<f64>(endpoint, config, on_callback, on_error, render)
+        }
         other => return Err(format!("sample format {other} is not supported")),
     }
     .map_err(|error| error.to_string())?;
@@ -673,17 +815,17 @@ fn start_stream(
 fn converting_stream<T: SizedSample + FromSample<f32>>(
     endpoint: &cpal::Device,
     config: cpal::StreamConfig,
-    on_xrun: impl Fn() + Send + 'static,
+    mut on_callback: impl FnMut(&cpal::CallbackInfo, u32) + Send + 'static,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
     mut render: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
-    let mut scratch = vec![0.0f32; BLOCK_FRAMES * usize::from(config.channels).max(1)];
+    let channels = usize::from(config.channels).max(1);
+    let mut scratch = vec![0.0f32; BLOCK_FRAMES * channels];
     endpoint.build_output_stream::<T, _, _>(
         config,
         move |output: &mut [T], info: &cpal::CallbackInfo| {
-            if info.xrun() {
-                on_xrun();
-            }
+            let frames = u32::try_from(output.len() / channels).unwrap_or(u32::MAX);
+            on_callback(info, frames);
             for block in output.chunks_mut(scratch.len()) {
                 let mixed = scratch.get_mut(..block.len()).unwrap_or_default();
                 render(mixed);
@@ -2569,5 +2711,118 @@ mod tests {
             started.elapsed() < Duration::from_millis(10),
             "waited on a stream that was already silent"
         );
+    }
+
+    /// Dropouts found over `seconds` of callbacks. `clock` turns the callback number and its ideal
+    /// time into the driver's timestamp, both in nanoseconds.
+    fn dropouts(rate: u32, frames: u32, seconds: f64, clock: impl Fn(u64, f64) -> f64) -> u32 {
+        let block = f64::from(frames) * 1.0e9 / f64::from(rate);
+        let mut detector = DropoutDetector::default();
+        (0..(seconds * 1.0e9 / block) as u64)
+            .filter(|&n| {
+                let time = 7.0e9 + clock(n, n as f64 * block);
+                detector.observe(time as u64, frames, rate)
+            })
+            .count() as u32
+    }
+
+    const DROPOUT_FORMATS: [(u32, u32); 6] = [
+        (96_000, 32),
+        (44_100, 64),
+        (48_000, 128),
+        (48_000, 480),
+        (96_000, 1_024),
+        (44_100, 2_048),
+    ];
+
+    #[test]
+    fn asio_timing_without_lost_audio_is_never_a_dropout() {
+        // Repeatable noise in 0..1.
+        let noise = |n: u64| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0;
+        for (rate, frames) in DROPOUT_FORMATS {
+            let block = f64::from(frames) * 1.0e9 / f64::from(rate);
+            let count = |clock: &dyn Fn(u64, f64) -> f64| dropouts(rate, frames, 60.0, clock);
+            let case = format!("{frames} frames at {rate} Hz");
+            assert_eq!(count(&|_, t| t), 0, "steady, {case}");
+            assert_eq!(count(&|n, t| t + noise(n) * 4.0e6), 0, "late, {case}");
+            let burst = |n, _| (n / 8 * 8) as f64 * block;
+            assert_eq!(count(&burst), 0, "bursts, {case}");
+            for tick in [1.0e6, 15.625e6] {
+                let ticks = |_, t: f64| (t / tick).floor() * tick;
+                assert_eq!(count(&ticks), 0, "{tick} ns ticks, {case}");
+            }
+            // One very late callback that the driver catches up with.
+            let hiccup = |n, t| if n == 9_000 { t + 20.0e6 } else { t };
+            assert_eq!(count(&hiccup), 0, "recovered hiccup, {case}");
+            // The driver asks for two buffers at once when it starts.
+            let start = |n, t| if n == 0 { t + block } else { t };
+            assert_eq!(count(&start), 0, "start, {case}");
+        }
+        for ppm in [-1_000.0, 1_000.0] {
+            let drift = dropouts(48_000, 512, 7_200.0, |_, t| t * (1.0 + ppm * 1.0e-6));
+            assert_eq!(drift, 0, "{ppm} ppm for two hours");
+        }
+    }
+
+    #[test]
+    fn asio_lost_buffers_count_once_per_gap() {
+        for (rate, frames) in DROPOUT_FORMATS {
+            let block = f64::from(frames) * 1.0e9 / f64::from(rate);
+            // Whole buffers, adding up to at least 1.5 ms, lost every 3 seconds.
+            let lost = (1.5e6 / block).ceil() * block;
+            let gaps = |_, t: f64| t + (t / 3.0e9).floor() * lost;
+            assert_eq!(
+                dropouts(rate, frames, 32.0, gaps),
+                10,
+                "{frames} at {rate} Hz"
+            );
+        }
+        // Waking from sleep is one dropout, however long it was.
+        let sleep = |_, t: f64| if t > 5.0e9 { t + 3.6e12 } else { t };
+        assert_eq!(dropouts(48_000, 128, 20.0, sleep), 1);
+    }
+
+    #[test]
+    fn asio_clock_and_format_changes_start_over() {
+        let mut detector = DropoutDetector::default();
+        let mut time = 7_000_000_000;
+        for (frames, rate, jump) in [
+            (128, 48_000, 0_i64),
+            (512, 48_000, 400_000_000),
+            (512, 96_000, 400_000_000),
+            // The clock goes back, as after a wrap.
+            (512, 96_000, -3_000_000_000),
+        ] {
+            time = (time as i64 + jump) as u64;
+            for _ in 0..2_000 {
+                assert!(!detector.observe(time, frames, rate));
+                time += u64::from(frames) * 1_000_000_000 / u64::from(rate);
+            }
+        }
+        // A clock that stands still proves nothing.
+        assert!((0..2_000).all(|_| !detector.observe(time, 512, 96_000)));
+    }
+
+    #[test]
+    fn cpal_xruns_replace_the_asio_detector_and_never_count_twice() {
+        let info = |nanos: u64, xrun: bool| {
+            let instant = cpal::StreamInstant::from_nanos(nanos);
+            let timestamp = cpal::StreamTimestamp {
+                callback: instant,
+                device: instant,
+            };
+            cpal::CallbackInfo::new(timestamp, xrun)
+        };
+        for detect_gaps in [false, true] {
+            let health = Arc::new(StreamHealth::default());
+            let mut xruns = CallbackXruns::new(health.clone(), 1, detect_gaps);
+            xruns.on_callback(&info(1_000_000, false), 480, 48_000);
+            // A two-second stall: only the detector can see it.
+            xruns.on_callback(&info(2_001_000_000, false), 480, 48_000);
+            assert_eq!(health.xruns.load(ORDER), u32::from(detect_gaps));
+            xruns.on_callback(&info(2_011_000_000, true), 480, 48_000);
+            xruns.on_callback(&info(9_000_000_000, false), 480, 48_000);
+            assert_eq!(health.xruns.load(ORDER), 1 + u32::from(detect_gaps));
+        }
     }
 }
