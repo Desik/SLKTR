@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.2 - Unreleased
+## 0.2.2 - 2026-12-28
 
 A volume fader for each deck, three isolator modes, tracks that wait for **PLAY**, normal records without timecode, and a guided test for your own equipment.
 

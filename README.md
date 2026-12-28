@@ -25,17 +25,18 @@
 </p>
 </details>
 
-## What’s new in 0.2.1
+## What’s new in 0.2.2
 
-- **ASIO on Windows and 44.1 kHz.** Windows users can now choose **ASIO** for the main output: it is built in, new and experimental. **WASAPI** and 48 kHz stay the defaults, and you can also run at 44.1 kHz.
-- **Effect presets.** Each effect now has one **PRESET** button that opens a list, with **Default** first to reset that effect. Click the star beside a preset to save it on a numbered button beside the effect name (up to 3 for Tape Echo and 4 for the others).
-- **Smoother waveforms and faster PREV / NEXT.** Waveforms have a cleaner look, a `MONO` or `3-BAND` view, `CONT` or `BARS` scrolling, and five color sets. **PREV** and **NEXT** no longer freeze the window on a big library, and you can press them several times quickly.
-- **Output settings stay as you set them.** Your channel pairs, cue on the main device and buffer size now come back after a restart (fixed from 0.2.0).
-- **Help and clearer names.** **HELP / MANUAL** in the menu opens the offline manual, or the online one if the file is missing. The old Prepare list is now **QUEUE** (with `+Q` and **Add to Queue**), and the sampler's stop button is **STOP PADS**.
+- **A volume fader for each deck.** **GAIN** now evens out quiet and loud tracks, and **A VOL** / **B VOL** set each deck’s volume. Pull a deck down and you still hear it in your headphones. All sound band knobs sit at normal in the middle.
+- **Tracks wait for you.** Every track you load now waits until you press **PLAY**, so nothing starts by surprise in the middle of a set. The library shows which deck `Enter` loads.
+- **Three mixer styles.** Choose four sound system bands, four club bands, or three bands with a filter. Switch in the menu at any time.
+- **Play normal records.** Connect a turntable to a line input, choose **LIVE** and turn on **RIAA**. You no longer need the timecode mode for it. If a timecode turntable is unplugged, SLKTR finds it again when it returns.
+- **Find moved music.** **RELINK** now works for every missing track and keeps its cues, tags and crates.
+- **Test your own equipment.** Open SLKTR, then type `slktr-cli test` in a terminal. It guides you one step at a time and saves a report on your computer.
 
-> **Note on DVS hardware testing:** Timecode, `THRU` and multi-channel routing were tested on real equipment. Sticker Lock was added later and has only been checked with simulated audio. [Check known limits before your first gig](https://slktr.app/docs/timecode-vinyl/#known-limits).
+> **Please read before a gig:** 0.2.2 was tested with simulated devices, not with real equipment yet. That includes the new faders on controllers, **RIAA** and turntables that come back. Try it with your own setup first. The [changelog](CHANGELOG.md) lists the open tests.
 >
-> **New skin name:** **RASTA** is now **REGGAE**. SLKTR keeps the skin you chose.
+> **Upgrading?** **A VOL** and **B VOL** stop at normal volume (0 dB). To make a quiet track louder, use **GAIN**. SLKTR updates your saved MIDI setup, so faders you assigned to **GAIN** now move the volume.
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -55,9 +56,9 @@ Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered picture
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.2.1-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.2.1-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.2.1-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.2.2-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.2.2-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.2.2-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
