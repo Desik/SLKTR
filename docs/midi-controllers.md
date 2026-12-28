@@ -44,7 +44,7 @@ While the **MIDI** bar is open, click the control on screen and press `Backspace
 ![The MIDI bar with five numbered controls](images/midi-learn.webp)
 
 1. **Preset.** Click to open the list and choose a setup.
-2. **PICKUP.** When this is on, a knob does nothing until it reaches the value on screen. Turn it on if values jump when you change presets or decks.
+2. **PICKUP.** When this is on, a knob does nothing until it reaches the value on screen. Turn it on if values jump when you change presets or decks. A knob or fader that has not reached that value does not stop AutoDJ either.
 3. **LED.** Lets SLKTR switch the lights on your controller.
 4. **CLEAR.** Removes the assignment from the control you selected.
 5. **EXIT.** Closes the bar.

@@ -29,12 +29,16 @@
 ### MIDI
 
 - **Older setups are updated when loaded.** Faders and knobs assigned to a deck's **GAIN** now move its volume. Endless knobs stay on **GAIN**. The generic 2-deck preset's band knobs are now 0 dB in the middle.
+- **A bumped fader no longer stops AutoDJ.** With **PICKUP** on, a knob or fader stops AutoDJ only after it reaches the value on screen.
+- **Two controls for one setting** no longer make it jump with **PICKUP** on.
 - **Newly assigned band knobs** are 0 dB in the middle (CC value 64). The **8-Fader Console** preset keeps its fader positions, and its CC 2 now moves **B VOL**.
 
 ### Fixed
 
 - **No pause on PREV and NEXT.** With the library sorted by **TIME**, loading a track with a new length no longer stops the screen for a moment.
-- **ASIO dropouts are counted.** The dropout count stayed at 0 with ASIO.
+- **Dropouts are counted on Windows.** The count in `slktr-cli audio status` always stayed at 0. It now works with ASIO and with normal Windows devices. With **System Default** it is a minimum, because very short gaps cannot be seen there.
+- **Smoother screen during analysis.** SLKTR counted every smart crate again after each analyzed track. Now it does this in groups, so a count can be up to two seconds behind.
+- **Two layout faults in small windows.** The **RES** and **MIX** values no longer sit on a line, and the input format on **LIVE** decks no longer covers the device list.
 - **Cues survive a moved file.** Rescanning a folder deleted the cues, grid and tempo of tracks that were no longer there.
 - **Tone knobs show their real lowest value.** The microphone **LOW** and **HIGH** knobs showed `−∞ dB` at -12 dB.
 
