@@ -6,7 +6,7 @@
 //! played set) is skipped by serde and is never persisted to `library.db`.
 
 use crate::crate_list::{CrateEntry, CrateReference, MediaKind, VirtualCrate, duration_changed};
-use crate::smart_crate::{SmartCrate, evaluate_smart_crate, make_smart_crate_id};
+use crate::smart_crate::{SmartCrate, SmartCrateRule, evaluate_smart_crate, make_smart_crate_id};
 use crate::track_meta::{
     AnalysisSource, BeatGrid, HarmonicMatch, ImportedPlaylist, KeyNotation, LibraryRowId,
     LibraryRowView, LibrarySidebarItem, LibrarySidebarSelection, LibrarySortColumn,
@@ -25,6 +25,15 @@ pub struct CustomCrate {
     pub name: String,
     #[serde(default)]
     pub tracks: Vec<PathBuf>,
+}
+
+/// Outcome of applying duration changes to the cached view without a full rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurationViewUpdate {
+    /// The cached rows were updated in place and are current.
+    Updated,
+    /// The cached view could not be updated in place; the caller must rebuild it.
+    NeedsRebuild,
 }
 
 /// Complete Unified Library state. Persisted fields are stored in `library.db`; runtime-only
@@ -82,6 +91,9 @@ pub struct LibraryState {
     /// Runtime-only memoized filtered/sorted view rows.
     #[serde(skip)]
     view_memo: RefCell<Option<ViewMemo>>,
+    /// Runtime-only rows whose duration changed since the view was last updated.
+    #[serde(skip)]
+    duration_rows: RefCell<Vec<RowRef>>,
     /// Runtime-only data revision bumped whenever cached derived data is invalidated.
     #[serde(skip)]
     data_revision: u64,
@@ -107,6 +119,7 @@ impl Clone for LibraryState {
             bpm_window_pct: self.bpm_window_pct,
             indexes: RefCell::new(LibraryIndexes::default()),
             view_memo: RefCell::new(None),
+            duration_rows: RefCell::new(Vec::new()),
             data_revision: self.data_revision,
         }
     }
@@ -124,15 +137,39 @@ impl LibraryState {
         self.data_revision = self.data_revision.wrapping_add(1);
         *self.indexes.get_mut() = LibraryIndexes::default();
         *self.view_memo.get_mut() = None;
+        self.duration_rows.get_mut().clear();
     }
 
     /// Drops only the cached analysis snapshot while keeping the search, sidebar, folder, path
     /// and prepare indexes intact. Call this after BPM, key or fallback artist values change in
     /// the shared [`TrackAnalysisCache`].
     pub fn invalidate_analysis(&mut self) {
-        self.data_revision = self.data_revision.wrapping_add(1);
         self.indexes.get_mut().analysis = None;
-        *self.view_memo.get_mut() = None;
+        self.bump_revision(|view| {
+            matches!(
+                view.sort_column,
+                LibrarySortColumn::Artist | LibrarySortColumn::Bpm | LibrarySortColumn::Key
+            ) || view.key_match_only
+                || view.bpm_window_pct.is_some()
+                || !view.needle.is_empty()
+                || matches!(view.selection, LibrarySidebarSelection::SmartCrate(_))
+        });
+    }
+
+    /// Marks derived data as changed. The memoized rows are dropped only when `affects` says that
+    /// the change can add, remove or reorder them, so loading a track keeps a view sorted by TIME.
+    fn bump_revision(&mut self, affects: impl Fn(&ViewMemoKey) -> bool) {
+        let previous = self.data_revision;
+        self.data_revision = previous.wrapping_add(1);
+        let memo = self.view_memo.get_mut();
+        if memo.as_ref().is_none_or(|memo| affects(&memo.key)) {
+            *memo = None;
+            self.duration_rows.get_mut().clear();
+        } else if let Some(memo) = memo
+            && memo.key.revision == previous
+        {
+            memo.key.revision = self.data_revision;
+        }
     }
 
     pub fn create_custom_crate(&mut self, name: &str) -> bool {
@@ -665,6 +702,7 @@ impl LibraryState {
     fn prepare_changed(&mut self) {
         self.data_revision = self.data_revision.wrapping_add(1);
         *self.view_memo.get_mut() = None;
+        self.duration_rows.get_mut().clear();
         let indexes = self.indexes.get_mut();
         if !indexes.built {
             return;
@@ -700,8 +738,7 @@ impl LibraryState {
 
     pub fn mark_played(&mut self, path: &Path) {
         if !path.as_os_str().is_empty() && self.played_tracks.insert(path_cache_key(path)) {
-            self.data_revision = self.data_revision.wrapping_add(1);
-            *self.view_memo.get_mut() = None;
+            self.bump_revision(|view| view.sort_column == LibrarySortColumn::Status);
         }
     }
 
@@ -738,41 +775,72 @@ impl LibraryState {
     pub fn set_duration(&mut self, path: &Path, seconds: f64) -> bool {
         let key = path_cache_key(path);
         self.ensure_indexes();
-        let (local, imported) = {
+        let local = {
             let indexes = self.indexes.borrow();
-            (
-                indexes.local_by_key.get(&key).map(|slots| slots.first),
-                indexes
-                    .virtual_by_key
-                    .get(&key)
-                    .is_some_and(|&index| indexes.virtual_entries[index].duration.is_none()),
-            )
+            indexes.local_by_key.get(&key).map(|slots| slots.first)
         };
-        if let Some(entry) = local.and_then(|index| self.entries.get_mut(index)) {
+        if let Some(index) = local {
+            let Some(entry) = self.entries.get_mut(index) else {
+                return false;
+            };
             if !duration_changed(entry.duration, seconds) {
                 return false;
             }
             entry.duration = Some(seconds);
+            self.duration_rows.get_mut().push(RowRef::Local(index));
         } else {
+            let (imported, virtual_indices) = {
+                let indexes = self.indexes.borrow();
+                (
+                    indexes
+                        .virtual_by_key
+                        .get(&key)
+                        .is_some_and(|&index| indexes.virtual_entries[index].duration.is_none()),
+                    indexes
+                        .virtual_indices_by_key
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            };
             if !imported || !duration_changed(None, seconds) {
                 return false;
             }
-            for playlist in self
-                .virtual_crates
-                .iter_mut()
-                .flat_map(|source| &mut source.playlists)
-            {
-                fill_duration(playlist, &key, seconds);
-            }
-            for entry in &mut self.indexes.get_mut().virtual_entries {
-                if entry.path_key == key {
-                    entry.duration = entry.duration.or(Some(seconds));
+            let changed = {
+                let indexes = self.indexes.borrow();
+                let mut changed = Vec::new();
+                for &virtual_index in &virtual_indices {
+                    let entry = &indexes.virtual_entries[virtual_index];
+                    if entry.duration.is_none() {
+                        changed.push((
+                            virtual_index,
+                            entry.crate_idx,
+                            entry.playlist.clone(),
+                            entry.track,
+                        ));
+                    }
+                }
+                changed
+            };
+            for (_, crate_idx, playlist, track) in &changed {
+                if let Some(virtual_crate) = self.virtual_crates.get_mut(*crate_idx)
+                    && let Some(node) = virtual_playlist_mut(virtual_crate, playlist)
+                    && let Some(entry) = node.tracks.get_mut(*track)
+                {
+                    entry.duration = Some(seconds);
                 }
             }
+            let indexes = self.indexes.get_mut();
+            let duration_rows = self.duration_rows.get_mut();
+            for &(virtual_index, ..) in &changed {
+                indexes.virtual_entries[virtual_index].duration = Some(seconds);
+                duration_rows.push(RowRef::Virtual(virtual_index));
+            }
         }
-        // Sorting and the TIME column read the entry itself; only the memoized view is stale.
+        // Sorting and the TIME column read the entry itself; the memoized view stays as the old
+        // snapshot until `apply_duration_changes_to_view_cache` moves the changed rows or a
+        // rebuild replaces it. Its key still carries the old revision, so a rebuild cannot reuse it.
         self.data_revision = self.data_revision.wrapping_add(1);
-        *self.view_memo.get_mut() = None;
         true
     }
 
@@ -803,6 +871,33 @@ impl LibraryState {
                 .sum::<usize>()
     }
 
+    /// Builds the memo key for the current runtime view fields and the supplied reference/decks.
+    /// The reference only matters to the key and BPM filters, and the decks to STATUS order.
+    fn view_memo_key(
+        &self,
+        reference: CrateReference,
+        deck_keys: [Option<String>; 2],
+        needle: String,
+    ) -> ViewMemoKey {
+        let filtered = self.key_match_only || self.bpm_window_pct.is_some();
+        let by_status = self.sort_column == LibrarySortColumn::Status;
+        ViewMemoKey {
+            revision: self.data_revision,
+            selection: self.selection.clone(),
+            sort_column: self.sort_column,
+            sort_direction: self.sort_direction,
+            needle,
+            key_match_only: self.key_match_only,
+            bpm_window_pct: self.bpm_window_pct,
+            reference: if filtered {
+                reference
+            } else {
+                CrateReference::default()
+            },
+            deck_keys: if by_status { deck_keys } else { [None, None] },
+        }
+    }
+
     /// Rebuilds the cached filtered and sorted row list for the active selection and query.
     /// Pure in-memory: only reads the shared analysis cache and bumps `cache.version`.
     pub fn rebuild_view_cache(
@@ -814,30 +909,21 @@ impl LibraryState {
         cache: &mut LibraryViewCache,
     ) {
         self.ensure_indexes();
+        self.duration_rows.borrow_mut().clear();
         let deck_keys = [
             deck_paths[0].as_ref().map(|path| path_cache_key(path)),
             deck_paths[1].as_ref().map(|path| path_cache_key(path)),
         ];
         let needle = self.search_text.trim().to_lowercase();
-        let memo_key = ViewMemoKey {
-            revision: self.data_revision,
-            selection: self.selection.clone(),
-            sort_column: self.sort_column,
-            sort_direction: self.sort_direction,
-            needle: needle.clone(),
-            key_match_only: self.key_match_only,
-            bpm_window_pct: self.bpm_window_pct,
-            reference,
-            deck_keys: deck_keys.clone(),
-        };
+        let memo_key = self.view_memo_key(reference, deck_keys.clone(), needle.clone());
         if let Some(memo) = self.view_memo.borrow().as_ref()
             && memo.key == memo_key
         {
             let indexes = self.indexes.borrow();
             cache.rows.clear();
             cache.rows.reserve(memo.rows.len());
-            for &row in &memo.rows {
-                cache.rows.push(materialize_row(&indexes, self, row));
+            for entry in &memo.rows {
+                cache.rows.push(materialize_row(&indexes, self, entry.row));
             }
             cache.total_tracks = memo.total_tracks;
             cache.version = cache.version.wrapping_add(1);
@@ -1012,14 +1098,24 @@ impl LibraryState {
         }
         let mut ordered_rows = Vec::with_capacity(candidates.len());
         if sort_column == LibrarySortColumn::Default && sort_direction == SortDirection::Desc {
-            ordered_rows.extend(candidates.iter().rev().map(|candidate| candidate.row));
+            for candidate in candidates.iter().rev() {
+                ordered_rows.push(MemoRow {
+                    row: candidate.row,
+                    order: candidate.order,
+                });
+            }
         } else {
-            ordered_rows.extend(candidates.iter().map(|candidate| candidate.row));
+            for candidate in &candidates {
+                ordered_rows.push(MemoRow {
+                    row: candidate.row,
+                    order: candidate.order,
+                });
+            }
         }
         cache.rows.clear();
         cache.rows.reserve(ordered_rows.len());
-        for &row in &ordered_rows {
-            cache.rows.push(materialize_row(&indexes, self, row));
+        for entry in &ordered_rows {
+            cache.rows.push(materialize_row(&indexes, self, entry.row));
         }
         *self.view_memo.borrow_mut() = Some(ViewMemo {
             key: memo_key,
@@ -1028,6 +1124,163 @@ impl LibraryState {
         });
         cache.total_tracks = total_tracks;
         cache.version = cache.version.wrapping_add(1);
+    }
+
+    /// Applies pending duration changes to the memoized view without filtering or sorting the
+    /// whole library. Only TIME order can move rows: other sort columns, the search, and the
+    /// analysis filters never read durations. Returns [`DurationViewUpdate::NeedsRebuild`] when
+    /// the cached view is missing, out of date for another reason, or a duration-based filter
+    /// would need a full pass.
+    pub fn apply_duration_changes_to_view_cache(
+        &self,
+        reference: CrateReference,
+        deck_paths: [&Option<PathBuf>; 2],
+        cache: &mut LibraryViewCache,
+    ) -> DurationViewUpdate {
+        let pending = std::mem::take(&mut *self.duration_rows.borrow_mut());
+        self.ensure_indexes();
+        if self.sort_column != LibrarySortColumn::Time || self.duration_membership_changes() {
+            return DurationViewUpdate::NeedsRebuild;
+        }
+        let needle = self.search_text.trim().to_lowercase();
+        let deck_keys = [
+            deck_paths[0].as_ref().map(|path| path_cache_key(path)),
+            deck_paths[1].as_ref().map(|path| path_cache_key(path)),
+        ];
+        let current_key = self.view_memo_key(reference, deck_keys, needle);
+        {
+            let memo = self.view_memo.borrow();
+            let Some(memo) = memo.as_ref() else {
+                return DurationViewUpdate::NeedsRebuild;
+            };
+            let same_view = ViewMemoKey {
+                revision: current_key.revision,
+                ..memo.key.clone()
+            };
+            if same_view != current_key {
+                return DurationViewUpdate::NeedsRebuild;
+            }
+            if memo.rows.len() != cache.rows.len() {
+                return DurationViewUpdate::NeedsRebuild;
+            }
+            if pending.is_empty() && memo.key.revision != self.data_revision {
+                return DurationViewUpdate::NeedsRebuild;
+            }
+            if !pending.is_empty() && memo.key.revision == self.data_revision {
+                return DurationViewUpdate::NeedsRebuild;
+            }
+        }
+
+        let mut pending = pending;
+        pending.sort_unstable();
+        pending.dedup();
+        let mut updates = Vec::new();
+        {
+            let memo = self.view_memo.borrow();
+            let memo = memo.as_ref().expect("checked above");
+            let indexes = self.indexes.borrow();
+            if pending.len() == 1 {
+                let row = pending[0];
+                if let Some(pos) = memo.rows.iter().position(|entry| entry.row == row) {
+                    if !cache_row_matches(&indexes, &self.virtual_crates, &cache.rows[pos], row) {
+                        return DurationViewUpdate::NeedsRebuild;
+                    }
+                    updates.push((
+                        pos,
+                        memo.rows[pos],
+                        row_duration(&indexes, &self.entries, row),
+                    ));
+                }
+            } else if !pending.is_empty() {
+                let pending_set: HashSet<RowRef> = pending.iter().copied().collect();
+                for (pos, &entry) in memo.rows.iter().enumerate() {
+                    if pending_set.contains(&entry.row) {
+                        if !cache_row_matches(
+                            &indexes,
+                            &self.virtual_crates,
+                            &cache.rows[pos],
+                            entry.row,
+                        ) {
+                            return DurationViewUpdate::NeedsRebuild;
+                        }
+                        updates.push((
+                            pos,
+                            entry,
+                            row_duration(&indexes, &self.entries, entry.row),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut memo = self.view_memo.borrow_mut();
+        let memo = memo.as_mut().expect("checked above");
+        if updates.is_empty() {
+            memo.key = current_key;
+            cache.total_tracks = memo.total_tracks;
+            cache.version = cache.version.wrapping_add(1);
+            return DurationViewUpdate::Updated;
+        }
+        updates.sort_unstable_by_key(|&(position, ..)| std::cmp::Reverse(position));
+        let mut moved = Vec::with_capacity(updates.len());
+        for (pos, entry, duration) in updates {
+            let removed = memo.rows.remove(pos);
+            debug_assert_eq!(removed.row, entry.row);
+            let id = cache.rows.remove(pos);
+            moved.push((entry, duration, id));
+        }
+        let direction = self.sort_direction;
+        let indexes = self.indexes.borrow();
+        for (entry, duration, id) in moved {
+            let candidate = time_sort_candidate(entry.order, duration);
+            let mut low = 0;
+            let mut high = memo.rows.len();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let middle = memo.rows[mid];
+                let middle_duration = row_duration(&indexes, &self.entries, middle.row);
+                let middle_candidate = time_sort_candidate(middle.order, middle_duration);
+                if compare_candidates(
+                    &middle_candidate,
+                    &candidate,
+                    LibrarySortColumn::Time,
+                    direction,
+                ) == Ordering::Less
+                {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            memo.rows.insert(low, entry);
+            cache.rows.insert(low, id);
+        }
+        memo.key = current_key;
+        cache.total_tracks = memo.total_tracks;
+        cache.version = cache.version.wrapping_add(1);
+        DurationViewUpdate::Updated
+    }
+
+    /// True when the active view's membership can depend on a track's duration. Current filters
+    /// and Smart Crate rules never read duration; the exhaustive rule match makes a future
+    /// duration rule fail to compile until it is handled here.
+    fn duration_membership_changes(&self) -> bool {
+        let LibrarySidebarSelection::SmartCrate(id) = &self.selection else {
+            return false;
+        };
+        let Some(smart_crate) = self
+            .smart_crates
+            .iter()
+            .find(|smart_crate| smart_crate.id == *id)
+        else {
+            return false;
+        };
+        smart_crate.rules.iter().any(|rule| match rule {
+            SmartCrateRule::Bpm { .. }
+            | SmartCrateRule::Key { .. }
+            | SmartCrateRule::Genre { .. }
+            | SmartCrateRule::RiddimTag { .. } => false,
+        })
     }
 
     /// Builds the read-only table row view for one cached row id.
@@ -1480,6 +1733,16 @@ impl LibraryState {
             let root_end = indexes.virtual_entries.len();
             indexes.virtual_ranges[crate_index].insert(Vec::new(), (root_start, root_end));
         }
+        indexes
+            .virtual_indices_by_key
+            .reserve(indexes.virtual_entries.len());
+        for (index, entry) in indexes.virtual_entries.iter().enumerate() {
+            indexes
+                .virtual_indices_by_key
+                .entry(entry.path_key.clone())
+                .or_default()
+                .push(index);
+        }
         indexes.has_missing_artist = has_missing_artist;
 
         let custom_count = self.custom_crates.len();
@@ -1720,6 +1983,7 @@ struct LibraryIndexes {
     local_by_key: HashMap<String, LocalKeySlots>,
     virtual_entries: Vec<VirtualIndexEntry>,
     virtual_by_key: HashMap<String, usize>,
+    virtual_indices_by_key: HashMap<String, Vec<usize>>,
     virtual_crate_by_id: HashMap<String, usize>,
     virtual_ranges: Vec<HashMap<Vec<usize>, (usize, usize)>>,
     has_missing_artist: bool,
@@ -1767,7 +2031,7 @@ struct VirtualIndexEntry {
     crate_mask: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum RowRef {
     Local(usize),
     Virtual(usize),
@@ -1812,11 +2076,17 @@ struct AnalysisValue {
 #[derive(Debug)]
 struct ViewMemo {
     key: ViewMemoKey,
-    rows: Vec<RowRef>,
+    rows: Vec<MemoRow>,
     total_tracks: usize,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
+struct MemoRow {
+    row: RowRef,
+    order: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct ViewMemoKey {
     revision: u64,
     selection: LibrarySidebarSelection,
@@ -2068,6 +2338,51 @@ fn materialize_row(indexes: &LibraryIndexes, library: &LibraryState, row: RowRef
     }
 }
 
+/// A TIME sort candidate owning only its duration key and scope order, for in-place row moves.
+fn time_sort_candidate(order: usize, duration: Option<f64>) -> TrackCandidate<'static> {
+    TrackCandidate {
+        order,
+        row: RowRef::Local(0),
+        sort_key: CandidateSortKey::Duration(duration),
+    }
+}
+
+fn row_duration(indexes: &LibraryIndexes, entries: &[CrateEntry], row: RowRef) -> Option<f64> {
+    match row {
+        RowRef::Local(index) => entries.get(index).and_then(|entry| entry.duration),
+        RowRef::Virtual(index) => indexes
+            .virtual_entries
+            .get(index)
+            .and_then(|entry| entry.duration),
+    }
+}
+
+fn cache_row_matches(
+    indexes: &LibraryIndexes,
+    virtual_crates: &[VirtualCrate],
+    id: &LibraryRowId,
+    row: RowRef,
+) -> bool {
+    match (row, id) {
+        (RowRef::Local(index), LibraryRowId::Local(id_index)) => index == *id_index,
+        (
+            RowRef::Virtual(index),
+            LibraryRowId::Virtual {
+                crate_id,
+                playlist,
+                track,
+            },
+        ) => indexes.virtual_entries.get(index).is_some_and(|entry| {
+            virtual_crates
+                .get(entry.crate_idx)
+                .is_some_and(|virtual_crate| virtual_crate.id == *crate_id)
+                && entry.playlist == *playlist
+                && entry.track == *track
+        }),
+        _ => false,
+    }
+}
+
 fn effective_artist_lower<'a>(primary: &'a str, fallback: Option<&'a str>) -> &'a str {
     if primary.is_empty() {
         fallback.unwrap_or("")
@@ -2194,17 +2509,6 @@ fn analysis_texts(
     }
 }
 
-fn fill_duration(playlist: &mut ImportedPlaylist, key: &str, seconds: f64) {
-    for track in &mut playlist.tracks {
-        if track.duration.is_none() && path_cache_key(&track.path) == key {
-            track.duration = Some(seconds);
-        }
-    }
-    for child in &mut playlist.children {
-        fill_duration(child, key, seconds);
-    }
-}
-
 fn format_duration_text(seconds: Option<f64>) -> String {
     match seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0) {
         Some(seconds) => format!("{:.0}:{:02.0}", (seconds / 60.0).floor(), seconds % 60.0),
@@ -2259,6 +2563,17 @@ fn virtual_playlist_ref<'a>(
     let mut current = virtual_crate.playlists.get(*playlist_path.first()?)?;
     for index in &playlist_path[1..] {
         current = current.children.get(*index)?;
+    }
+    Some(current)
+}
+
+fn virtual_playlist_mut<'a>(
+    virtual_crate: &'a mut VirtualCrate,
+    playlist_path: &[usize],
+) -> Option<&'a mut ImportedPlaylist> {
+    let mut current = virtual_crate.playlists.get_mut(*playlist_path.first()?)?;
+    for index in &playlist_path[1..] {
+        current = current.children.get_mut(*index)?;
     }
     Some(current)
 }
@@ -2807,6 +3122,175 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected, "sort {column:?} {direction:?}");
+        }
+    }
+
+    #[test]
+    fn duration_change_moves_time_sorted_row_in_place_like_a_full_rebuild() {
+        const COUNT: usize = 50_000;
+        let mut library = LibraryState::new();
+        library.entries = (0..COUNT)
+            .map(|index| {
+                let path = if index >= 333 && index % 1000 == 333 {
+                    format!("Library/Set/Artist - Track {}.flac", index - 333)
+                } else {
+                    format!("Library/Set/Artist - Track {index}.flac")
+                };
+                let title = if index % 3 == 0 {
+                    format!("Dub Stepper {index}")
+                } else {
+                    format!("Jungle Roller {index}")
+                };
+                let duration = if index % 13 == 0 {
+                    None
+                } else if index % 3 == 0 {
+                    Some(120.0 + (index % 5) as f64)
+                } else {
+                    Some(60.0 + (index % 97) as f64 * 0.5)
+                };
+                local_entry(&path, &title, "Artist", "FLAC", duration)
+            })
+            .collect();
+        let cache = TrackAnalysisCache::new();
+        let reference = CrateReference::default();
+        let no_deck = None::<PathBuf>;
+        let deck_paths = [&no_deck, &no_deck];
+        let mut view = LibraryViewCache::default();
+
+        fn check_move(
+            library: &mut LibraryState,
+            cache: &TrackAnalysisCache,
+            view: &mut LibraryViewCache,
+            target: usize,
+            seconds: f64,
+            context: &str,
+        ) {
+            let reference = CrateReference::default();
+            let deck_paths = [&None, &None];
+            let path = library.entries[target].path.clone();
+            // A load marks the track as played before its new length arrives.
+            library.mark_played(&path);
+            assert!(
+                library.set_duration(&path, seconds),
+                "{context}: duration must change"
+            );
+            assert_eq!(
+                library.apply_duration_changes_to_view_cache(reference, deck_paths, view),
+                DurationViewUpdate::Updated,
+                "{context}: must not take the full rebuild path"
+            );
+            let incremental_rows = view.rows.clone();
+            library.view_memo.get_mut().take();
+            library.rebuild_view_cache(cache, reference, deck_paths, KeyNotation::Standard, view);
+            assert_eq!(
+                incremental_rows, view.rows,
+                "{context}: row order must match a full rebuild"
+            );
+        }
+
+        library.sort_column = LibrarySortColumn::Time;
+        library.sort_direction = SortDirection::Asc;
+        library.search_text = "dub stepper".to_owned();
+        library.rebuild_view_cache(
+            &cache,
+            reference,
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        // An unknown duration on a path shared by several rows moves into a tied value.
+        check_move(
+            &mut library,
+            &cache,
+            &mut view,
+            0,
+            120.0,
+            "asc unknown duplicate",
+        );
+        // A known duration moves into another tied value, keeping order tie-breaks.
+        check_move(&mut library, &cache, &mut view, 24_000, 121.0, "asc tie");
+
+        library.sort_direction = SortDirection::Desc;
+        library.view_memo.get_mut().take();
+        library.rebuild_view_cache(
+            &cache,
+            reference,
+            deck_paths,
+            KeyNotation::Standard,
+            &mut view,
+        );
+        check_move(&mut library, &cache, &mut view, 3, 121.0, "desc tie");
+        check_move(&mut library, &cache, &mut view, 48_000, 123.0, "desc tie");
+    }
+
+    #[test]
+    fn duration_change_moves_every_duplicate_imported_row_in_place() {
+        let mut library = LibraryState::new();
+        let mut playlist = ImportedPlaylist::new("Set");
+        for index in 0..300 {
+            let path = if index < 60 {
+                PathBuf::from("Imported/Dup A.flac")
+            } else if index < 120 {
+                PathBuf::from("Imported/Dup B.flac")
+            } else {
+                PathBuf::from(format!("Imported/Unique {index}.wav"))
+            };
+            let mut track = crate::track_meta::ImportedTrack::new(path);
+            track.title = format!("Track {index}");
+            track.duration = if index < 120 || index % 7 == 0 {
+                None
+            } else {
+                Some(120.0 + (index % 5) as f64)
+            };
+            playlist.tracks.push(track);
+        }
+        library.virtual_crates = vec![VirtualCrate {
+            id: "m3u:dup".to_owned(),
+            name: "Imported".to_owned(),
+            source: crate::track_meta::ImportSource::M3u,
+            origin: None,
+            playlists: vec![playlist],
+        }];
+        library.selection = LibrarySidebarSelection::ImportedCrate {
+            crate_id: "m3u:dup".to_owned(),
+            playlist: Vec::new(),
+        };
+        library.sort_column = LibrarySortColumn::Time;
+        let cache = TrackAnalysisCache::new();
+        let reference = CrateReference::default();
+        let no_deck = None::<PathBuf>;
+        let deck_paths = [&no_deck, &no_deck];
+        let mut view = LibraryViewCache::default();
+        let cases = [
+            (SortDirection::Asc, "Imported/Dup A.flac", 210.5),
+            (SortDirection::Desc, "Imported/Dup B.flac", 330.25),
+        ];
+        for (direction, path, seconds) in cases {
+            library.sort_direction = direction;
+            library.view_memo.get_mut().take();
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert!(library.set_duration(Path::new(path), seconds));
+            assert_eq!(
+                library.apply_duration_changes_to_view_cache(reference, deck_paths, &mut view),
+                DurationViewUpdate::Updated,
+                "direction {direction:?}"
+            );
+            let incremental_rows = view.rows.clone();
+            library.view_memo.get_mut().take();
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(incremental_rows, view.rows, "direction {direction:?}");
         }
     }
 

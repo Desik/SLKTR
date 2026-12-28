@@ -184,6 +184,36 @@ fn ui_budget_ms(local: f64) -> f64 {
     }
 }
 
+/// With the library sorted by TIME, a loaded track whose length is new moves in place. It used to
+/// filter and sort the whole library on the UI thread, which paused the window.
+#[test]
+fn a_new_track_length_moves_one_row_instead_of_sorting_the_library_again() {
+    use crate::track_meta::{LibrarySortColumn, SortDirection};
+    let dir = TempDir::new("time-sort");
+    let mut state = dual_deck_state();
+    let paths = [3, 1, 2].map(|seconds| dir.wav(&format!("{seconds}.wav"), seconds));
+    state.add_crate_files_for(0, paths.to_vec());
+    for entry in &mut state.library.entries {
+        entry.duration = None;
+    }
+    state.library.invalidate_indexes();
+    state.library_sort_column = LibrarySortColumn::Time;
+    state.library_sort_direction = SortDirection::Asc;
+    state.rebuild_library_cache();
+    for path in &paths {
+        state.load_track_with_policy(0, path.clone(), false, true);
+        state.wait_for_deck_loads();
+        assert_eq!(state.deck_track_paths[0].as_ref(), Some(path));
+        assert!(!state.library_search_pending, "a full rebuild was queued");
+        let moved = state.library_view_cache.rows.clone();
+        state.library.invalidate_indexes();
+        state.rebuild_library_cache();
+        assert_eq!(moved, state.library_view_cache.rows);
+    }
+    let order: Vec<_> = (0..3).map(|row| state.library_path(row).unwrap()).collect();
+    assert_eq!(order, [&paths[1], &paths[2], &paths[0]].map(PathBuf::clone));
+}
+
 #[test]
 fn next_prev_track_nonblocking_and_stale_gen_rejected() {
     let budget_ms = ui_budget_ms(5.0);

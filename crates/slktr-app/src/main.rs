@@ -2453,6 +2453,65 @@ impl State {
         }
     }
 
+    /// Updates the TIME-sorted library view after a duration change by moving only the rows
+    /// that changed. Returns false when the caller must schedule a full rebuild instead.
+    fn update_library_view_after_duration(&mut self) -> bool {
+        if self.library_search_pending {
+            return false;
+        }
+        self.library.selection = self.library_selection.clone();
+        self.library.sort_column = self.library_sort_column;
+        self.library.sort_direction = self.library_sort_direction;
+        self.library.search_text = self.library_search_edit.text.clone();
+        self.library.key_match_only = self.library_key_match_only;
+        self.library.bpm_window_pct = self
+            .library_bpm_window_active
+            .then_some(DEFAULT_BPM_WINDOW_PCT);
+        let ref_deck = if self.settings.layout == LayoutMode::SingleDeck {
+            self.visible_single_deck.min(1)
+        } else {
+            0
+        };
+        let reference = self.crate_reference_for(ref_deck);
+        let deck_paths = std::array::from_fn(|deck| {
+            if self.settings.layout == LayoutMode::SingleDeck
+                && deck != self.visible_single_deck.min(1)
+            {
+                &None
+            } else {
+                &self.deck_track_paths[deck]
+            }
+        });
+        let selected_row = self.library_selected_row;
+        let selected_id =
+            selected_row.and_then(|index| self.library_view_cache.rows.get(index).cloned());
+        let outcome = self.library.apply_duration_changes_to_view_cache(
+            reference,
+            deck_paths,
+            &mut self.library_view_cache,
+        );
+        if outcome != library::DurationViewUpdate::Updated {
+            return false;
+        }
+        self.library_view_revision = self.library_view_revision.wrapping_add(1);
+        if selected_row.is_some() {
+            self.library_selected_row = selected_id
+                .and_then(|old_id| {
+                    self.library_view_cache
+                        .rows
+                        .iter()
+                        .position(|id| id == &old_id)
+                })
+                .or_else(|| {
+                    (0..self.library_view_cache.rows.len()).find(|&i| {
+                        self.library_path(i)
+                            .is_some_and(|p| self.library_selected_paths.contains(&p))
+                    })
+                });
+        }
+        true
+    }
+
     pub fn library_search_text(&self) -> &str {
         self.library_search_edit.text.as_str()
     }
@@ -8173,15 +8232,17 @@ impl State {
             }
         }
         let duration_changed = self.store_duration(&path, duration);
-        // Persist a changed duration directly on the background library worker without cloning the
-        // 52 MB library snapshot on the UI thread, and only re-sort the view cache when sorting by
-        // TIME (`library_view_cache.version` was already bumped above so TIME cells refresh).
+        // Persist a changed duration on the background library worker without cloning the
+        // 52 MB library snapshot on the UI thread, and only move the changed row when sorting by
+        // TIME. If the in-place move is not possible, defer the rebuild to the next poll.
         if duration_changed {
             let _ = self
                 .persistence
                 .send(LibraryJob::SetDuration(path.clone(), duration));
-            if self.library_sort_column == crate::track_meta::LibrarySortColumn::Time {
-                self.rebuild_library_cache();
+            if self.library_sort_column == crate::track_meta::LibrarySortColumn::Time
+                && !self.update_library_view_after_duration()
+            {
+                self.library_search_pending = true;
             }
         }
         let _ = crate_marked;
