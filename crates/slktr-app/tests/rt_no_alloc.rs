@@ -11,84 +11,90 @@ use slktr_core::audio::output_matrix::{BUS_CHANNELS, output_matrix};
 use slktr_core::audio::routing::{
     AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment, OutputPlan,
 };
-use slktr_core::audio::track::ENGINE_RATE;
+use slktr_core::audio::track::ENGINE_RATES;
 use slktr_core::preset::{AppSettings, PhonesOutput};
 
 #[test]
 fn output_matrix_handles_large_blocks_multi_bus_and_non_finite_samples() {
-    let plan = OutputPlan::build(
-        6,
-        ChannelPair::CH_1_2,
-        Some(ChannelPair::CH_3_4),
-        Some(ChannelPair::CH_5_6),
-        false,
-        false,
-        false,
-    );
-    let (_control, mut matrix) = output_matrix(plan, 0.5);
+    for engine_rate in ENGINE_RATES {
+        let plan = OutputPlan::build(
+            6,
+            ChannelPair::CH_1_2,
+            Some(ChannelPair::CH_3_4),
+            Some(ChannelPair::CH_5_6),
+            false,
+            false,
+            false,
+        );
+        let (_control, mut matrix) = output_matrix(plan, 0.5);
+        matrix.set_sample_rate(engine_rate);
 
-    // Exercise a block larger than 4,096 frames to verify arbitrary host callback sizes.
-    let frames = 5_120usize;
-    let mut bus = vec![0.0f32; frames * BUS_CHANNELS];
-    for frame in 0..frames {
-        let base = frame * BUS_CHANNELS;
-        bus[base] = if frame == 100 { f32::NAN } else { 0.4 };
-        bus[base + 1] = if frame == 101 { f32::INFINITY } else { -0.2 };
-        bus[base + 2] = 0.6;
-        bus[base + 3] = -0.5;
+        // Exercise a block larger than 4,096 frames to verify arbitrary host callback sizes.
+        let frames = 5_120usize;
+        let mut bus = vec![0.0f32; frames * BUS_CHANNELS];
+        for frame in 0..frames {
+            let base = frame * BUS_CHANNELS;
+            bus[base] = if frame == 100 { f32::NAN } else { 0.4 };
+            bus[base + 1] = if frame == 101 { f32::INFINITY } else { -0.2 };
+            bus[base + 2] = 0.6;
+            bus[base + 3] = -0.5;
+        }
+        let mut out = vec![99.0f32; frames * 6];
+        matrix.begin_block(6, false);
+        matrix.write_block(&bus, &mut out, 6);
+
+        assert!(out.iter().all(|s| s.is_finite()));
+        // Check steady-state frame near the end.
+        let tail = (frames - 1) * 6;
+        assert!((out[tail] - 0.4).abs() < 1e-6);
+        assert!((out[tail + 1] - (-0.2)).abs() < 1e-6);
+        assert!((out[tail + 2] - 0.6).abs() < 1e-6);
+        assert!((out[tail + 3] - (-0.5)).abs() < 1e-6);
+        assert!((out[tail + 4] - 0.2).abs() < 1e-5);
+        assert!((out[tail + 5] - (-0.1)).abs() < 1e-5);
     }
-    let mut out = vec![99.0f32; frames * 6];
-    matrix.begin_block(6, false);
-    matrix.write_block(&bus, &mut out, 6);
-
-    assert!(out.iter().all(|s| s.is_finite()));
-    // Check steady-state frame near the end.
-    let tail = (frames - 1) * 6;
-    assert!((out[tail] - 0.4).abs() < 1e-6);
-    assert!((out[tail + 1] - (-0.2)).abs() < 1e-6);
-    assert!((out[tail + 2] - 0.6).abs() < 1e-6);
-    assert!((out[tail + 3] - (-0.5)).abs() < 1e-6);
-    assert!((out[tail + 4] - 0.2).abs() < 1e-5);
-    assert!((out[tail + 5] - (-0.1)).abs() < 1e-5);
 }
 
 #[test]
 fn cue_receiver_spsc_wrap_underrun_and_custom_channel_pair() {
-    let (mut producer, consumer) = cue_ring();
-    let mut receiver = CueReceiver::with_pair(consumer, ENGINE_RATE, 44_100, ChannelPair::CH_3_4);
+    for engine_rate in ENGINE_RATES {
+        let (mut producer, consumer) = cue_ring();
+        let mut receiver =
+            CueReceiver::with_pair(consumer, engine_rate, 44_100, ChannelPair::CH_3_4);
 
-    // Underrun on empty ring yields clean silence without panicking.
-    let mut out = vec![1.0f32; 512 * 6];
-    receiver.render(&mut out, 6);
-    assert!(out.iter().all(|&s| s == 0.0));
+        // Underrun on empty ring yields clean silence without panicking.
+        let mut out = vec![1.0f32; 512 * 6];
+        receiver.render(&mut out, 6);
+        assert!(out.iter().all(|&s| s == 0.0));
 
-    // Push > 1 ring capacity across multiple cycles to force SPSC wraparound.
-    for cycle in 0..6 {
-        let frames = 12_000usize;
-        for f in 0..frames {
-            if producer.slots() >= 2 {
-                let sample = ((cycle * frames + f) as f32 * 0.01).sin() * 0.5;
-                let _ = producer.push(sample);
-                let _ = producer.push(-sample);
+        // Push > 1 ring capacity across multiple cycles to force SPSC wraparound.
+        for cycle in 0..6 {
+            let frames = 12_000usize;
+            for f in 0..frames {
+                if producer.slots() >= 2 {
+                    let sample = ((cycle * frames + f) as f32 * 0.01).sin() * 0.5;
+                    let _ = producer.push(sample);
+                    let _ = producer.push(-sample);
+                }
+            }
+            out.fill(0.0);
+            receiver.render(&mut out, 6);
+            assert!(out.iter().all(|s| s.is_finite()));
+            for frame in out.as_chunks::<6>().0 {
+                assert_eq!(frame[0], 0.0, "ch 1 must stay silent");
+                assert_eq!(frame[1], 0.0, "ch 2 must stay silent");
+                assert_eq!(frame[4], 0.0, "ch 5 must stay silent");
+                assert_eq!(frame[5], 0.0, "ch 6 must stay silent");
             }
         }
-        out.fill(0.0);
-        receiver.render(&mut out, 6);
-        assert!(out.iter().all(|s| s.is_finite()));
-        for frame in out.as_chunks::<6>().0 {
-            assert_eq!(frame[0], 0.0, "ch 1 must stay silent");
-            assert_eq!(frame[1], 0.0, "ch 2 must stay silent");
-            assert_eq!(frame[4], 0.0, "ch 5 must stay silent");
-            assert_eq!(frame[5], 0.0, "ch 6 must stay silent");
-        }
+        assert!(
+            out.as_chunks::<6>()
+                .0
+                .iter()
+                .any(|f| f[2].abs() > 0.001 || f[3].abs() > 0.001),
+            "target pair 3/4 must carry resampled audio"
+        );
     }
-    assert!(
-        out.as_chunks::<6>()
-            .0
-            .iter()
-            .any(|f| f[2].abs() > 0.001 || f[3].abs() > 0.001),
-        "target pair 3/4 must carry resampled audio"
-    );
 }
 
 #[test]
