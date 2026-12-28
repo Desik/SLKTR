@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.2 - Unreleased
+
+### Mixer
+
+- **Separate GAIN and volume.** Each deck now has a trim (**GAIN**) and a channel fader (**A VOL** / **B VOL**). They were one control before. **GAIN** goes from -12 to +12 dB and works before the sound bands and headphones.
+- **A VOL and B VOL now stop at 0 dB.** They used to go up to +12 dB. That boost is now on **GAIN**. The bottom is silent, for the effects too, while your headphones still play the deck.
+- **GAIN | VOL switch.** Choose which one each deck's top-right knob controls. SLKTR remembers it. A pulsing yellow **VOL** and a yellow mark on the crossfader button warn you when a deck's volume is down and its fader is hidden. Double-click **VOL** to return to normal volume.
+- **Three isolator modes.** Choose **SYSTEM** (4 bands, up to +12 dB), **CLUB** (4 bands, up to +6 dB) or **STANDARD** (3 bands, up to +6 dB) in the menu, or with `slktr-cli settings set --isolator-mode`. **SYSTEM** has the same bands and range as before.
+- **0 dB is straight up.** The sound band knobs and **GAIN** are now normal at 12 o'clock.
+
+### MIDI
+
+- **Older setups are updated when loaded.** Faders and knobs assigned to a deck's **GAIN** now move its volume. Endless knobs stay on **GAIN**. The generic 2-deck preset's band knobs are now 0 dB in the middle.
+- **Newly assigned band knobs** are 0 dB in the middle (CC value 64). The **8-Fader Console** preset keeps its fader positions, and its CC 2 now moves **B VOL**.
+
+### Fixed
+
+- **No pause on PREV and NEXT.** With the library sorted by **TIME**, loading a track with a new length no longer stops the screen for a moment.
+- **ASIO dropouts are counted.** The dropout count stayed at 0 with ASIO.
+- **Tone knobs show their real lowest value.** The microphone **LOW** and **HIGH** knobs showed `−∞ dB` at -12 dB.
+
 ## 0.2.1 - 2026-12-28
 
 ASIO on Windows, 44.1 kHz playback, effect presets with favorites, smoother waveforms and clearer names.

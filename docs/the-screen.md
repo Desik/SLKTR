@@ -92,7 +92,7 @@ Both decks have the same controls.
 
 ### Level and speed
 
-16. **GAIN.** How loud this track is before the mixer.
+16. **GAIN | VOL.** Choose what the knob does. **GAIN** makes a quiet track louder or a loud one quieter, before the sound bands and your headphones. **VOL** is the deck's volume, the same control as **A VOL** or **B VOL**. **VOL** turns yellow, and pulses while the deck plays, when that volume is down and you cannot see its fader. Click it to see the volume, or double-click it to return to normal volume.
 17. **PITCH.** Speeds the track up or slows it down. **0%** returns it to normal. The button below sets how far the fader can go.
 18. **KEY.** Keeps the musical key the same when you change the speed.
 19. **ZOOM.** How much of the track the close waveform shows.
@@ -105,7 +105,7 @@ Deck A is on the left and Deck B is on the right.
 
 1. **FX.** Sends this deck through the effects. When it is off, the deck still plays, without effects.
 2. **HOLD.** Switches this deck's effects the other way while you hold it.
-3. **HIGH, MID, LOW and SUB.** Turn each part of the sound up or down, from the highest sounds to the deepest bass.
+3. **Sound bands.** Turn each part of the sound up or down, from the highest sounds to the deepest bass. Straight up is normal, and all the way left cuts the band. The names depend on the [isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
 4. **CLIP.** Lights when the sound was too loud. Turn the level down, then click the light to reset it.
 5. **MASTER.** The volume of your main speakers.
 6. **MIC.** The volume of your voice.
@@ -113,7 +113,7 @@ Deck A is on the left and Deck B is on the right.
 8. **Headphone buttons.** Hear a deck in your headphones before the crowd does.
 9. **CUE MIX.** Balances that deck against the main mix in your headphones.
 10. **SPLIT.** Puts the cued deck in one ear and the main mix in the other.
-11. **Crossfader.** Slide it towards the deck you want to hear. **A** and **B** fade there for you.
+11. **Crossfader.** Slide it towards the deck you want to hear. **A** and **B** fade there for you. A yellow mark on **A** or **B** means that deck's volume is turned down and its fader is hidden.
 
 ## Isolator view
 
@@ -121,10 +121,10 @@ Press `Tab` to close the library. Large faders take its place, for working the s
 
 ![The isolator view with six numbered controls](images/isolators.webp)
 
-1. **SUB, BASS, MIDS and TOPS.** The same four bands as **SUB**, **LOW**, **MID** and **HIGH** in the mixer.
+1. **Sound bands.** The same bands as in the mixer. There are four, or three wider ones in the **Standard** [isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
 2. **KILL.** Cuts the band until you press it again.
 3. **HOLD.** Cuts the band while you hold it.
-4. **A VOL and B VOL.** The level of each deck. This is the same control as **GAIN**.
+4. **A VOL and B VOL.** The volume of each deck. The top is normal volume and the bottom is silent. Your headphones still play the deck when its volume is down. To make a quiet track louder, use **GAIN**.
 5. **COLOR.** A quick filter sweep over the music.
 6. **GLUE.** Evens out the loud and quiet parts of the mix.
 

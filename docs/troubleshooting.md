@@ -14,7 +14,7 @@ Check these in order:
 
 1. **Is the deck playing?** The waveform should move.
 2. **Is the crossfader on the right side?** Double-click it to put it in the middle.
-3. **Are the volumes up?** Look at **GAIN**, **MASTER** and the sound bands. Press `1` to `4` if a band is cut.
+3. **Are the volumes up?** Look at **GAIN**, **A VOL** and **B VOL**, **MASTER** and the sound bands. A yellow **VOL** on a deck means its volume is down. Press `1` to `4` if a band is cut.
 4. **Is the right output chosen?** Open the menu and look at **MAIN / MASTER OUT**.
 5. **Is the level meter moving?** If it is, SLKTR works. Check your interface, amplifier and speakers.
 6. **Still nothing?** Open **AUDIO I/O & CHANNEL MATRIX**, press **RESCAN DEVICES**, choose your device and press **APPLY**.

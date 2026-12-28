@@ -57,7 +57,7 @@ There are 14 top-level commands:
 ```powershell
 slktr-cli ping
 slktr-cli status                          # app, both decks, Mic, FX, audio, tooltip settings and cached update summaries
-slktr-cli settings status                 # tooltip mode and language
+slktr-cli settings status                 # tooltip mode, language and isolator mode
 slktr-cli settings set --tooltip-mode simple --locale es
 slktr-cli update                          # show cached update status
 slktr-cli update --check                  # check for a newer release now and wait for the result
@@ -75,21 +75,23 @@ slktr-cli deck double a                   # copies Deck A onto Deck B (or pass t
 
 `deck load` waits for decoding to finish and returns an error if decoding fails, leaving the previous track intact. SLKTR refuses to load onto a playing deck or a **LIVE** deck.
 
-#### Tooltip settings
+#### App settings
 
 ```powershell
 slktr-cli settings status
 slktr-cli settings set --tooltip-mode detailed --locale en
 slktr-cli settings set --tooltip-mode simple --locale es
 slktr-cli settings set --locale es        # change only the language
+slktr-cli settings set --isolator-mode club
 ```
 
 | Flag | Values |
 | --- | --- |
 | `--tooltip-mode <MODE>` | `detailed`, `simple`, `off` (case does not matter) |
 | `--locale <LANG>` | `en` (English) or `es` (Spanish) |
+| `--isolator-mode <MODE>` | `sound_system`, `club` or `standard`. It changes the sound of both decks at once |
 
-`settings set` needs at least one flag. It updates the running app at once, saves the choice to `settings.json`, and prints the resulting `tooltip_mode` and `locale`. Only tooltip text changes language; the rest of the interface and hardware faceplate labels stay in English, and shortcuts stay the same.
+`settings set` needs at least one flag. It updates the running app at once, saves the choice to `settings.json`, and prints the resulting `tooltip_mode`, `locale` and `isolator_mode`. Only tooltip text changes language; the rest of the interface and hardware faceplate labels stay in English, and shortcuts stay the same.
 
 #### Updates
 
@@ -270,8 +272,8 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | --- | --- | --- | --- |
 | App | `app.ping` | `{}` | `{ version, pid }`; answered without the UI thread. |
 | App | `app.status` | `{}` | App mode, `tooltip_mode`, `locale`, `audio_running`, `master_deck`, `crossfader`, both decks, and `mic`, `fx`, `audio` and cached `update` summaries. |
-| App settings | `app.settings` | `{}` | `{ tooltip_mode, locale }` (`tooltip_mode`: `detailed`, `simple`, `off`; `locale`: `en`, `es`). |
-| App settings | `app.set` | `{ tooltip_mode?, locale? }` | At least one field. Applies and saves at once, then returns the resulting settings. |
+| App settings | `app.settings` | `{}` | `{ tooltip_mode, locale, isolator_mode }` (`tooltip_mode`: `detailed`, `simple`, `off`; `locale`: `en`, `es`; `isolator_mode`: `sound_system`, `club`, `standard`). |
+| App settings | `app.set` | `{ tooltip_mode?, locale?, isolator_mode? }` | At least one field. Applies and saves at once, then returns the resulting settings. |
 | Updates | `update.status` | `{}` | `current_version`, `latest_version`, `release_url`, `update_available`, `checking`, `last_checked_unix`, `check_for_updates`. |
 | Updates | `update.check` | `{}` | Starts a background check and returns at once with `checking: true`. Follow it with `update.status`. |
 | Decks | `deck.status` | `{ deck: "a" \| "b" }` | Deck state, `load_error` after a failed load, and a `dvs` summary (chosen and effective mode, lock, RIAA) when reported. |
@@ -338,7 +340,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 
 | Category | Tools |
 | --- | --- |
-| **App status & tooltip settings** | `slktr_status`, `slktr_app_settings`, `slktr_app_set` |
+| **App status & settings** | `slktr_status`, `slktr_app_settings`, `slktr_app_set` |
 | **Updates** | `slktr_update_status`, `slktr_update_check` |
 | **Decks** | `slktr_deck_status`, `slktr_deck_load`, `slktr_deck_transport`, `slktr_deck_beat_jump`, `slktr_deck_instant_double` |
 | **Mic Channel** | `slktr_mic_status`, `slktr_mic_set` |
@@ -353,7 +355,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 
 ### Safeguards and background tools
 
-- `slktr_app_settings` reads `tooltip_mode` and `locale`; `slktr_app_set` needs at least one of `tooltip_mode` (`detailed`, `simple`, `off`) or `locale` (`en`, `es`), applies the change at once, saves it to `settings.json` and returns the resulting settings. `slktr_status` also reports both fields.
+- `slktr_app_settings` reads `tooltip_mode`, `locale` and `isolator_mode`; `slktr_app_set` needs at least one of `tooltip_mode` (`detailed`, `simple`, `off`), `locale` (`en`, `es`) or `isolator_mode` (`sound_system`, `club`, `standard`), applies the change at once, saves it to `settings.json` and returns the resulting settings. `slktr_status` also reports `tooltip_mode` and `locale`.
 - `slktr_update_status` reads the last known update result. `slktr_update_check` starts a background check and returns at once; follow it with `slktr_update_status` until `checking` is false. The check reads `https://slktr.app/latest.json` first and falls back to the GitHub Releases API; `SLKTR_UPDATE_URL` can override the source (must be `https://`, disables the fallback). Results are cached for 24 hours in `update_check.json`; failures are silent. Neither tool downloads or installs anything.
 - `slktr_audio_devices` returns the cached device list and starts a background scan when `refresh` is true; call it again to see the finished list. `slktr_audio_status` reports `device_generation` so callers can tell when the list changed.
 - `slktr_deck_load` waits for decode completion and returns decode failures directly (`isError: true`) without replacing the active track, and exposes `load_error` in `slktr_deck_status`.

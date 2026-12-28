@@ -26,6 +26,8 @@ If it does nothing, load a preset or assign the controls yourself.
 | **Reloop RP-8000 MK2** | Two of these turntables. Set Deck A to MIDI channel 1 and Deck B to channel 2. |
 | **Generic 2-Deck Controller** | Most controllers with two decks. If some controls do not match, assign them yourself. |
 
+In the generic preset, the volume faders control **A VOL** and **B VOL**, and the sound band knobs are normal (0 dB) when they point straight up.
+
 Choosing a preset replaces your current setup. Export yours first if you want to keep it.
 
 ## Assign a control
@@ -54,6 +56,14 @@ The buttons between **CLEAR** and **EXIT** manage your setup:
 | **DEF** | Goes back to the normal 8-fader setup. |
 | **SAV** / **LOD** | Saves your setup, or loads the last one you saved. |
 | **EXP** / **IMP** | Saves your setup as a file to share or keep, or opens one. |
+
+## Setups from before 0.2.2
+
+In 0.2.1, **GAIN** and the deck volume were one control. SLKTR now has two, so it updates older setups when it loads them:
+
+- A fader or knob on a deck's **GAIN** now moves **A VOL** or **B VOL**. To use it for **GAIN** again, assign it again.
+- An endless knob on **GAIN** stays on **GAIN**.
+- The sound band knobs of the generic preset are now normal when they point straight up. Other setups keep their old positions.
 
 ## If something does not work
 

@@ -13,8 +13,8 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
 ## Full signal path
 
 ```text
-[Deck A: FILE / LIVE] -> Deck Gain -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
-[Deck B: FILE / LIVE] -> Deck Gain -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
+[Deck A: FILE / LIVE] -> Deck Trim -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
+[Deck B: FILE / LIVE] -> Deck Trim -> 4-Band LR4 Isolator + Kills -> Deck Filter --+
                                                                                    |
   +--- Pre-Xfade Cue Tap (+ Sampler Cue) --------------------> Headphone Cue Bus   |
   |                                                                                v
@@ -63,7 +63,7 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
 
 - Each deck runs either decoded file audio (**FILE**) or a dedicated live capture stream (**LIVE**) through a deck gain stage, a 4-way Linkwitz-Riley (LR4) isolator (**Sub**, **Bass**, **Mids**, **Tops**) with latching kills and momentary holds, and a per-deck filter.
 - Turning **FX OFF** on a deck routes that deck straight to **Clean Bypass**: it stays audible through the crossfader and still ducks under Mic Talkover, while its echo/reverb sends, punch taps, Dub Filter, and Color Filter are bypassed.
-- **Headphone Cue** taps each deck post-isolator, pre-crossfader, and pre-FX gate, mixed with headphone-only sampler pad cue audition.
+- **Headphone Cue** taps each deck post-isolator, before the channel fader, crossfader and FX gate, mixed with headphone-only sampler pad cue audition.
 
 ## Mic Channel
 

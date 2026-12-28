@@ -115,7 +115,7 @@ To repeat the whole track, press `L` for Deck A or `O` for Deck B.
 
 ## Shape the sound
 
-Each deck has four sound bands: **SUB**, **LOW**, **MID** and **HIGH**. Some screens and older guides call them sub, bass, mids and tops.
+Each deck has four sound bands: **SUB**, **BASS**, **MIDS** and **TOPS**. You can also choose [other bands](#choose-the-isolator-mode).
 
 | Action | Deck A | Deck B |
 | --- | --- | --- |
@@ -124,9 +124,25 @@ Each deck has four sound bands: **SUB**, **LOW**, **MID** and **HIGH**. Some scr
 
 The keys go from the lowest band to the highest.
 
-Set **GAIN** so both decks sound equally loud. If **CLIP** lights up, turn something down, then click the light to reset it.
+Set **GAIN** so both decks sound equally loud. It changes the level before the sound bands and your headphones, from -12 to +12 dB. If **CLIP** lights up, turn something down, then click the light to reset it.
+
+**A VOL** and **B VOL** are the volume of each deck. Press `Tab` to see them, or choose **VOL** above the deck's top-right knob. Turning one down also stops that deck's sound from reaching the effects, but you still hear the deck in your headphones.
 
 > **Try it:** hold `X` to take the bass out of Deck A. Release it on the first beat of the next bar.
+
+## Choose the isolator mode
+
+Open the menu (`☰`) and choose a mode in the **ISOLATOR** row. It changes both decks, and SLKTR remembers it.
+
+| Mode | Bands | Most boost |
+| --- | --- | --- |
+| **SYSTEM** (Sound System) | **SUB**, **BASS**, **MIDS**, **TOPS** | +12 dB |
+| **CLUB** | **LOW**, **LO-MID**, **HI-MID**, **HIGH** | +6 dB |
+| **STANDARD** | **LOW**, **MID**, **HIGH** | +6 dB |
+
+In **STANDARD**, **LOW** covers both **SUB** and **BASS**, so the first two band keys do the same thing. The fourth knob in the mixer becomes **FILTER**.
+
+Your settings for each band stay stored when you change mode. A band above +6 dB plays at +6 dB in **CLUB** and **STANDARD**, and goes back to its own level in **SYSTEM**.
 
 ## Mix from one deck to the other
 
