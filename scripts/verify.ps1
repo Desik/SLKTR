@@ -23,7 +23,7 @@ if ($AsioLegacy) {
 # Many app tests run a full audio engine. One per core can starve the desktop, so run fewer at
 # once. A plain `cargo test` has no limit, so always test through this script on a desktop.
 if (-not $env:RUST_TEST_THREADS) {
-    $env:RUST_TEST_THREADS = [Math]::Min(8, [Environment]::ProcessorCount)
+    $env:RUST_TEST_THREADS = [Math]::Min(4, [Environment]::ProcessorCount)
 }
 
 # Some tests load and save settings. Give them an empty folder, so they never touch the user's
@@ -53,6 +53,26 @@ if ($PSBoundParameters.ContainsKey('DvsFixtures')) {
         exit 1
     }
     $fixtureDir = (Resolve-Path -LiteralPath $DvsFixtures).Path
+}
+
+# Keep the desktop, games and audio smooth during the heavy steps: run below normal priority and
+# only on the upper half of the processor. Priority alone is not enough, because the work still
+# spreads over every core. On Windows, every program started from here gets both limits.
+$self = Get-Process -Id $PID
+$oldPriority = $null
+$oldAffinity = $null
+if ($env:OS -eq 'Windows_NT') {
+    if ($self.PriorityClass -eq 'Normal') {
+        $oldPriority = $self.PriorityClass
+        $self.PriorityClass = 'BelowNormal'
+    }
+    $threads = [Environment]::ProcessorCount
+    if ($threads -ge 8 -and $threads -le 32) {
+        $oldAffinity = $self.ProcessorAffinity
+        $half = [Math]::Floor($threads / 2)
+        $mask = ([long]1 -shl $threads) - ([long]1 -shl $half)
+        $self.ProcessorAffinity = [IntPtr]$mask
+    }
 }
 
 Push-Location $appRoot
@@ -141,4 +161,6 @@ try {
     }
 } finally {
     Pop-Location
+    if ($null -ne $oldAffinity) { $self.ProcessorAffinity = $oldAffinity }
+    if ($null -ne $oldPriority) { $self.PriorityClass = $oldPriority }
 }

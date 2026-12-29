@@ -420,7 +420,7 @@ cargo test --workspace --locked
 cargo run -p slktr -- --snap target/slktr.png --size 1600x960 --scale 1
 ```
 
-On a Windows desktop, run tests through `scripts/verify.ps1`, not plain `cargo test`. Many tests start a full audio engine, and plain `cargo test` runs one per CPU thread, which can make the desktop unresponsive. The script runs at most 8 tests at once, checks that the gallery example compiles, runs `cargo fmt --check` and clippy, and builds the app (`-Release` for a release build; `-AsioLegacy` to also compile the classic ASIO backend).
+On a Windows desktop, run tests through `scripts/verify.ps1`, not plain `cargo test`. Many tests start a full audio engine, and plain `cargo test` runs one per CPU thread, which can make the desktop unresponsive. The script runs at most 4 tests at once, uses below-normal priority and half the processor on Windows, checks that the gallery example compiles, runs `cargo fmt --check` and clippy, and builds the app (`-Release` for a release build; `-AsioLegacy` to also compile the classic ASIO backend).
 
 `scripts/dev-hot.ps1` runs Rune's watch-and-restart dev loop. Windows builds use rustup's
 bundled `rust-lld` in `lld-link` mode through `.cargo/config.toml` and
